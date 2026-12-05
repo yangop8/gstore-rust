@@ -24,6 +24,8 @@ Phase 4, …).
 `cargo audit` (packaging.yml's non-blocking RustSec job) reported ten
 vulnerabilities in locked dependencies; all are fixed by updates within the
 same semver range. There is no API, configuration or on-disk format change.
+Not from the audit: rustyline goes back one major version so that the
+`readline` feature builds on the MSRV.
 
 - **rustls** 0.23.41 → 0.23.48 (`tls` feature; also gnlqa through `ureq`):
   RUSTSEC-2026-0285 (TLS 1.3 handshake messages accepted across encryption
@@ -61,6 +63,13 @@ same semver range. There is no API, configuration or on-disk format change.
   first; nothing else changes on the wire. The crate keeps *ring*, built in
   one place (`server::tls_crypto_provider`); moving to the `aws-lc-rs`
   provider is recorded in `docs/REFACTOR_BACKLOG.md` (J.14).
+- **rustyline** 19.0.0 → 18.0.1 (`readline`): 19.0 uses the `cfg_select!`
+  macro, which is not stable on the MSRV (1.89), so `--features readline`
+  did not build on 1.89 (the CI toolchain is newer, so no job noticed;
+  19.0.0 was locked since gconsole's rewrite). `Cargo.toml` now asks for
+  18.0.1 and the comment there says why it stays below 19; gconsole's code
+  is unchanged. `cargo +1.89 check --workspace --all-targets` with
+  `readline zip pfn-wasm tls gzip` passes.
 - `Cargo.lock` is now lockfile format 4 (cargo 1.78 or newer; the MSRV
   toolchain is 1.89). zstd-sys 2.2 no longer builds `bindgen` by default,
   which drops bindgen 0.72, itertools 0.13 and rustc-hash 2 from the lock.

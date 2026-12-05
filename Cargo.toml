@@ -41,7 +41,10 @@ rustls = { version = "0.23.46", optional = true, default-features = false, featu
 # Optional line editing for `gconsole` (see the `readline` feature). OFF by
 # default: the default console reads plain lines. No default features: the
 # console keeps its own history file and needs no home-dir/file-lock helpers.
-rustyline = { version = "19", optional = true, default-features = false }
+# Held at 18: rustyline 19 uses the `cfg_select!` macro, which is not stable
+# on the MSRV (`rust-version` above), and declares no `rust-version` of its
+# own, so the resolver would not keep it off. Move to 19 with an MSRV bump.
+rustyline = { version = "18.0.1", optional = true, default-features = false }
 # Optional zip packages (see the `zip` feature). OFF by default. No default
 # features: only the `deflate` method (pure Rust), no encryption / bzip2 /
 # lzma / zstd / time.
