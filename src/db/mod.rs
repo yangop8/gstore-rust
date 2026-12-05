@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,7 +25,7 @@ use crate::dict::{Dictionary, TermStr};
 use crate::error::{GStoreError, Result};
 use crate::kvstore::StringIndex;
 use crate::model::id::{is_entity_id, EntityLiteralId};
-use crate::model::term::export_key;
+use crate::model::term::record_key;
 use crate::model::{IdTriple, Term, Triple};
 use crate::parser::import;
 use crate::parser::nquads::Quad;
@@ -34,7 +33,7 @@ use crate::parser::sparql;
 use crate::parser::sparql::ast::{
     GraphPattern, GraphTarget, GroundTriple, QuadPattern, Query, UpdateOp, RDF_TYPE,
 };
-use crate::query::engine::dictionary_string_index;
+use crate::query::engine::{dictionary_string_index_cancellable, EvalProviders};
 use crate::query::{Evaluator, FunctionRegistry, IntegerDivision, QueryResult, TopKOptions};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::ReadScope;
@@ -43,6 +42,8 @@ use crate::store::{Backend, MutableStore, TripleSource, TripleStore};
 mod admin;
 pub mod dirlock;
 pub(crate) mod fsutil;
+mod logs;
+use logs::LogKind;
 mod open_options;
 pub(crate) mod persist;
 mod statement;
@@ -53,6 +54,8 @@ pub use open_options::{
 };
 pub use statement::Statement;
 
+#[cfg(all(test, feature = "rocksdb"))]
+mod commit_fate_tests;
 #[cfg(test)]
 mod concurrency_tests;
 
@@ -62,16 +65,22 @@ pub use persist::StorageKind;
 
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod layout_matrix_tests;
 mod load_policy;
 pub mod named;
 #[cfg(test)]
 mod r4_review_tests;
 pub mod reclaim;
 #[cfg(test)]
+mod redo_backup_tests;
+#[cfg(test)]
 mod review_tests;
+#[cfg(all(test, feature = "rocksdb"))]
+mod rocks_recovery_tests;
 #[cfg(test)]
 mod stream_review_tests;
-pub use load_policy::{LoadPolicy, LoadSource};
+pub use load_policy::{LoadPolicy, LoadSource, ServicePolicy};
 mod query_cache;
 use named::NamedGraphs;
 use query_cache::QueryCache;
@@ -93,15 +102,15 @@ const VSTREE_FILE: &str = "vstree.bin";
 const NAMED_FILE: &str = "named.bin";
 /// The append-only update log inside a database directory (gStore's update.log).
 const UPDATE_LOG_FILE: &str = "update.log";
-/// Marker file inside a *full* backup directory recording the update-log
+/// Marker file inside a *full* backup directory recording the redo-log
 /// checkpoint (byte length) captured at backup time. Lets a later incremental
 /// backup know where its delta begins; ignored by [`Database::load`].
 const BACKUP_OFFSET_FILE: &str = "BACKUP_OFFSET";
 /// Marker file inside an *incremental* backup directory describing its delta
-/// (the base/end update-log byte offsets it covers).
+/// (the base/end redo-log byte offsets it covers).
 const INCREMENTAL_MARKER_FILE: &str = "INCREMENTAL";
-/// The copied slice of the update log inside an incremental backup directory —
-/// the raw length-prefixed UPDATE records for `[base_offset, end_offset)`.
+/// The copied slice of the redo log inside an incremental backup directory —
+/// its whole records for `[base_offset, end_offset)`.
 const INCREMENTAL_LOG_FILE: &str = "incr.log";
 /// The append-only triple-level redo log inside a database directory. Records
 /// every *committed* mutation so it can be re-applied on recovery (the redo half
@@ -241,16 +250,47 @@ struct Meta {
     predicate_num: u64,
 }
 
-/// One pending/serialized redo-log record: an applied mutation in surface form.
-/// `op` is `b'I'` (insert), `b'D'` (delete), `b'C'` (clear the graph:
-/// `DEFAULT` without a graph, else the named graph) or `b'N'` (clear every
-/// named graph); `graph` is the named-graph IRI (`None` ⇒ default graph);
-/// `triple` is the N-Triples `s p o .` text (empty for the clears).
+/// One pending redo-log record: an applied mutation in surface form (framed
+/// by [`logs::frame_redo`]). `op` is `b'I'` (insert), `b'D'` (delete),
+/// `b'C'` (clear the graph: `DEFAULT` without a graph, else the named
+/// graph) or `b'N'` (clear every named graph); `graph` is the named-graph
+/// IRI (`None` ⇒ default graph); `triple` is the `s p o .` text
+/// ([`CLEAR_BODY`] for the clears).
 #[derive(Debug, Clone)]
 struct RedoRec {
     op: u8,
     graph: Option<String>,
     triple: String,
+}
+
+/// The body of a clear (`C` / `N`) redo record. Readers older than clear
+/// records parse every record's body as triples and refuse any op but `I` /
+/// `D` for them, so this triple makes them fail loudly ("unknown redo.log op
+/// 'C'") instead of skipping the clear and bringing the cleared data back
+/// (review gap-doc-claims#1). This reader takes it, and the empty body the
+/// clears were written with before.
+const CLEAR_BODY: &str = "<urn:x-gstore:redo> <urn:x-gstore:redo#op> \"clear\" .";
+
+/// One pending update-log record: a committed UPDATE request (framed by
+/// [`logs::frame_update`]).
+#[derive(Debug, Clone)]
+struct UpdateRec {
+    millis: u128,
+    changed: usize,
+    sparql: String,
+}
+
+impl UpdateRec {
+    fn now(sparql: &str, changed: usize) -> UpdateRec {
+        UpdateRec {
+            millis: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            changed,
+            sparql: sparql.to_owned(),
+        }
+    }
 }
 
 /// What a `CLEAR` redo record clears (see [`RedoRec`]).
@@ -287,8 +327,11 @@ pub struct Database {
     /// Stream-mode database records only its named-graph changes here: its
     /// default graph's transaction is the on-disk store's overlay.
     txn: Option<Vec<UndoOp>>,
-    /// Stream mode: [`rebuild_index`](Self::rebuild_index) was called inside a
-    /// transaction; the rebuild runs when the transaction ends.
+    /// A [`rebuild_index`](Self::rebuild_index) is owed, run by
+    /// [`run_deferred_rebuild`](Self::run_deferred_rebuild) once no
+    /// transaction is open: Stream mode, it was called inside a transaction;
+    /// any other store, the tree in use went stale (a clear of the default
+    /// graph, reasoning; see [`mark_vstree_stale`](Self::mark_vstree_stale)).
     vstree_rebuild_pending: bool,
     /// Byte-bounded LRU cache of read-query results keyed by the SPARQL
     /// string (gStore `QueryCache`; see the `query_cache` module), cleared on
@@ -313,24 +356,50 @@ pub struct Database {
     /// The sandbox limits PFN calls run under (see
     /// [`set_pfn_limits`](Self::set_pfn_limits)).
     pfn_limits: crate::pfn::PfnLimits,
-    /// When set, every applied SPARQL UPDATE is appended to this file (gStore's
-    /// `update.log`), so the write history can be replayed or audited. `None`
-    /// disables logging (the default).
+    /// When set, every committed SPARQL UPDATE is appended to this file
+    /// (gStore's `update.log`), so the write history can be replayed or
+    /// audited. `None` disables logging (the default).
     update_log: Option<PathBuf>,
+    /// The update-log records of the open transaction's statements:
+    /// appended at its commit, dropped when it rolls back.
+    update_pending: Vec<UpdateRec>,
+    /// The update log's appender (see [`logs`]); behind a mutex because the
+    /// commit points [`sync`](Self::sync) takes `&self`.
+    update_writer: Mutex<logs::LogWriter>,
     /// When set, every *committed* triple mutation is appended to this file as a
     /// redo record so it can be re-applied on recovery. `None` disables it.
     redo_log: Option<PathBuf>,
-    /// Redo records buffered while a (single-writer) transaction is open; flushed
-    /// to [`redo_log`](Self::redo_log) on commit, discarded on rollback. In
-    /// auto-commit mode records are written through immediately and this stays empty.
+    /// Redo records of mutations not committed yet: the open (single-writer)
+    /// transaction's, appended at its commit and dropped when it rolls back,
+    /// or the running auto-commit statement's (see
+    /// [`redo_hold`](Self::redo_hold)). Records of committed mutations whose
+    /// append failed are owed by [`redo_writer`](Self::redo_writer) instead,
+    /// so nothing that rolls back or disables the log drops them (review
+    /// db#2).
     redo_pending: Vec<RedoRec>,
-    /// Incremental-backup checkpoint: the update-log byte offset the most recent
+    /// The redo log's appender (see [`logs`]); behind a mutex because the
+    /// backups and [`sync`](Self::sync) take `&self`.
+    redo_writer: Mutex<logs::LogWriter>,
+    /// An auto-commit statement (an UPDATE request, a reasoning run) or a
+    /// direct-API batch call ([`redo_batch`](Self::redo_batch)) is running:
+    /// its redo records are appended together at its end — a statement's
+    /// after its commit point — instead of one by one as a single
+    /// direct-API mutation's.
+    redo_hold: bool,
+    /// Incremental-backup checkpoint: the redo-log byte offset the most recent
     /// full ([`backup`](Self::backup)) or incremental
     /// ([`backup_incremental`](Self::backup_incremental)) backup ended at. The
-    /// next incremental captures update-log records from here onward, so
+    /// next incremental captures redo-log records from here onward, so
     /// successive incrementals chain contiguously. Atomic because both backup
     /// methods take `&self` (they run under [`persist_lock`](Self::persist_lock)).
     backup_offset: AtomicU64,
+    /// Why the redo and update logs may not match the database since a
+    /// commit point failed with an outcome nobody can tell (see
+    /// [`CommitFate::InDoubt`]): [`backup_incremental`](Self::backup_incremental)
+    /// refuses until a full [`backup`](Self::backup) clears it. Session
+    /// state, like [`backup_offset`](Self::backup_offset): a reopened
+    /// database starts a new chain with a full backup anyway.
+    logs_in_doubt: Mutex<Option<String>>,
     /// User-defined forward-chaining reasoning rules (the crate's textual
     /// `body => head` rules, see [`crate::reason::RuleSet`]).
     rules: crate::reason::RuleSet,
@@ -404,20 +473,68 @@ pub struct Database {
 }
 
 /// The cached dictionary substring index of a [`Database`] (see
-/// [`Database::string_index`]): `(dictionary generation, index)`. Its `Debug`
-/// shows only the generation and the index size.
+/// [`Database::string_index`]). Its lock is held only to look at or swap
+/// the entry, never while an index is built or refreshed. Its `Debug` shows
+/// only the generation and the index size.
 #[derive(Default)]
-struct StringIndexCache(Mutex<Option<(u64, Arc<StringIndex>)>>);
+struct StringIndexCache(Mutex<StringIndexSlot>);
+
+#[derive(Default)]
+struct StringIndexSlot {
+    /// The index and what it was built from (absent while one is built or
+    /// refreshed, and before the first).
+    entry: Option<CachedStringIndex>,
+    /// A build or refresh is running (with the lock released): other
+    /// readers go on without the prefilter meanwhile (still exact).
+    refreshing: bool,
+    /// Full builds and incremental refreshes so far (see
+    /// [`Database::string_index_builds`]).
+    builds: (u64, u64),
+}
+
+/// A cached substring index, current for dictionary `generation`.
+struct CachedStringIndex {
+    generation: u64,
+    index: Arc<StringIndex>,
+    /// The dictionary as it was then: an O(1) copy-on-write clone (an
+    /// in-memory dictionary's clone takes no pin) that a refresh compares
+    /// the current one with (see `refresh_string_index`).
+    base: Dictionary,
+    /// Terms posted since the index was last built from scratch: each is a
+    /// new term, or a freed id reused, whose old postings stay.
+    posted: usize,
+}
+
+impl StringIndexCache {
+    fn lock(&self) -> MutexGuard<'_, StringIndexSlot> {
+        // A plain value; a panicking build left the entry out (it is rebuilt).
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 impl std::fmt::Debug for StringIndexCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0.try_lock().as_deref() {
-            Ok(Some((g, idx))) => write!(f, "StringIndex(generation {g}, {} terms)", idx.len()),
-            Ok(None) => f.write_str("None"),
+            Ok(StringIndexSlot { entry: Some(e), .. }) => write!(
+                f,
+                "StringIndex(generation {}, {} terms)",
+                e.generation,
+                e.index.len()
+            ),
+            Ok(StringIndexSlot {
+                refreshing: true, ..
+            }) => f.write_str("<building>"),
+            Ok(_) => f.write_str("None"),
             Err(_) => f.write_str("<locked>"),
         }
     }
 }
+
+/// The fewest terms a cached substring index may post since its last full
+/// build (see [`CachedStringIndex::posted`]) before a refresh rebuilds it
+/// from scratch instead of extending it — or a quarter of the dictionary,
+/// if more: it bounds the stale postings freed terms leave behind.
+const STRING_INDEX_STALE_MIN: usize = 4096;
 
 /// Build-pipeline stage, reported through the progress callback of
 /// [`Database::build_from_str_with_progress`] (gStore's `DatabaseProgressStatus`).
@@ -467,6 +584,127 @@ enum UndoOp {
     Del(Option<u32>, IdTriple),
 }
 
+/// Why [`Database::commit_checked`] did not commit cleanly — what became of
+/// the transaction, so that a caller (a server answering `/commit`) can say
+/// truthfully whether its writes stand. [`Database::commit`] reports the
+/// same failures as a plain error.
+#[derive(Debug)]
+pub enum CommitFailure {
+    /// Nothing happened: there is no transaction, or the commit was refused
+    /// before anything was taken (a Stream-mode commit from inside one of
+    /// the store's own snapshot reads) and the transaction is still open.
+    NotCommitted(GStoreError),
+    /// The commit point failed and the transaction was rolled back: none of
+    /// its writes is visible any more, and none becomes durable later. On
+    /// an on-disk database whose store the failure broke
+    /// ([`Database::storage_failure`]) every later commit point still fails
+    /// until the database is reopened, which brings back its last committed
+    /// state.
+    RolledBack(GStoreError),
+    /// The commit point failed after the transaction could no longer be
+    /// undone: its writes stay applied (visible) but are not known to be
+    /// durable. On an on-disk database the store is broken (reopen it: it
+    /// then holds what its write-ahead log committed — the transaction, or
+    /// the part of a transaction larger than the page cache that was
+    /// written before the failure); on RocksDB either the write-ahead log
+    /// could not be synced, or the journal of a commit that failed could not
+    /// be replayed yet (writes are refused until it is, and the next open
+    /// replays it: the transaction is then undone). Its redo and
+    /// update-log records follow what a reopen keeps: appended when the
+    /// store's write-ahead log holds the whole transaction (the next open
+    /// replays it), else left out with the logs marked in doubt —
+    /// [`Database::backup_incremental`] then refuses until a full
+    /// [`Database::backup`].
+    NotDurable(GStoreError),
+    /// The transaction is committed and durable, but a step after its
+    /// commit point failed (its records could not be appended to the redo
+    /// log, [`Database::enable_redo_log`]).
+    CommittedWithError(GStoreError),
+}
+
+impl CommitFailure {
+    /// The underlying error.
+    pub fn error(&self) -> &GStoreError {
+        match self {
+            CommitFailure::NotCommitted(e)
+            | CommitFailure::RolledBack(e)
+            | CommitFailure::NotDurable(e)
+            | CommitFailure::CommittedWithError(e) => e,
+        }
+    }
+
+    /// The underlying error, by value.
+    pub fn into_error(self) -> GStoreError {
+        match self {
+            CommitFailure::NotCommitted(e)
+            | CommitFailure::RolledBack(e)
+            | CommitFailure::NotDurable(e)
+            | CommitFailure::CommittedWithError(e) => e,
+        }
+    }
+}
+
+/// The on-disk store's write-ahead-log counts at one moment
+/// ([`Database::wal_mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalMark {
+    /// Flushes that named their write-ahead log.
+    wal: u64,
+    /// Flushes whose log's name was made durable.
+    durable: u64,
+}
+
+/// What a commit point left of the commit it closed — what the redo and
+/// update logs record (round-3 review: they follow what a reopen keeps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitFate {
+    /// The commit point succeeded: the records are appended.
+    Durable,
+    /// It failed before anything of the commit reached the store: the
+    /// records are dropped (a transaction is rolled back).
+    NotApplied,
+    /// It failed after the commit's whole batch got a durable
+    /// write-ahead-log name: the next open replays it, so the records are
+    /// appended.
+    Replayed,
+    /// Anything else: a part (or all) of the commit may survive a reopen.
+    /// The records are dropped and the logs marked in doubt, so
+    /// [`Database::backup_incremental`] refuses until a full backup.
+    InDoubt,
+}
+
+impl std::fmt::Display for CommitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommitFailure::NotCommitted(e) => write!(f, "not committed: {e}"),
+            CommitFailure::RolledBack(e) => {
+                write!(
+                    f,
+                    "the commit failed and the transaction was rolled back: {e}"
+                )
+            }
+            CommitFailure::NotDurable(e) => write!(
+                f,
+                "the commit failed; the transaction stays applied but is not durable: {e}"
+            ),
+            CommitFailure::CommittedWithError(e) => {
+                write!(f, "the transaction is committed, but: {e}")
+            }
+        }
+    }
+}
+
+/// Which journal step undoes a transaction's RocksDB writes (see
+/// [`Database::undo_transaction`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RocksUndo {
+    /// A rollback: the journal is still recording.
+    Rollback,
+    /// A commit whose journal deletion failed: the journal is stale and
+    /// must be replayed instead (`RocksStore::rollback_uncleared_journal`).
+    FailedCommit,
+}
+
 /// The graph-to-graph UPDATE operations (SPARQL 1.1 Update §3.2.3-3.2.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GraphTransfer {
@@ -484,6 +722,10 @@ impl GraphTransfer {
         }
     }
 }
+
+/// How many triples [`Database::transfer_graph`] inserts into the
+/// destination per chunk (one insert batch on an in-memory default graph).
+const TRANSFER_CHUNK: usize = 1 << 16;
 
 /// The query-evaluation settings a server applies to every database it opens,
 /// builds, creates or restores ([`Database::apply_query_settings`]); `gserver`
@@ -542,9 +784,14 @@ impl Database {
             pfn: None,
             pfn_limits: crate::pfn::PfnLimits::default(),
             update_log: None,
+            update_pending: Vec::new(),
+            update_writer: Mutex::new(logs::LogWriter::default()),
             redo_log: None,
             redo_pending: Vec::new(),
+            redo_writer: Mutex::new(logs::LogWriter::default()),
+            redo_hold: false,
             backup_offset: AtomicU64::new(0),
+            logs_in_doubt: Mutex::new(None),
             rules: crate::reason::RuleSet::new(),
             reason_home: crate::reason::store::RuleHome::default(),
             functions: FunctionRegistry::new(),
@@ -591,24 +838,58 @@ impl Database {
     ///
     /// A Stream-mode database whose on-disk store is broken (C5) refuses,
     /// also a CSR cached before the failure (it may hold a failed
-    /// transaction's triples).
+    /// transaction's triples). The build cannot be cancelled: a request
+    /// uses [`csr_cancellable`](Self::csr_cancellable).
     pub fn csr(&self) -> Result<std::sync::Arc<CsrGraph>> {
+        self.csr_cancellable(None)
+    }
+
+    /// [`csr`](Self::csr) for a request with a cancel flag (review conc#5):
+    /// a raised `cancel` stops the build at its next check — between two
+    /// predicates, every [`POLL_PAIRS`](crate::analytics::csr::POLL_PAIRS)
+    /// triples of an in-memory one, between the build's phases — or ends a
+    /// wait for another request's build, with [`GStoreError::Cancelled`],
+    /// and nothing is cached. The store is read one predicate at a time
+    /// (an in-memory store in place), keeping only entity→entity edges:
+    /// literal triples are never all held at once (review analytics#6). The
+    /// cache's lock is not held during the build, so a reader that only
+    /// asks whether a CSR is cached ([`cached_csr`](Self::cached_csr)) never
+    /// waits for one.
+    pub fn csr_cancellable(&self, cancel: Option<&AtomicBool>) -> Result<std::sync::Arc<CsrGraph>> {
         self.check_store_readable()?;
-        self.csr_cache.get_or_build(self.mutations, || {
-            // A read error while building fails the build (nothing is cached).
-            let scope = ReadScope::enter();
-            let graph = CsrGraph::build(&self.store);
-            match scope.take_error() {
-                Some(e) => Err(read_failure("building the CSR", e)),
-                None => graph,
-            }
-        })
+        self.csr_cache
+            .get_or_build_cancellable(self.mutations, cancel, || {
+                // A read error while building fails the build (nothing is
+                // cached).
+                let scope = ReadScope::enter();
+                let graph = match self.store.as_memory() {
+                    Some(mem) => CsrGraph::build_from_memory(mem, cancel),
+                    None => {
+                        let never = AtomicBool::new(false);
+                        let preds = crate::dict::Space::Predicate.first_id()
+                            ..self.dict.id_limit(crate::dict::Space::Predicate);
+                        CsrGraph::build_cancellable(&self.store, preds, cancel.unwrap_or(&never))
+                    }
+                };
+                match scope.take_error() {
+                    Some(e) => Err(read_failure("building the CSR", e)),
+                    None => graph,
+                }
+            })
     }
 
     /// Build the CSR now instead of on the first graph-function query —
     /// upstream's `loadcsr` operation and `load` with `csr=1` / `gserver -c 1`.
     pub fn preload_csr(&self) -> Result<()> {
         self.csr().map(|_| ())
+    }
+
+    /// [`preload_csr`](Self::preload_csr) for a request with a cancel flag
+    /// (see [`csr_cancellable`](Self::csr_cancellable)): a raised `cancel`
+    /// stops the build at its next check with [`GStoreError::Cancelled`],
+    /// and nothing is cached.
+    pub fn preload_csr_cancellable(&self, cancel: Option<&AtomicBool>) -> Result<()> {
+        self.csr_cancellable(cancel).map(|_| ())
     }
 
     /// Whether a CSR for the current data is cached (no rebuild needed).
@@ -638,58 +919,152 @@ impl Database {
         self.query_cache_mut().clear();
         self.csr_cache.clear();
         self.mutations += 1;
-        // The substring index covers the dictionary: keep it while the
-        // dictionary is unchanged, drop it as soon as a term came or went.
+        // The substring index covers the dictionary: kept across a change
+        // that adds or frees terms (the next substring query extends it,
+        // see `string_index_cancellable`) — unless the dictionary shrank by
+        // more than a quarter: a rebuild is due then, and the entry's old
+        // dictionary state would keep the freed strings alive meanwhile.
         let generation = self.dict.generation();
-        let index = self
+        let live = self.dict.entity_num() + self.dict.literal_num();
+        let slot = self
             .string_index
             .0
             .get_mut()
             .unwrap_or_else(|e| e.into_inner());
-        if index.as_ref().is_some_and(|(g, _)| *g != generation) {
-            *index = None;
+        if slot
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.generation != generation && live < e.index.len() - e.index.len() / 4)
+        {
+            slot.entry = None;
         }
     }
 
     /// The dictionary substring index for the current dictionary (see
-    /// [`dictionary_string_index`]): built on first use and cached until a
-    /// term is added or freed, so a second query with a substring `FILTER`
-    /// does not rebuild it. `None` for an out-of-core or a small dictionary,
-    /// where substring filters run without the prefilter (still exact).
+    /// [`dictionary_string_index`](crate::query::engine::dictionary_string_index)):
+    /// built on first use and cached, so a
+    /// second query with a substring `FILTER` does not rebuild it; a change
+    /// that adds or frees terms makes the next use extend it (see
+    /// [`string_index_cancellable`](Self::string_index_cancellable)). `None`
+    /// for an out-of-core or a small dictionary, where substring filters
+    /// run without the prefilter (still exact). The build cannot be
+    /// cancelled: a request uses `string_index_cancellable`.
     pub fn string_index(&self) -> Option<Arc<StringIndex>> {
+        self.string_index_cancellable(None)
+    }
+
+    /// [`string_index`](Self::string_index) for a request with a cancel
+    /// flag. The index is built, or refreshed, with the cache's lock
+    /// released: a reader that finds a build running goes on without the
+    /// prefilter (exact all the same) instead of waiting for it, and a
+    /// raised `cancel` stops the build at its next check (every thousand
+    /// terms or so) — nothing new is
+    /// cached then (review conc#5). After a change that added or freed
+    /// terms, the cached index is extended with the terms that are new or
+    /// changed (one identity check per term, trigram work only for what
+    /// changed) instead of being rebuilt from scratch; a full rebuild comes
+    /// only once more than a quarter of the dictionary (at least
+    /// 4,096 terms) was posted that way (review db#5).
+    pub fn string_index_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Arc<StringIndex>> {
         if self.dict.is_disk_backed() {
             return None;
         }
         let generation = self.dict.generation();
-        // Built under the lock: concurrent readers wait for one build
-        // instead of each building its own.
-        let mut slot = match self.string_index.0.lock() {
-            Ok(g) => g,
-            Err(poisoned) => {
-                self.string_index.0.clear_poison();
-                let mut g = poisoned.into_inner();
-                *g = None;
-                g
+        let stale = {
+            let mut slot = self.string_index.lock();
+            if let Some(e) = &slot.entry {
+                if e.generation == generation {
+                    return Some(Arc::clone(&e.index));
+                }
             }
+            if slot.refreshing {
+                return None;
+            }
+            slot.refreshing = true;
+            slot.entry.take()
         };
-        if let Some((g, idx)) = slot.as_ref() {
-            if *g == generation {
-                return Some(Arc::clone(idx));
+        /// Ends the build — also when it panics.
+        struct Refreshing<'a>(&'a StringIndexCache);
+        impl Drop for Refreshing<'_> {
+            fn drop(&mut self) {
+                self.0.lock().refreshing = false;
             }
         }
-        let idx = dictionary_string_index(&self.dict)?;
-        *slot = Some((generation, Arc::clone(&idx)));
-        Some(idx)
+        let _refreshing = Refreshing(&self.string_index);
+        let live = self.dict.entity_num() + self.dict.literal_num();
+        let limit = (live / 4).max(STRING_INDEX_STALE_MIN);
+        if let Some(e) = stale.filter(|e| e.posted <= limit) {
+            // Extend it in place (a copy if someone still holds it).
+            let mut index = Arc::try_unwrap(e.index).unwrap_or_else(|shared| (*shared).clone());
+            let mut posted = e.posted;
+            match crate::query::engine::refresh_string_index(
+                &mut index,
+                &e.base,
+                &self.dict,
+                &mut posted,
+                limit,
+                cancel,
+            ) {
+                Ok(true) => {
+                    let index = Arc::new(index);
+                    let mut slot = self.string_index.lock();
+                    slot.builds.1 += 1;
+                    slot.entry = Some(CachedStringIndex {
+                        generation,
+                        index: Arc::clone(&index),
+                        base: self.dict.clone(),
+                        posted,
+                    });
+                    return Some(index);
+                }
+                // Too much changed: build it from scratch below.
+                Ok(false) => {}
+                // Cancelled: keep what there was (with the part of the
+                // change posted, a superset still for its dictionary state).
+                Err(_) => {
+                    self.string_index.lock().entry = Some(CachedStringIndex {
+                        index: Arc::new(index),
+                        posted,
+                        ..e
+                    });
+                    return None;
+                }
+            }
+        }
+        let index = dictionary_string_index_cancellable(&self.dict, cancel)
+            .ok()
+            .flatten()?;
+        let mut slot = self.string_index.lock();
+        slot.builds.0 += 1;
+        slot.entry = Some(CachedStringIndex {
+            generation,
+            index: Arc::clone(&index),
+            base: self.dict.clone(),
+            posted: 0,
+        });
+        Some(index)
     }
 
     /// The cached substring index, if one is cached for the current
     /// dictionary (never builds). For tests and monitoring.
     pub fn cached_string_index(&self) -> Option<Arc<StringIndex>> {
         let generation = self.dict.generation();
-        let slot = self.string_index.0.lock().ok()?;
-        slot.as_ref()
-            .filter(|(g, _)| *g == generation)
-            .map(|(_, idx)| Arc::clone(idx))
+        let slot = self.string_index.lock();
+        slot.entry
+            .as_ref()
+            .filter(|e| e.generation == generation)
+            .map(|e| Arc::clone(&e.index))
+    }
+
+    /// How many times this database built its substring index from scratch
+    /// and how many times it extended it (`(full, incremental)`). For tests
+    /// and diagnostics.
+    #[doc(hidden)]
+    pub fn string_index_builds(&self) -> (u64, u64) {
+        self.string_index.lock().builds
     }
 
     /// The query cache, through its lock. A lock poisoned by a panic is
@@ -803,12 +1178,34 @@ impl Database {
         Ok(())
     }
 
-    /// Stream mode: run a [`rebuild_index`](Self::rebuild_index) deferred by
-    /// the transaction that just ended.
+    /// Run a [`rebuild_index`](Self::rebuild_index) that is owed
+    /// ([`vstree_rebuild_pending`](Self::vstree_rebuild_pending)) once no
+    /// transaction is open: at the end of the transaction, or of the
+    /// operation that made the tree stale outside one. A rebuild that fails
+    /// is logged and leaves the index unused (it is not retried).
     fn run_deferred_rebuild(&mut self) {
         if self.vstree_rebuild_pending && self.txn.is_none() {
             self.rebuild_index();
+            self.vstree_rebuild_pending = false;
         }
+    }
+
+    /// The VS-tree no longer matches the default graph (a clear, or
+    /// reasoning a disk-backed tree cannot take): stop filtering through it.
+    /// A tree that was in use on a store other than Stream mode's is then
+    /// owed a rebuild, which [`run_deferred_rebuild`](Self::run_deferred_rebuild)
+    /// runs at the end of the operation (or transaction) — so it is not
+    /// lost for the rest of the session (review db#4). Rebuilding right
+    /// after a clear costs what is left, usually nothing; a Stream-mode
+    /// `vstree.kv` is rewritten only by an explicit
+    /// [`rebuild_index`](Self::rebuild_index) or at the next open (its
+    /// rebuild takes commit points, which an operation must not take
+    /// part-way).
+    fn mark_vstree_stale(&mut self) {
+        if self.index_valid && self.store.as_disk().is_none() {
+            self.vstree_rebuild_pending = true;
+        }
+        self.index_valid = false;
     }
 
     /// Whether queries may filter through the VS-tree now: it is consistent
@@ -860,7 +1257,7 @@ impl Database {
         // leaves the current tree (and its file) as they were.
         let entries = checked_vstree_entries(&self.store)?;
         // Fresh build: drop any prior node file (and its WAL) at this path.
-        remove_file_and_wal(path);
+        remove_file_and_wal(path)?;
         self.vstree = VsTree::build_disk(path, entries)?;
         self.index_valid = true;
         self.vs_shrink_debt = 0;
@@ -1014,22 +1411,48 @@ impl Database {
         log: &mut dyn import::ErrorLog,
         applied: &mut u64,
     ) -> Result<import::ImportReport> {
-        import::import_sources(
-            sources,
-            "batch insert",
-            opts,
-            log,
-            &mut |batch: &mut Vec<Quad>| {
-                let mut added = Vec::new();
-                let quads = batch.drain(..).map(|q| {
-                    let graph = graph_iri(&q.graph);
-                    (q.into_triple(), graph)
-                });
-                let result = self.insert_statements(quads, &mut added);
-                *applied += added.len() as u64;
-                result
-            },
-        )
+        // One redo-log commit for the whole call (review db#8).
+        self.redo_batch(|this| {
+            // RocksDB: one journaled statement — a crash undoes all of it,
+            // never a prefix; an error keeps what was applied (see `applied`).
+            let journaled = this.rocks_begin_statement()?;
+            let report = this.rocks_statement_body(journaled, |db| {
+                import::import_sources(
+                    sources,
+                    "batch insert",
+                    opts,
+                    log,
+                    &mut |batch: &mut Vec<Quad>| {
+                        let mut added = Vec::new();
+                        let quads = batch.drain(..).map(|q| {
+                            let graph = graph_iri(&q.graph);
+                            (q.into_triple(), graph)
+                        });
+                        let result = db.insert_statements(quads, &mut added);
+                        *applied += added.len() as u64;
+                        result
+                    },
+                )
+            });
+            this.end_sources_statement(journaled, report)
+        })
+    }
+
+    /// The end of an `insert_sources` / `remove_sources` statement on
+    /// RocksDB ([`rocks_end_statement`](Self::rocks_end_statement)); the
+    /// import's own error comes first (a failed journal deletion also fails
+    /// the next commit point).
+    fn end_sources_statement(
+        &mut self,
+        journaled: bool,
+        report: Result<import::ImportReport>,
+    ) -> Result<import::ImportReport> {
+        if !journaled {
+            return report;
+        }
+        let ended = self.rocks_end_statement();
+        let report = report?;
+        ended.map(|()| report)
     }
 
     /// Remove the statements of RDF `sources` from this database (`gsub`,
@@ -1044,30 +1467,42 @@ impl Database {
         log: &mut dyn import::ErrorLog,
         applied: &mut u64,
     ) -> Result<import::ImportReport> {
-        import::import_sources(
-            sources,
-            "batch remove",
-            opts,
-            log,
-            &mut |batch: &mut Vec<Quad>| {
-                // In a read scope (C2): a term that cannot be looked up must
-                // fail the removal, not read as absent.
-                let scope = ReadScope::enter();
-                let quads = batch.drain(..).map(|q| {
-                    let graph = graph_iri(&q.graph);
-                    (q.into_triple(), graph)
-                });
-                let (removed, err) = self.remove_statements(quads, Some(&scope));
-                *applied += removed as u64;
-                if let Some(e) = err {
-                    self.flush_reclaim();
-                    return Err(read_failure("removing statements", e));
-                }
-                // Each batch frees the ids it left unreferenced.
-                self.flush_reclaim();
-                self.check_store_readable()
-            },
-        )
+        // One redo-log commit for the whole call (review db#8).
+        self.redo_batch(|this| {
+            // RocksDB: one journaled statement (see `insert_sources`); the
+            // batches' frees wait for its end.
+            let journaled = this.rocks_begin_statement()?;
+            let report = this.rocks_statement_body(journaled, |db| {
+                import::import_sources(
+                    sources,
+                    "batch remove",
+                    opts,
+                    log,
+                    &mut |batch: &mut Vec<Quad>| {
+                        // In a read scope (C2): a term that cannot be looked
+                        // up must fail the removal, not read as absent.
+                        let scope = ReadScope::enter();
+                        let quads = batch.drain(..).map(|q| {
+                            let graph = graph_iri(&q.graph);
+                            (q.into_triple(), graph)
+                        });
+                        let (removed, err) = db.remove_statements(quads, Some(&scope));
+                        *applied += removed as u64;
+                        if let Some(e) = err {
+                            db.flush_reclaim();
+                            return Err(read_failure("removing statements", e));
+                        }
+                        // Each batch frees the ids it left unreferenced
+                        // (RocksDB: they wait for the statement's end; only
+                        // those are kept).
+                        db.flush_reclaim();
+                        db.keep_dead_candidates();
+                        db.check_store_readable()
+                    },
+                )
+            });
+            this.end_sources_statement(journaled, report)
+        })
     }
 
     // (RocksDB / on-disk / snapshot persistence lives in `persist.rs`.)
@@ -1221,6 +1656,13 @@ impl Database {
         let Some((_, id)) = self.intern_for_insert(t, None)? else {
             return Ok(None);
         };
+        Ok(self.insert_default_id(id)?.then_some(id))
+    }
+
+    /// Insert the default-graph triple `id`, whose terms are interned (and
+    /// persisted) already, with its VS-tree and book-keeping; `true` if it
+    /// was newly added.
+    fn insert_default_id(&mut self, id: IdTriple) -> Result<bool> {
         // Stream mode: by id, into the open transaction's overlay or at once;
         // a write error breaks the store and fails this insert.
         let (changed, disk) = match self.store.as_disk_mut() {
@@ -1231,12 +1673,17 @@ impl Database {
             // While the index is consistent, keep it consistent *incrementally*:
             // the inserted edge only changes the signatures of its subject (and
             // its object, when that is an entity), so re-sign just those entities
-            // and update their VS-tree entries in place — no full rebuild. If the
-            // index is already stale we leave it stale and rebuild lazily.
+            // and update their VS-tree entries in place — no full rebuild. A
+            // stale index stays stale here; the operation that made an
+            // in-memory tree stale rebuilds it (see `run_deferred_rebuild`).
             //
             // An out-of-core (disk-backed) tree can't be updated in place here
-            // (its nodes live in a paged file), so we instead invalidate it; the
-            // next consistent query rebuilds it in memory (or skips filtering).
+            // (its nodes live in a paged file), so we instead stop using it:
+            // queries run without the filter until `rebuild_index` rebuilds
+            // it, or a reopen rebuilds the `vstree.kv` the store's header now
+            // marks stale (Materialize mode always, Stream mode with
+            // `vstree_on_open`) — the non-incremental paged tree, PHASE6_PLAN
+            // §8 D6 (review db#4).
             if self.index_valid {
                 if self.vstree.is_disk_backed() {
                     self.index_valid = false;
@@ -1246,7 +1693,7 @@ impl Database {
             }
             self.inserted_default(id, disk);
         }
-        Ok(changed.then_some(id))
+        Ok(changed)
     }
 
     /// The book-keeping of a newly added default-graph triple, the VS-tree
@@ -1594,72 +2041,325 @@ impl Database {
         Ok(())
     }
 
-    /// Commit the active transaction, discarding its undo log. Buffered redo
-    /// records (this transaction's mutations) are flushed to the redo log, since
-    /// the transaction is now durable.
+    /// Commit the active transaction. Its buffered redo records (this
+    /// transaction's mutations) are appended to the redo log once it is
+    /// durable.
     ///
     /// On a persistent layout this is a commit point: the transaction's queued
     /// write-through reaches the store and is made durable (see [`StorageKind`]).
+    /// The outcome is binary where the layout allows it: when the commit
+    /// point fails, the transaction is rolled back (none of its writes stays
+    /// visible or becomes durable later) unless it can no longer be undone —
+    /// see [`commit_checked`](Self::commit_checked), which tells the cases
+    /// apart; this method reports each of them as an error.
     pub fn commit(&mut self) -> Result<()> {
+        self.commit_checked().map_err(CommitFailure::into_error)
+    }
+
+    /// [`commit`](Self::commit), reporting what became of the transaction
+    /// when it did not commit cleanly ([`CommitFailure`]).
+    ///
+    /// The undo log is kept until the commit point succeeded: the queued
+    /// write-through is applied and flushed first (RocksDB: the undo journal
+    /// is deleted — that is the commit — with the terms the transaction
+    /// freed in the same batch). If the commit point fails before anything
+    /// of the transaction can have reached the store (an on-disk store's
+    /// write-ahead log of the failed flush never got its name, and no flush
+    /// the page cache made in between did either; RocksDB: the journal could
+    /// not be deleted), the transaction is undone in memory — RocksDB: its
+    /// journal is replayed — and [`CommitFailure::RolledBack`] is returned;
+    /// otherwise its writes stay applied and [`CommitFailure::NotDurable`]
+    /// says so. The ids a transaction's deletes left unreferenced are freed
+    /// in the same commit point (the in-memory dictionary retires them only
+    /// once it succeeded), and only a committed transaction reaches the redo
+    /// log.
+    pub fn commit_checked(&mut self) -> std::result::Result<(), CommitFailure> {
         if self.txn.is_none() {
-            return Err(GStoreError::Database("no active transaction".into()));
+            return Err(CommitFailure::NotCommitted(GStoreError::Database(
+                "no active transaction".into(),
+            )));
         }
+        // On-disk stores: a new write-ahead log from here on means the
+        // commit may survive (in part) whatever happens next.
+        let start = self.wal_mark();
         // Stream mode: apply the overlay (named-graph operations, removals,
         // additions) under the store's writer gate.
+        let mut overlay_failure = None;
         if let Some(dt) = self.store.as_disk_mut() {
             if let Err(e) = dt.commit() {
                 if dt.in_transaction() {
                     // Refused before anything was taken (from inside one of
                     // the store's own snapshot reads): still open.
-                    return Err(e);
+                    return Err(CommitFailure::NotCommitted(e));
                 }
-                // The store is broken: the transaction is gone, and so are
-                // its redo records (nothing of it is acknowledged), and the
-                // cached answers and CSR built from its overlay.
-                self.txn = None;
-                self.redo_pending.clear();
-                self.query_cache_mut().clear();
-                self.csr_cache.clear();
-                self.dict.track_allocations(false);
-                self.reclaim.clear();
-                self.run_deferred_rebuild();
-                return Err(e);
+                // The store is broken (every read is refused until it is
+                // reopened) and the overlay is gone.
+                overlay_failure = Some(e);
             }
         }
-        self.txn = None;
+        let log = self.txn.take().unwrap_or_default();
+        let minted = self.dict.take_allocations();
         self.dict.track_allocations(false);
+        if let Some(e) = overlay_failure {
+            return Err(self.failed_commit(log, minted, e, start, None));
+        }
+        // Materialize: apply the queued write-through to the on-disk store.
         self.disk_commit_pending();
-        let redo = self.flush_redo();
-        // The transaction's frees, as one batch, after its writes and redo
-        // records: the ids its deletes left unreferenced in the committed
-        // state.
-        let dead = self.committed_dead();
-        // RocksDB: deleting the undo journal is what commits the transaction;
-        // the freed terms leave the `dict` CF in the same atomic batch.
-        let journal = self.rocks_commit_journal_with(&dead);
-        if journal.is_ok() {
+        // RocksDB: deleting the undo journal is what commits the
+        // transaction; the terms it freed leave the `dict` CF in the same
+        // atomic batch.
+        let rocks = self.rocks_journaling();
+        if rocks {
+            let dead = self.committed_dead();
+            if let Err(e) = self.rocks_commit_journal_with(&dead) {
+                // Not committed: a later write would still delete the
+                // journal (committing it) while a reopen would replay it
+                // (undoing it). Undo it now, through the journal.
+                return Err(self.undo_failed_commit(log, minted, e, RocksUndo::FailedCommit));
+            }
             self.free_dead(dead, true);
         }
-        let point = self.commit_point();
+        // The other layouts: the transaction's frees, after its writes and
+        // in the same commit point — the ids its deletes left unreferenced
+        // in the committed state. A Stream-mode store frees them in its
+        // pages (a failed commit point breaks it: the reopen drops them with
+        // the rest); a Materialize-mode one gets them queued to its file now
+        // and the in-memory dictionary retires them only once the commit
+        // point succeeded, so an undo still finds every term it re-adds.
+        let retire = if rocks {
+            Vec::new()
+        } else {
+            let dead = self.committed_dead();
+            if self.store.as_disk().is_some() {
+                self.free_dead(dead, false);
+                Vec::new()
+            } else {
+                self.persist_frees(dead, false)
+            }
+        };
+        let point = if rocks {
+            // The journal is gone (committed there): a failed sync leaves
+            // the transaction applied with an unknown outcome.
+            self.commit_point().map_err(|e| (e, CommitFate::InDoubt))
+        } else {
+            self.commit_point_fate(start)
+        };
+        if let Err((e, fate)) = point {
+            return Err(self.failed_commit(log, minted, e, start, Some(fate)));
+        }
+        // Committed and durable.
+        if !retire.is_empty() {
+            let mut retired = 0;
+            for t in retire {
+                if self.dict.retire(t.space, t.id) {
+                    retired += 1;
+                }
+            }
+            if retired > 0 {
+                self.touched();
+            }
+            self.dict.release();
+        }
+        drop(log);
+        drop(minted);
+        // Committed: its redo records and its statements' update-log
+        // records are appended now, after the commit point (review
+        // durability#6).
+        let logged = self.log_commit();
         self.run_deferred_rebuild();
-        redo.and(journal).and(point)
+        logged.map_err(CommitFailure::CommittedWithError)
+    }
+
+    /// The commit point of a closing transaction failed with `e`: roll it
+    /// back when nothing of it can have reached the store, else keep it
+    /// applied and report it as not durable. `start` is the
+    /// [`wal_mark`](Self::wal_mark) before the commit; `fate` what the
+    /// failed commit point left ([`commit_point_fate`](Self::commit_point_fate);
+    /// `None` when the commit failed before it, applying a Stream-mode
+    /// store's overlay).
+    ///
+    /// The logs follow what a reopen keeps (round-3 review): a transaction
+    /// whose whole batch the store's write-ahead log holds — the next open
+    /// replays it — is appended to the redo and update logs; one whose
+    /// outcome is unknown (a part may survive; RocksDB: its journal was
+    /// deleted, committing it, but the log sync failed) is left out and
+    /// the logs are marked in doubt.
+    fn failed_commit(
+        &mut self,
+        log: Vec<UndoOp>,
+        minted: Vec<crate::dict::TermId>,
+        e: GStoreError,
+        start: WalMark,
+        fate: Option<CommitFate>,
+    ) -> CommitFailure {
+        let fate = fate.unwrap_or_else(|| self.failed_point_fate(start, None));
+        if fate == CommitFate::NotApplied {
+            return self.undo_failed_commit(log, minted, e, RocksUndo::Rollback);
+        }
+        // Applied: its frees are not made (nothing references them less
+        // than before the failure would justify). Committed records still
+        // owed to the logs are not its own: they stay owed (review db#2).
+        self.reclaim.clear();
+        let e = match fate {
+            CommitFate::Replayed => match self.log_commit() {
+                Ok(()) => e,
+                Err(le) => GStoreError::Database(format!("{e}; in addition, {le}")),
+            },
+            _ => {
+                self.redo_pending.clear();
+                self.update_pending.clear();
+                self.note_logs_in_doubt(&e);
+                e
+            }
+        };
+        self.run_deferred_rebuild();
+        CommitFailure::NotDurable(e)
+    }
+
+    /// Undo a transaction whose commit failed with `e` (see
+    /// [`undo_transaction`](Self::undo_transaction)).
+    fn undo_failed_commit(
+        &mut self,
+        log: Vec<UndoOp>,
+        minted: Vec<crate::dict::TermId>,
+        e: GStoreError,
+        rocks: RocksUndo,
+    ) -> CommitFailure {
+        match self.undo_transaction(log, minted, true, rocks) {
+            Ok(()) => CommitFailure::RolledBack(e),
+            // Undone; only deleting the replayed RocksDB journal failed (the
+            // next write or open deletes it — replaying it again is a no-op).
+            Err((true, cleanup)) => CommitFailure::RolledBack(GStoreError::Database(format!(
+                "{e}; (the rolled-back transaction's journal is deleted later: {cleanup})"
+            ))),
+            Err((false, undo)) => CommitFailure::NotDurable(GStoreError::Database(format!(
+                "{e}; rolling the transaction back failed too: {undo} (its journal is replayed \
+                 by the next write or open, which undoes it)"
+            ))),
+        }
+    }
+
+    /// The on-disk store's flushes that got as far as naming their
+    /// write-ahead log, and those whose name was made durable (both modes;
+    /// zeros for the other layouts): taken before a commit, they tell what
+    /// a failed commit point left ([`failed_point_fate`](Self::failed_point_fate)).
+    fn wal_mark(&self) -> WalMark {
+        let (mut wal, mut durable) = self.disk_guard().as_ref().map_or((0, 0), |s| {
+            (s.store.wal_batches(), s.store.durable_wal_batches())
+        });
+        if let Some(dt) = self.store.as_disk() {
+            wal += dt.wal_batches();
+            durable += dt.durable_wal_batches();
+        }
+        WalMark { wal, durable }
+    }
+
+    /// Whether this database has an on-disk (`kvstore.kv`) store: the one
+    /// layout whose failed commit points [`wal_mark`](Self::wal_mark) can
+    /// tell apart.
+    fn has_paged_store(&self) -> bool {
+        self.disk_guard().is_some() || self.store.as_disk().is_some()
+    }
+
+    /// Run a commit point (outside a transaction, or a transaction's own)
+    /// and say what it left of the commit begun at `start` (see
+    /// [`CommitFate`]).
+    fn commit_point_fate(
+        &self,
+        start: WalMark,
+    ) -> std::result::Result<(), (GStoreError, CommitFate)> {
+        let healthy = self.storage_failure().is_none();
+        let pre = self.wal_mark();
+        let (res, only_flush) = self.commit_point_report();
+        res.map_err(|e| {
+            let fate = self.failed_point_fate(start, Some((pre, healthy && only_flush)));
+            (e, fate)
+        })
+    }
+
+    /// What a failed commit left of the commit begun at `start`: nothing
+    /// (no write-ahead log got a name since), all of it (the commit point's
+    /// own flush failed after its log's name was durable, the store was
+    /// healthy before it and nothing else failed — `point`: the mark before
+    /// the commit point and whether those hold), or an unknown part.
+    fn failed_point_fate(&self, start: WalMark, point: Option<(WalMark, bool)>) -> CommitFate {
+        if !self.has_paged_store() {
+            return CommitFate::InDoubt;
+        }
+        let now = self.wal_mark();
+        if now.wal == start.wal {
+            return CommitFate::NotApplied;
+        }
+        match point {
+            Some((pre, true))
+                if now.wal > pre.wal && now.wal - pre.wal == now.durable - pre.durable =>
+            {
+                CommitFate::Replayed
+            }
+            _ => CommitFate::InDoubt,
+        }
+    }
+
+    /// Mark the logs in doubt after a commit point failed with `e` (see
+    /// [`logs_in_doubt`](Self::logs_in_doubt)); the first reason is kept.
+    fn note_logs_in_doubt(&self, e: &GStoreError) {
+        if self.redo_log.is_none() && self.update_log.is_none() {
+            return;
+        }
+        let mut slot = self.logs_in_doubt.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(e.to_string());
+        }
     }
 
     /// Roll back the active transaction, undoing every triple mutation made
-    /// since [`begin`](Self::begin) in reverse order.
+    /// since [`begin`](Self::begin) in reverse order. A transaction that
+    /// changed nothing (only reads, or writes that changed no triple) leaves
+    /// [`mutation_count`](Self::mutation_count), the cached query results
+    /// and the CSR as they were.
     pub fn rollback(&mut self) -> Result<()> {
         let Some(log) = self.txn.take() else {
             return Err(GStoreError::Database("no active transaction".into()));
         };
-        // Its deletes are undone (nothing to free); the terms it minted are
-        // freed once its inserts are gone.
         let minted = self.dict.take_allocations();
         self.dict.track_allocations(false);
+        // Stream mode: the default graph's changes live in the overlay, not
+        // in the undo log.
+        let overlay = self
+            .store
+            .as_disk()
+            .and_then(|dt| dt.transaction())
+            .is_some_and(|t| !t.is_empty());
+        self.undo_transaction(log, minted, overlay, RocksUndo::Rollback)
+            .map_err(|(_, e)| e)
+    }
+
+    /// Undo the transaction that just closed: its undo `log` in reverse
+    /// order, the terms it `minted` freed once its inserts are gone. `rocks`
+    /// names the journal step that undoes a RocksDB transaction's writes.
+    /// `changed`: whether it changed anything the log does not show (a
+    /// Stream-mode overlay, or a commit that got as far as applying it);
+    /// without that and with an empty log, nothing counts as a mutation. An
+    /// error says whether the writes were undone all the same (only the
+    /// deletion of a replayed RocksDB journal failed).
+    fn undo_transaction(
+        &mut self,
+        log: Vec<UndoOp>,
+        minted: Vec<crate::dict::TermId>,
+        changed: bool,
+        rocks: RocksUndo,
+    ) -> std::result::Result<(), (bool, GStoreError)> {
+        let changed = changed || !log.is_empty();
+        // Its deletes are undone (nothing to free); the terms it minted are
+        // freed once its inserts are gone.
         self.reclaim.clear();
         // The transaction's mutations are being undone, so its buffered redo
-        // records must never reach the log, nor its queued write-through the
-        // on-disk store (which never saw them).
+        // and update-log records must never reach the logs, nor its queued
+        // write-through the on-disk store (which never saw them). Records
+        // of earlier commits whose append failed are owed by the log
+        // writers, not buffered here: they are kept (review db#2).
         self.redo_pending.clear();
+        self.update_pending.clear();
         self.disk_discard_pending();
         // Stream mode: the overlay (default graph and queued quads) is just
         // dropped; only the in-memory named graphs are undone below.
@@ -1669,7 +2369,10 @@ impl Database {
         // A RocksDB store is rolled back by replaying its undo journal (which
         // also covers the named-graph quads in RocksDB); only the in-memory
         // named-graph map is undone here.
-        let journaled = self.rocks_journaling();
+        let journaled = match rocks {
+            RocksUndo::Rollback => self.rocks_journaling(),
+            RocksUndo::FailedCommit => true,
+        };
         // Default-graph triples the rollback puts back: their edges are folded
         // into the tree once the store holds them again (below), O(height)
         // each.
@@ -1733,7 +2436,10 @@ impl Database {
                 }
             }
         }
-        let replayed = self.rocks_rollback_journal();
+        let replayed = match rocks {
+            RocksUndo::Rollback => self.rocks_rollback_journal(),
+            RocksUndo::FailedCommit => self.rocks_rollback_uncleared_journal(),
+        };
         if replayed.is_err() {
             // The store's state is not known: never filter through the tree.
             self.index_valid = false;
@@ -1747,15 +2453,40 @@ impl Database {
                 }
             }
         }
-        self.touched();
+        // Review db#7: a transaction that changed nothing invalidates no
+        // cached answer and no CSR (the ids it minted, if any, are freed
+        // below, which counts on its own).
+        if changed || replayed.is_err() {
+            self.touched();
+        }
         if replayed.is_ok() && self.id_reclaim == IdReclaim::Immediate {
             for t in minted {
                 self.reclaim.note(t);
             }
-            self.flush_reclaim();
         }
+        // RocksDB: the replayed journal is still on disk; it is deleted in
+        // one batch with the minted and replayed terms nothing references
+        // any more, so a crash before that batch replays it again at the
+        // next open (which frees them then) — never an orphan term.
+        let undone = match replayed {
+            Ok(()) if journaled => {
+                let dead = self.committed_dead();
+                let cleared = self.rocks_commit_journal_with(&dead);
+                if cleared.is_ok() {
+                    self.free_dead(dead, true);
+                }
+                cleared.map_err(|e| (true, e))
+            }
+            Ok(()) => {
+                if self.id_reclaim == IdReclaim::Immediate {
+                    self.flush_reclaim();
+                }
+                Ok(())
+            }
+            Err(e) => Err((false, e)),
+        };
         self.run_deferred_rebuild();
-        replayed
+        undone
     }
 
     /// Whether a transaction is currently active.
@@ -1786,6 +2517,13 @@ impl Database {
         let Some((Some(gid), id)) = self.intern_for_insert(t, Some(g))? else {
             return Ok(None);
         };
+        Ok(self.insert_named_id(gid, id).then_some((Some(gid), id)))
+    }
+
+    /// Add statement `id` to named graph `gid`, whose terms are interned (and
+    /// persisted) already; `true` if it was newly added (the mirror of
+    /// [`remove_named_id`](Self::remove_named_id)).
+    fn insert_named_id(&mut self, gid: u32, id: IdTriple) -> bool {
         let present = self
             .named
             .get(&gid)
@@ -1794,7 +2532,7 @@ impl Database {
         // all (so a retry writes it again), and the error is reported at the
         // next commit point.
         if present || !self.persist_named_quad(true, gid, id) {
-            return Ok(None);
+            return false;
         }
         self.named.insert(gid, id);
         self.touched();
@@ -1803,7 +2541,7 @@ impl Database {
         }
         self.record_redo(b'I', Some(gid), id);
         self.persist_mutation(true, Some(gid), id);
-        Ok(Some((Some(gid), id)))
+        true
     }
 
     /// Remove a triple from a named graph (`None` ⇒ default graph). Returns
@@ -1850,13 +2588,16 @@ impl Database {
     /// that cannot be encoded (dictionary id space exhausted) is skipped; see
     /// [`try_insert_data`](Self::try_insert_data) to surface that as an error.
     pub fn insert_data(&mut self, triples: &[GroundTriple]) -> usize {
-        triples
-            .iter()
-            .filter(|g| {
-                self.insert_quad(&Self::ground_to_triple(g), g.graph.as_deref())
-                    .unwrap_or(false)
-            })
-            .count()
+        // One redo-log commit for the whole call (review db#8).
+        self.redo_batch(|this| {
+            triples
+                .iter()
+                .filter(|g| {
+                    this.insert_quad(&Self::ground_to_triple(g), g.graph.as_deref())
+                        .unwrap_or(false)
+                })
+                .count()
+        })
     }
 
     /// Apply `INSERT DATA`, stopping with an error if a dictionary id space is
@@ -1867,7 +2608,8 @@ impl Database {
         let quads = triples
             .iter()
             .map(|g| (Self::ground_to_triple(g), g.graph.as_deref()));
-        self.insert_statements(quads, &mut added)?;
+        // One redo-log commit for the whole call (review db#8).
+        self.redo_batch(|this| this.insert_statements(quads, &mut added))?;
         Ok(added.len())
     }
 
@@ -1876,28 +2618,96 @@ impl Database {
         let quads = triples
             .iter()
             .map(|g| (Self::ground_to_triple(g), g.graph.as_deref()));
-        let (n, _) = self.remove_statements(quads, None);
+        // One redo-log commit for the whole call (review db#8).
+        let (n, _) = self.redo_batch(|this| this.remove_statements(quads, None));
         self.flush_reclaim();
         n
     }
 
     /// Materialize the RDFS closure over the current data (gStore `src/Reason`):
     /// subclass/subproperty transitivity, type propagation, and domain/range
-    /// typing. Returns the number of inferred triples added; the VS-tree is
-    /// invalidated (and rebuilt lazily on save / next consistent query).
+    /// typing. Returns the number of inferred triples added. An in-memory
+    /// VS-tree takes them as it takes inserts; a disk-backed one is rebuilt
+    /// in memory at the end of the run (Stream mode: by
+    /// [`rebuild_index`](Self::rebuild_index) or at the next open).
+    ///
+    /// A read error of the store (Stream mode, RocksDB) ends the run early
+    /// and is only logged, so the closure may be incomplete:
+    /// [`try_materialize_rdfs`](Self::try_materialize_rdfs) reports it.
     pub fn materialize_rdfs(&mut self) -> usize {
-        let added =
-            self.infer(|dict, store, insert| crate::reason::materialize_with(dict, store, insert));
-        self.record_inferred(added)
+        let (n, error) = self.materialize_rdfs_scoped();
+        if let Some(e) = error {
+            crate::gs_warn!("materializing the RDFS closure of '{}': {e}", self.name);
+        }
+        n
+    }
+
+    /// [`materialize_rdfs`](Self::materialize_rdfs), reporting a read error
+    /// of the store (contract C2; review design#7): the run reads inside a
+    /// [`ReadScope`], and an error recorded there fails it. The triples
+    /// inferred before the failure stay inserted — each is entailed by the
+    /// data, so the store stays sound, only its closure incomplete — and a
+    /// later run, once the store reads cleanly, completes it.
+    pub fn try_materialize_rdfs(&mut self) -> Result<usize> {
+        match self.materialize_rdfs_scoped() {
+            (n, None) => Ok(n),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// The RDFS run of [`materialize_rdfs`](Self::materialize_rdfs): the
+    /// number of triples inferred, and the read error that ended it early.
+    fn materialize_rdfs_scoped(&mut self) -> (usize, Option<GStoreError>) {
+        self.infer_scoped("materializing the RDFS closure", |dict, store, insert| {
+            crate::reason::materialize_with(dict, store, insert)
+        })
+    }
+
+    /// Run reasoner `run` ([`infer`](Self::infer)) and record what it
+    /// inferred ([`record_inferred`](Self::record_inferred)) inside a
+    /// [`ReadScope`], then run a VS-tree rebuild that is owed. Returns how
+    /// many triples were inferred, and the read error the scope recorded
+    /// (`what` names the run in it), which ended the run early: a backend
+    /// answers a failed read as "nothing there".
+    fn infer_scoped<R>(&mut self, what: &str, run: R) -> (usize, Option<GStoreError>)
+    where
+        R: FnOnce(
+            &mut Dictionary,
+            &mut Backend,
+            &mut dyn FnMut(&Dictionary, &mut Backend, IdTriple) -> bool,
+        ) -> Vec<IdTriple>,
+    {
+        let scope = ReadScope::enter();
+        let added = self.infer(run);
+        let n = self.record_inferred(added);
+        let error = scope.take_error();
+        drop(scope);
+        if error.is_some() && n > 0 {
+            // A fold into the VS-tree that read nothing would leave a
+            // signature short of its edges: rebuild before filtering again.
+            self.mark_vstree_stale();
+        }
+        self.run_deferred_rebuild();
+        (n, error.map(|e| read_failure(what, e)))
     }
 
     /// Book-keeping after reasoning inserted `added` into the default graph:
-    /// invalidate the index and cache, log them for rollback, and write them
-    /// through (on-disk). Returns how many there were.
+    /// the VS-tree (an in-memory tree takes them as it takes inserts, a
+    /// disk-backed one is owed a rebuild — review db#4), the caches, the
+    /// undo log for rollback, the redo log and the write-through (on-disk).
+    /// Returns how many there were.
     fn record_inferred(&mut self, added: Vec<IdTriple>) -> usize {
         let n = added.len();
         if n > 0 {
-            self.index_valid = false;
+            if self.index_valid && !self.vstree.is_disk_backed() {
+                // Every inferred triple is in the store already: each fold
+                // re-signs from it or ORs the edge in, a sound superset.
+                for &t in &added {
+                    self.vstree_index_insert(t);
+                }
+            } else {
+                self.mark_vstree_stale();
+            }
             self.touched();
             // Record inferred triples so reasoning inside a transaction rolls
             // back (Stream mode: they are in the store's overlay).
@@ -1906,6 +2716,19 @@ impl Database {
                 for t in &added {
                     log.push(UndoOp::Del(None, *t));
                 }
+            }
+            // Inferred triples are mutations like any other: their redo
+            // records (review db#3), appended together at the end of the
+            // run (inside a transaction: at its commit).
+            let held = std::mem::replace(&mut self.redo_hold, true);
+            for &t in &added {
+                self.record_redo(b'I', None, t);
+            }
+            self.redo_hold = held;
+            if !held && self.txn.is_none() {
+                // Like a direct-API write (no commit point of its own):
+                // `fdatasync`ed by the next one; a failed append is owed.
+                let _ = self.flush_redo(false);
             }
             self.persist_inferred(&added);
         }
@@ -2004,6 +2827,28 @@ impl Database {
         self.read_as(&stmt, cancel, pfn)
     }
 
+    /// This database's evaluation settings, as every evaluator it builds
+    /// applies them ([`Evaluator::with_settings`]): the `SERVICE` policy of
+    /// its [`LoadPolicy`], the integer-division mode, the Top-K options, the
+    /// graph-function output bound, the PFN caller and limits and the
+    /// user-defined functions. A read snapshot (an HTTP transaction's, a
+    /// [`ConcurrentDb`](crate::ConcurrentDb) version) stores this value and
+    /// applies it to its own reads, so they follow the same settings
+    /// (review design#9).
+    pub fn eval_settings(&self) -> crate::query::engine::EvalSettings {
+        crate::query::engine::EvalSettings {
+            service_policy: self.load_policy.service_policy(),
+            integer_division: self.integer_division,
+            topk: self.topk,
+            gfun_max_output_bytes: self.gfun_max_output_bytes,
+            path_max_duplicates: crate::query::engine::PATH_MAX_DUPLICATES,
+            pfn_limits: self.pfn_limits,
+            pfn: self.pfn.clone(),
+            functions: self.functions.clone(),
+            vs_policy: None,
+        }
+    }
+
     /// Run the parsed read request `stmt` on a shared `&Database` (see
     /// [`query_read`](Self::query_read)); an UPDATE is refused with no side
     /// effect. The evaluation runs inside a [`ReadScope`]: a read error a
@@ -2022,6 +2867,11 @@ impl Database {
             ));
         }
         self.check_store_readable()?;
+        // The request's PFN caller counts this query's fuel from zero (the
+        // caller a library passes may serve many queries); every evaluator
+        // of the query shares the count (see `with_settings`).
+        let request_pfn = pfn.map(crate::pfn::PfnCaller::for_query);
+        let pfn = request_pfn.as_ref();
         let (sparql, q) = (stmt.text(), stmt.query());
         // Serve from the query cache when the same request was already
         // answered against the current (unchanged) store. Only
@@ -2039,8 +2889,9 @@ impl Database {
         // The advanced graph functions run on this database's cached
         // CSR (see `csr`), built only when a query needs it; substring
         // filters on its cached dictionary index (see `string_index`).
-        let csr = || self.csr();
-        let string_index = || self.string_index();
+        let flag = cancel.clone();
+        let csr = || self.csr_cancellable(flag.as_deref());
+        let string_index = || self.string_index_cancellable(flag.as_deref());
         // Use the VS-tree as a candidate filter only while it is
         // consistent with the store; otherwise evaluate without it.
         let mut eval = if self.vstree_usable() {
@@ -2051,27 +2902,22 @@ impl Database {
         if !self.named.is_empty() {
             eval = eval.with_named(&self.named);
         }
-        // Make user-defined functions (PFN) visible to this query.
-        if !self.functions.is_empty() {
-            eval = eval.with_functions(self.functions.clone());
-        }
-        // gStore's PFN functions: the caller's, under this database's
-        // limits (never cached, see `query_cache::is_cacheable`).
-        if let Some(caller) = pfn.or(self.pfn.as_ref()) {
-            eval = eval.with_pfn(caller.clone().with_limits(self.pfn_limits));
-        }
+        // This database's settings — `SERVICE` only where its load policy
+        // allows remote sources, user-defined functions, gStore's PFN
+        // functions as the request's caller (else the installed one)
+        // under this database's limits (never cached, see
+        // `query_cache::is_cacheable`), … — in one call (review design#9).
+        eval = eval.with_settings(
+            self.eval_settings(),
+            EvalProviders {
+                csr: Some(&csr),
+                string_index: Some(&string_index),
+            },
+            pfn,
+        );
         if let Some(c) = cancel {
             eval = eval.with_cancel(c);
         }
-        // `SERVICE` makes outbound requests: only where remote sources
-        // are allowed (not on a server's restricted policy).
-        eval = eval
-            .with_service_allowed(self.load_policy.allow_remote)
-            .with_csr_provider(&csr)
-            .with_string_index_provider(&string_index)
-            .with_integer_division(self.integer_division)
-            .with_topk_options(self.topk)
-            .with_gfun_max_output_bytes(self.gfun_max_output_bytes);
         // A read error a backend reports fails the query (C2).
         let scope = ReadScope::enter();
         let evaluated = eval.evaluate(q);
@@ -2115,6 +2961,16 @@ impl Database {
     ) -> Result<QueryResult> {
         // A broken on-disk store refuses every statement until reopened.
         self.check_store_readable()?;
+        // One PFN fuel count for the whole request (round-4 review of
+        // ext#1: each DELETE / INSERT … WHERE operation started a count of
+        // its own, so a request of N operations had N budgets): the
+        // request's caller, else the installed one, counted from zero here
+        // and shared by the evaluators of every operation (see
+        // `with_settings`).
+        let request_pfn = pfn
+            .or(self.pfn.as_ref())
+            .map(crate::pfn::PfnCaller::for_query);
+        let pfn = request_pfn.as_ref();
         // Reject a statically invalid request (an unknown IRI
         // function, a graph function in FILTER/BIND, …) before any of
         // its operations is applied.
@@ -2125,8 +2981,56 @@ impl Database {
             }
             eval.check_update_calls(&ops)?;
         }
+        // RocksDB, outside a transaction: the request is journaled, so a
+        // crash part-way undoes all of it (crash-atomic as a whole, whatever
+        // its size — the disk layout is so only while its dirty pages fit
+        // the page cache, D12); the journal is deleted at its commit point
+        // (`apply_update_ops`), or when it fails or panics.
+        let journaled = self.rocks_begin_statement()?;
+        // A request that panics part-way keeps what it applied, as one that
+        // fails does (RocksDB: its journal is deleted on the way out): its
+        // redo records are logged then, and the redo hold that
+        // `apply_update_ops` set ends with it — a hold left behind would
+        // keep later direct-API writes' records back, for a rollback to
+        // drop (review durability#6, db#2).
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.rocks_statement_body(journaled, |db| {
+                db.apply_update_ops(sparql, ops, cancel, pfn, journaled)
+            })
+        }));
+        done.unwrap_or_else(|panic| {
+            if self.redo_hold {
+                // No commit point ran: what it applied stays, and is logged
+                // as before unless the store broke (then nothing of it is
+                // known to survive a reopen).
+                let fate = if self.storage_failure().is_some() {
+                    CommitFate::InDoubt
+                } else {
+                    CommitFate::Durable
+                };
+                let _ = self.end_statement_logs(None, fate);
+            }
+            std::panic::resume_unwind(panic)
+        })
+    }
+
+    /// The body of [`run_update`](Self::run_update): apply the request's
+    /// operations in order, then its update log line and commit point
+    /// (`journaled`: the end of its RocksDB statement first).
+    fn apply_update_ops(
+        &mut self,
+        sparql: &str,
+        ops: Vec<UpdateOp>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        pfn: Option<&crate::pfn::PfnCaller>,
+        journaled: bool,
+    ) -> Result<QueryResult> {
         let before = self.mutations;
+        let start = self.wal_mark();
         let mut changed = 0;
+        // The request's redo records are appended together at its end,
+        // after its commit point (review durability#6, db#8).
+        self.redo_hold = true;
         for op in ops {
             // Each operation is applied inside a read scope (C2): an
             // out-of-core dictionary's read error while a DELETE, CLEAR or
@@ -2147,19 +3051,67 @@ impl Database {
             self.flush_reclaim();
             match applied {
                 Ok(n) => changed += n,
-                Err(e) => return Err(self.failed_update(e, before)),
+                Err(e) => {
+                    let (e, fate) = self.failed_update(e, before, start, journaled);
+                    // The part applied before the failure stays (committed,
+                    // outside a transaction): its redo records are logged.
+                    return Err(match self.end_statement_logs(None, fate) {
+                        Ok(()) => e,
+                        Err(le) => GStoreError::Database(format!("{e}; in addition, {le}")),
+                    });
+                }
             }
         }
-        // Append the applied statement to the update log, if enabled.
-        if let Some(path) = self.update_log.clone() {
-            append_update_log(&path, sparql, changed)?;
-        }
         // Outside a transaction each UPDATE request is a commit point:
-        // its write-through is made durable before it is acknowledged.
-        if self.txn.is_none() {
-            self.commit_point()?;
-        }
+        // its write-through is made durable before it is acknowledged
+        // (RocksDB: its journal is deleted first, with the ids it freed).
+        let point = if journaled {
+            // RocksDB: a journal that could not be deleted is undone by the
+            // next open (unless a later write deletes it), a failed log
+            // sync may or may not keep the request: either way its
+            // outcome is unknown.
+            let ended = self.end_update_statement(before);
+            let point = self.commit_point();
+            ended.and(point).map_err(|e| (e, CommitFate::InDoubt))
+        } else if self.txn.is_none() {
+            self.commit_point_fate(start)
+        } else {
+            Ok(())
+        };
+        let (point, fate) = match point {
+            Ok(()) => (Ok(()), CommitFate::Durable),
+            Err((e, fate)) => (Err(e), fate),
+        };
+        // Then its redo records and its update-log record (inside a
+        // transaction: at the commit), never before the commit point
+        // (review durability#6), and only when the commit survives a
+        // reopen (round-3 review).
+        let logged = self.end_statement_logs(Some((sparql, changed)), fate);
+        point?;
+        logged.map_err(|e| {
+            GStoreError::Database(format!("the update is applied and committed, but {e}"))
+        })?;
         Ok(QueryResult::Update { changed })
+    }
+
+    /// End a journaled UPDATE request on RocksDB
+    /// ([`rocks_end_statement`](Self::rocks_end_statement)). When it changed
+    /// nothing — [`mutation_count`](Self::mutation_count) is still `before`,
+    /// e.g. a `LOAD` that failed and undid itself — the ids it frees (the
+    /// terms that `LOAD` minted) do not count as a change either: the count
+    /// and a CSR built before the request are put back, as
+    /// [`load_rdf_source`](Self::load_rdf_source) does for its own undo.
+    fn end_update_statement(&mut self, before: u64) -> Result<()> {
+        if self.mutations != before {
+            return self.rocks_end_statement();
+        }
+        let csr = self.csr_cache.peek(before);
+        let ended = self.rocks_end_statement();
+        self.mutations = before;
+        if let Some(g) = csr {
+            self.csr_cache.restore(before, g);
+        }
+        ended
     }
 
     /// An UPDATE failed with `e` after its earlier operations (or part of the
@@ -2168,17 +3120,40 @@ impl Database {
     /// transaction the applied part is still made durable (this is the
     /// request's commit point), so the persistent store never lags what
     /// readers see; `before` is the [`mutation_count`](Self::mutation_count)
-    /// the update started at.
-    fn failed_update(&mut self, e: GStoreError, before: u64) -> GStoreError {
-        if self.txn.is_some() || self.mutations == before {
-            return e;
+    /// the update started at. A RocksDB statement's journal (`journaled`) is
+    /// deleted first, with the ids the statement freed: from then on a crash
+    /// no longer undoes the applied part.
+    fn failed_update(
+        &mut self,
+        e: GStoreError,
+        before: u64,
+        start: WalMark,
+        journaled: bool,
+    ) -> (GStoreError, CommitFate) {
+        let ended = if journaled {
+            self.end_update_statement(before)
+        } else {
+            Ok(())
+        };
+        if self.txn.is_some() || (self.mutations == before && !journaled) {
+            return (e, CommitFate::Durable);
         }
-        match self.commit_point() {
-            Ok(()) => e,
-            Err(pe) => GStoreError::Database(format!(
-                "{e}; in addition, the part of the update applied before the failure could not \
-                 be persisted: {pe}"
-            )),
+        let point = if journaled {
+            ended
+                .and_then(|()| self.commit_point())
+                .map_err(|pe| (pe, CommitFate::InDoubt))
+        } else {
+            self.commit_point_fate(start)
+        };
+        match point {
+            Ok(()) => (e, CommitFate::Durable),
+            Err((pe, fate)) => (
+                GStoreError::Database(format!(
+                    "{e}; in addition, the part of the update applied before the failure could \
+                     not be persisted: {pe}"
+                )),
+                fate,
+            ),
         }
     }
 
@@ -2192,7 +3167,11 @@ impl Database {
         pfn: Option<&crate::pfn::PfnCaller>,
     ) -> Result<usize> {
         match op {
-            UpdateOp::InsertData(triples) => self.try_insert_data(&triples),
+            UpdateOp::InsertData(triples) => {
+                // The loader's literal rule (review sparqlconf#12).
+                import::check_update_literals(triples.iter().map(|g| &g.object))?;
+                self.try_insert_data(&triples)
+            }
             UpdateOp::DeleteData(triples) => Ok(self.delete_data(&triples)),
             UpdateOp::Modify {
                 with,
@@ -2218,6 +3197,9 @@ impl Database {
                     cancel,
                     pfn,
                 )?;
+                // The loader's literal rule, before anything is applied
+                // (review sparqlconf#12).
+                import::check_update_literals(ins.iter().map(|(_, t)| &t.object))?;
                 // A template triple outside `GRAPH { … }` targets the WITH
                 // graph, else the default graph.
                 let target = |g: &Option<String>| g.clone().or_else(|| with.clone());
@@ -2238,14 +3220,29 @@ impl Database {
                 Err(e) if silent && !matches!(e, GStoreError::Cancelled) => Ok(0),
                 Err(e) => Err(e),
             },
-            UpdateOp::Clear { target, .. } | UpdateOp::Drop { target, .. } => match target {
-                GraphTarget::Default => self.clear_default(),
-                GraphTarget::All => Ok(self.clear_default()? + self.clear_all_named()),
-                GraphTarget::AllNamed => Ok(self.clear_all_named()),
-                GraphTarget::Named(g) => Ok(self.clear_named(&g)),
-            },
-            // CREATE GRAPH only declares an (empty) graph; data ops create it.
-            UpdateOp::Create { .. } => Ok(0),
+            // The graph-management operations share one existence rule
+            // (SPARQL 1.1 Update §3.2; review sparqlconf#16): a named graph
+            // exists while it holds a triple — this store keeps no empty
+            // named graphs — and the default graph always exists. An
+            // operation on a graph that must exist but does not (CLEAR /
+            // DROP GRAPH, the source of ADD / MOVE / COPY), or that must not
+            // exist but does (CREATE GRAPH), fails, changing nothing, unless
+            // SILENT, which makes it a successful no-op.
+            UpdateOp::Clear { target, silent } => self.clear_target("CLEAR", target, silent),
+            UpdateOp::Drop { target, silent } => self.clear_target("DROP", target, silent),
+            // CREATE GRAPH declares an empty graph, and this store keeps
+            // none: creating a graph that does not exist changes nothing
+            // (data operations create it), one that exists is an error.
+            UpdateOp::Create { name, silent } => {
+                if silent || !self.named_graph_exists(&name) {
+                    Ok(0)
+                } else {
+                    Err(GStoreError::Query(format!(
+                        "CREATE GRAPH failed: the graph <{name}> already exists (it holds \
+                         triples); use CREATE SILENT GRAPH to ignore an existing graph"
+                    )))
+                }
+            }
             UpdateOp::Add { from, to, silent } => {
                 self.transfer_graph(GraphTransfer::Add, from, to, silent)
             }
@@ -2263,12 +3260,21 @@ impl Database {
     /// triples changed: those cleared from the destination (COPY/MOVE), added
     /// to it, and dropped from the source (MOVE).
     ///
-    /// * The same graph on both sides is a no-op, whatever the operation.
+    /// * The same graph on both sides is a no-op, whatever the operation
+    ///   (the operation has no effect), even for a graph that does not exist.
+    /// * The source must exist — the existence rule of every graph-management
+    ///   operation (see [`exec_update_op`](Self::exec_update_op)): a named
+    ///   source that holds no triples fails the operation, changing nothing,
+    ///   unless SILENT, which makes it a successful no-op. The default graph
+    ///   always exists.
     /// * The destination is created as needed.
-    /// * A named source graph that holds no triples does not exist — this
-    ///   store keeps no empty named graphs (CREATE GRAPH declares nothing) —
-    ///   and the operation fails, as the spec allows, unless SILENT, which
-    ///   makes it a successful no-op. The default graph always exists.
+    /// * The triples are copied by id — every graph shares the dictionary —
+    ///   in chunks of [`TRANSFER_CHUNK`]: the source is read once, as ids (12
+    ///   bytes a triple, in a read scope: a read error fails the operation
+    ///   before anything changes), and never turned into terms that are
+    ///   interned again one by one (review db#16). Only the first triple into
+    ///   a named destination takes the term path, which interns the
+    ///   destination graph's IRI (on RocksDB writing it to the store first).
     fn transfer_graph(
         &mut self,
         op: GraphTransfer,
@@ -2279,7 +3285,7 @@ impl Database {
         if from == to {
             return Ok(0);
         }
-        let Some(triples) = self.graph_triples(from.as_deref())? else {
+        let Some(ids) = self.graph_triples(from.as_deref())? else {
             if silent {
                 return Ok(0);
             }
@@ -2298,9 +3304,7 @@ impl Database {
                 Some(g) => self.clear_named(g),
             };
         }
-        let mut added = Vec::new();
-        self.insert_statements(triples.iter().map(|t| (t, to.as_deref())), &mut added)?;
-        changed += added.len();
+        changed += self.insert_graph_ids(to.as_deref(), &ids)?;
         if op == GraphTransfer::Move {
             changed += match from.as_deref() {
                 None => self.clear_default()?,
@@ -2310,10 +3314,39 @@ impl Database {
         Ok(changed)
     }
 
+    /// `CLEAR` / `DROP` (`keyword`) `[SILENT] target` (SPARQL 1.1 Update
+    /// §3.1.5 / §3.2.2; this store keeps no empty graphs, so the two are the
+    /// same): the number of triples cleared. `GRAPH <g>` of a graph that does
+    /// not exist (holds no triples) fails, changing nothing, unless SILENT —
+    /// the existence rule of [`exec_update_op`](Self::exec_update_op);
+    /// `DEFAULT`, `NAMED` and `ALL` always succeed.
+    fn clear_target(&mut self, keyword: &str, target: GraphTarget, silent: bool) -> Result<usize> {
+        match target {
+            GraphTarget::Default => self.clear_default(),
+            GraphTarget::All => Ok(self.clear_default()? + self.clear_all_named()),
+            GraphTarget::AllNamed => Ok(self.clear_all_named()),
+            GraphTarget::Named(g) if self.named_graph_exists(&g) => Ok(self.clear_named(&g)),
+            GraphTarget::Named(_) if silent => Ok(0),
+            GraphTarget::Named(g) => Err(GStoreError::Query(format!(
+                "{keyword} GRAPH failed: the graph <{g}> does not exist (it holds no triples); \
+                 use {keyword} SILENT GRAPH to ignore a missing graph"
+            ))),
+        }
+    }
+
+    /// Whether named graph `<g>` exists: it holds a triple (this store keeps
+    /// no empty named graphs; review sparqlconf#16).
+    fn named_graph_exists(&self, g: &str) -> bool {
+        self.dict
+            .entity_id(&Term::iri(g).dict_key())
+            .and_then(|gid| self.named.get(&gid))
+            .is_some_and(|s| s.triple_count() > 0)
+    }
+
     /// Every triple of the default graph (`None`) or of a named graph, as
-    /// terms; `Ok(None)` for a named graph that holds no triples. Reads in a
-    /// read scope: a store or dictionary read error fails it (C2).
-    fn graph_triples(&self, graph: Option<&str>) -> Result<Option<Vec<Triple>>> {
+    /// ids; `Ok(None)` for a named graph that holds no triples. Reads in a
+    /// read scope: a store read error fails it (C2).
+    fn graph_triples(&self, graph: Option<&str>) -> Result<Option<Vec<IdTriple>>> {
         let scope = ReadScope::enter();
         let triples = self.graph_triples_unscoped(graph);
         match scope.take_error() {
@@ -2323,30 +3356,107 @@ impl Database {
     }
 
     /// [`graph_triples`](Self::graph_triples) without the read scope.
-    fn graph_triples_unscoped(&self, graph: Option<&str>) -> Option<Vec<Triple>> {
-        let ids = match graph {
-            None => self.store.iter_all(),
+    fn graph_triples_unscoped(&self, graph: Option<&str>) -> Option<Vec<IdTriple>> {
+        match graph {
+            None => Some(self.store.iter_all()),
             Some(g) => {
                 let gid = self.dict.entity_id(&Term::iri(g).dict_key())?;
                 let ids: Vec<IdTriple> = self.named.get(&gid)?.iter_all().collect();
-                if ids.is_empty() {
-                    return None;
+                (!ids.is_empty()).then_some(ids)
+            }
+        }
+    }
+
+    /// Insert `ids` — triples of another graph of this database, so their
+    /// terms are interned and persisted already — into the default graph
+    /// (`None`) or named graph `<g>` (see
+    /// [`transfer_graph`](Self::transfer_graph)): by id, in chunks of
+    /// [`TRANSFER_CHUNK`] (an in-memory default graph takes each chunk as one
+    /// batch, [`insert_default_batch`](Self::insert_default_batch)). Returns
+    /// how many were newly added; on an error the triples before stay
+    /// inserted, as with any failing operation.
+    fn insert_graph_ids(&mut self, graph: Option<&str>, ids: &[IdTriple]) -> Result<usize> {
+        let mut added = 0;
+        let mut rest = ids;
+        let gid = match graph {
+            None => None,
+            Some(g) => {
+                // The first triple interns the graph's IRI the way every
+                // insert does (RocksDB: written before the quad).
+                let Some((&first, tail)) = ids.split_first() else {
+                    return Ok(0);
+                };
+                let t = self.id_triple_terms(first)?;
+                added += usize::from(self.insert_quad_id(&t, Some(g))?.is_some());
+                rest = tail;
+                match self.persisted_graph_id(g) {
+                    Some(gid) => Some(gid),
+                    None => {
+                        // The IRI could not be persisted (RocksDB; reported
+                        // at the next commit point): every triple takes the
+                        // term path, which writes it again first.
+                        for &id in rest {
+                            let t = self.id_triple_terms(id)?;
+                            added += usize::from(self.insert_quad_id(&t, Some(g))?.is_some());
+                        }
+                        return Ok(added);
+                    }
                 }
-                ids
             }
         };
+        let batched = self.store.as_memory().is_some();
+        for chunk in rest.chunks(TRANSFER_CHUNK) {
+            match gid {
+                Some(gid) => {
+                    for &id in chunk {
+                        added += usize::from(self.insert_named_id(gid, id));
+                    }
+                }
+                None if batched => added += self.insert_default_batch(chunk).len(),
+                None => {
+                    for &id in chunk {
+                        added += usize::from(self.insert_default_id(id)?);
+                    }
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// The id of named graph `<g>`'s IRI when the dictionary knows it and
+    /// (RocksDB) its write did not fail: quads may then reference it.
+    fn persisted_graph_id(&self, g: &str) -> Option<u32> {
+        let gid = self.dict.entity_id(&Term::iri(g).dict_key())?;
+        #[cfg(feature = "rocksdb")]
+        if self
+            .unpersisted_terms
+            .contains(&(crate::backend::rocks::TermSpace::Entity, gid))
+        {
+            return None;
+        }
+        Some(gid)
+    }
+
+    /// The terms of triple `id` (read in a read scope: a dictionary read
+    /// error fails it, C2).
+    fn id_triple_terms(&self, id: IdTriple) -> Result<Triple> {
+        let scope = ReadScope::enter();
         let term = |s: Option<TermStr<'_>>| s.and_then(|s| Term::from_dict_key(&s));
-        Some(
-            ids.into_iter()
-                .filter_map(|id| {
-                    Some(Triple::new(
-                        term(self.dict.term(id.sub))?,
-                        term(self.dict.pred(id.pred))?,
-                        term(self.dict.term(id.obj))?,
-                    ))
-                })
-                .collect(),
-        )
+        let (s, p, o) = (
+            term(self.dict.term(id.sub)),
+            term(self.dict.pred(id.pred)),
+            term(self.dict.term(id.obj)),
+        );
+        if let Some(e) = scope.take_error() {
+            return Err(read_failure("reading the source graph", e));
+        }
+        match (s, p, o) {
+            (Some(s), Some(p), Some(o)) => Ok(Triple::new(s, p, o)),
+            _ => Err(GStoreError::Database(format!(
+                "a triple of the source graph ({id:?}) references an id missing from the \
+                 dictionary"
+            ))),
+        }
     }
 
     /// Clear the default graph, returning the count cleared. Stream mode:
@@ -2393,7 +3503,10 @@ impl Database {
                 }
                 gone
             };
-            self.index_valid = false;
+            // Every entry of the tree is a phantom now: rebuilt from what is
+            // left (usually nothing) at the end of this clear, or of the
+            // open transaction (review db#4).
+            self.mark_vstree_stale();
             self.touched();
             if gone.len() == total {
                 self.record_redo_clear(RedoClear::Default);
@@ -2407,6 +3520,7 @@ impl Database {
             for &t in &gone {
                 self.note_removed(None, t);
             }
+            self.run_deferred_rebuild();
         }
         Ok(n)
     }
@@ -2427,8 +3541,10 @@ impl Database {
         };
         let result = dt.remove_many(removed.iter().copied());
         // Whatever happened, the tree may name deleted edges: rebuild before
-        // filtering through it again (as for the other layouts).
-        self.index_valid = false;
+        // filtering through it again (as for the other layouts). The
+        // Stream-mode `vstree.kv` is rewritten by `rebuild_index` or at the
+        // next open only (see `mark_vstree_stale`).
+        self.mark_vstree_stale();
         let n = match result {
             Ok(n) => n as usize,
             Err(e) => {
@@ -2559,10 +3675,10 @@ impl Database {
         self.redo_pending.push(RedoRec {
             op,
             graph,
-            triple: String::new(),
+            triple: CLEAR_BODY.to_owned(),
         });
-        if self.txn.is_none() {
-            let _ = self.flush_redo();
+        if self.txn.is_none() && !self.redo_hold {
+            let _ = self.flush_redo(false);
         }
     }
 
@@ -2631,37 +3747,31 @@ impl Database {
         fn prepare<'e, S: TripleSource>(
             db: &Database,
             eval: Evaluator<'e, S>,
+            providers: EvalProviders<'e>,
             cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
             pfn: Option<&crate::pfn::PfnCaller>,
         ) -> Evaluator<'e, S> {
-            // IRI function calls in the WHERE clause reach the user-defined
-            // functions, as in read queries; `SERVICE` follows the load
-            // policy (refused on a server's restricted policy), as in reads;
+            // The WHERE clause runs with this database's settings, as reads
+            // do (review design#9): IRI function calls reach the
+            // user-defined functions; `SERVICE` follows the load policy
+            // (refused on a server's restricted policy); PFN calls reach
+            // the request's caller (a server passes the authenticated
+            // user), else the installed one, under this database's limits;
             // and the request's cancel flag stops it (a graph function in a
-            // sub-SELECT included), as in reads.
-            let mut eval = eval
-                .with_service_allowed(db.load_policy.allow_remote)
-                .with_integer_division(db.integer_division)
-                .with_topk_options(db.topk)
-                .with_gfun_max_output_bytes(db.gfun_max_output_bytes);
-            if let Some(c) = cancel {
-                eval = eval.with_cancel(std::sync::Arc::clone(c));
-            }
-            // PFN calls: the request's caller (a server passes the
-            // authenticated user), else the installed one — under this
-            // database's limits, as in reads.
-            let caller = pfn
-                .map(|c| c.clone().with_limits(db.pfn_limits))
-                .or_else(|| db.pfn_caller());
-            if let Some(caller) = caller {
-                eval = eval.with_pfn(caller);
-            }
-            if db.functions.is_empty() {
-                eval
-            } else {
-                eval.with_functions(db.functions.clone())
+            // sub-SELECT included).
+            let eval = eval.with_settings(db.eval_settings(), providers, pfn);
+            match cancel {
+                Some(c) => eval.with_cancel(std::sync::Arc::clone(c)),
+                None => eval,
             }
         }
+        // The substring index covers the dictionary, which every graph
+        // shares; the CSR covers the default graph only.
+        let string_index = || self.string_index_cancellable(cancel.map(|c| &**c));
+        let dictionary_only = EvalProviders {
+            csr: None,
+            string_index: Some(&string_index),
+        };
         if !using.is_empty() || !using_named.is_empty() {
             let mut merged = TripleStore::new();
             for iri in using {
@@ -2675,23 +3785,41 @@ impl Database {
                 .iter()
                 .filter_map(|iri| graph(iri).map(|(gid, s)| (gid, s.clone())))
                 .collect();
-            let eval =
-                prepare(self, Evaluator::new(&self.dict, &merged), cancel, pfn).with_named(&named);
+            let eval = prepare(
+                self,
+                Evaluator::new(&self.dict, &merged),
+                dictionary_only,
+                cancel,
+                pfn,
+            )
+            .with_named(&named);
             return eval.eval_update_modify(delete, insert, pattern);
         }
         if let Some(w) = with {
             let empty = TripleStore::new();
             let store = graph(w).map_or(&empty, |(_, s)| s);
-            let eval = prepare(self, Evaluator::new(&self.dict, store), cancel, pfn)
-                .with_named(&self.named);
+            let eval = prepare(
+                self,
+                Evaluator::new(&self.dict, store),
+                dictionary_only,
+                cancel,
+                pfn,
+            )
+            .with_named(&self.named);
             return eval.eval_update_modify(delete, insert, pattern);
         }
-        let csr = || self.csr();
-        let string_index = || self.string_index();
-        let eval = prepare(self, Evaluator::new(&self.dict, &self.store), cancel, pfn)
-            .with_named(&self.named)
-            .with_csr_provider(&csr)
-            .with_string_index_provider(&string_index);
+        let csr = || self.csr_cancellable(cancel.map(|c| &**c));
+        let eval = prepare(
+            self,
+            Evaluator::new(&self.dict, &self.store),
+            EvalProviders {
+                csr: Some(&csr),
+                ..dictionary_only
+            },
+            cancel,
+            pfn,
+        )
+        .with_named(&self.named);
         eval.eval_update_modify(delete, insert, pattern)
     }
 
@@ -2855,14 +3983,36 @@ impl Database {
     /// transactions, and rolled-back transactions are excluded — so enable redo
     /// logging, not the SPARQL-statement update log, if you intend to take
     /// increments. See [`enable_redo_log_in`](Self::enable_redo_log_in).)
+    ///
+    /// Refused while a transaction is open: the snapshot would hold its
+    /// uncommitted writes, and no later increment would undo them when it
+    /// rolls back (review db#14).
     pub fn backup<P: AsRef<Path>>(&self, backup_dir: P) -> Result<()> {
         let backup_dir = backup_dir.as_ref();
+        if self.txn.is_some() {
+            return Err(GStoreError::Database(
+                "backup: commit or roll back the open transaction first (a backup taken now \
+                 would hold its uncommitted writes, and no later increment would undo them)"
+                    .into(),
+            ));
+        }
+        // The reasoning rules first: contract C8 orders a database's
+        // rule-directory lock before its persist_lock (review conc#13).
+        // They cannot change meanwhile (that takes `&mut self`). A
+        // directory another process has open is refused before anything is
+        // written into it, as the save below refuses it (review db#11): its
+        // lock is taken first (the save shares it).
+        fsutil::create_dir_durable(backup_dir)?;
+        let _target = dirlock::DirLock::acquire(backup_dir)?;
+        self.backup_reason_rules(backup_dir)?;
         let _persist = self.persist_guard();
         self.save_locked(backup_dir)?;
-        self.backup_reason_rules(backup_dir)?;
-        let off = self.redo_log_len();
-        self.backup_offset.store(off, Ordering::SeqCst);
+        let off = self.redo_log_len()?;
         write_backup_offset(&backup_dir.join(BACKUP_OFFSET_FILE), off)?;
+        self.backup_offset.store(off, Ordering::SeqCst);
+        // A new chain starts here: what the logs held before no longer
+        // matters to it.
+        *self.logs_in_doubt.lock().unwrap_or_else(|p| p.into_inner()) = None;
         Ok(())
     }
 
@@ -2884,16 +4034,20 @@ impl Database {
         self.backup_offset.load(Ordering::SeqCst)
     }
 
-    /// Byte length of the redo log, or 0 when logging is disabled or the file
-    /// does not exist yet. This is the incremental-backup checkpoint unit: the
-    /// redo log is append-only and every record is written whole, so its length
-    /// is always a clean record boundary.
-    fn redo_log_len(&self) -> u64 {
-        self.redo_log
-            .as_ref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0)
+    /// The redo log's whole length, or 0 when logging is disabled or the file
+    /// does not exist yet. This is the incremental-backup checkpoint unit,
+    /// always a commit boundary (see [`logs`]): a torn tail a crash left is
+    /// cut off first. Commits still owed to the log are written first; when
+    /// that fails they land after this checkpoint later, and replaying them
+    /// again over a base that holds them is harmless (redo records make a
+    /// triple present or absent; they do not count).
+    fn redo_log_len(&self) -> Result<u64> {
+        if self.redo_log.is_none() {
+            return Ok(0);
+        }
+        let mut writer = self.redo_writer_lock();
+        let _ = writer.flush(LogKind::Redo, true);
+        writer.whole_len(LogKind::Redo, 0)
     }
 
     /// Produce an **incremental** backup into `out_dir`: the delta relative to the
@@ -2922,9 +4076,15 @@ impl Database {
     /// * `reason_rule_files/` — the database's reasoning rules and their
     ///   ledgers at the time of the increment (empty when it has none): the
     ///   rules the replayed inferred triples belong to.
+    ///
+    /// Refused while committed redo records are owed to the log (their
+    /// append failed and fails again now): the increment would miss them
+    /// (review robust#10). Refused, too, when the log's records since the
+    /// last backup do not replay (a corrupt record): such an increment
+    /// could never be restored; a full [`backup`](Self::backup) starts a
+    /// new chain past the damage.
     pub fn backup_incremental<P: AsRef<Path>>(&self, out_dir: P) -> Result<()> {
         let out_dir = out_dir.as_ref();
-        let _persist = self.persist_guard();
         let Some(log_path) = self.redo_log.clone() else {
             return Err(GStoreError::Database(
                 "backup_incremental requires redo logging to be enabled \
@@ -2932,24 +4092,70 @@ impl Database {
                     .into(),
             ));
         };
-        let base = self.backup_offset.load(Ordering::SeqCst);
-        // Missing log ⇒ no records yet (treat as empty), so an incremental taken
-        // before any logged mutation is simply an empty (but valid) delta.
-        let data = fs::read(&log_path).unwrap_or_default();
-        let end = data.len() as u64;
-        if end < base {
-            return Err(GStoreError::Database(format!(
-                "redo log ({end} bytes) shrank below the backup checkpoint ({base}); \
-                 the log was truncated or replaced since the last backup"
-            )));
-        }
-        fs::create_dir_all(out_dir)?;
-        let slice = &data[base as usize..end as usize];
-        fsutil::atomic_write(&out_dir.join(INCREMENTAL_LOG_FILE), slice)?;
         // The reasoning rules and ledgers as they are now, which the replayed
-        // triples go with (an empty rule directory: none).
+        // triples go with (an empty rule directory: none) — taken first, as
+        // contract C8 orders a database's rule-directory lock before its
+        // persist_lock (review conc#13).
+        fsutil::create_dir_durable(out_dir)?;
         self.backup_reason_rules(out_dir)?;
         fs::create_dir_all(out_dir.join(crate::reason::rules::RULE_DIR))?;
+        let _persist = self.persist_guard();
+        if let Some(why) = self
+            .logs_in_doubt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Err(GStoreError::Database(format!(
+                "backup_incremental: the redo log may not match the database since a commit \
+                 point failed with an unknown outcome ({why}); take a full backup to start a \
+                 new chain"
+            )));
+        }
+        let base = self.backup_offset.load(Ordering::SeqCst);
+        let (end, slice) = {
+            let mut writer = self.redo_writer_lock();
+            if let Err(e) = writer.flush(LogKind::Redo, true) {
+                let why = writer
+                    .failure(LogKind::Redo)
+                    .unwrap_or_else(|| e.to_string());
+                return Err(GStoreError::Database(format!(
+                    "backup_incremental: {why}; an increment taken now would miss them"
+                )));
+            }
+            // A missing log has no records yet: an increment taken before
+            // any logged mutation is an empty (but valid) delta. Any other
+            // error reading it is reported, not taken for an empty log.
+            let end = writer.whole_len(LogKind::Redo, base)?;
+            if end < base {
+                return Err(GStoreError::Database(format!(
+                    "redo log ({end} bytes) shrank below the backup checkpoint ({base}); \
+                     the log was truncated or replaced since the last backup"
+                )));
+            }
+            (end, logs::read_range(&log_path, base, end)?)
+        };
+        // The copy must replay as `restore_incremental` replays it: the
+        // appender's scan steps over a corrupt record of the live log, so
+        // a damaged commit would only be found at restore time, and every
+        // increment from this one on could never be restored (round-3
+        // review). The bytes are in memory already, so checking is cheap.
+        if let Err(e) =
+            logs::walk(&slice, LogKind::Redo, false, |_| Ok(())).and_then(|w| match w.torn {
+                None => Ok(()),
+                Some((at, why)) => Err(GStoreError::Database(format!(
+                    "redo.log is incomplete at byte {at}: {why}"
+                ))),
+            })
+        {
+            return Err(GStoreError::Database(format!(
+                "backup_incremental: the redo log since the last backup (bytes [{base}, {end}) \
+                 of '{}') cannot be restored — {e} (counted from byte {base}); no increment \
+                 was written: take a full backup to start a new chain",
+                log_path.display()
+            )));
+        }
+        fsutil::atomic_write(&out_dir.join(INCREMENTAL_LOG_FILE), &slice)?;
         write_incremental_marker(&out_dir.join(INCREMENTAL_MARKER_FILE), base, end)?;
         self.backup_offset.store(end, Ordering::SeqCst);
         Ok(())
@@ -2962,9 +4168,14 @@ impl Database {
     /// `base_dir` is a directory produced by [`backup`](Self::backup); each entry
     /// of `incr_dirs` is a directory produced by
     /// [`backup_incremental`](Self::backup_incremental), in chronological order.
-    /// The base (any layout) is loaded and detached into memory — the backup
-    /// directories are never modified — then each delta's `incr.log` is replayed
-    /// onto it. Deltas are checked for contiguity: each must begin exactly where
+    /// The base (any layout) is read into memory without being written — a
+    /// snapshot in place (no lock taken), any other layout through a copy
+    /// beside it, in a directory of its own named
+    /// `<base>.restore-tmp-<pid>-<seq>-<nonce>` and removed again (review
+    /// db#13; the copy needs about the base's size of free space on the
+    /// base's file system, or in the system's temporary directory when the
+    /// base's parent cannot be written); the backup directories are never
+    /// modified — then each delta's `incr.log` is replayed onto it. Deltas are checked for contiguity: each must begin exactly where
     /// the previous one ended (starting from the base's recorded checkpoint), so
     /// an out-of-order or gapped chain is rejected rather than silently
     /// misapplied. The reasoning rules (and ledgers) of the last increment
@@ -2977,7 +4188,7 @@ impl Database {
         incr_dirs: &[Q],
     ) -> Result<Database> {
         let base_dir = base_dir.as_ref();
-        let mut db = Database::open(base_dir)?.into_memory()?;
+        let mut db = Database::read_backup_detached(base_dir)?;
         // The base's checkpoint is where the first increment must begin. A missing
         // marker (a backup taken without logging) legitimately means offset 0, but
         // a marker that exists yet cannot be read is a corrupt base — surface that
@@ -3002,7 +4213,20 @@ impl Database {
                     )));
                 }
                 let bytes = fs::read(dir.join(INCREMENTAL_LOG_FILE))?;
-                db.apply_redo_records(&bytes)?;
+                // The marker's range and the copied records must agree: a
+                // shorter copy (even one that ends on a record boundary)
+                // would restore less without a word.
+                if end.checked_sub(base) != Some(bytes.len() as u64) {
+                    return Err(GStoreError::Database(format!(
+                        "incremental backup '{}' holds {} log bytes but its marker covers \
+                         [{base}, {end})",
+                        dir.display(),
+                        bytes.len()
+                    )));
+                }
+                // An increment is a whole copy: an incomplete record in it
+                // is an error, not a torn tail to skip.
+                db.apply_redo_records(&bytes, false)?;
                 expected = end;
             }
             // The rules the last increment carries replace the base's.
@@ -3021,13 +4245,101 @@ impl Database {
         outcome.map(|()| db)
     }
 
+    /// The database in backup directory `dir`, in memory, read without
+    /// writing `dir` (review db#13): a snapshot is read in place without
+    /// taking its lock (as [`read_copy`](Self::read_copy)); any other layout
+    /// is copied into a scratch directory, opened and detached from there,
+    /// and the copy removed. The reasoning rules (and ledgers) come along,
+    /// held in memory.
+    ///
+    /// The scratch directory is created beside `dir` (on its file system:
+    /// the copy needs about the base's size of free space there, besides
+    /// the memory the restored database takes), or in the system's
+    /// temporary directory when `dir`'s parent cannot be written. It is
+    /// created exclusively under a fresh name, mode `0700` (round-3 review:
+    /// a predictable name in the shared temporary directory was removed and
+    /// recreated, so a directory or symlink another user had put there was
+    /// written into), and only a directory this call created is removed.
+    fn read_backup_detached(dir: &Path) -> Result<Database> {
+        match Database::storage_kind(dir) {
+            Some(StorageKind::Snapshot) => {
+                let mut db = Database::read_copy(dir)?;
+                db.reason_home.mem = crate::reason::store::read_rule_dir(dir)?;
+                return Ok(db);
+            }
+            Some(_) => {}
+            None => {
+                return Err(GStoreError::Database(format!(
+                    "'{}' does not contain a gStore database",
+                    dir.display()
+                )))
+            }
+        }
+        /// The scratch copy, removed when dropped (also on failure).
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let base_name = dir
+            .file_name()
+            .map_or_else(|| "backup".into(), |n| n.to_string_lossy().into_owned());
+        let stem = format!(
+            "{base_name}.restore-tmp-{}-{}-{nonce:x}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let beside = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let created = match create_private_dir(&beside, &stem) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                create_private_dir(&std::env::temp_dir(), &stem)
+            }
+            other => other,
+        };
+        let scratch = Scratch(created.map_err(|e| {
+            GStoreError::Database(format!(
+                "reading backup '{}': cannot create a scratch directory beside it or in the \
+                 temporary directory: {e}",
+                dir.display()
+            ))
+        })?);
+        Database::backup_dir(dir, &scratch.0)
+            .and_then(|()| Database::open(&scratch.0)?.into_memory())
+            .map_err(|e| {
+                GStoreError::Database(format!(
+                    "reading backup '{}' through a copy in '{}': {e}",
+                    dir.display(),
+                    scratch.0.display()
+                ))
+            })
+    }
+
     // ---- update log -------------------------------------------------------
 
     /// Enable update logging to `path`: every subsequent SPARQL UPDATE applied
     /// through [`query`](Self::query) is appended to the file (gStore
-    /// `update.log`). The file is created on first write.
+    /// `update.log`) once it is committed — after its commit point, or at the
+    /// commit of the transaction it ran in (one rolled back is never
+    /// logged). The file is created on first write; its format and crash
+    /// behaviour are those of the redo log (see
+    /// [`enable_redo_log`](Self::enable_redo_log)).
     pub fn enable_update_log<P: AsRef<Path>>(&mut self, path: P) {
-        self.update_log = Some(path.as_ref().to_path_buf());
+        let path = path.as_ref().to_path_buf();
+        self.update_writer_mut().retarget(&path, LogKind::Update);
+        self.update_log = Some(path);
     }
 
     /// Enable update logging at the conventional `update.log` inside a database
@@ -3035,12 +4347,17 @@ impl Database {
     pub fn enable_update_log_in<P: AsRef<Path>>(&mut self, dir: P) -> Result<()> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
-        self.update_log = Some(dir.join(UPDATE_LOG_FILE));
+        self.enable_update_log(dir.join(UPDATE_LOG_FILE));
         Ok(())
     }
 
-    /// Disable update logging (subsequent updates are not recorded).
+    /// Disable update logging (subsequent updates are not recorded). The open
+    /// transaction's statements are not logged; committed ones whose append
+    /// failed are written now (when that fails again, they are kept for the
+    /// next time this file is enabled).
     pub fn disable_update_log(&mut self) {
+        self.update_pending.clear();
+        let _ = self.update_writer_mut().flush(LogKind::Update, true);
         self.update_log = None;
     }
 
@@ -3052,7 +4369,22 @@ impl Database {
     /// Replay every UPDATE statement recorded in an update log `path` against
     /// this database, in order, returning the number of statements applied.
     /// Logging is suspended during replay so the log is not rewritten and no
-    /// recursion occurs.
+    /// recursion occurs. A torn tail a crash left (see
+    /// [`replay_redo_log`](Self::replay_redo_log)) is skipped; a damaged
+    /// record anywhere else is an error.
+    ///
+    /// A record is a request that succeeded when it was logged, possibly by
+    /// an earlier version whose rules were more lenient. Where this version
+    /// refuses what those accepted, the record is read as they read it: a
+    /// labelled blank node in `DELETE DATA` / `DELETE WHERE` / a DELETE
+    /// template names the stored node, `CREATE` / `DROP` / `CLEAR GRAPH`
+    /// are `SILENT` (a record of a missing graph was a no-op when logged),
+    /// and the grammar leniencies of earlier parsers (a missing `.` between
+    /// triple statements, `PREFIX p:x <…>`, a repeated `LIMIT`) are
+    /// accepted. Requests are evaluated by this version: a function whose
+    /// result changed (`SECONDS` returns an `xsd:decimal`) gives its new
+    /// result. The first record that still fails stops the replay with its
+    /// error; the records before it stay applied.
     pub fn replay_update_log<P: AsRef<Path>>(&mut self, path: P) -> Result<usize> {
         let data = fs::read(path)?;
         let saved = self.update_log.take();
@@ -3061,53 +4393,95 @@ impl Database {
         result
     }
 
-    /// Parse and apply the length-prefixed records of an update log buffer.
+    /// Parse and apply the records of an update log buffer, a commit at a
+    /// time (see [`logs`]).
     fn replay_records(&mut self, bytes: &[u8]) -> Result<usize> {
-        let mut pos = 0usize;
         let mut applied = 0usize;
-        while pos < bytes.len() {
-            // Header line: `REC <millis> <changed> <byte_len>`.
-            let nl = bytes[pos..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|i| pos + i)
-                .ok_or_else(|| GStoreError::Database("truncated update.log header".into()))?;
-            let header = std::str::from_utf8(&bytes[pos..nl])
-                .map_err(|_| GStoreError::Database("non-UTF-8 update.log header".into()))?;
-            let mut it = header.split_whitespace();
-            if it.next() != Some("REC") {
-                return Err(GStoreError::Database(format!(
-                    "malformed update.log record header: {header:?}"
-                )));
+        let walk = logs::walk(bytes, LogKind::Update, false, |commit| {
+            let mut statements = Vec::with_capacity(commit.len());
+            for r in commit {
+                statements.push(std::str::from_utf8(r.body).map_err(|_| {
+                    GStoreError::Database(format!(
+                        "update.log record at byte {} is not UTF-8",
+                        r.start
+                    ))
+                })?);
             }
-            let _millis = it.next();
-            let _changed = it.next();
-            let len: usize = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
-                GStoreError::Database("missing length in update.log record".into())
-            })?;
-            let start = nl + 1;
-            let end = start + len;
-            if end > bytes.len() {
-                return Err(GStoreError::Database("truncated update.log body".into()));
+            for sparql in statements {
+                // Read as the version that logged it read it (round-4
+                // review: records earlier versions accepted — a DROP GRAPH
+                // of a missing graph, a labelled blank node in DELETE DATA
+                // — stopped the replay at the first one).
+                self.execute_as(Statement::parse_logged(sparql)?, None, None)?;
+                applied += 1;
             }
-            let sparql = std::str::from_utf8(&bytes[start..end])
-                .map_err(|_| GStoreError::Database("non-UTF-8 update.log body".into()))?;
-            self.query(sparql)?;
-            applied += 1;
-            // Skip the body and its trailing newline.
-            pos = (end + 1).min(bytes.len());
+            Ok(())
+        })?;
+        if let Some((at, why)) = walk.torn {
+            crate::gs_warn!("update.log: skipping a torn tail at byte {at} ({why})");
         }
         Ok(applied)
+    }
+
+    /// Append the open transaction's (or the ending statement's) update-log
+    /// records, as one commit (see [`logs`]).
+    fn flush_update_log(&mut self, sync: bool) -> Result<()> {
+        let recs = std::mem::take(&mut self.update_pending);
+        let Some(path) = self.update_log.clone() else {
+            return Ok(());
+        };
+        let mut commit = Vec::new();
+        for (i, r) in recs.iter().enumerate() {
+            logs::frame_update(
+                &mut commit,
+                r.millis,
+                r.changed,
+                &r.sparql,
+                i + 1 == recs.len(),
+            );
+        }
+        self.update_writer_mut()
+            .append(&path, LogKind::Update, &commit, sync)
+    }
+
+    fn update_writer_mut(&mut self) -> &mut logs::LogWriter {
+        self.update_writer
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_writer_lock(&self) -> MutexGuard<'_, logs::LogWriter> {
+        self.update_writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // ---- redo log (the redo half of gStore's WAL) -------------------------
 
     /// Enable redo logging to `path`: every subsequent *committed* triple
-    /// mutation (insert/delete, default or named graph) is appended as a redo
-    /// record so it can be re-applied on recovery with
-    /// [`replay_redo_log`](Self::replay_redo_log).
+    /// mutation (insert/delete, default or named graph, inferred triples,
+    /// clears) is appended as a redo record so it can be re-applied on
+    /// recovery with [`replay_redo_log`](Self::replay_redo_log), or carried
+    /// by [`backup_incremental`](Self::backup_incremental).
+    ///
+    /// The records of one commit are appended with one write, after its
+    /// commit point: an auto-commit UPDATE's at its end (`fdatasync`ed), a
+    /// transaction's at [`commit`](Self::commit) (`fdatasync`ed; one rolled
+    /// back is never logged), a direct-API mutation's
+    /// ([`insert_triple`](Self::insert_triple), …, which has no commit point
+    /// of its own) when it is applied, `fdatasync`ed by the next commit
+    /// point ([`sync`](Self::sync), an UPDATE, a commit, a backup). An
+    /// append that fails is cut off again and its records are kept, in
+    /// order, for the next append: an UPDATE or a commit reports it,
+    /// [`sync`](Self::sync) too, and
+    /// [`backup_incremental`](Self::backup_incremental) refuses until the
+    /// log has them. A crash in the middle of an append leaves a torn tail,
+    /// which replay skips (a commit replays whole or not at all) and the
+    /// next append cuts off. The record format is in the `logs` module docs:
+    /// length-prefixed, with a CRC-32 per record; logs written before
+    /// checksums replay as before.
     pub fn enable_redo_log<P: AsRef<Path>>(&mut self, path: P) {
-        self.redo_log = Some(path.as_ref().to_path_buf());
+        let path = path.as_ref().to_path_buf();
+        self.redo_writer_mut().retarget(&path, LogKind::Redo);
+        self.redo_log = Some(path);
     }
 
     /// Enable redo logging at the conventional `redo.log` inside a database
@@ -3115,15 +4489,18 @@ impl Database {
     pub fn enable_redo_log_in<P: AsRef<Path>>(&mut self, dir: P) -> Result<()> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
-        self.redo_log = Some(dir.join(REDO_LOG_FILE));
+        self.enable_redo_log(dir.join(REDO_LOG_FILE));
         Ok(())
     }
 
-    /// Disable redo logging (subsequent mutations are not recorded). Any buffered
-    /// (uncommitted-transaction) records are dropped.
+    /// Disable redo logging (subsequent mutations are not recorded). The open
+    /// transaction's buffered records are dropped; committed ones whose
+    /// append failed are written now (when that fails again, they are kept
+    /// for the next time this file is enabled — never dropped, review db#2).
     pub fn disable_redo_log(&mut self) {
-        self.redo_log = None;
         self.redo_pending.clear();
+        let _ = self.redo_writer_mut().flush(LogKind::Redo, true);
+        self.redo_log = None;
     }
 
     /// Whether redo logging is currently enabled.
@@ -3131,11 +4508,13 @@ impl Database {
         self.redo_log.is_some()
     }
 
-    /// Record one committed mutation into the redo log. In auto-commit mode the
-    /// record is written through immediately; inside a (single-writer)
-    /// transaction it is buffered until [`commit`](Self::commit). No-op when the
-    /// redo log is disabled. Best-effort on the immediate-write path (an I/O
-    /// error there is swallowed so it never changes a mutation's `bool` result).
+    /// Record one applied mutation for the redo log. Inside a (single-writer)
+    /// transaction, or an auto-commit statement ([`redo_hold`](Self::redo_hold)),
+    /// it is buffered until the commit; a direct-API mutation is committed
+    /// as it is applied, so its record is appended now. No-op when the redo
+    /// log is disabled. A failed append cannot change a mutation's `bool`
+    /// result: its record is owed to the log (see
+    /// [`enable_redo_log`](Self::enable_redo_log)).
     fn record_redo(&mut self, op: u8, graph: Option<u32>, id: IdTriple) {
         if self.redo_log.is_none() {
             return;
@@ -3147,138 +4526,210 @@ impl Database {
         ) else {
             return;
         };
-        // Each term as the N-Triples reader reads it back: an IRI the
-        // lenient readers let in (holding `>`, `\`, a space…) is escaped.
-        let triple = format!("{} {} {} .", export_key(&s), export_key(&p), export_key(&o));
+        // Each term exactly as stored, in the `record_key` form
+        // `parse_record_triple` splits unambiguously (an IRI's excluded
+        // characters escaped, as before; a label or language tag the strict
+        // readers refuse escaped too), so replay names the stored terms,
+        // odd ones included (review parser#1).
+        let triple = format!("{} {} {} .", record_key(&s), record_key(&p), record_key(&o));
         let graph = graph
             .and_then(|g| self.dict.term(g))
             .map(|g| strip_angle(&g).to_owned());
         self.redo_pending.push(RedoRec { op, graph, triple });
-        if self.txn.is_none() {
-            // Auto-commit: the mutation is already durable, so flush now.
-            let _ = self.flush_redo();
+        if self.txn.is_none() && !self.redo_hold {
+            let _ = self.flush_redo(false);
         }
     }
 
-    /// Flush buffered redo records to the redo log and clear the buffer.
-    fn flush_redo(&mut self) -> Result<()> {
-        if self.redo_pending.is_empty() {
+    /// Append the buffered redo records as one commit (`fdatasync`ed when
+    /// `sync`), after any commit still owed to the log.
+    fn flush_redo(&mut self, sync: bool) -> Result<()> {
+        let recs = std::mem::take(&mut self.redo_pending);
+        let Some(path) = self.redo_log.clone() else {
+            return Ok(());
+        };
+        let mut commit = Vec::new();
+        for (i, r) in recs.iter().enumerate() {
+            logs::frame_redo(
+                &mut commit,
+                r.op,
+                r.graph.as_deref(),
+                &r.triple,
+                i + 1 == recs.len(),
+            );
+        }
+        self.redo_writer_mut()
+            .append(&path, LogKind::Redo, &commit, sync)
+    }
+
+    /// Run `body`, one direct-API call that may apply many mutations
+    /// ([`insert_sources`](Self::insert_sources),
+    /// [`try_insert_data`](Self::try_insert_data), …), as one redo-log
+    /// commit: its records are appended together when it returns — also
+    /// when it fails or panics part-way, since what it applied stays —
+    /// instead of one append per triple (review db#8). Like any direct-API
+    /// write it is `fdatasync`ed by the next commit point. Inside a
+    /// transaction or a statement (whose commit appends the records), or
+    /// with no redo log, `body` just runs.
+    fn redo_batch<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        if self.redo_log.is_none() || self.redo_hold || self.txn.is_some() {
+            return body(self);
+        }
+        self.redo_hold = true;
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self)));
+        self.redo_hold = false;
+        // A failed append is owed (see `enable_redo_log`).
+        let _ = self.flush_redo(false);
+        done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// The commit that just succeeded: append its redo records and its
+    /// statements' update-log records, each log in one `fdatasync`ed
+    /// append.
+    fn log_commit(&mut self) -> Result<()> {
+        let redo = self.flush_redo(true);
+        let update = self.flush_update_log(true);
+        redo.and(update)
+    }
+
+    /// The end of an auto-commit UPDATE request (`update`: its text and how
+    /// many triples it changed, `None` when it failed part-way), after its
+    /// commit point. Inside a transaction its update-log record waits for
+    /// the commit (its redo records already do). Outside one its records
+    /// follow `fate`, what the commit point left (round-3 review: the logs
+    /// follow what a reopen keeps, on every layout and for transactions
+    /// alike): appended when it succeeded or when the store's write-ahead
+    /// log holds the whole request (the next open replays it); dropped when
+    /// nothing of it reached the store; dropped with the logs marked in
+    /// doubt when its outcome is unknown (an on-disk store that failed
+    /// part-way, a RocksDB journal that could not be deleted or a log sync
+    /// that failed).
+    fn end_statement_logs(
+        &mut self,
+        update: Option<(&str, usize)>,
+        fate: CommitFate,
+    ) -> Result<()> {
+        self.redo_hold = false;
+        if self.redo_log.is_none() && self.update_log.is_none() {
             return Ok(());
         }
-        if let Some(path) = self.redo_log.clone() {
-            append_redo_log(&path, &self.redo_pending)?;
+        if let (Some((sparql, changed)), true) = (update, self.update_log.is_some()) {
+            self.update_pending.push(UpdateRec::now(sparql, changed));
         }
-        self.redo_pending.clear();
-        Ok(())
+        if self.txn.is_some() {
+            return Ok(());
+        }
+        match fate {
+            CommitFate::Durable | CommitFate::Replayed => self.log_commit(),
+            CommitFate::NotApplied | CommitFate::InDoubt => {
+                self.redo_pending.clear();
+                self.update_pending.clear();
+                if fate == CommitFate::InDoubt {
+                    let why = self
+                        .storage_failure()
+                        .unwrap_or_else(|| "a commit point failed".into());
+                    self.note_logs_in_doubt(&GStoreError::Database(why));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The commit point of the logs, for [`sync`](Self::sync): append what
+    /// is still owed to each enabled log and `fdatasync` it.
+    pub(super) fn sync_logs(&self) -> Result<()> {
+        let redo = match self.redo_log {
+            Some(_) => self.redo_writer_lock().flush(LogKind::Redo, true),
+            None => Ok(()),
+        };
+        let update = match self.update_log {
+            Some(_) => self.update_writer_lock().flush(LogKind::Update, true),
+            None => Ok(()),
+        };
+        redo.and(update)
+    }
+
+    fn redo_writer_mut(&mut self) -> &mut logs::LogWriter {
+        self.redo_writer
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn redo_writer_lock(&self) -> MutexGuard<'_, logs::LogWriter> {
+        self.redo_writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Re-apply every mutation recorded in a redo log `path` against this
     /// database, in order, returning the number of records applied. Replay onto a
     /// database in the same state the log began from reconstructs the final
     /// state. Redo logging is suspended during replay so the log is not rewritten.
+    ///
+    /// A commit is applied only once all of its records were read and
+    /// checked; a torn tail a crash left (an incomplete last commit) is
+    /// skipped. A damaged record anywhere else, an unknown op or a record
+    /// without its triple is an error (review gap-doc-claims#1, db#9).
     pub fn replay_redo_log<P: AsRef<Path>>(&mut self, path: P) -> Result<usize> {
         let data = fs::read(path)?;
         let saved = self.redo_log.take();
-        let result = self.apply_redo_records(&data);
+        let result = self.apply_redo_records(&data, true);
         self.redo_log = saved;
         result
     }
 
-    /// Parse and apply the length-prefixed records of a redo log buffer.
-    fn apply_redo_records(&mut self, bytes: &[u8]) -> Result<usize> {
-        let mut pos = 0usize;
+    /// Parse and apply the records of a redo log buffer, a commit at a time.
+    /// `torn_ok`: a torn tail is skipped (a live log after a crash) rather
+    /// than an error (an increment, which is a whole copy).
+    fn apply_redo_records(&mut self, bytes: &[u8], torn_ok: bool) -> Result<usize> {
         let mut applied = 0usize;
-        while pos < bytes.len() {
-            // Header line: `REDO <op> <graph_len> <triple_len>`.
-            let nl = bytes[pos..]
+        let walk = logs::walk(bytes, LogKind::Redo, false, |commit| {
+            // Every record of the commit is checked before any is applied.
+            let ops = commit
                 .iter()
-                .position(|&b| b == b'\n')
-                .map(|i| pos + i)
-                .ok_or_else(|| GStoreError::Database("truncated redo.log header".into()))?;
-            let header = std::str::from_utf8(&bytes[pos..nl])
-                .map_err(|_| GStoreError::Database("non-UTF-8 redo.log header".into()))?;
-            let mut it = header.split_whitespace();
-            if it.next() != Some("REDO") {
+                .map(parse_redo_record)
+                .collect::<Result<Vec<_>>>()?;
+            for op in ops {
+                self.apply_redo_op(op)?;
+                applied += 1;
+            }
+            Ok(())
+        })?;
+        if let Some((at, why)) = walk.torn {
+            if !torn_ok {
                 return Err(GStoreError::Database(format!(
-                    "malformed redo.log record header: {header:?}"
+                    "redo records end incomplete at byte {at} ({why})"
                 )));
             }
-            let op = it
-                .next()
-                .and_then(|s| s.chars().next())
-                .ok_or_else(|| GStoreError::Database("missing op in redo.log record".into()))?;
-            let glen: usize = it
-                .next()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| GStoreError::Database("missing graph length in redo.log".into()))?;
-            let tlen: usize = it
-                .next()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| GStoreError::Database("missing triple length in redo.log".into()))?;
-            let named = it.next() == Some("G");
-            let gstart = nl + 1;
-            let gend = gstart + glen;
-            let tend = gend + tlen;
-            if tend > bytes.len() {
-                return Err(GStoreError::Database("truncated redo.log body".into()));
-            }
-            let graph = std::str::from_utf8(&bytes[gstart..gend])
-                .map_err(|_| GStoreError::Database("non-UTF-8 redo.log graph".into()))?;
-            let triple_str = std::str::from_utf8(&bytes[gend..tend])
-                .map_err(|_| GStoreError::Database("non-UTF-8 redo.log triple".into()))?;
-            // A named-graph record is flagged `G`; without the flag (a log
-            // written before it existed) a non-empty graph is named.
-            let graph_opt = if named || !graph.is_empty() {
-                Some(graph)
-            } else {
-                None
-            };
-            match op {
-                // CLEAR / DROP (and the clears of MOVE / COPY).
-                'C' => {
-                    match graph_opt {
-                        None => {
-                            self.clear_default()?;
-                        }
-                        Some(g) => {
-                            self.clear_named(g);
-                        }
-                    }
-                    self.flush_reclaim();
-                    applied += 1;
-                    pos = (tend + 1).min(bytes.len());
-                    continue;
-                }
-                'N' => {
-                    self.clear_all_named();
-                    self.flush_reclaim();
-                    applied += 1;
-                    pos = (tend + 1).min(bytes.len());
-                    continue;
-                }
-                _ => {}
-            }
-            // N-Triples (verbatim blank labels: the record names stored nodes).
-            for t in crate::parser::ntriples::parse_str(triple_str)? {
-                match op {
-                    'I' => {
-                        self.insert_quad(&t, graph_opt)?;
-                    }
-                    'D' => {
-                        self.delete_quad(&t, graph_opt);
-                    }
-                    other => {
-                        return Err(GStoreError::Database(format!(
-                            "unknown redo.log op '{other}'"
-                        )))
-                    }
-                }
-            }
-            self.flush_reclaim();
-            applied += 1;
-            pos = (tend + 1).min(bytes.len());
+            crate::gs_warn!("redo.log: skipping a torn tail at byte {at} ({why})");
         }
         Ok(applied)
+    }
+
+    /// Apply one checked redo record.
+    fn apply_redo_op(&mut self, op: RedoOp<'_>) -> Result<()> {
+        match op {
+            RedoOp::Insert(graph, triples) => {
+                for t in triples {
+                    self.insert_quad(&t, graph)?;
+                }
+            }
+            RedoOp::Delete(graph, triples) => {
+                for t in triples {
+                    self.delete_quad(&t, graph);
+                }
+            }
+            // CLEAR / DROP (and the clears of MOVE / COPY).
+            RedoOp::Clear(None) => {
+                self.clear_default()?;
+            }
+            RedoOp::Clear(Some(g)) => {
+                self.clear_named(g);
+            }
+            RedoOp::ClearNamed => {
+                self.clear_all_named();
+            }
+        }
+        self.flush_reclaim();
+        Ok(())
     }
 
     // (Id reclamation lives in the `reclaim` module.)
@@ -3321,11 +4772,36 @@ impl Database {
     /// updating each rule's effect count. Returns the number of triples inferred;
     /// inferred triples are recorded for transaction rollback like
     /// [`materialize_rdfs`](Self::materialize_rdfs).
+    ///
+    /// A read error of the store (Stream mode, RocksDB) ends the run early
+    /// and is only logged: [`try_run_rules`](Self::try_run_rules) reports it.
     pub fn run_rules(&mut self) -> usize {
+        let (n, error) = self.run_rules_scoped();
+        if let Some(e) = error {
+            crate::gs_warn!("running the reasoning rules of '{}': {e}", self.name);
+        }
+        n
+    }
+
+    /// [`run_rules`](Self::run_rules), reporting a read error of the store
+    /// as [`try_materialize_rdfs`](Self::try_materialize_rdfs) does (review
+    /// design#7); the triples inferred before it stay inserted.
+    pub fn try_run_rules(&mut self) -> Result<usize> {
+        match self.run_rules_scoped() {
+            (n, None) => Ok(n),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// The run of [`run_rules`](Self::run_rules): the number of triples
+    /// inferred, and the read error that ended it early.
+    fn run_rules_scoped(&mut self) -> (usize, Option<GStoreError>) {
         let mut rules = std::mem::take(&mut self.rules);
-        let added = self.infer(|dict, store, insert| rules.apply_with(dict, store, insert));
+        let out = self.infer_scoped("running the reasoning rules", |dict, store, insert| {
+            rules.apply_with(dict, store, insert)
+        });
         self.rules = rules;
-        self.record_inferred(added)
+        out
     }
 
     // ---- upstream reasoning rules (`reasonManage`) --------------------------
@@ -3543,6 +5019,10 @@ impl Database {
         )?;
         let mut seen = HashSet::new();
         let mut derived: Vec<(String, bool, Triple)> = Vec::new();
+        // Whether each derived triple existed is read in a read scope (C2;
+        // review design#7): a store that fails a read must fail the run
+        // before the ledger records a wrong answer.
+        let scope = ReadScope::enter();
         for (g, t) in &ins {
             if g.is_some() {
                 continue;
@@ -3553,6 +5033,10 @@ impl Database {
                 derived.push((line, existed, t.clone()));
             }
         }
+        if let Some(e) = scope.take_error() {
+            return Err(read_failure("checking which derived triples exist", e));
+        }
+        drop(scope);
         let lines: Vec<(String, bool)> = derived.iter().map(|(l, e, _)| (l.clone(), *e)).collect();
         record(&lines).map_err(GStoreError::Database)?;
         let ground = ins
@@ -3570,11 +5054,24 @@ impl Database {
             Ok(_) => Ok(0),
             Err(e) => Err(e.to_string()),
         };
-        let inserted = derived
+        // Which of them the insert added, in a read scope: when a read
+        // fails, every derived triple that did not exist is reported, so
+        // the rule owns (and its disable retracts) all it may have added —
+        // one it did not add is simply absent then.
+        let scope = ReadScope::enter();
+        let mut inserted: Vec<String> = derived
             .iter()
             .filter(|(_, existed, t)| !existed && self.contains_triple(t))
             .map(|(line, _, _)| line.clone())
             .collect();
+        if scope.take_error().is_some() {
+            inserted = derived
+                .iter()
+                .filter(|(_, existed, _)| !existed)
+                .map(|(line, _, _)| line.clone())
+                .collect();
+        }
+        drop(scope);
         Ok(InferReport {
             derived: lines,
             inserted,
@@ -3588,8 +5085,8 @@ impl Database {
     /// line cannot be read back. The opt-in statement log
     /// (`update.log`) records that `DELETE DATA` text; a blank node in it is
     /// written as its stored label, which SPARQL does not accept in `DELETE
-    /// DATA`, so replaying such a record fails (the triple-level redo log is
-    /// unaffected).
+    /// DATA` but [`replay_update_log`](Self::replay_update_log) reads as the
+    /// stored node again.
     pub(crate) fn reason_retract(
         &mut self,
         lines: &[String],
@@ -3812,32 +5309,28 @@ impl Database {
 
     // ---- bulk / parallel loaders -----------------------------------------
 
-    /// Build a database from an N-Triples file in bounded-memory batches
-    /// (gStore RDFParser's chunked import): triples are streamed and flushed to
-    /// the store every `batch` triples, so the transient encode buffer never
-    /// exceeds `batch` entries — suitable for files too large to buffer whole.
-    // `drain(..).collect()` (not `mem::take`) is deliberate: it hands the
-    // batch's triples to `bulk_load` while keeping `buf`'s allocation for reuse.
-    #[allow(clippy::drain_collect)]
+    /// Build a database from an N-Triples file with bounded transient memory
+    /// (gStore RDFParser's chunked import): the file is streamed and each
+    /// triple is encoded to ids as it is read — never more than one triple's
+    /// terms are held as text — so it suits files too large to buffer
+    /// whole. The encoded triples (12 bytes each, about half of what the
+    /// store will hold for them) are indexed in one bulk load at the end, in
+    /// time linear in the file: loading every `batch` triples into the
+    /// growing store re-sorted the whole store each time, quadratic in the
+    /// file (review db#15). `batch` now only sizes the first allocation of
+    /// the id buffer (at most 2^20 entries); it is kept for compatibility.
     pub fn build_from_ntriples_batched<P: AsRef<Path>>(
         name: impl Into<String>,
         path: P,
         batch: usize,
     ) -> Result<Database> {
-        let batch = batch.max(1);
         let mut db = Database::new(name);
-        let mut buf: Vec<IdTriple> = Vec::with_capacity(batch.min(1 << 20));
+        let mut ids: Vec<IdTriple> = Vec::with_capacity(batch.clamp(1, 1 << 20));
         crate::parser::ntriples::for_each_triple_file(path, |t| {
-            let id = db.encode_triple(&t)?;
-            buf.push(id);
-            if buf.len() >= batch {
-                db.store.bulk_load(buf.drain(..).collect());
-            }
+            ids.push(db.encode_triple(&t)?);
             Ok(())
         })?;
-        if !buf.is_empty() {
-            db.store.bulk_load(buf.drain(..).collect());
-        }
+        db.store.bulk_load(ids);
         db.rebuild_index();
         Ok(db)
     }
@@ -4011,50 +5504,77 @@ impl BuildAccumulator {
     }
 }
 
-/// Append one UPDATE statement to the update log as a length-prefixed record:
-/// `REC <unix_millis> <changed> <byte_len>\n<sparql bytes>\n`. The length prefix
-/// makes the body opaque, so a statement may contain any bytes (including the
-/// record-delimiter text) without corrupting the log.
-fn append_update_log(path: &Path, sparql: &str, changed: usize) -> Result<()> {
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    writeln!(f, "REC {millis} {changed} {}", sparql.len())?;
-    f.write_all(sparql.as_bytes())?;
-    f.write_all(b"\n")?;
-    Ok(())
+/// One checked redo record (see [`parse_redo_record`]); the graph is a
+/// named graph's IRI, `None` the default graph.
+enum RedoOp<'a> {
+    Insert(Option<&'a str>, Vec<Triple>),
+    Delete(Option<&'a str>, Vec<Triple>),
+    /// `CLEAR` of the default graph (`None`) or of one named graph.
+    Clear(Option<&'a str>),
+    /// `CLEAR NAMED`.
+    ClearNamed,
 }
 
-/// Append redo records to the redo log. Each record is length-prefixed:
-/// `REDO <op> <graph_len> <triple_len>[ G]\n<graph bytes><triple bytes>\n`,
-/// `G` marking a named-graph record (so a graph whose IRI is empty is not
-/// taken for the default graph). The lengths make the graph/triple bodies
-/// opaque, so they may hold any bytes.
-fn append_redo_log(path: &Path, recs: &[RedoRec]) -> Result<()> {
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    for r in recs {
-        let g = r.graph.as_deref().unwrap_or("");
-        let flag = if r.graph.is_some() { " G" } else { "" };
-        writeln!(
-            f,
-            "REDO {} {} {}{flag}",
-            r.op as char,
-            g.len(),
-            r.triple.len()
-        )?;
-        f.write_all(g.as_bytes())?;
-        f.write_all(r.triple.as_bytes())?;
-        f.write_all(b"\n")?;
+/// Check a redo record and read its op: `I` / `D` with at least one triple,
+/// `C` / `N` with the empty body of the clears written before
+/// [`CLEAR_BODY`] or that body (`N` without a graph). Any other op is
+/// refused before its body is read — a record a later version adds must
+/// not replay as nothing (review gap-doc-claims#1).
+fn parse_redo_record<'a>(r: &logs::Record<'a>) -> Result<RedoOp<'a>> {
+    let at = r.start;
+    let op = r.fields.first().copied().unwrap_or("");
+    if !matches!(op, "I" | "D" | "C" | "N") {
+        return Err(GStoreError::Database(format!(
+            "unknown redo.log op '{op}' at byte {at}"
+        )));
     }
-    Ok(())
+    let glen: usize = r.fields.get(1).and_then(|f| f.parse().ok()).unwrap_or(0);
+    let named = r.fields.get(3) == Some(&"G");
+    let (graph, triple) = r.body.split_at(glen.min(r.body.len()));
+    let text = |b: &'a [u8], what: &str| {
+        std::str::from_utf8(b).map_err(|_| {
+            GStoreError::Database(format!("redo.log record at byte {at}: non-UTF-8 {what}"))
+        })
+    };
+    let (graph, triple) = (text(graph, "graph")?, text(triple, "triple")?);
+    // A named-graph record is flagged `G`; without the flag (a log
+    // written before it existed) a non-empty graph is named.
+    let graph = (named || !graph.is_empty()).then_some(graph);
+    match op {
+        "C" | "N" => {
+            if !(triple.is_empty() || triple == CLEAR_BODY) || (op == "N" && graph.is_some()) {
+                return Err(GStoreError::Database(format!(
+                    "malformed redo.log clear record at byte {at}"
+                )));
+            }
+            Ok(if op == "C" {
+                RedoOp::Clear(graph)
+            } else {
+                RedoOp::ClearNamed
+            })
+        }
+        _ => {
+            // The record names stored terms (verbatim blank labels), in
+            // `record_key` form: read with the matching parser, so a term
+            // the strict N-Triples reader refuses (a language tag `zh_CN`,
+            // a label holding a space) replays as itself (review parser#1).
+            // A record of another shape is read as N-Triples, as before.
+            let triples = match crate::model::term::parse_record_triple(triple) {
+                Some(t) => vec![t],
+                None => crate::parser::ntriples::parse_str(triple)?,
+            };
+            if triples.is_empty() {
+                return Err(GStoreError::Database(format!(
+                    "redo.log {op} record at byte {at} names no triple"
+                )));
+            }
+            Ok(if op == "I" {
+                RedoOp::Insert(graph, triples)
+            } else {
+                RedoOp::Delete(graph, triples)
+            })
+        }
+    }
 }
 
 /// Parse `key <u64>` out of a simple `MAGIC 1\n<key> <value>\n…` marker text,
@@ -4086,6 +5606,31 @@ fn write_backup_offset(path: &Path, offset: u64) -> Result<()> {
         path,
         format!("GSTORE-BACKUP 1\noffset {offset}\n").as_bytes(),
     )
+}
+
+/// Create a new directory `<parent>/<stem>` — or `<stem>-1`, `<stem>-2`, …
+/// when that name exists — exclusively (`mkdir`, which neither reuses an
+/// existing directory nor follows a symlink) and, on Unix, with mode
+/// `0700`. An existing entry of any of these names is left alone.
+fn create_private_dir(parent: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for attempt in 0u32..1000 {
+        let path = match attempt {
+            0 => parent.join(stem),
+            n => parent.join(format!("{stem}-{n}")),
+        };
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("every name '{stem}-N' under '{}' exists", parent.display()),
+    ))
 }
 
 /// Read a full-backup checkpoint marker's `offset`.
@@ -4155,14 +5700,14 @@ fn split_lines(content: &str, n: usize) -> Vec<&str> {
     chunks
 }
 
-/// Remove a pager-backed file and its sibling `<path>.wal`, ignoring absence.
+/// Remove a pager-backed file and its sibling `<path>.wal`, ignoring only
+/// absence ([`Pager::remove_with_wal`](crate::kvstore::Pager::remove_with_wal)).
 /// Used before a fresh disk build so a stale WAL from a crashed prior build can
-/// never replay into the new file (see [`crate::kvstore::pager`] recovery).
-fn remove_file_and_wal(path: &Path) {
-    let _ = fs::remove_file(path);
-    let mut wal = path.as_os_str().to_owned();
-    wal.push(".wal");
-    let _ = fs::remove_file(PathBuf::from(wal));
+/// never replay into the new file (see [`crate::kvstore::pager`] recovery):
+/// a log that cannot be removed fails the build (review disk#9: every error
+/// used to be ignored).
+fn remove_file_and_wal(path: &Path) -> Result<()> {
+    crate::kvstore::Pager::remove_with_wal(path)
 }
 
 #[cfg(test)]
@@ -4170,6 +5715,46 @@ mod tests {
     use super::*;
     use crate::model::Term;
     use crate::query::QueryResult;
+
+    /// Round-3 review: the restore's scratch directory is made by `mkdir`
+    /// under a name nobody holds — an existing directory (with someone
+    /// else's file) or a symlink of that name is skipped, never reused,
+    /// followed or removed — with mode 0700.
+    #[test]
+    fn a_private_dir_is_created_exclusively() {
+        let parent =
+            std::env::temp_dir().join(format!("gstore-private-dir-test-{}", std::process::id()));
+        struct Rm(PathBuf);
+        impl Drop for Rm {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _rm = Rm(parent.clone());
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(parent.join("stem")).unwrap();
+        fs::write(parent.join("stem").join("theirs"), b"x").unwrap();
+        fs::create_dir_all(parent.join("elsewhere")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(parent.join("elsewhere"), parent.join("stem-1")).unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent.join("stem-1")).unwrap();
+        let made = create_private_dir(&parent, "stem").unwrap();
+        assert_eq!(made, parent.join("stem-2"));
+        assert_eq!(
+            fs::read_dir(&made).unwrap().count(),
+            0,
+            "a new, empty directory"
+        );
+        assert!(parent.join("stem").join("theirs").exists());
+        assert_eq!(fs::read_dir(parent.join("elsewhere")).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&made).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+    }
 
     const SMALL: &str = "\
 <root> <name> \"Bookug Lobert\" .
@@ -4179,10 +5764,46 @@ mod tests {
 <node1> <own> <point1> .
 ";
 
+    /// The temp paths the current test thread made, removed when the thread
+    /// ends — also when the test fails (a thread-local's destructor runs
+    /// after the unwinding).
+    struct TmpPaths(std::cell::RefCell<Vec<std::path::PathBuf>>);
+
+    impl Drop for TmpPaths {
+        fn drop(&mut self) {
+            for p in self.0.borrow().iter() {
+                let _ = fs::remove_dir_all(p).or_else(|_| fs::remove_file(p));
+            }
+        }
+    }
+
+    thread_local! {
+        static TMP_PATHS: TmpPaths = const { TmpPaths(std::cell::RefCell::new(Vec::new())) };
+    }
+
+    /// A fresh path `<temp>/gstore_ut_<tag>_<pid>_<n>` (not created), removed
+    /// when the test's thread ends. Review db#22: it was the fixed
+    /// `<temp>/gstore_ut_<tag>`, which two test processes sharing the temp
+    /// directory (two checkouts, two agents) removed and rewrote under each
+    /// other.
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("gstore_ut_{tag}"));
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gstore_ut_{tag}_{}_{n}", std::process::id()));
+        // A leftover of an earlier run whose pid was the same.
         let _ = fs::remove_dir_all(&dir);
+        TMP_PATHS.with(|t| t.0.borrow_mut().push(dir.clone()));
         dir
+    }
+
+    /// A data file `name` in a fresh [`temp_dir`] (its extension picks the
+    /// parser), removed with it.
+    fn temp_file(tag: &str, name: &str, content: &str) -> std::path::PathBuf {
+        let dir = temp_dir(tag);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, content).unwrap();
+        path
     }
 
     /// An UPDATE's WHERE clause runs under the request's cancel flag, like a
@@ -4366,7 +5987,7 @@ mod tests {
 
     #[test]
     fn load_missing_dir_errors() {
-        let e = Database::load(std::env::temp_dir().join("gstore_does_not_exist_xyz")).unwrap_err();
+        let e = Database::load(temp_dir("does_not_exist")).unwrap_err();
         assert!(matches!(e, GStoreError::Database(_)));
     }
 
@@ -5187,8 +6808,7 @@ mod tests {
             ));
         }
         content.push_str("<http://ex/special> <http://ex/marker> <http://ex/target> .\n");
-        let rdf = std::env::temp_dir().join("gstore_ut_disk_vstree.nt");
-        fs::write(&rdf, &content).unwrap();
+        let rdf = temp_file("disk_vstree_src", "data.nt", &content);
 
         Database::build_disk(&dir, &[&rdf]).unwrap();
         assert!(Database::is_disk(&dir));
@@ -5271,8 +6891,7 @@ mod tests {
         for mode in [DiskQueryMode::Materialize, DiskQueryMode::Stream] {
             let dir = temp_dir(&format!("disk_vstree_mut_{mode}"));
             let content = "<a> <p> <b> .\n<b> <p> <c> .\n";
-            let rdf = std::env::temp_dir().join("gstore_ut_disk_vstree_mut.nt");
-            fs::write(&rdf, content).unwrap();
+            let rdf = temp_file("disk_vstree_mut_src", "data.nt", content);
             Database::build_disk(&dir, &[&rdf]).unwrap();
             let options = OpenOptions::new().with_disk_query_mode(mode);
             let mut db = Database::load_disk_with(&dir, &options).unwrap();

@@ -110,7 +110,7 @@ fn file_store(ctx: &Ctx<'_>, db: &str) -> Result<RuleStore<'static>, GResp> {
         ));
     }
     // A loaded database already keeps its rules in the directory it is
-    // served from (`DbSlot::handle` tells it so), whose rules are these.
+    // served from (`DbSlot::prepare` tells it so), whose rules are these.
     let (handle, dir) = target(ctx, db);
     if handle.is_none() && !dir.is_dir() {
         return Err(GResp::error(
@@ -382,7 +382,10 @@ fn run_data_op(ctx: &mut Ctx<'_>, db: &str, name: &str, op: DataOp) -> GResp {
             match outcome {
                 Ok(mut r) => {
                     if let Some(w) = warning {
-                        // A Rust extension (as `query`'s): applied, not saved.
+                        // Applied in memory but not saved: not acknowledged
+                        // (as `query`'s update answer, review durability#2).
+                        r.set("StatusCode", Status::OperationFailed.code());
+                        r.set("StatusMsg", w.clone());
                         r.set("warning", w);
                     }
                     r

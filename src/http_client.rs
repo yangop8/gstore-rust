@@ -9,18 +9,21 @@
 //!
 //! Scope (mirroring `server.rs`): `http://` (and, for [`post_with`] with the
 //! optional `tls` feature, `https://`; `SERVICE` stays `http://` only),
-//! `Connection: close` one-shot requests, and a hand-rolled JSON reader
-//! covering the result shape SPARQL endpoints emit. The body is read to EOF
+//! `Connection: close` one-shot requests, and SPARQL-results JSON read with
+//! the crate's depth-limited [`crate::json`] parser (a hostile endpoint's
+//! reply is untrusted input: nesting it absurdly deep is a parse error, not
+//! a stack overflow that aborts the process). The body is read to EOF
 //! after the headers, so it assumes a `Content-Length` / connection-close
 //! response — `Transfer-Encoding: chunked` and `gzip` are NOT decoded (works
 //! against this crate's own `server.rs`; some public endpoints chunk). Auth
 //! and redirects are out of scope. Every exchange is bounded by [`Limits`].
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::json::Json;
 use crate::model::Term;
 
 /// A single returned solution: each bound variable mapped to its RDF term.
@@ -60,10 +63,35 @@ pub fn sparql_post(url: &str, query: &str) -> io::Result<String> {
 
 /// [`sparql_post`] with explicit [`Limits`].
 pub fn sparql_post_with(url: &str, query: &str, limits: Limits) -> io::Result<String> {
+    sparql_post_opts(
+        url,
+        query,
+        &PostOptions {
+            limits,
+            ..PostOptions::default()
+        },
+    )
+}
+
+/// [`sparql_post`] under `opts`: its [`Limits`] and its
+/// [`refuse_local`](PostOptions::refuse_local) policy (`ca_file` is unused:
+/// `SERVICE` is `http://` only). A refused host-local address is a
+/// [`PermissionDenied`](io::ErrorKind::PermissionDenied) error that
+/// [`is_host_local_refusal`] recognises. The query engine calls this for
+/// `SERVICE`, refusing host-local addresses unless the database's
+/// [`LoadPolicy`](crate::db::LoadPolicy) allows them.
+pub fn sparql_post_opts(url: &str, query: &str, opts: &PostOptions) -> io::Result<String> {
     let (host, port, path) = parse_http_url(url)?;
+    // RFC 9112: the port is part of `Host` unless it is the default (the
+    // host is as written in the URL, an IPv6 literal with its brackets).
+    let host_header = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
     let request = format!(
         "POST {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
+         Host: {host_header}\r\n\
          User-Agent: gstore-rust/0.1\r\n\
          Accept: application/sparql-results+json\r\n\
          Content-Type: application/sparql-query\r\n\
@@ -80,9 +108,9 @@ pub fn sparql_post_with(url: &str, query: &str, limits: Limits) -> io::Result<St
     let raw = exchange(
         &target,
         request.as_bytes(),
-        limits,
+        opts.limits,
         None,
-        false,
+        opts.refuse_local,
         "SERVICE endpoint",
     )?;
     let reply = parse_reply(&raw)?;
@@ -126,30 +154,96 @@ pub struct PostOptions {
     pub refuse_local: bool,
 }
 
-/// Whether `ip` reaches this host or its link rather than a network service
-/// a client may name: loopback, unspecified, link-local (cloud metadata
-/// endpoints live there), multicast and broadcast addresses — IPv4, IPv6,
-/// and IPv4 mapped into IPv6.
+/// Whether `ip` reaches this host, its link or the provider's
+/// infrastructure rather than a network service a client may name — an
+/// address a client must not make the server contact (`SERVICE` under a
+/// policy without host-local hosts, `remote=true` downloads, asynchronous
+/// callbacks):
+///
+/// * IPv4: this network `0.0.0.0/8` (unspecified included), loopback
+///   `127.0.0.0/8`, link-local `169.254.0.0/16` (cloud metadata endpoints
+///   live there), the shared address space `100.64.0.0/10` (RFC 6598; e.g.
+///   a cloud metadata service at `100.100.100.200`), benchmarking
+///   `198.18.0.0/15` (RFC 2544), multicast `224.0.0.0/4` and the reserved
+///   `240.0.0.0/4` (broadcast included);
+/// * IPv6: loopback, unspecified, link-local `fe80::/10`, site-local
+///   `fec0::/10` (deprecated), unique-local `fc00::/7` (an IPv6 cloud
+///   metadata endpoint lives at `fd00:ec2::254`) and multicast `ff00::/8`;
+/// * IPv4 embedded in IPv6: mapped `::ffff:a.b.c.d`, NAT64
+///   `64:ff9b::a.b.c.d` and 6to4 `2002:aabb:ccdd::/48` addresses whose IPv4
+///   address is one of the above, and the whole deprecated IPv4-compatible
+///   block `::/96` (never a public endpoint).
+///
+/// Other private networks (`10/8`, `172.16/12`, `192.168/16`) are not
+/// host-local: the outbound features reach internal hosts by design (see
+/// docs/DEPLOY.md).
 pub fn is_local_addr(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_unspecified()
+            let [a, b, ..] = v4.octets();
+            a == 0
+                || v4.is_loopback()
                 || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.octets()[0] == 0
+                || (a == 100 && (b & 0xc0) == 64)
+                || (a == 198 && (b & 0xfe) == 18)
+                || a >= 224
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                ))
+            };
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_local_addr(&IpAddr::V4(v4));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
+            if seg[..6] == [0; 6] {
+                // `::/96`: unspecified, loopback and the IPv4-compatible block.
+                return true;
+            }
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_local_addr(&embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x2002 {
+                return is_local_addr(&embedded(seg[1], seg[2]));
+            }
+            (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] & 0xfe00) == 0xfc00
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
+}
+
+/// The error inside the [`io::Error`] of a connection refused because the
+/// address is host-local ([`PostOptions::refuse_local`]).
+#[derive(Debug)]
+struct HostLocalRefused {
+    what: String,
+    ip: IpAddr,
+}
+
+impl std::fmt::Display for HostLocalRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} address {} is host-local; refused",
+            self.what, self.ip
+        )
+    }
+}
+
+impl std::error::Error for HostLocalRefused {}
+
+/// Whether `e` is the refusal of a host-local address
+/// ([`PostOptions::refuse_local`], [`is_local_addr`]) — a policy decision,
+/// as opposed to the endpoint failing — for every address the host resolved
+/// to.
+pub fn is_host_local_refusal(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+        && e.get_ref()
+            .is_some_and(|inner| inner.is::<HostLocalRefused>())
 }
 
 /// `POST` `body` (labelled `content_type`) to `url` with the default
@@ -422,11 +516,14 @@ fn exchange(
     };
     let mut stream = None;
     let mut last_err = io::Error::new(io::ErrorKind::NotFound, "endpoint host did not resolve");
-    for addr in (target.host.as_str(), target.port).to_socket_addrs()? {
+    for addr in resolve_within(&target.host, target.port, remaining()?, what)? {
         if refuse_local && is_local_addr(&addr.ip()) {
             last_err = io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{what} address {} is host-local; refused", addr.ip()),
+                HostLocalRefused {
+                    what: what.to_string(),
+                    ip: addr.ip(),
+                },
             );
             continue;
         }
@@ -447,8 +544,22 @@ fn exchange(
     if target.tls {
         #[cfg(feature = "tls")]
         {
+            // The handshake reads the peer many times inside the first
+            // write: every one of those reads (and writes) is bounded by
+            // what is left of the deadline (`DeadlineStream`), so neither a
+            // peer that never answers the ClientHello (review gapi#12) nor
+            // one trickling its handshake a byte at a time (round-2 review)
+            // holds the caller past it.
+            let stream = DeadlineStream {
+                inner: stream,
+                deadline,
+            };
             let mut tls = tls_client::connect(stream, &target.host, ca_file)?;
-            tls.write_all(request)?;
+            arm()?;
+            tls.write_all(request).map_err(|e| match e.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => timed_out(),
+                _ => e,
+            })?;
             tls.flush()?;
             return read_to_eof(&mut tls, &arm, limits, &timed_out, what);
         }
@@ -464,6 +575,145 @@ fn exchange(
     stream.write_all(request)?;
     stream.flush()?;
     read_to_eof(&mut stream, &arm, limits, &timed_out, what)
+}
+
+/// Start a TLS client session to `host` over `sock` — the `https://` client
+/// side of [`post_with`] (`rustls`, pure-`ring` backend), verifying the
+/// server's certificate against the CA certificates of `ca_file` (`None`:
+/// `$SSL_CERT_FILE`, else the system bundle), for a caller that runs its own
+/// exchange over the stream (`gconsole`, which must be able to shut the
+/// socket down from another thread on Ctrl-C and to wait for a long query
+/// without a deadline). The handshake runs on the first read or write, or
+/// when the caller drives it (`conn.complete_io`); bound it with the
+/// socket's timeouts.
+#[cfg(feature = "tls")]
+pub fn tls_client_stream<S: Read + Write>(
+    sock: S,
+    host: &str,
+    ca_file: Option<&Path>,
+) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, S>> {
+    tls_client::connect(sock, host, ca_file)
+}
+
+/// A TCP stream each of whose reads and writes is bounded by what is left
+/// of `deadline`, failing with `TimedOut` once it has passed — what the TLS
+/// session runs over: rustls drives the whole handshake with many reads
+/// inside one write, and a read timeout armed once before it bounded only
+/// each read, so a peer sending a byte now and then held the caller
+/// indefinitely (round-2 review).
+#[cfg(feature = "tls")]
+struct DeadlineStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+#[cfg(feature = "tls")]
+impl DeadlineStream {
+    fn left(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "deadline passed"))
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left()?;
+        self.inner.set_read_timeout(Some(left))?;
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self.left()?;
+        self.inner.set_write_timeout(Some(left))?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Resolve `host:port` within `limit`: the system resolver runs on a helper
+/// thread, so a resolver that hangs costs the caller at most `limit` (the
+/// helper finishes in the background when the resolver gives up). An IP
+/// literal is not looked up. Review gapi#12: a callback (or `SERVICE`)
+/// host whose name never resolves could otherwise hold a task thread far
+/// past its deadline.
+fn resolve_within(
+    host: &str,
+    port: u16,
+    limit: Duration,
+    what: &str,
+) -> io::Result<Vec<SocketAddr>> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::Builder::new()
+        .name("gstore-resolve".to_string())
+        .spawn(move || {
+            #[cfg(test)]
+            resolve_hook::maybe_hang(&name);
+            let found = (name.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.collect::<Vec<_>>());
+            let _ = tx.send(found);
+        })?;
+    match rx.recv_timeout(limit) {
+        Ok(found) => found,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{what} timed out resolving '{host}'"),
+        )),
+    }
+}
+
+/// Test hook: a resolver that hangs. A name ending in [`HANGING`] blocks its
+/// lookup until [`release`] (or a hang guard) — for the test that the
+/// caller's deadline bounds name resolution.
+#[cfg(test)]
+pub(crate) mod resolve_hook {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// The suffix of names whose lookup hangs.
+    pub(crate) const HANGING: &str = ".resolver-hangs.invalid";
+
+    /// (lookups hanging now, released)
+    static STATE: Mutex<(u32, bool)> = Mutex::new((0, false));
+    static CHANGED: Condvar = Condvar::new();
+
+    pub(super) fn maybe_hang(name: &str) {
+        if !name.ends_with(HANGING) {
+            return;
+        }
+        let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        st.0 += 1;
+        CHANGED.notify_all();
+        let (mut st, _) = CHANGED
+            .wait_timeout_while(st, Duration::from_secs(60), |s| !s.1)
+            .unwrap_or_else(PoisonError::into_inner);
+        st.0 -= 1;
+    }
+
+    /// Whether a lookup is hanging now.
+    pub(crate) fn hanging() -> bool {
+        STATE.lock().unwrap_or_else(PoisonError::into_inner).0 > 0
+    }
+
+    /// Let every hanging lookup (and every later one) go on.
+    pub(crate) fn release() {
+        STATE.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        CHANGED.notify_all();
+    }
 }
 
 /// Read to EOF, re-arming the read timeout with what is left of the deadline
@@ -531,7 +781,6 @@ fn parse_reply(raw: &[u8]) -> io::Result<HttpReply> {
 #[cfg(feature = "tls")]
 mod tls_client {
     use std::io;
-    use std::net::TcpStream;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -565,11 +814,11 @@ mod tls_client {
 
     /// Start a TLS session to `host` over `sock`, verifying the server's
     /// certificate against the CA bundle.
-    pub(super) fn connect(
-        sock: TcpStream,
+    pub(super) fn connect<S: io::Read + io::Write>(
+        sock: S,
         host: &str,
         ca_file: Option<&Path>,
-    ) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    ) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, S>> {
         let path = bundle_path(ca_file)?;
         let pem = std::fs::read(&path)?;
         let mut roots = rustls::RootCertStore::empty();
@@ -598,7 +847,18 @@ mod tls_client {
 }
 
 /// Split an `http://host[:port]/path` URL into `(host, port, path)`.
+///
+/// Whitespace and control characters are refused anywhere in the URL, as
+/// [`parse_url`] does: the host and path are written into the request line
+/// and the `Host:` header verbatim, and a SPARQL IRIREF can carry them
+/// (`\u000D\u000A` decodes to CR LF), which would inject request headers.
 fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "malformed URL (whitespace or control characters)",
+        ));
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "only http:// is supported"))?;
@@ -626,8 +886,14 @@ fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
 /// Expects the standard envelope
 /// `{"head":{"vars":[…]},"results":{"bindings":[ {var: {type,value,…}}, … ]}}`
 /// and decodes each binding object into an RDF [`Term`].
+///
+/// The body is untrusted (any endpoint a query names): it is read with the
+/// crate's [`crate::json::parse`] — byte-based, nesting limited to
+/// [`crate::json::MAX_DEPTH`], surrogate-pair escapes combined (a lone
+/// surrogate is malformed) — so a hostile reply is an
+/// [`InvalidData`](io::ErrorKind::InvalidData) error, never a stack overflow.
 pub fn parse_sparql_json(body: &str) -> io::Result<Vec<ServiceSolution>> {
-    let json = Json::parse(body)
+    let json = crate::json::parse(body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad JSON: {e}")))?;
     let bindings = json
         .get("results")
@@ -683,237 +949,6 @@ fn rdf_term_from_json(cell: &Json) -> io::Result<Term> {
     })
 }
 
-// --- a tiny JSON reader ------------------------------------------------------
-
-/// A minimal JSON value, sufficient to navigate SPARQL results.
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn parse(s: &str) -> Result<Json, String> {
-        let mut p = JsonParser {
-            chars: s.chars().collect(),
-            pos: 0,
-        };
-        p.skip_ws();
-        let v = p.value()?;
-        p.skip_ws();
-        if p.pos != p.chars.len() {
-            return Err("trailing characters after JSON value".into());
-        }
-        Ok(v)
-    }
-
-    /// Object-field lookup (no-op for non-objects).
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[Json]> {
-        match self {
-            Json::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_object(&self) -> Option<&[(String, Json)]> {
-        match self {
-            Json::Obj(o) => Some(o),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser {
-    chars: Vec<char>,
-    pos: usize,
-}
-
-impl JsonParser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let c = self.peek();
-        if c.is_some() {
-            self.pos += 1;
-        }
-        c
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn value(&mut self) -> Result<Json, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some('{') => self.object(),
-            Some('[') => self.array(),
-            Some('"') => Ok(Json::Str(self.string()?)),
-            Some('t') | Some('f') => self.boolean(),
-            Some('n') => self.null(),
-            Some(c) if c == '-' || c.is_ascii_digit() => self.number(),
-            other => Err(format!("unexpected token {other:?}")),
-        }
-    }
-
-    fn object(&mut self) -> Result<Json, String> {
-        self.expect('{')?;
-        let mut fields = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some('}') {
-            self.bump();
-            return Ok(Json::Obj(fields));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.string()?;
-            self.skip_ws();
-            self.expect(':')?;
-            let val = self.value()?;
-            fields.push((key, val));
-            self.skip_ws();
-            match self.bump() {
-                Some(',') => continue,
-                Some('}') => break,
-                other => return Err(format!("expected ',' or '}}', found {other:?}")),
-            }
-        }
-        Ok(Json::Obj(fields))
-    }
-
-    fn array(&mut self) -> Result<Json, String> {
-        self.expect('[')?;
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(']') {
-            self.bump();
-            return Ok(Json::Arr(items));
-        }
-        loop {
-            let val = self.value()?;
-            items.push(val);
-            self.skip_ws();
-            match self.bump() {
-                Some(',') => continue,
-                Some(']') => break,
-                other => return Err(format!("expected ',' or ']', found {other:?}")),
-            }
-        }
-        Ok(Json::Arr(items))
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        self.expect('"')?;
-        let mut out = String::new();
-        loop {
-            match self.bump() {
-                Some('"') => break,
-                Some('\\') => match self.bump() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('/') => out.push('/'),
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('b') => out.push('\u{0008}'),
-                    Some('f') => out.push('\u{000C}'),
-                    Some('u') => {
-                        let mut code = 0u32;
-                        for _ in 0..4 {
-                            let c = self
-                                .bump()
-                                .ok_or_else(|| "unterminated \\u escape".to_string())?;
-                            let d = c
-                                .to_digit(16)
-                                .ok_or_else(|| format!("bad hex digit {c:?}"))?;
-                            code = code * 16 + d;
-                        }
-                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                    }
-                    other => return Err(format!("bad escape {other:?}")),
-                },
-                Some(c) => out.push(c),
-                None => return Err("unterminated string".into()),
-            }
-        }
-        Ok(out)
-    }
-
-    fn number(&mut self) -> Result<Json, String> {
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' || c.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let s: String = self.chars[start..self.pos].iter().collect();
-        s.parse::<f64>()
-            .map(Json::Num)
-            .map_err(|_| format!("bad number '{s}'"))
-    }
-
-    fn boolean(&mut self) -> Result<Json, String> {
-        if self.consume_word("true") {
-            Ok(Json::Bool(true))
-        } else if self.consume_word("false") {
-            Ok(Json::Bool(false))
-        } else {
-            Err("invalid literal".into())
-        }
-    }
-
-    fn null(&mut self) -> Result<Json, String> {
-        if self.consume_word("null") {
-            Ok(Json::Null)
-        } else {
-            Err("invalid literal".into())
-        }
-    }
-
-    fn consume_word(&mut self, word: &str) -> bool {
-        let end = self.pos + word.len();
-        if end <= self.chars.len() && self.chars[self.pos..end].iter().collect::<String>() == word {
-            self.pos = end;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect(&mut self, c: char) -> Result<(), String> {
-        if self.peek() == Some(c) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(format!("expected {c:?}, found {:?}", self.peek()))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,29 +984,36 @@ mod tests {
     }
 
     /// A peer that trickles its response (each byte well within a per-read
-    /// timeout) cannot stretch the exchange past the total deadline.
+    /// timeout) cannot stretch the exchange past the total deadline. review
+    /// http#20: the trickle never ends by itself (it stops when the client
+    /// hangs up), so a call that returns at all — with `TimedOut` — was cut
+    /// off by the deadline; the receive timeout is only a hang guard (this
+    /// used to be "within 3 s" against a 10 s trickle).
     #[test]
     fn a_trickling_endpoint_hits_the_total_deadline() {
-        let url = one_shot(|mut s| {
-            for _ in 0..100 {
-                if s.write_all(b"x").is_err() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+        let url = one_shot(|mut s| loop {
+            if s.write_all(b"x").is_err() {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(100));
         });
         let limits = Limits {
             total: Duration::from_millis(700),
             ..Limits::default()
         };
-        let started = Instant::now();
-        let err = sparql_post_with(&url, "SELECT * WHERE { ?s ?p ?o }", limits).unwrap_err();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sparql_post_with(
+                &url,
+                "SELECT * WHERE { ?s ?p ?o }",
+                limits,
+            ));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the trickle held the request past its deadline")
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
-        );
     }
 
     /// A response over the size cap is refused instead of buffered whole.
@@ -1052,6 +1094,39 @@ mod tests {
             ("host".to_string(), 9, "/".to_string())
         );
         assert!(parse_http_url("https://secure/x").is_err());
+        // Whitespace / control characters would reach the request line or
+        // the Host header verbatim (review M8).
+        for bad in [
+            "http://h/a\r\nX: y",
+            "http://h/a b",
+            "http://h/a\tb",
+            "http://h\r\nX: y/a",
+            "http://h/a\u{7f}",
+        ] {
+            assert_eq!(
+                parse_http_url(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// A refused host-local address is recognisable as a policy refusal.
+    #[test]
+    fn sparql_post_opts_refuses_host_local_addresses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sparql", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let opts = PostOptions {
+            refuse_local: true,
+            ..PostOptions::default()
+        };
+        let err = sparql_post_opts(&url, "ASK {}", &opts).unwrap_err();
+        assert!(is_host_local_refusal(&err), "{err}");
+        assert!(err.to_string().contains("is host-local"), "{err}");
+        assert!(listener.accept().is_err(), "nothing connected");
+        let other = io::Error::new(io::ErrorKind::PermissionDenied, "EACCES");
+        assert!(!is_host_local_refusal(&other));
     }
 
     #[test]
@@ -1162,12 +1237,172 @@ mIjSMKbBFgquUgIhAPHupNklmfNjoKbt7eKBPIKOTzsJbKSpBaMVuL/X4bNv
 -----END CERTIFICATE-----
 ";
 
+    /// review gapi#12: an `https://` peer that accepts the connection and
+    /// never answers the TLS handshake is bounded by the deadline too (the
+    /// handshake reads inside the first write, before any read timeout used
+    /// to be armed). The receive timeout is only a hang guard.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn an_https_peer_that_never_answers_the_handshake_hits_the_deadline() {
+        use std::sync::mpsc;
+        /// Removes the directory, also when the test fails.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gstore_https_silent_{}_{}",
+            std::process::id(),
+            crate::sysdb::clock::unix_millis()
+        ));
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        std::fs::write(&cert, CERT_PEM).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release, latch) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = latch.recv();
+            drop(sock);
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let opts = PostOptions {
+                limits: Limits {
+                    total: Duration::from_millis(300),
+                    max_response: 1 << 10,
+                },
+                ca_file: Some(cert),
+                refuse_local: false,
+            };
+            let url = format!("https://localhost:{port}/cb");
+            let _ = tx.send(post_with(&url, "application/json", b"{}", &opts));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(60));
+        let _ = release.send(());
+        holder.join().unwrap();
+        let err = outcome
+            .expect("the request was still blocked in the handshake")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    }
+
+    /// Round-2 review: a peer that trickles its TLS handshake a byte at a
+    /// time — each byte well within the per-read timeout — is bounded by
+    /// the request's deadline too. Before the fix the read timeout was
+    /// armed once before the handshake, every read got a byte in time, and
+    /// the call ended only when the peer gave up (here: with a closed
+    /// connection, not a timeout).
+    #[cfg(feature = "tls")]
+    #[test]
+    fn an_https_peer_trickling_its_handshake_hits_the_deadline() {
+        use std::sync::mpsc;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gstore_https_trickle_{}_{}",
+            std::process::id(),
+            crate::sysdb::clock::unix_millis()
+        ));
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        std::fs::write(&cert, CERT_PEM).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A handshake record header announcing 16 KiB, then its bytes one
+        // at a time, 50 ms apart, until the client hangs up (review http#20:
+        // it used to stop after 5 s, so only that bounded the call).
+        let trickler = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                if sock.write_all(&[0x02]).is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let opts = PostOptions {
+                limits: Limits {
+                    total: Duration::from_millis(500),
+                    max_response: 1 << 10,
+                },
+                ca_file: Some(cert),
+                refuse_local: false,
+            };
+            let url = format!("https://localhost:{port}/cb");
+            let _ = tx.send(post_with(&url, "application/json", b"{}", &opts));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(60));
+        let err = outcome
+            .expect("the request was still blocked in the handshake")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        trickler.join().unwrap();
+    }
+
+    /// Round-2 review (gapi#12): name resolution is bounded by the request's
+    /// deadline — a resolver that hangs (test hook `resolve_hook`) costs the
+    /// caller its deadline, and the lookup goes on in the background.
+    #[test]
+    fn a_hanging_resolver_costs_the_caller_only_its_deadline() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let url = format!("http://callback{}/cb", resolve_hook::HANGING);
+        std::thread::spawn(move || {
+            let opts = PostOptions {
+                limits: Limits {
+                    total: Duration::from_millis(300),
+                    max_response: 1 << 10,
+                },
+                ca_file: None,
+                refuse_local: false,
+            };
+            let _ = tx.send(post_with(&url, "application/json", b"{}", &opts));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(60));
+        let still_hanging = resolve_hook::hanging();
+        resolve_hook::release();
+        let err = outcome
+            .expect("the request waited for the hanging resolver")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("timed out resolving"), "{err}");
+        assert!(
+            still_hanging,
+            "the lookup was still hanging when it gave up"
+        );
+    }
+
     /// `post_with` speaks https (feature `tls`), trusting the given CA file
     /// and refusing a certificate it cannot verify.
     #[cfg(feature = "tls")]
     #[test]
     fn post_over_https_verifies_the_server() {
-        let dir = std::env::temp_dir().join(format!("gstore_https_post_{}", std::process::id()));
+        /// Removes the directory, also when the test fails.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gstore_https_post_{}_{}",
+            std::process::id(),
+            crate::sysdb::clock::unix_millis()
+        ));
+        let _cleanup = Cleanup(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert, CERT_PEM).unwrap();
@@ -1229,7 +1464,6 @@ mIjSMKbBFgquUgIhAPHupNklmfNjoKbt7eKBPIKOTzsJbKSpBaMVuL/X4bNv
             seen[1].is_empty(),
             "nothing is sent to an unverified server"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1246,16 +1480,14 @@ mIjSMKbBFgquUgIhAPHupNklmfNjoKbt7eKBPIKOTzsJbKSpBaMVuL/X4bNv
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            // review sec#13: unique-local addresses (an IPv6 cloud metadata
+            // endpoint is fd00:ec2::254) are host-local too.
+            "fd00::1",
+            "100.100.100.200",
         ] {
             assert!(is_local_addr(&local.parse().unwrap()), "{local}");
         }
-        for remote in [
-            "10.0.0.1",
-            "192.168.1.2",
-            "8.8.8.8",
-            "2001:db8::1",
-            "fd00::1",
-        ] {
+        for remote in ["10.0.0.1", "192.168.1.2", "8.8.8.8", "2001:db8::1"] {
             assert!(!is_local_addr(&remote.parse().unwrap()), "{remote}");
         }
     }
@@ -1283,23 +1515,26 @@ mIjSMKbBFgquUgIhAPHupNklmfNjoKbt7eKBPIKOTzsJbKSpBaMVuL/X4bNv
         assert!(listener.accept().is_err(), "nothing connected");
     }
 
-    /// A refused connection is an error, not a hang.
+    /// A refused connection is an error at once, not a wait for the
+    /// deadline. review http#20: told apart by the error's kind — a refusal,
+    /// not the deadline's `TimedOut` — instead of a 3 s wall-clock bound
+    /// against a 2 s deadline.
     #[test]
     fn post_to_a_closed_port_fails_fast() {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let started = Instant::now();
+        // Port 0, which nothing can listen on (round-5 review follow-up of
+        // tests-a#7): a port bound and released here could be handed to a
+        // server another test of this binary binds meanwhile, which would
+        // then answer instead of refusing.
+        let port = 0;
         let opts = PostOptions {
             limits: Limits {
-                total: Duration::from_secs(2),
+                total: Duration::from_secs(60),
                 ..Limits::default()
             },
             ..PostOptions::default()
         };
         let url = format!("http://127.0.0.1:{port}/");
-        assert!(post_with(&url, "text/plain", b"x", &opts).is_err());
-        assert!(started.elapsed() < Duration::from_secs(3));
+        let err = post_with(&url, "text/plain", b"x", &opts).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
     }
 }

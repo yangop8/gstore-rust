@@ -30,8 +30,10 @@
 //! refused before anything is written (zip-slip); symbolic-link entries are
 //! ignored; encrypted entries and compression methods other than stored /
 //! deflate are refused; a package with more than [`ZipLimits::max_entries`]
-//! entries, or whose files declare more than [`ZipLimits::max_size`] bytes in
-//! all, is refused, and the bytes actually written are counted against the
+//! entries — refused from its end-of-central-directory records, before the
+//! central directory is decoded into memory — or whose files declare more
+//! than [`ZipLimits::max_size`] bytes in all, is refused, and the bytes
+//! actually written are counted against the
 //! same limit (a lying header does not help a zip bomb). The limits come from
 //! `conf.ini` (`[upload] unzip_max_entries`, `unzip_max_size`). Files are
 //! created exclusively inside the fresh destination directory; archives are
@@ -269,7 +271,7 @@ pub fn unpack(
     accept: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<Vec<Unpacked>, ZipError> {
     use std::fs;
-    let mut archive = open_archive(zip)?;
+    let mut archive = open_archive(zip, limits)?;
     let plan = check(&archive, limits, accept)?;
     fs::create_dir_all(dest).map_err(|e| ZipError::unzip(ZipCode::WriteError, e.to_string()))?;
     let write_err = |what: &Path, e: &dyn fmt::Display| {
@@ -337,7 +339,9 @@ pub fn unpack(
 }
 
 /// The content of entry `name` of package `zip` (at most `max` bytes; more is
-/// an error), or `None` when it holds no such file.
+/// an error), or `None` when it holds no such file. A package that declares
+/// more than [`DEFAULT_MAX_ENTRIES`] entries is refused before its central
+/// directory is read (see [`unpack`]).
 #[cfg(feature = "zip")]
 pub fn read_entry(
     zip: &Path,
@@ -345,7 +349,8 @@ pub fn read_entry(
     max: u64,
 ) -> std::result::Result<Option<Vec<u8>>, ZipError> {
     use io::Read;
-    let mut archive = open_archive(zip)?;
+    // Only the default entry limit: the central directory is read whole.
+    let mut archive = open_archive(zip, &ZipLimits::default())?;
     let mut entry = match archive.by_name(name) {
         Ok(e) => e,
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
@@ -382,13 +387,177 @@ pub fn read_entry(
 #[cfg(feature = "zip")]
 type Archive = zip::ZipArchive<io::BufReader<std::fs::File>>;
 
-/// Open `zip` (upstream `unzOpen64`: failure is code 1).
+/// Open `zip` (upstream `unzOpen64`: failure is code 1) — once
+/// [`declared_entries`] has shown that no end-of-central-directory record
+/// the reader may use declares more than `limits.max_entries` entries (code
+/// 3, as the entry limit always answered): the zip reader decodes every
+/// record of the central directory into memory before it returns, so the
+/// limit must hold before it runs, not after (review bulkcli#5: a package
+/// of a million empty entries cost about 190 MB before it was refused).
 #[cfg(feature = "zip")]
-fn open_archive(zip: &Path) -> std::result::Result<Archive, ZipError> {
-    let file = std::fs::File::open(zip)
-        .map_err(|e| ZipError::unzip(ZipCode::NotFound, format!("'{}': {e}", zip.display())))?;
-    zip::ZipArchive::new(io::BufReader::new(file))
-        .map_err(|e| ZipError::unzip(ZipCode::NotFound, format!("'{}': {e}", zip.display())))
+fn open_archive(zip: &Path, limits: &ZipLimits) -> std::result::Result<Archive, ZipError> {
+    use io::Seek;
+    let not_found = |e: &dyn fmt::Display| {
+        ZipError::unzip(ZipCode::NotFound, format!("'{}': {e}", zip.display()))
+    };
+    let mut file = std::fs::File::open(zip).map_err(|e| not_found(&e))?;
+    let declared = declared_entries(&mut file).map_err(|e| not_found(&e))?;
+    if declared > limits.max_entries as u64 {
+        return Err(too_many_entries(declared, limits));
+    }
+    file.seek(io::SeekFrom::Start(0))
+        .map_err(|e| not_found(&e))?;
+    zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| not_found(&e))
+}
+
+/// The entry limit refused a package that holds (or declares) `n` entries.
+#[cfg(feature = "zip")]
+fn too_many_entries(n: impl fmt::Display, limits: &ZipLimits) -> ZipError {
+    ZipError::unzip(
+        ZipCode::NotSupported,
+        format!(
+            "the package holds {n} entries, more than {} (unzip_max_entries)",
+            limits.max_entries
+        ),
+    )
+}
+
+#[cfg(feature = "zip")]
+/// The end-of-central-directory record's signature (`PK\x05\x06`).
+const EOCD_SIG: [u8; 4] = *b"PK\x05\x06";
+#[cfg(feature = "zip")]
+/// The zip64 end-of-central-directory locator's signature (`PK\x06\x07`).
+const EOCD64_LOCATOR_SIG: [u8; 4] = *b"PK\x06\x07";
+#[cfg(feature = "zip")]
+/// The zip64 end-of-central-directory record's signature (`PK\x06\x06`).
+const EOCD64_SIG: [u8; 4] = *b"PK\x06\x06";
+#[cfg(feature = "zip")]
+/// The fixed part of an end-of-central-directory record.
+const EOCD_LEN: u64 = 22;
+#[cfg(feature = "zip")]
+/// The fixed part of a central-directory file header, its signature
+/// included: the least a header takes, what the zip reader assumes when it
+/// checks a zip64 record's entry count against the record's offset.
+const CDFH_LEN: u64 = 46;
+#[cfg(feature = "zip")]
+/// The smallest "size of the zip64 end of central directory record" field
+/// the zip reader accepts.
+const EOCD64_MIN_RECORD_SIZE: u64 = 40;
+/// How far from the end an end-of-central-directory record may start: its
+/// fixed part, its signature again and the longest comment (64 KiB) — the
+/// window zip readers search.
+#[cfg(feature = "zip")]
+const EOCD_SEARCH: u64 = EOCD_LEN + 4 + (1 << 16);
+
+#[cfg(feature = "zip")]
+fn le16(b: &[u8], at: usize) -> u64 {
+    u64::from(u16::from_le_bytes([b[at], b[at + 1]]))
+}
+
+#[cfg(feature = "zip")]
+fn le32(b: &[u8], at: usize) -> u64 {
+    u64::from(u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]))
+}
+
+#[cfg(feature = "zip")]
+fn le64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+/// The most entries any end-of-central-directory record of the package in
+/// `r` declares, among the records a zip reader may use: it searches the
+/// last [`EOCD_SEARCH`] bytes backwards and falls back to an earlier
+/// candidate when one is inconsistent, so every plausible candidate counts
+/// (one on a single disk, its comment inside the file, its directory before
+/// it). A zip64 record is read where its locator says; one that is not
+/// there, or is inconsistent in a way that would make a reader search the
+/// file for another, makes the package unsupported (`InvalidData`) rather
+/// than unchecked. Reads at most the search window plus one zip64 record —
+/// never the central directory itself.
+#[cfg(feature = "zip")]
+fn declared_entries<R: io::Read + io::Seek>(r: &mut R) -> io::Result<u64> {
+    use io::SeekFrom;
+    let len = r.seek(SeekFrom::End(0))?;
+    let start = len.saturating_sub(EOCD_SEARCH);
+    let mut tail = Vec::with_capacity((len - start) as usize);
+    r.seek(SeekFrom::Start(start))?;
+    io::Read::read_to_end(&mut io::Read::take(&mut *r, len - start), &mut tail)?;
+    let unsupported = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    let mut most = 0u64;
+    let mut found = false;
+    for pos in (0..tail.len().saturating_sub(EOCD_LEN as usize - 1)).rev() {
+        if tail[pos..pos + 4] != EOCD_SIG {
+            continue;
+        }
+        let e = &tail[pos..pos + EOCD_LEN as usize];
+        let at = start + pos as u64;
+        let (disk, cd_disk) = (le16(e, 4), le16(e, 6));
+        let (on_disk, total) = (le16(e, 8), le16(e, 10));
+        let (cd_size, cd_offset, comment) = (le32(e, 12), le32(e, 16), le16(e, 20));
+        if at + EOCD_LEN + comment > len {
+            continue; // the comment runs past the end: not a record
+        }
+        found = true;
+        let zip64 = on_disk == 0xFFFF
+            || total == 0xFFFF
+            || cd_size == 0xFFFF_FFFF
+            || cd_offset == 0xFFFF_FFFF;
+        if zip64 && at >= 20 {
+            let mut loc = [0u8; 20];
+            r.seek(SeekFrom::Start(at - 20))?;
+            io::Read::read_exact(r, &mut loc)?;
+            if loc[..4] == EOCD64_LOCATOR_SIG {
+                let (eocd64_at, disks) = (le64(&loc, 8), le32(&loc, 16));
+                if disks > 1 || eocd64_at >= at - 20 {
+                    continue; // multi-disk or misplaced: no reader uses it
+                }
+                let mut z = [0u8; 56];
+                r.seek(SeekFrom::Start(eocd64_at))?;
+                io::Read::read_exact(r, &mut z)
+                    .map_err(|_| unsupported("truncated zip64 record"))?;
+                let (size, z_on_disk, z_total) = (le64(&z, 4), le64(&z, 24), le64(&z, 32));
+                let (z_disk, z_cd_disk, z_cd_offset) = (le32(&z, 16), le32(&z, 20), le64(&z, 48));
+                // Every check the zip reader (zip 9.2,
+                // `find_central_directory_end`) applies to the record the
+                // locator names. A record that fails one is not simply
+                // skipped by the reader: it scans the bytes from there to the
+                // locator for another zip64 record and takes the first
+                // consistent one — which may sit inside this record's
+                // extensible data and declare any count (review of
+                // bulkcli#5's fix). That scan is not followed here: such a
+                // package is refused.
+                let fits = z[..4] == EOCD64_SIG
+                    && size >= EOCD64_MIN_RECORD_SIZE
+                    && size.checked_add(12) == Some(at - 20 - eocd64_at)
+                    && z_disk == 0
+                    && z_cd_disk == le32(&loc, 4)
+                    && z_on_disk == z_total
+                    && z_total
+                        .checked_mul(CDFH_LEN)
+                        .and_then(|n| n.checked_add(z_cd_offset))
+                        .is_some_and(|end| end <= eocd64_at);
+                if !fits {
+                    return Err(unsupported(
+                        "the zip64 end of central directory is not where its locator says, \
+                         or is inconsistent",
+                    ));
+                }
+                most = most.max(z_total);
+                continue;
+            }
+        }
+        // A single-disk record with its directory before it is what a
+        // reader takes (an empty one too).
+        if disk == 0 && cd_disk == 0 && on_disk == total && (total == 0 || cd_offset < at) {
+            most = most.max(total);
+        }
+    }
+    if !found {
+        return Err(unsupported("no end of central directory record"));
+    }
+    Ok(most)
 }
 
 /// One entry [`unpack`] writes.
@@ -415,14 +584,10 @@ fn check(
             detail: None,
         });
     }
+    // `open_archive` refused a package declaring more already; this
+    // guards what the reader actually decoded.
     if n > limits.max_entries {
-        return Err(ZipError::unzip(
-            ZipCode::NotSupported,
-            format!(
-                "the package holds {n} entries, more than {} (unzip_max_entries)",
-                limits.max_entries
-            ),
-        ));
+        return Err(too_many_entries(n, limits));
     }
     let mut plan = Vec::with_capacity(n);
     let mut declared: u64 = 0;
@@ -512,8 +677,10 @@ fn check(
 /// every file and sub-directory below `src`, relative to it, sorted by path
 /// — upstream `CompressZip::compressDirExportZip(src, dest)` (no base
 /// directory in the archive; a sub-directory gets its own `name/` entry).
-/// Symbolic links are skipped. Written to `<dest>.part`, synced and renamed
-/// into place. Returns the number of files packed.
+/// Symbolic links are skipped. Written to a temporary file beside `dest`
+/// (`<dest>.part-<pid>-<n>`, created exclusively), synced and renamed into
+/// place (a `dest` that is a symbolic link: over the file it names).
+/// Returns the number of files packed.
 #[cfg(feature = "zip")]
 pub fn pack_dir(src: &Path, dest: &Path) -> std::result::Result<u64, ZipError> {
     let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
@@ -551,6 +718,33 @@ pub fn pack_file(src: &Path, dest: &Path, entry: &str) -> std::result::Result<()
 /// Without the `zip` feature: [`ZipError::FeatureMissing`].
 #[cfg(not(feature = "zip"))]
 pub fn pack_file(_src: &Path, _dest: &Path, _entry: &str) -> std::result::Result<(), ZipError> {
+    Err(ZipError::FeatureMissing)
+}
+
+/// [`pack_file`] into `w` (an empty file, or anything that can be written
+/// and sought like one) instead of a path: for a caller that creates and
+/// commits the archive file itself — `gexport -z` writes it through the
+/// output file of a plain export (an exclusively created temporary name, a
+/// symbolic link's file replaced keeping its mode). Returns `w`, flushed
+/// by the archive writer but not synced.
+#[cfg(feature = "zip")]
+pub fn pack_file_to<W: io::Write + io::Seek>(
+    src: &Path,
+    w: W,
+    entry: &str,
+) -> std::result::Result<W, ZipError> {
+    let mut zw = zip::ZipWriter::new(w);
+    add_file(&mut zw, entry, src)?;
+    zw.finish().map_err(zip_io)
+}
+
+/// Without the `zip` feature: [`ZipError::FeatureMissing`].
+#[cfg(not(feature = "zip"))]
+pub fn pack_file_to<W: io::Write + io::Seek>(
+    _src: &Path,
+    _w: W,
+    _entry: &str,
+) -> std::result::Result<W, ZipError> {
     Err(ZipError::FeatureMissing)
 }
 
@@ -622,7 +816,11 @@ fn options_for(path: &Path) -> std::result::Result<zip::write::SimpleFileOptions
 }
 
 #[cfg(feature = "zip")]
-fn add_file(zw: &mut Writer, name: &str, path: &Path) -> std::result::Result<(), ZipError> {
+fn add_file<W: io::Write + io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    name: &str,
+    path: &Path,
+) -> std::result::Result<(), ZipError> {
     let opts = options_for(path)?;
     zw.start_file(name, opts).map_err(zip_io)?;
     let mut f = std::fs::File::open(path)?;
@@ -630,19 +828,51 @@ fn add_file(zw: &mut Writer, name: &str, path: &Path) -> std::result::Result<(),
     Ok(())
 }
 
-/// Write an archive to `<dest>.part` with `fill`, then sync and rename it to
-/// `dest`; the partial file is removed on error.
+/// Write an archive to a temporary file beside `dest` with `fill`, then sync
+/// and rename it to `dest`; the partial file is removed on error.
+///
+/// The temporary file is `<dest>.part-<pid>-<n>`, created exclusively, and
+/// a `dest` that is a symbolic link to a file is resolved first, so the
+/// file it names is replaced and the link stays (round-4 review of
+/// bulkcli#11: a fixed `<dest>.part` was opened truncating and following a
+/// symbolic link — a link planted there had its target overwritten, two
+/// writers of one archive shared the file — and the rename replaced the
+/// link itself).
 #[cfg(feature = "zip")]
 fn write_archive<T>(
     dest: &Path,
     fill: impl FnOnce(&mut Writer) -> std::result::Result<T, ZipError>,
 ) -> std::result::Result<T, ZipError> {
     use std::fs;
-    let mut part = dest.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dest = match fs::symlink_metadata(dest) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf())
+        }
+        _ => dest.to_path_buf(),
+    };
+    let dest = dest.as_path();
+    let mut attempt = 0;
+    let (part, file) = loop {
+        let mut part = dest.as_os_str().to_owned();
+        part.push(format!(
+            ".part-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let part = PathBuf::from(part);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+        {
+            Ok(file) => break (part, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(e) => return Err(ZipError::Io(e)),
+        }
+    };
     let result = (|| {
-        let file = fs::File::create(&part)?;
         let mut zw = zip::ZipWriter::new(io::BufWriter::new(file));
         let value = fill(&mut zw)?;
         let file = zw
@@ -686,6 +916,44 @@ impl ScratchDir {
         }
         std::fs::create_dir_all(&path)?;
         Ok(ScratchDir { path })
+    }
+
+    /// Create a new, empty directory named `<prefix>-<pid>-<random>`
+    /// **exclusively** — an existing directory is never reused or removed,
+    /// whoever made it — and private to this user (mode `0700` on Unix).
+    /// The name cannot be predicted, so no other process can prepare it or
+    /// pick it for its own scratch work (review bulkcli#6: a fixed name was
+    /// taken over — wiped and refilled — by a concurrent tool). `prefix`'s
+    /// parent must exist.
+    pub fn create_unique(prefix: &Path) -> io::Result<ScratchDir> {
+        use std::hash::BuildHasher;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut attempt = 0u32;
+        loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            // `RandomState` keys come from the operating system's randomness.
+            let nonce = std::collections::hash_map::RandomState::new().hash_one((
+                nanos,
+                SEQ.fetch_add(1, Ordering::Relaxed),
+                std::process::id(),
+            ));
+            let mut name = prefix.as_os_str().to_owned();
+            name.push(format!("-{}-{nonce:016x}", std::process::id()));
+            let path = PathBuf::from(name);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&path) {
+                Ok(()) => return Ok(ScratchDir { path }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Adopt an already created directory.
@@ -758,7 +1026,8 @@ impl ExportFormat {
 /// .`), and for N-Quads then each named graph's (`<s> <p> <o> <g> .`, graphs
 /// in id order). Returns the number of statements written. A statement whose
 /// terms the dictionary cannot resolve is skipped (as `export_ntriples`).
-/// IRIs are written through [`export_key`], so the export loads back.
+/// Every term is written through [`export_key`] (the escaping N-Triples
+/// serializer, `Term::to_ntriples`), so the export loads back.
 ///
 /// The walk runs inside a [`ReadScope`] (contract C2): a read error a backend
 /// reports while exporting fails the export instead of silently dropping the
@@ -813,6 +1082,228 @@ fn write_statements(db: &Database, format: ExportFormat, out: &mut dyn Write) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package made by the zip writer, with `n` small files.
+    #[cfg(feature = "zip")]
+    fn written(n: usize, comment: &[u8]) -> Vec<u8> {
+        let mut zw = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for i in 0..n {
+            zw.start_file(format!("f{i}.nt"), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"<a> <b> <c> .\n").unwrap();
+        }
+        zw.set_raw_comment(comment.into()).unwrap();
+        zw.finish().unwrap().into_inner()
+    }
+
+    /// Review bulkcli#5: the declared entry count comes from the end of the
+    /// file — the end record, a zip64 record where its locator says — and
+    /// every candidate record a reader may fall back to counts.
+    #[cfg(feature = "zip")]
+    #[test]
+    fn declared_entries_reads_the_end_records_only() {
+        let count = |b: &[u8]| declared_entries(&mut io::Cursor::new(b));
+        assert_eq!(count(&written(3, b"")).unwrap(), 3);
+        assert_eq!(count(&written(0, b"")).unwrap(), 0);
+        assert_eq!(count(&written(5, b"a comment")).unwrap(), 5);
+        // Data prepended (a self-extracting stub): same records.
+        let mut stub = b"#!/bin/sh\nexit 0\n".to_vec();
+        stub.extend(written(4, b""));
+        assert_eq!(count(&stub).unwrap(), 4);
+        // A forged record inside the comment, declaring more entries, is a
+        // candidate a reader may fall back to: it counts.
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&EOCD_SIG);
+        forged.extend_from_slice(&[0, 0, 0, 0]);
+        forged.extend_from_slice(&60_000u16.to_le_bytes());
+        forged.extend_from_slice(&60_000u16.to_le_bytes());
+        forged.extend_from_slice(&[0; 10]);
+        assert_eq!(count(&written(2, &forged)).unwrap(), 60_000);
+        // Not a zip, or truncated before its end record.
+        assert!(count(b"not a zip at all").is_err());
+        let whole = written(3, b"");
+        assert!(count(&whole[..whole.len() - 10]).is_err());
+        // A zip64 end record that is not where its locator says.
+        let mut z64 = whole[..whole.len() - 22].to_vec();
+        let locator_at = z64.len() as u64;
+        z64.extend_from_slice(&EOCD64_LOCATOR_SIG);
+        z64.extend_from_slice(&[0; 4]);
+        z64.extend_from_slice(&(locator_at - 56).to_le_bytes());
+        z64.extend_from_slice(&1u32.to_le_bytes());
+        z64.extend_from_slice(&EOCD_SIG);
+        z64.extend_from_slice(&[0; 4]);
+        z64.extend_from_slice(&[0xFF; 12]);
+        z64.extend_from_slice(&[0; 2]);
+        let e = count(&z64).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    }
+
+    /// The limit is applied to what the end records declare: one entry over
+    /// it is refused with the entry-limit error, before the archive opens.
+    #[cfg(feature = "zip")]
+    #[test]
+    fn open_archive_refuses_a_declared_count_over_the_limit() {
+        let dir =
+            std::env::temp_dir().join(format!("gstore_zipio_declared_{}", std::process::id()));
+        fs_reset(&dir);
+        let zip = dir.join("p.zip");
+        std::fs::write(&zip, written(11, b"")).unwrap();
+        let limits = ZipLimits {
+            max_entries: 10,
+            ..ZipLimits::default()
+        };
+        let e = open_archive(&zip, &limits).map(drop).unwrap_err();
+        assert_eq!(e.code(), Some(ZipCode::NotSupported), "{e}");
+        assert!(e.to_string().contains("holds 11 entries"), "{e}");
+        let ok = ZipLimits {
+            max_entries: 11,
+            ..ZipLimits::default()
+        };
+        assert_eq!(open_archive(&zip, &ok).unwrap().len(), 11);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review bulkcli#5 (review of the fix): when the zip64 end record at
+    /// the locator's offset fails one of the zip reader's own consistency
+    /// checks, the reader does not stop there — it scans the bytes between
+    /// that offset and the locator for another zip64 end record and uses the
+    /// first consistent one. A package whose named record declares one entry
+    /// but is inconsistent (multi-disk counts, a disk number, a disk that
+    /// disagrees with the locator), with a consistent record declaring the
+    /// real central directory hidden in its extensible data, was counted
+    /// from the named record and passed the limit, and the reader then
+    /// decoded the whole directory. The declared count must cover the
+    /// record the reader uses, or the package is refused.
+    #[cfg(feature = "zip")]
+    #[test]
+    fn a_zip64_record_the_reader_would_skip_is_not_taken_for_the_count() {
+        const N: u64 = 20;
+        let plain = written(N as usize, b"");
+        let eocd = plain.len() - EOCD_LEN as usize;
+        let (cd_size, cd_offset) = (le32(&plain, eocd + 12), le32(&plain, eocd + 16));
+        // (disk, disk with the directory, entries on this disk, entries) of
+        // the record the locator names, and the locator's disk with the
+        // directory.
+        for (disk, cd_disk, on_disk, total, loc_cd_disk) in [
+            (0u32, 0u32, 1u64, 2u64, 0u32),
+            (1, 0, 1, 1, 0),
+            (0, 1, 1, 1, 0),
+        ] {
+            let mut z = plain[..eocd].to_vec();
+            let named_at = z.len() as u64;
+            let record =
+                |z: &mut Vec<u8>, size: u64, disks: (u32, u32), n: (u64, u64), off: u64| {
+                    z.extend_from_slice(&EOCD64_SIG);
+                    z.extend_from_slice(&size.to_le_bytes());
+                    z.extend_from_slice(&45u16.to_le_bytes()); // made by
+                    z.extend_from_slice(&45u16.to_le_bytes()); // needed
+                    z.extend_from_slice(&disks.0.to_le_bytes());
+                    z.extend_from_slice(&disks.1.to_le_bytes());
+                    z.extend_from_slice(&n.0.to_le_bytes());
+                    z.extend_from_slice(&n.1.to_le_bytes());
+                    z.extend_from_slice(&cd_size.to_le_bytes());
+                    z.extend_from_slice(&off.to_le_bytes());
+                };
+            // The named record (56 bytes) with 56 bytes of extensible data…
+            record(&mut z, 100, (disk, cd_disk), (on_disk, total), 0);
+            // …holding a consistent record of the real directory, relative to
+            // the archive offset the reader then assumes (56).
+            record(&mut z, 44, (0, 0), (N, N), cd_offset - 56);
+            z.extend_from_slice(&EOCD64_LOCATOR_SIG);
+            z.extend_from_slice(&loc_cd_disk.to_le_bytes());
+            z.extend_from_slice(&named_at.to_le_bytes());
+            z.extend_from_slice(&1u32.to_le_bytes());
+            z.extend_from_slice(&EOCD_SIG);
+            z.extend_from_slice(&[0; 4]);
+            z.extend_from_slice(&[0xFF; 12]); // counts, size, offset: zip64
+            z.extend_from_slice(&[0; 2]);
+            let case = (disk, cd_disk, on_disk, total);
+            // The reader takes the hidden record: it decodes all N entries.
+            let read = zip::ZipArchive::new(io::Cursor::new(&z))
+                .map(|a| a.len() as u64)
+                .unwrap_or_else(|e| panic!("{case:?}: the reader refused it: {e}"));
+            assert_eq!(read, N, "{case:?}");
+            match declared_entries(&mut io::Cursor::new(&z)) {
+                Ok(n) => assert!(n >= N, "{case:?}: declared {n}, the reader decodes {N}"),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{case:?}: {e}"),
+            }
+        }
+    }
+
+    /// A zip64 package of empty stored entries named `names`, written by
+    /// hand: local headers, the central directory, a zip64 end record and
+    /// its locator right after it, and an end record that defers to them.
+    #[cfg(feature = "zip")]
+    fn zip64_of(names: &[&str]) -> Vec<u8> {
+        let mut z = Vec::new();
+        let mut offsets = Vec::new();
+        for name in names {
+            offsets.push(z.len() as u32);
+            z.extend_from_slice(b"PK\x03\x04");
+            z.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            z.extend_from_slice(&[0; 4]); // flags, method (stored)
+            z.extend_from_slice(&[0, 0, 0x21, 0]); // time, date (1980-01-01)
+            z.extend_from_slice(&[0; 12]); // crc, sizes
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&[0; 2]); // extra
+            z.extend_from_slice(name.as_bytes());
+        }
+        let cd_start = z.len() as u64;
+        for (name, off) in names.iter().zip(&offsets) {
+            z.extend_from_slice(b"PK\x01\x02");
+            z.extend_from_slice(&20u16.to_le_bytes()); // made by
+            z.extend_from_slice(&20u16.to_le_bytes()); // needed
+            z.extend_from_slice(&[0; 4]); // flags, method
+            z.extend_from_slice(&[0, 0, 0x21, 0]); // time, date
+            z.extend_from_slice(&[0; 12]); // crc, sizes
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&[0; 12]); // extra, comment, disk, attributes
+            z.extend_from_slice(&off.to_le_bytes());
+            z.extend_from_slice(name.as_bytes());
+        }
+        let eocd64_at = z.len() as u64;
+        let n = names.len() as u64;
+        z.extend_from_slice(&EOCD64_SIG);
+        z.extend_from_slice(&44u64.to_le_bytes());
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&[0; 8]); // disk, disk with the directory
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(eocd64_at - cd_start).to_le_bytes());
+        z.extend_from_slice(&cd_start.to_le_bytes());
+        z.extend_from_slice(&EOCD64_LOCATOR_SIG);
+        z.extend_from_slice(&[0; 4]);
+        z.extend_from_slice(&eocd64_at.to_le_bytes());
+        z.extend_from_slice(&1u32.to_le_bytes());
+        z.extend_from_slice(&EOCD_SIG);
+        z.extend_from_slice(&[0; 4]);
+        z.extend_from_slice(&[0xFF; 12]); // counts, size, offset: zip64
+        z.extend_from_slice(&[0; 2]);
+        z
+    }
+
+    /// Review of bulkcli#5's fix: the entry-count check of the zip64 record
+    /// assumed 50 bytes per central-directory header where the reader (and
+    /// the format) assume 46, so a valid zip64 package with short entry
+    /// names (a directory of fewer than 50 bytes per entry) was refused as
+    /// unsupported although the reader reads it.
+    #[cfg(feature = "zip")]
+    #[test]
+    fn a_zip64_package_with_short_names_is_counted_not_refused() {
+        let z = zip64_of(&["a", "b", "c"]);
+        let read = zip::ZipArchive::new(io::Cursor::new(&z))
+            .map(|a| a.len())
+            .unwrap_or_else(|e| panic!("the reader refused it: {e}"));
+        assert_eq!(read, 3);
+        assert_eq!(declared_entries(&mut io::Cursor::new(&z)).unwrap(), 3);
+    }
+
+    #[cfg(feature = "zip")]
+    fn fs_reset(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn entry_names_are_confined() {
@@ -1005,6 +1496,66 @@ mod tests {
             name.ends_with(".nt")
         }
 
+        /// The archive temporary files (`*.part*`) in `d`.
+        fn part_files(d: &Path) -> Vec<String> {
+            let mut left: Vec<String> = fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".part"))
+                .collect();
+            left.sort();
+            left
+        }
+
+        /// Round-4 review of bulkcli#11: an archive is written to a
+        /// temporary name created exclusively beside it — never through
+        /// what sits at the old fixed `<dest>.part` (a symbolic link planted
+        /// there had its target overwritten) — and a destination that is a
+        /// symbolic link stays one (the file it names is replaced).
+        #[cfg(unix)]
+        #[test]
+        fn archives_never_write_through_a_planted_part_and_keep_a_link() {
+            struct Gone(PathBuf);
+            impl Drop for Gone {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let d = Gone(tmp("part"));
+            let d = d.0.as_path();
+            let src = d.join("src.nt");
+            fs::write(&src, "<a> <b> <c> .\n").unwrap();
+            let victim = d.join("victim.txt");
+            fs::write(&victim, "keep me").unwrap();
+            std::os::unix::fs::symlink(&victim, d.join("out.zip.part")).unwrap();
+            pack_file(&src, &d.join("out.zip"), "src.nt").unwrap();
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+            assert_eq!(
+                read_entry(&d.join("out.zip"), "src.nt", 100)
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"<a> <b> <c> .\n"[..])
+            );
+
+            let real = d.join("real.zip");
+            fs::write(&real, "old").unwrap();
+            std::os::unix::fs::symlink("real.zip", d.join("link.zip")).unwrap();
+            let sub = d.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("a.nt"), "<a> <b> <c> .\n").unwrap();
+            assert_eq!(pack_dir(&sub, &d.join("link.zip")).unwrap(), 1);
+            assert!(
+                fs::symlink_metadata(d.join("link.zip"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link was replaced by the archive"
+            );
+            assert!(read_entry(&real, "a.nt", 100).unwrap().is_some());
+            assert_eq!(part_files(d), vec!["out.zip.part".to_string()]);
+        }
+
         #[test]
         fn packages_round_trip_and_are_checked() {
             let d = tmp("rt");
@@ -1015,7 +1566,9 @@ mod tests {
             fs::create_dir_all(src.join("empty")).unwrap();
             let z = d.join("p.zip");
             assert_eq!(pack_dir(&src, &z).unwrap(), 2);
-            assert!(!d.join("p.zip.part").exists());
+            // The temporary name is `p.zip.part-<pid>-<n>` (round-4 review
+            // of bulkcli#11), so whether one was left takes a scan.
+            assert_eq!(part_files(&d), Vec::<String>::new());
             let out = d.join("out");
             let files = unpack(&z, &out, &ZipLimits::default(), &nt).unwrap();
             let rels: Vec<_> = files

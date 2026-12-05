@@ -84,6 +84,7 @@ struct Api {
     server: Arc<ApiServer>,
     addr: SocketAddr,
     root: PathBuf,
+    serving: Option<thread::JoinHandle<()>>,
 }
 
 impl Api {
@@ -96,8 +97,15 @@ impl Api {
         let server = Arc::new(server);
         let addr = server.local_addr().unwrap();
         let s2 = Arc::clone(&server);
-        thread::spawn(move || s2.serve_forever());
-        Api { server, addr, root }
+        let serving = Some(thread::spawn(move || {
+            s2.serve_forever();
+        }));
+        Api {
+            server,
+            addr,
+            root,
+            serving,
+        }
     }
 
     fn root(&self, method: &str, target: &str, body: &str) -> (u16, String) {
@@ -112,7 +120,15 @@ impl Api {
 
 impl Drop for Api {
     fn drop(&mut self) {
+        // `shutdown` only asks: the serving thread then rolls back open
+        // transactions and saves the databases, writing below `root`. Wait
+        // for it, so the test's temp directory is removed after the last
+        // write — a server still shutting down recreated it (txn.log,
+        // logs/transaction.json) after the removal and left it behind.
         self.server.shutdown();
+        if let Some(h) = self.serving.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -612,10 +628,31 @@ fn service_cannot_reach_other_hosts_from_a_restricted_server() {
         "no connection may reach the internal host"
     );
 
-    // An operator who opts in (`gserver --allow-service`) gets federation.
+    // An operator who opts in (`gserver --allow-service`) gets federation —
+    // but not to a host-local address such as this loopback listener.
+    // review tests-b#1: this block used to assert that `allow_remote` alone
+    // reached the loopback endpoint (and returned its data), pinning the
+    // SSRF to loopback / link-local hosts that remote downloads refuse.
     let mut policy = LoadPolicy::restricted();
     policy.allow_remote = true;
-    let api = Api::start("ssrf_opt_in", Some(policy));
+    let api = Api::start("ssrf_opt_in", Some(policy.clone()));
+    assert_eq!(api.root("POST", "/build?db_name=d", DATA).0, 200);
+    for q in &queries {
+        let (s, b) = api.root("POST", "/sparql?db_name=d", q);
+        assert_eq!(s, 400, "{q}: {b}");
+        assert!(
+            b.contains("host-local") && !b.contains("internal-secret"),
+            "{b}"
+        );
+    }
+    assert!(
+        !hit.load(Ordering::SeqCst),
+        "no connection may reach the host-local endpoint"
+    );
+    // Host-local hosts allowed too (`--allow-service --allow-local-hosts`):
+    // the loopback endpoint is reached.
+    policy.allow_local_hosts = true;
+    let api = Api::start("ssrf_opt_in_local", Some(policy));
     assert_eq!(api.root("POST", "/build?db_name=d", DATA).0, 200);
     let (s, b) = api.root("POST", "/sparql?db_name=d", &queries[0]);
     assert_eq!(s, 200, "{b}");

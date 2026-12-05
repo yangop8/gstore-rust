@@ -11,6 +11,13 @@
 //! | `POST /update` | run a SPARQL UPDATE |
 //! | `GET /status` | report [`DbStats`](crate::db::DbStats) |
 //!
+//! Parameters come from the URL and form bodies only (see the crate-private
+//! `Request`'s *Parameters*): a POSTed `application/sparql-query` /
+//! `application/sparql-update` body is the statement, verbatim. The
+//! protocol's dataset parameters (`default-graph-uri`, `named-graph-uri`,
+//! `using-graph-uri`, `using-named-graph-uri`) are answered `400`: there is
+//! no RDF dataset support (FROM / FROM NAMED are not supported either).
+//!
 //! SELECT/ASK results are content-negotiated (see [`crate::sparql_results`]):
 //! JSON (default), XML, CSV, or TSV via the `Accept` header or a `format=`
 //! query parameter; CONSTRUCT/DESCRIBE return N-Triples. Connections run
@@ -59,12 +66,25 @@
 //!   `Connection: close`, HTTP/1.0 semantics and `Keep-Alive: timeout=, max=`).
 //!   An idle connection gives its worker up early when other connections are
 //!   waiting for one, and closes at once when a shutdown begins;
-//! * **CORS**: with [`HttpOptions::cors`] (the default) every response carries
-//!   `Access-Control-Allow-Origin: *` and `OPTIONS` preflights are answered
-//!   directly (as upstream does for `/file/upload` and `/file/download`);
-//! * a **request body cap** ([`HttpOptions::max_body`]): a larger
-//!   `Content-Length` is refused with `413` before anything is allocated, and
-//!   `Expect: 100-continue` is honoured.
+//! * **CORS**: with [`HttpOptions::cors`] (the default) `OPTIONS` preflights
+//!   are answered directly (as upstream does for `/file/upload` and
+//!   `/file/download`) and responses carry `Access-Control-Allow-Origin` —
+//!   for the origins of [`HttpOptions::cors_allow_origin`] only (none by
+//!   default; `*` is upstream's header on every response);
+//! * **the browser policy** (secure defaults, each with an upstream-compat
+//!   switch in [`HttpOptions`]): a request arriving over loopback must name a
+//!   local `Host` (DNS rebinding); a state-changing request with a foreign
+//!   `Origin` is refused (CSRF); `GET` never runs a SPARQL UPDATE and
+//!   `/update` takes typed bodies only (`allow_get_update`); a loopback peer
+//!   forwarding proxy headers is not a local client
+//!   (`peer_is_trusted_local`, `trust_proxy_headers`);
+//! * **request body caps** ([`HttpOptions::preauth_max_body`] before
+//!   authentication, [`HttpOptions::max_body`] for a payload route whose
+//!   request is authenticated from its head) and a **body budget** shared by
+//!   all connections ([`HttpOptions::body_budget`]; see [`crate::preauth`]):
+//!   a larger `Content-Length` is refused with `413` before anything is
+//!   allocated, a request finding the budget exhausted gets `503`, and
+//!   `Expect: 100-continue` is honoured only after the caps are decided.
 //!
 //! Beyond the base protocol this endpoint adds:
 //!
@@ -112,7 +132,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -126,8 +146,9 @@ const SPARQL_JSON: &str = "application/sparql-results+json";
 /// of [`HttpOptions::max_body`]. Bounds the pre-auth allocation in request
 /// parsing so a single header can't make the server reserve arbitrary memory or
 /// panic on capacity overflow. Shared by the simple server and the multi-DB
-/// `http_api` server. (`gserver` raises it to `conf.ini`'s
-/// `upload_max_body_size`, 1 GiB by default.)
+/// `http_api` server. (`gserver` sets it to `conf.ini`'s
+/// `upload_max_body_size`, 256 MiB by default; a request not authenticated
+/// from its head is held to [`HttpOptions::preauth_max_body`].)
 pub const MAX_REQUEST_BODY: usize = 256 * 1024 * 1024; // 256 MiB
 
 /// Connection-handling settings shared by [`Server`] and
@@ -157,16 +178,99 @@ pub struct HttpOptions {
     /// Write timeout for responses (default 30 s): a client that stops reading
     /// cannot pin a worker forever.
     pub write_timeout: Duration,
+    /// Minimum average rate, in bytes per second, at which a request body
+    /// must arrive (default [`DEFAULT_MIN_BODY_RATE`], 64 KiB/s), after a
+    /// grace of [`read_timeout`](Self::read_timeout): `t` after the end of
+    /// its head, at least `(t - read_timeout) * min_body_rate` bytes of it
+    /// must have been received, or the connection is closed. The allowance
+    /// grows with the bytes actually received (what the client declares in
+    /// `Content-Length` earns it nothing), so a client trickling a body in
+    /// cannot hold a worker of the bounded pool for longer than
+    /// `read_timeout` plus what it really sent at that rate — never longer
+    /// than `read_timeout + n / min_body_rate` for a body of `n` bytes. `0`
+    /// turns this off: then only no single read may wait longer than
+    /// `read_timeout`. `conf.ini`: `min_body_rate`.
+    ///
+    /// The same floor applies to a **streamed response** (a file download,
+    /// `write_response_streamed`) read by its client: after a grace of
+    /// [`write_timeout`](Self::write_timeout), the bytes the connection has
+    /// taken so far must keep up this rate, or the connection is closed. A
+    /// client draining a download a few bytes at a time cannot hold its
+    /// worker (and its download slot) for longer than `write_timeout + n /
+    /// min_body_rate` for `n` bytes.
+    pub min_body_rate: u64,
+    /// Most connections one client IP address may have open at once, those
+    /// waiting for a worker included (default [`DEFAULT_MAX_CONNS_PER_IP`],
+    /// 64; `0`: no limit). A further connection from that address is closed
+    /// as soon as it is accepted, so one client cannot take every worker and
+    /// queue place. Clients behind one NAT or proxy share an address: raise
+    /// it for them. `conf.ini`: `max_conns_per_ip`.
+    pub max_conns_per_ip: usize,
     /// Maximum request body in bytes (default [`MAX_REQUEST_BODY`]); larger
-    /// requests are answered `413` without reading the body.
+    /// requests are answered `413` without reading the body. Only a request
+    /// authenticated from its head, on a route that carries payloads, may
+    /// carry this much: every other one is held to
+    /// [`preauth_max_body`](Self::preauth_max_body) (see [`crate::preauth`]).
+    /// `gserver`: `upload_max_body_size`.
     pub max_body: usize,
-    /// Add `Access-Control-Allow-Origin: *` to every response and answer
-    /// `OPTIONS` preflight requests (default on).
+    /// The body cap of a request before it is authenticated (default
+    /// [`PREAUTH_MAX_BODY`](crate::preauth::PREAUTH_MAX_BODY), 64 MiB;
+    /// never more than [`max_body`](Self::max_body)): every route, every
+    /// client whose request head carries no valid credentials. `gserver`:
+    /// `preauth_max_body_size`.
+    pub preauth_max_body: usize,
+    /// The request-body bytes all connections may hold in memory at once
+    /// (default [`DEFAULT_BODY_BUDGET`](crate::preauth::DEFAULT_BODY_BUDGET),
+    /// 512 MiB; never less than [`max_body`](Self::max_body)), charged as
+    /// they arrive: a request that would exceed it is answered `503`.
+    /// `gserver`: `request_body_budget`.
+    pub body_budget: usize,
+    /// CORS processing (default on): answer `OPTIONS` preflights directly
+    /// and add `Access-Control-Allow-Origin` to the responses — for the
+    /// origins [`cors_allow_origin`](Self::cors_allow_origin) lists only.
     pub cors: bool,
+    /// The origins (`scheme://host[:port]`) whose web pages may call the
+    /// server cross-origin: they get `Access-Control-Allow-Origin` (and
+    /// `Vary: Origin`), their preflights are answered, and their
+    /// state-changing requests are accepted. Empty by default: no foreign
+    /// origin. `*` restores upstream's `Access-Control-Allow-Origin: *` on
+    /// every response (any web page could then read the answers and send
+    /// writes through a visitor's browser). `conf.ini`: `cors_allow_origin`.
+    pub cors_allow_origin: Vec<String>,
+    /// Host names a request arriving over loopback may carry in its `Host`
+    /// header besides the ones always accepted — IP literals, `localhost`
+    /// (and `*.localhost`), and names without a dot. Any other name is
+    /// refused with `403`: a DNS-rebinding page (`http://attacker.example`
+    /// re-resolved to 127.0.0.1) cannot reach a loopback server. `*` turns
+    /// the check off. Empty by default. `conf.ini`: `allowed_hosts`.
+    pub allowed_hosts: Vec<String>,
+    /// Upstream behaviour (default off): let `GET /sparql` run a SPARQL
+    /// UPDATE and `/update` accept a `text/plain` or `multipart/form-data`
+    /// body. Off, an UPDATE must be POSTed (SPARQL 1.1 Protocol), and
+    /// `/update` refuses those two types (`415`) — the ones besides forms a
+    /// web page can POST cross-site without a CORS preflight; it takes
+    /// `application/sparql-update`, a form, an unlabelled body, or another
+    /// type (which a browser sends only after a preflight). `conf.ini`:
+    /// `allow_get_update`.
+    pub allow_get_update: bool,
+    /// Treat a loopback peer as a local client even when it forwards
+    /// `Forwarded` / `X-Forwarded-For` / `X-Real-IP` (upstream behaviour;
+    /// default off). Off, such a request comes from a reverse proxy on this
+    /// machine, not from a local client: it loses the loopback privileges
+    /// (the unauthenticated single-database mode, root's default password,
+    /// the `/api` layer's `trust_inner_localhost`). `conf.ini`:
+    /// `trust_proxy_headers`.
+    pub trust_proxy_headers: bool,
 }
 
 /// The default worker-pool size (gStore's `thread_num` default).
 pub const DEFAULT_THREADS: usize = 30;
+
+/// The default of [`HttpOptions::min_body_rate`]: 64 KiB/s.
+pub const DEFAULT_MIN_BODY_RATE: u64 = 64 * 1024;
+
+/// The default of [`HttpOptions::max_conns_per_ip`].
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
 
 impl Default for HttpOptions {
     fn default() -> Self {
@@ -177,8 +281,16 @@ impl Default for HttpOptions {
             keep_alive_max: 100,
             read_timeout: CONN_READ_TIMEOUT,
             write_timeout: CONN_READ_TIMEOUT,
+            min_body_rate: DEFAULT_MIN_BODY_RATE,
+            max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
             max_body: MAX_REQUEST_BODY,
+            preauth_max_body: crate::preauth::PREAUTH_MAX_BODY,
+            body_budget: crate::preauth::DEFAULT_BODY_BUDGET,
             cors: true,
+            cors_allow_origin: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allow_get_update: false,
+            trust_proxy_headers: false,
         }
     }
 }
@@ -294,8 +406,9 @@ struct ServerInner {
     /// Set (under the `db` lock) when the in-memory database has changes that
     /// are not yet saved to [`dir`](Self::dir); cleared by a successful save.
     dirty: AtomicBool,
-    /// Optional HTTP Basic credentials. `None` ⇒ the server is open.
-    auth: Option<(String, String)>,
+    /// Optional HTTP Basic credentials (with their failed-login lockout).
+    /// `None` ⇒ the server is open.
+    auth: Option<SingleAuth>,
     /// The directory the database was loaded from / is persisted to. `None` ⇒
     /// in-memory only (nothing is ever saved).
     dir: Option<PathBuf>,
@@ -312,6 +425,93 @@ struct ServerInner {
     /// graph function may run for as long as its `maxIter` says — stops at
     /// its next check and releases the database for the final save.
     cancel: Arc<AtomicBool>,
+    /// How long one statement may run (`Duration::ZERO`: no limit; see
+    /// [`Server::with_query_timeout`]).
+    query_timeout: Duration,
+    /// The most bytes one serialized answer may take (`0`: no limit; see
+    /// [`Server::with_max_result_bytes`]).
+    max_result_bytes: u64,
+}
+
+/// The single-database server's HTTP Basic credentials and their
+/// failed-login lockout ([`LoginLockout`](crate::gapi::ipfilter::LoginLockout),
+/// review http#6 / sec#7): failures are counted per presented user name and
+/// client address, and while one is locked its requests are answered `429`
+/// (with `Retry-After`) without being compared. Clones share the lockout
+/// (the pre-body hook of [`crate::preauth`] holds one).
+#[derive(Clone)]
+pub(crate) struct SingleAuth {
+    user: String,
+    pass: String,
+    lockout: Arc<crate::gapi::ipfilter::LoginLockout>,
+}
+
+/// How [`SingleAuth::check`] judged a request's credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SingleAuthCheck {
+    /// The credentials match.
+    Valid,
+    /// Missing or wrong (a wrong one was counted).
+    Invalid,
+    /// The presented user is locked out at this address (nothing
+    /// compared): for how long, and by which lock.
+    Locked(crate::gapi::ipfilter::LockRefusal),
+}
+
+impl SingleAuth {
+    pub(crate) fn new(user: &str, pass: &str) -> SingleAuth {
+        SingleAuth {
+            user: user.to_string(),
+            pass: pass.to_string(),
+            lockout: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lockout_for_tests(&self) -> &crate::gapi::ipfilter::LoginLockout {
+        &self.lockout
+    }
+
+    /// The user name a decoded Basic token (`user:pass` bytes) presents.
+    fn presented_user(decoded: &[u8]) -> String {
+        let user = decoded
+            .iter()
+            .position(|&b| b == b':')
+            .map_or(decoded, |i| &decoded[..i]);
+        String::from_utf8_lossy(user).into_owned()
+    }
+
+    /// Whether the decoded Basic token `decoded` matches — unless its user is
+    /// locked out at `ip` (then `false`, without comparing). Records nothing:
+    /// the pre-body hook's check, which the handler repeats after the body.
+    pub(crate) fn accepts(&self, decoded: &[u8], ip: &str) -> bool {
+        self.lockout
+            .refusal(&Self::presented_user(decoded), ip)
+            .is_none()
+            && ct_eq(decoded, format!("{}:{}", self.user, self.pass).as_bytes())
+    }
+
+    /// Check `req`'s `Authorization: Basic` header from client `ip`, and
+    /// record the outcome: a wrong one counts against its user name at
+    /// `ip`, a valid one clears that count. A request without credentials is
+    /// [`Invalid`](SingleAuthCheck::Invalid) without counting (a browser's
+    /// first request before it prompts).
+    pub(crate) fn check(&self, req: &Request, ip: &str) -> SingleAuthCheck {
+        let Some(decoded) = req.basic_token() else {
+            return SingleAuthCheck::Invalid;
+        };
+        let user = Self::presented_user(&decoded);
+        if let Some(refusal) = self.lockout.refusal_detail(&user, ip) {
+            return SingleAuthCheck::Locked(refusal);
+        }
+        if ct_eq(&decoded, format!("{}:{}", self.user, self.pass).as_bytes()) {
+            self.lockout.note_success(&user, ip);
+            SingleAuthCheck::Valid
+        } else {
+            self.lockout.note_failure(&user, ip);
+            SingleAuthCheck::Invalid
+        }
+    }
 }
 
 impl Server {
@@ -336,6 +536,8 @@ impl Server {
                 check_point: true,
                 closing: AtomicBool::new(false),
                 cancel: Arc::new(AtomicBool::new(false)),
+                query_timeout: crate::config::DEFAULT_QUERY_TIMEOUT,
+                max_result_bytes: crate::config::DEFAULT_MAX_RESULT_BYTES,
             }),
             listener: Mutex::new(Some(listener)),
             addr,
@@ -413,7 +615,37 @@ impl Server {
         self
     }
 
+    /// Stop a statement that runs longer than `timeout` (`conf.ini`'s
+    /// `query_timeout`; default [`DEFAULT_QUERY_TIMEOUT`](crate::config::DEFAULT_QUERY_TIMEOUT),
+    /// `Duration::ZERO` = no limit): it is cancelled at its next check,
+    /// releasing the database — so an UPDATE queued behind a runaway read
+    /// runs — and answered `503` "query timed out" (review sec#10).
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Server {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.query_timeout = timeout;
+        }
+        self
+    }
+
+    /// Refuse an answer whose serialization passes `bytes` (`conf.ini`'s
+    /// `max_result_bytes`; default
+    /// [`DEFAULT_MAX_RESULT_BYTES`](crate::config::DEFAULT_MAX_RESULT_BYTES),
+    /// `0` = no limit): a buffered answer is replaced by `503` "result too
+    /// large" as soon as it passes the budget; a streamed one
+    /// (`?stream=true`, its status already sent) is cut off there, without
+    /// the closing chunk (review sec#10).
+    pub fn with_max_result_bytes(mut self, bytes: u64) -> Server {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.max_result_bytes = bytes;
+        }
+        self
+    }
+
     /// Require HTTP Basic auth with these credentials on every request.
+    /// Failed attempts are throttled per presented user name and client
+    /// address: after four, that name is locked for the address — 1 s at
+    /// first, doubling with each further failure up to 15 min — and its
+    /// requests are answered `429` without being checked (review http#6).
     ///
     /// ```no_run
     /// # use gstore::{Database, server::Server};
@@ -426,7 +658,7 @@ impl Server {
         // succeeds. (If it were somehow already shared we'd silently keep the
         // open config, but the builder contract prevents that.)
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.auth = Some((user.to_string(), pass.to_string()));
+            inner.auth = Some(SingleAuth::new(user, pass));
         }
         self
     }
@@ -468,21 +700,29 @@ impl Server {
     /// grace period to finish (statements still running then are cancelled),
     /// unsaved changes are saved, and a [`ShutdownReport`] is returned.
     pub fn serve_forever(&self) -> ShutdownReport {
-        let drained = run_accept_loop(&self.listener, &self.life, self.grace, &self.http, |acc| {
-            let inner = Arc::clone(&self.inner);
-            Box::new(move || {
-                let ctl = acc.stream.try_clone().ok();
-                serve_connection(
-                    acc.stream,
-                    ctl.as_ref(),
-                    Some(acc.peer),
-                    acc.guard,
-                    &acc.env,
-                    |s, req, meta| inner.handle(s, req, meta),
-                );
-            })
-        });
-        self.finish_shutdown(drained)
+        // The body caps, budget and pre-body hook of this run (see
+        // `crate::preauth`).
+        let ingest = crate::preauth::single_db_ingest(&self.http, &self.inner.auth, self.addr);
+        let (drained, workers) =
+            run_accept_loop(&self.listener, &self.life, self.grace, &self.http, |acc| {
+                let inner = Arc::clone(&self.inner);
+                let mut acc = acc;
+                acc.env.ingest = Arc::clone(&ingest);
+                Box::new(move || {
+                    let ctl = acc.stream.try_clone().ok();
+                    serve_connection(
+                        acc.stream,
+                        ctl.as_ref(),
+                        Some(acc.peer),
+                        acc.guard,
+                        &acc.env,
+                        |s, req, meta| inner.handle(s, req, meta),
+                    );
+                })
+            });
+        let report = self.finish_shutdown(drained);
+        join_workers(workers);
+        report
     }
 
     /// Like [`serve_forever`](Self::serve_forever) but terminates TLS
@@ -490,26 +730,34 @@ impl Server {
     /// from `config` (see [`load_tls_config`]). Requires the `tls` feature.
     #[cfg(feature = "tls")]
     pub fn serve_forever_tls(&self, config: Arc<rustls::ServerConfig>) -> ShutdownReport {
-        let drained = run_accept_loop(&self.listener, &self.life, self.grace, &self.http, |acc| {
-            let inner = Arc::clone(&self.inner);
-            let config = Arc::clone(&config);
-            Box::new(move || {
-                let Ok(conn) = rustls::ServerConnection::new(config) else {
-                    return;
-                };
-                let ctl = acc.stream.try_clone().ok();
-                let tls = rustls::StreamOwned::new(conn, acc.stream);
-                serve_connection(
-                    tls,
-                    ctl.as_ref(),
-                    Some(acc.peer),
-                    acc.guard,
-                    &acc.env,
-                    |s, req, meta| inner.handle(s, req, meta),
-                );
-            })
-        });
-        self.finish_shutdown(drained)
+        // The body caps, budget and pre-body hook of this run (see
+        // `crate::preauth`).
+        let ingest = crate::preauth::single_db_ingest(&self.http, &self.inner.auth, self.addr);
+        let (drained, workers) =
+            run_accept_loop(&self.listener, &self.life, self.grace, &self.http, |acc| {
+                let inner = Arc::clone(&self.inner);
+                let config = Arc::clone(&config);
+                let mut acc = acc;
+                acc.env.ingest = Arc::clone(&ingest);
+                Box::new(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
+                    let ctl = acc.stream.try_clone().ok();
+                    let tls = rustls::StreamOwned::new(conn, acc.stream);
+                    serve_connection(
+                        tls,
+                        ctl.as_ref(),
+                        Some(acc.peer),
+                        acc.guard,
+                        &acc.env,
+                        |s, req, meta| inner.handle(s, req, meta),
+                    );
+                })
+            });
+        let report = self.finish_shutdown(drained);
+        join_workers(workers);
+        report
     }
 
     /// The tail of a graceful shutdown: save unsaved changes (if a directory is
@@ -545,6 +793,20 @@ impl Server {
             }
         }
         report
+    }
+}
+
+/// Join a stopped server's connection workers (at most
+/// [`THREAD_JOIN_WAIT`]), so an embedder that stops a server and starts
+/// another in the same process is not left with the old one's threads
+/// (and what they hold) — logging any still serving a connection then.
+pub(crate) fn join_workers(workers: WorkerThreads) {
+    let lingering = workers.join(THREAD_JOIN_WAIT);
+    if lingering > 0 {
+        crate::gs_warn!(
+            "shutdown: {lingering} connection worker thread(s) still serving a connection were \
+             left to finish on their own"
+        );
     }
 }
 
@@ -717,7 +979,10 @@ pub(crate) type Job = Box<dyn FnOnce() + Send + 'static>;
 /// What the accept loop hands to a server's job factory for each accepted
 /// connection.
 pub(crate) struct Accepted {
-    pub(crate) stream: TcpStream,
+    /// The socket (it dereferences to its [`TcpStream`]); serve the
+    /// connection on it, directly or under TLS, so that the request deadlines
+    /// apply to every socket read (see [`ConnSocket`]).
+    pub(crate) stream: ConnSocket,
     pub(crate) peer: SocketAddr,
     /// Counts the connection's first request as in flight from the moment it
     /// was accepted (so a shutdown waits for it, bounded by the grace period).
@@ -730,6 +995,9 @@ pub(crate) struct Accepted {
 pub(crate) struct ConnEnv {
     life: Arc<Lifecycle>,
     opts: Arc<HttpOptions>,
+    /// The body caps, the body budget and the pre-body hook (see
+    /// [`crate::preauth`]); a server's `serve_forever` installs its own.
+    pub(crate) ingest: Arc<crate::preauth::Ingest>,
     /// Connections accepted but not yet picked up by a worker.
     waiting: Arc<AtomicUsize>,
 }
@@ -749,35 +1017,103 @@ pub(crate) const WORKER_STACK_SIZE: usize = if cfg!(debug_assertions) {
     8 << 20
 };
 
-/// A fixed set of worker threads fed through a bounded queue. Dropping the
-/// pool closes the queue: the workers finish what is queued, then exit.
+/// A fixed set of worker threads fed through a bounded queue. Closing the
+/// pool ([`close`](Self::close)) closes the queue: the workers finish what
+/// is queued, then exit — and the threads are handed back to be joined.
 struct WorkerPool {
     /// `None` when not a single worker thread could be started — jobs then run
     /// inline on the accepting thread (degraded, but still serving).
     tx: Option<SyncSender<Job>>,
     waiting: Arc<AtomicUsize>,
+    threads: WorkerThreads,
 }
+
+/// The threads of a closed [`WorkerPool`] (or of any set of server threads
+/// that count their exits in `exited`), to be joined, bounded, once a
+/// server stopped (review conc#14).
+pub(crate) struct WorkerThreads {
+    threads: Vec<thread::JoinHandle<()>>,
+    /// How many of them ended (each counts itself when its loop returns, or
+    /// unwinds), and its notification.
+    exited: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl WorkerThreads {
+    fn new() -> WorkerThreads {
+        WorkerThreads {
+            threads: Vec::new(),
+            exited: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    /// Wait — at most `wait` — for every thread to end, and join them.
+    /// Returns how many were still running (left detached: each ends with
+    /// the connection it serves).
+    pub(crate) fn join(self, wait: Duration) -> usize {
+        let deadline = Instant::now() + wait;
+        let total = self.threads.len();
+        let (count, cv) = &*self.exited;
+        let mut ended = locked(count);
+        while *ended < total {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            ended = cv
+                .wait_timeout(ended, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        // Every thread counted its exit: each has left its loop (joining
+        // waits only for its last steps). Otherwise join the ones done.
+        let all = *ended >= total;
+        drop(ended);
+        let mut lingering = 0;
+        for t in self.threads {
+            if all || t.is_finished() {
+                let _ = t.join();
+            } else {
+                lingering += 1;
+            }
+        }
+        lingering
+    }
+}
+
+/// How long a server that stopped waits for each kind of its threads (its
+/// connection workers, its background statistics refreshes) to end before
+/// it returns from `serve_forever` without them.
+pub(crate) const THREAD_JOIN_WAIT: Duration = Duration::from_secs(2);
 
 impl WorkerPool {
     fn start(threads: usize, queue_len: usize, waiting: Arc<AtomicUsize>) -> WorkerPool {
         let (tx, rx) = mpsc::sync_channel::<Job>(queue_len);
         let rx = Arc::new(Mutex::new(rx));
-        let mut started = 0;
+        let mut handles = WorkerThreads::new();
         for i in 0..threads.max(1) {
             let rx = Arc::clone(&rx);
             let waiting = Arc::clone(&waiting);
+            let exited = Arc::clone(&handles.exited);
             let spawned = thread::Builder::new()
                 .name(format!("gstore-http-{i}"))
                 .stack_size(WORKER_STACK_SIZE)
-                .spawn(move || worker_loop(&rx, &waiting));
-            if spawned.is_ok() {
-                started += 1;
+                .spawn(move || worker_loop(&rx, &waiting, &exited));
+            if let Ok(t) = spawned {
+                handles.threads.push(t);
             }
         }
         WorkerPool {
-            tx: (started > 0).then_some(tx),
+            tx: (!handles.threads.is_empty()).then_some(tx),
             waiting,
+            threads: handles,
         }
+    }
+
+    /// Close the queue — the workers serve what is queued, then exit — and
+    /// hand back their threads.
+    fn close(self) -> WorkerThreads {
+        drop(self.tx);
+        self.threads
     }
 
     /// Queue `job` for a worker. While the queue is full the caller (the
@@ -807,11 +1143,20 @@ impl WorkerPool {
     }
 }
 
-fn worker_loop(rx: &Mutex<Receiver<Job>>, waiting: &AtomicUsize) {
+fn worker_loop(rx: &Mutex<Receiver<Job>>, waiting: &AtomicUsize, exited: &(Mutex<usize>, Condvar)) {
+    /// Counts the worker's exit, also when it unwinds.
+    struct Exit<'a>(&'a (Mutex<usize>, Condvar));
+    impl Drop for Exit<'_> {
+        fn drop(&mut self) {
+            *locked(&self.0 .0) += 1;
+            self.0 .1.notify_all();
+        }
+    }
+    let _exit = Exit(exited);
     loop {
         let job = locked(rx).recv();
         let Ok(job) = job else {
-            return; // the pool was dropped and the queue is drained
+            return; // the pool was closed and the queue is drained
         };
         waiting.fetch_sub(1, Ordering::SeqCst);
         // A panic is contained to this connection; the worker keeps serving.
@@ -825,14 +1170,17 @@ fn worker_loop(rx: &Mutex<Receiver<Job>>, waiting: &AtomicUsize) {
 /// set and an [`InFlightGuard`]) into a job with `make_job` and run it on a
 /// bounded [`WorkerPool`] (sized by `opts`), until a shutdown is requested;
 /// then close the listener and wait — at most `grace` — for the in-flight
-/// requests to finish. Returns whether they all did.
+/// requests to finish. Returns whether they all did, and the pool's worker
+/// threads (for the caller to join once its shutdown is done, see
+/// [`WorkerThreads::join`]).
 pub(crate) fn run_accept_loop(
     listener: &Mutex<Option<TcpListener>>,
     life: &Arc<Lifecycle>,
     grace: Duration,
     opts: &HttpOptions,
     mut make_job: impl FnMut(Accepted) -> Job,
-) -> bool {
+) -> (bool, WorkerThreads) {
+    let mut workers = WorkerThreads::new();
     // Accept on a clone of the socket so the `Mutex` is not held while blocked.
     let sock = locked(listener).as_ref().and_then(|l| l.try_clone().ok());
     if let Some(sock) = sock {
@@ -840,24 +1188,50 @@ pub(crate) fn run_accept_loop(
         let env = ConnEnv {
             life: Arc::clone(life),
             opts: Arc::new(opts.clone()),
+            ingest: Arc::new(crate::preauth::Ingest::new(opts, None)),
             waiting: Arc::clone(&waiting),
         };
         let pool = WorkerPool::start(opts.threads, opts.queue_len, waiting);
         // When `accept` failures were last logged (at most once a second).
         let mut accept_error_logged: Option<std::time::Instant> = None;
+        // The per-address cap, and when a refusal was last logged (at most
+        // once a second).
+        let per_ip = IpLimiter::new(opts.max_conns_per_ip);
+        let mut refusal_logged: Option<Instant> = None;
+        let limits = ReadLimits {
+            read_timeout: opts.read_timeout,
+            write_timeout: opts.write_timeout,
+            min_body_rate: opts.min_body_rate,
+        };
         while !life.stopping() {
             match sock.accept() {
                 Ok((stream, peer)) => {
                     if life.stopping() {
                         break; // the wake-up self-connection (or a late client)
                     }
+                    // An address already holding its share of connections
+                    // gets no more: closed at once, before any worker or
+                    // queue place is spent on it.
+                    let Some(slot) = per_ip.admit(peer.ip()) else {
+                        if refusal_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                            crate::gs_warn!(
+                                "refused a connection from {}: it already has {} open \
+                                 ([server] max_conns_per_ip)",
+                                peer.ip(),
+                                opts.max_conns_per_ip
+                            );
+                            refusal_logged = Some(Instant::now());
+                        }
+                        drop(stream);
+                        continue;
+                    };
                     let _ = stream.set_read_timeout(Some(opts.read_timeout));
                     let _ = stream.set_write_timeout(Some(opts.write_timeout));
                     // Responses go out as one write; don't let Nagle hold back
                     // a kept-alive connection's next response.
                     let _ = stream.set_nodelay(true);
                     let job = make_job(Accepted {
-                        stream,
+                        stream: ConnSocket::new(stream, limits, slot),
                         peer,
                         guard: life.enter(),
                         env: env.clone(),
@@ -878,11 +1252,11 @@ pub(crate) fn run_accept_loop(
         }
         // Queued connections are still served (they hold in-flight guards);
         // the workers exit once the queue is drained.
-        drop(pool);
+        workers = pool.close();
     }
     // Close both descriptors so new connections are refused from now on.
     locked(listener).take();
-    life.wait_idle(grace)
+    (life.wait_idle(grace), workers)
 }
 
 // --- per-connection loop: keep-alive, CORS, body cap -------------------------
@@ -890,6 +1264,11 @@ pub(crate) fn run_accept_loop(
 /// How often an idle kept-alive connection re-checks for a shutdown or for
 /// connections waiting for its worker.
 const IDLE_POLL: Duration = Duration::from_millis(100);
+
+/// How long an idle kept-alive connection looks for a request on its way
+/// before it yields its worker to a waiting connection (see
+/// [`wait_for_request`]).
+const QUEUED_LOOK: Duration = Duration::from_millis(1);
 
 /// Longest accepted request line / header line, and most header lines.
 const MAX_HEADER_LINE: u64 = 64 * 1024;
@@ -911,19 +1290,85 @@ impl BadRequest {
         status: 413,
         message: "request body exceeds the maximum size",
     };
+    /// The request (head or body) did not arrive in time — a read deadline
+    /// passed (see [`ConnSocket`]).
+    const TIMED_OUT: BadRequest = BadRequest {
+        status: 400,
+        message: "bad request: the request did not arrive in time",
+    };
+    /// A header line that is not `name: value` with a token name right before
+    /// the colon (RFC 9112 §5.1), e.g. whitespace before the colon or an
+    /// obs-fold continuation line (§5.2).
+    const BAD_FIELD: BadRequest = BadRequest {
+        status: 400,
+        message: "bad request: malformed header field",
+    };
+    /// A control character (other than HTAB) in the request line, a header
+    /// line, a chunk-size line or a trailer — a bare CR or a NUL included
+    /// (RFC 9112 §2.2, RFC 9110 §5.5).
+    const BAD_CONTROL: BadRequest = BadRequest {
+        status: 400,
+        message: "bad request: control character in a request line, header or chunk line",
+    };
+    /// A body length that cannot be determined unambiguously (RFC 9112 §6):
+    /// `Content-Length` and `Transfer-Encoding` together, differing or
+    /// non-decimal `Content-Length` values, a transfer coding other than
+    /// exactly `chunked`, or a malformed chunk size.
+    const BAD_FRAMING: BadRequest = BadRequest {
+        status: 400,
+        message: "bad request: ambiguous or unsupported message framing \
+                  (Content-Length / Transfer-Encoding)",
+    };
+
+    /// A failed read: a timeout ([`TIMED_OUT`](Self::TIMED_OUT)) or else a
+    /// malformed or truncated request.
+    fn from_read(e: &io::Error) -> BadRequest {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            BadRequest::TIMED_OUT
+        } else {
+            BadRequest::MALFORMED
+        }
+    }
 }
 
-/// Per-response connection facts a request handler must honour: the headers
-/// to add to its response (`Connection`/`Keep-Alive`, CORS). The client's
-/// address is available through [`current_peer`].
+/// Per-request connection facts a request handler must honour: the headers
+/// to add to its response (`Connection`/`Keep-Alive`, CORS) and the verdict
+/// of the connection's browser policy ([`HttpOptions`]: `Host` / `Origin`
+/// admission, whether the client counts as local, `allow_get_update`). The
+/// client's address is available through [`current_peer`].
 pub(crate) struct ConnMeta {
     headers: Vec<(&'static str, String)>,
-    /// `Access-Control-Allow-Origin: *` is part of `headers`.
-    cors: bool,
+    /// The `Access-Control-Allow-Origin` value of this response (also in
+    /// `headers`): `*`, or the request's own `Origin` when it is listed.
+    allow_origin: Option<String>,
+    /// Why the request must be refused (`403`) before it is routed: a
+    /// foreign `Host` on a loopback connection, or a foreign `Origin` on a
+    /// state-changing request.
+    refusal: Option<&'static str>,
+    /// The client is local ([`peer_is_trusted_local`]).
+    local_trusted: bool,
+    /// The client is a reverse proxy on this machine whose forwarding
+    /// headers are not trusted (a loopback peer, not local).
+    forwarded: bool,
+    /// [`HttpOptions::allow_get_update`].
+    allow_get_update: bool,
 }
 
 impl ConnMeta {
-    fn new(keep_alive: bool, idle: Duration, remaining: usize, cors: bool) -> ConnMeta {
+    /// The facts for one response: keep-alive (`remaining` requests left on
+    /// the connection, `idle` timeout), and — for a parsed `req` — the CORS
+    /// header and the policy verdict of `opts`. Without a request (a
+    /// malformed one is answered) the policy allows nothing.
+    pub(crate) fn new(
+        keep_alive: bool,
+        idle: Duration,
+        remaining: usize,
+        opts: &HttpOptions,
+        req: Option<&Request>,
+    ) -> ConnMeta {
         let mut headers: Vec<(&'static str, String)> = Vec::new();
         if keep_alive {
             headers.push(("Connection", "keep-alive".to_string()));
@@ -934,10 +1379,35 @@ impl ConnMeta {
         } else {
             headers.push(("Connection", "close".to_string()));
         }
-        if cors {
-            headers.push(("Access-Control-Allow-Origin", "*".to_string()));
+        let origin = req.and_then(|r| r.header("origin"));
+        let allow_origin = if !opts.cors {
+            None
+        } else if origin_listed("*", &opts.cors_allow_origin) {
+            Some("*".to_string())
+        } else {
+            origin
+                .filter(|o| origin_listed(o, &opts.cors_allow_origin))
+                .map(str::to_string)
+        };
+        if let Some(o) = &allow_origin {
+            headers.push(("Access-Control-Allow-Origin", o.clone()));
         }
-        ConnMeta { headers, cors }
+        if opts.cors && !opts.cors_allow_origin.is_empty() && allow_origin.as_deref() != Some("*") {
+            // The answer depends on the request's Origin: caches must know.
+            headers.push(("Vary", "Origin".to_string()));
+        }
+        let peer = current_peer();
+        let loopback = peer.is_some_and(|p| ip_is_loopback(p.ip()));
+        ConnMeta {
+            headers,
+            allow_origin,
+            refusal: req.and_then(|r| admission_refusal(r, loopback, opts)),
+            local_trusted: req
+                .is_some_and(|r| peer_is_trusted_local(peer, r, opts.trust_proxy_headers)),
+            forwarded: req
+                .is_some_and(|r| loopback && r.is_forwarded() && !opts.trust_proxy_headers),
+            allow_get_update: opts.allow_get_update,
+        }
     }
 
     /// `extra` followed by this connection's headers, ready for
@@ -948,14 +1418,187 @@ impl ConnMeta {
         out
     }
 
-    /// The CORS header alone (for a streamed response, which always closes).
-    fn cors_headers(&self) -> Vec<(&'static str, &'static str)> {
-        if self.cors {
-            vec![("Access-Control-Allow-Origin", "*")]
-        } else {
-            Vec::new()
+    /// The CORS headers alone (for a streamed response, which always closes).
+    fn cors_headers(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        if let Some(o) = &self.allow_origin {
+            out.push(("Access-Control-Allow-Origin", o.as_str()));
+        }
+        out.extend(
+            self.headers
+                .iter()
+                .filter(|(k, _)| *k == "Vary")
+                .map(|(k, v)| (*k, v.as_str())),
+        );
+        out
+    }
+
+    /// Why the request is refused before routing (answer `403`), if it is:
+    /// see [`HttpOptions::allowed_hosts`] and
+    /// [`HttpOptions::cors_allow_origin`].
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        self.refusal
+    }
+
+    /// Whether the client counts as local ([`peer_is_trusted_local`]): the
+    /// loopback privileges (root's default password, the `/api` layer's
+    /// `trust_inner_localhost`) are granted to it only.
+    pub(crate) fn local_trusted(&self) -> bool {
+        self.local_trusted
+    }
+
+    /// Whether the client is a reverse proxy on this machine (a loopback
+    /// peer forwarding `Forwarded` / `X-Forwarded-For` / `X-Real-IP`) whose
+    /// headers are not trusted ([`HttpOptions::trust_proxy_headers`]).
+    pub(crate) fn forwarded(&self) -> bool {
+        self.forwarded
+    }
+
+    /// [`HttpOptions::allow_get_update`].
+    pub(crate) fn allow_get_update(&self) -> bool {
+        self.allow_get_update
+    }
+}
+
+/// Message of a refused `Host` (see [`HttpOptions::allowed_hosts`]).
+const HOST_REFUSED: &str = "request refused: a request arriving over loopback must name a local \
+     host (an IP address, localhost, or a name without a dot) in its Host header; add the \
+     name to [server] allowed_hosts to serve it";
+
+/// Message of a refused cross-origin write (see
+/// [`HttpOptions::cors_allow_origin`]).
+const ORIGIN_REFUSED: &str = "request refused: a state-changing request from a foreign web \
+     origin (its Origin header names neither this server nor an origin listed in [server] \
+     cors_allow_origin)";
+
+/// Message of a refused proxied request to a server without credentials
+/// (see [`HttpOptions::trust_proxy_headers`]).
+const FORWARDED_REFUSED: &str = "request refused: this server has no authentication and serves \
+     local clients only, but the request was forwarded by a proxy (Forwarded / X-Forwarded-For \
+     / X-Real-IP); serve it through the authenticated multi-database API, or set [server] \
+     trust_proxy_headers=on if the proxy forwards local clients only";
+
+/// Message of a refused `GET` UPDATE (see [`HttpOptions::allow_get_update`]).
+pub(crate) const GET_UPDATE_REFUSED: &str = "a SPARQL UPDATE is not run over GET (SPARQL 1.1 \
+     Protocol): POST it to /update (set [server] allow_get_update=on to restore the upstream \
+     behaviour)";
+
+/// Message of a refused `/update` body type (`415`; see
+/// [`HttpOptions::allow_get_update`] and [`BodyKind::Simple`]).
+pub(crate) const UPDATE_BODY_REFUSED: &str = "/update takes an application/sparql-update or \
+     application/x-www-form-urlencoded body, not text/plain or multipart/form-data (set \
+     [server] allow_get_update=on to accept them, as upstream does)";
+
+/// Whether the SPARQL text `q` is an UPDATE, by a parse alone (nothing
+/// runs). A text holding none of the keywords an update starts with
+/// (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `DROP`, `CREATE`, `WITH`, `ADD`,
+/// `MOVE`, `COPY`, in any case) is a query without being parsed, so a
+/// `GET` query is not parsed twice.
+pub(crate) fn is_update_text(q: &str) -> bool {
+    const STARTS: [&[u8]; 10] = [
+        b"INSERT", b"DELETE", b"LOAD", b"CLEAR", b"DROP", b"CREATE", b"WITH", b"ADD", b"MOVE",
+        b"COPY",
+    ];
+    let b = q.as_bytes();
+    // A backslash (an escape sequence) is parsed whatever it spells.
+    let maybe = b.contains(&b'\\')
+        || STARTS
+            .iter()
+            .any(|kw| b.windows(kw.len()).any(|w| w.eq_ignore_ascii_case(kw)));
+    maybe && Statement::parse(q).is_ok_and(|stmt| stmt.is_update())
+}
+
+/// Whether `origin` is one of `list` (case-insensitive, a trailing `/`
+/// ignored). `*` in the list matches only the query `*`.
+fn origin_listed(origin: &str, list: &[String]) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    let origin = norm(origin);
+    list.iter().any(|o| norm(o) == origin)
+}
+
+/// The browser policy's verdict on a request (`None`: admitted): on a
+/// loopback connection the `Host` must be local; a state-changing request
+/// (any method but `GET`, `HEAD` and `OPTIONS`) with an `Origin` header must
+/// come from this server's own origin or a listed one.
+fn admission_refusal(req: &Request, loopback: bool, opts: &HttpOptions) -> Option<&'static str> {
+    browser_refusal(
+        &req.method,
+        req.header("host"),
+        req.header("origin"),
+        loopback,
+        opts,
+    )
+}
+
+/// [`admission_refusal`] of a request's `method` and its `Host` and
+/// `Origin` header values — also applied to a request head before its body
+/// is read ([`crate::preauth`]), so a request refused after its body never
+/// earns the upload cap.
+pub(crate) fn browser_refusal(
+    method: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+    loopback: bool,
+    opts: &HttpOptions,
+) -> Option<&'static str> {
+    if loopback && host.is_some_and(|h| !host_allowed(h, &opts.allowed_hosts)) {
+        return Some(HOST_REFUSED);
+    }
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        if let Some(origin) = origin {
+            // `get`, not slicing: a header may hold any UTF-8, and this runs
+            // outside the handlers' panic isolation.
+            let same = host.is_some_and(|h| {
+                let o = origin.trim().trim_end_matches('/');
+                ["http://", "https://"].iter().any(|scheme| {
+                    o.get(..scheme.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+                        && o.get(scheme.len()..)
+                            .is_some_and(|rest| rest.eq_ignore_ascii_case(h.trim()))
+                })
+            });
+            if !same
+                && !origin_listed(origin, &opts.cors_allow_origin)
+                && !origin_listed("*", &opts.cors_allow_origin)
+            {
+                return Some(ORIGIN_REFUSED);
+            }
         }
     }
+    None
+}
+
+/// Whether a `Host` header value names a local host: an IP literal (a
+/// browser sends one only for a URL naming that address, so it cannot be a
+/// rebound name), `localhost` or `*.localhost`, a name without a dot (not
+/// registrable in public DNS), or a name of `allowed` (`*`: any).
+fn host_allowed(host: &str, allowed: &[String]) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return true; // as no Host header: no name to check
+    }
+    if host.starts_with('[') {
+        // `[v6]` or `[v6]:port`
+        return host.find(']').is_some_and(|end| {
+            host[1..end].parse::<Ipv6Addr>().is_ok()
+                && (host.len() == end + 1 || host[end + 1..].starts_with(':'))
+        });
+    }
+    let name = match host.rsplit_once(':') {
+        Some((n, port)) if port.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => host,
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if name.parse::<Ipv4Addr>().is_ok() || name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    if !name.is_empty() && !name.contains('.') && !name.contains(':') {
+        return true;
+    }
+    allowed.iter().any(|a| {
+        let a = a.trim().trim_end_matches('.');
+        a == "*" || a.eq_ignore_ascii_case(&name)
+    })
 }
 
 thread_local! {
@@ -971,6 +1614,38 @@ thread_local! {
 #[allow(dead_code)]
 pub(crate) fn current_peer() -> Option<SocketAddr> {
     CURRENT_PEER.with(Cell::get)
+}
+
+/// The headers a reverse proxy forwards its client's address in (lowercase):
+/// a loopback peer sending one of them speaks for another client (see
+/// [`peer_is_trusted_local`]; the pre-body hook of [`crate::preauth`] applies
+/// the same rule to a request head).
+pub(crate) const FORWARDING_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
+
+/// Whether the client of `req` counts as **local** — the one predicate
+/// behind the loopback privileges (the unauthenticated single-database
+/// mode, root's default password, the `/api` layer's
+/// `trust_inner_localhost`): its TCP `peer` is a loopback address, and it
+/// is not a reverse proxy on this machine — it forwards none of
+/// `Forwarded`, `X-Forwarded-For`, `X-Real-IP` — unless
+/// `trust_proxy_headers` (upstream behaviour: every loopback peer is local).
+pub(crate) fn peer_is_trusted_local(
+    peer: Option<SocketAddr>,
+    req: &Request,
+    trust_proxy_headers: bool,
+) -> bool {
+    peer.is_some_and(|p| ip_is_loopback(p.ip())) && (trust_proxy_headers || !req.is_forwarded())
+}
+
+/// A loopback address, IPv4-mapped IPv6 (`::ffff:127.0.0.1`, a dual-stack
+/// listener's view of an IPv4 client) included.
+pub(crate) fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 /// Serve one connection: read requests and hand each to `handle` — which
@@ -1032,11 +1707,13 @@ pub(crate) fn serve_connection<S: Read + Write>(
                 g
             }
         };
-        let (req, info) = match read_request(&mut reader, opts.max_body, opts.read_timeout) {
+        // `_body` keeps the body's share of the budget until the response is
+        // written (the end of the iteration).
+        let (req, info, _body) = match read_request(&mut reader, &env.ingest, opts.read_timeout) {
             Ok(None) => return, // closed before sending anything
             Ok(Some(r)) => r,
             Err(bad) => {
-                let meta = ConnMeta::new(false, idle, 0, opts.cors);
+                let meta = ConnMeta::new(false, idle, 0, opts, None);
                 let stream = &mut reader.get_mut().inner;
                 stream.start_response(false);
                 let _ = handle(stream, Err(bad), &meta);
@@ -1053,12 +1730,24 @@ pub(crate) fn serve_connection<S: Read + Write>(
         if let Some(m) = hint_max {
             max_requests = max_requests.min(m.max(1));
         }
+        // While connections wait for a worker this response closes the
+        // connection — and says so — giving the worker up, instead of
+        // promising keep-alive and closing the idle connection a moment
+        // later, when the client may be sending its next request (review
+        // http#15). A next request already received is served first.
         let keep = ctl.is_some()
             && !idle.is_zero()
             && served < max_requests
             && wants_keep_alive(&req, info.http10)
-            && !life.stopping();
-        let meta = ConnMeta::new(keep, idle, max_requests.saturating_sub(served), opts.cors);
+            && !life.stopping()
+            && (env.waiting.load(Ordering::SeqCst) == 0 || !reader.buffer().is_empty());
+        let meta = ConnMeta::new(
+            keep,
+            idle,
+            max_requests.saturating_sub(served),
+            opts,
+            Some(&req),
+        );
         let stream = &mut reader.get_mut().inner;
         // A response to HEAD is written like any other, minus its body.
         stream.start_response(req.method.eq_ignore_ascii_case("HEAD"));
@@ -1138,10 +1827,12 @@ impl<S: Write> Write for ResponseSink<S> {
 }
 
 /// The connection's transport plus an optional deadline: while one is set,
-/// every read first narrows the socket's read timeout to the time left (and
-/// fails once it has passed), so a request head must arrive *in full* within
-/// [`HttpOptions::read_timeout`] — a client dripping one byte at a time cannot
-/// hold a worker of the bounded pool indefinitely.
+/// it is published to the socket reads underneath ([`ConnSocket`]), which wait
+/// at most for the time left and fail once it has passed — a TLS handshake's
+/// and a TLS record's many socket reads within one read here included — so a
+/// request head must arrive *in full* within [`HttpOptions::read_timeout`]:
+/// a client dripping one byte at a time cannot hold a worker of the bounded
+/// pool indefinitely.
 struct Timed<'a, S> {
     inner: S,
     ctl: Option<&'a TcpStream>,
@@ -1150,20 +1841,27 @@ struct Timed<'a, S> {
 
 impl<S: Read> Read for Timed<'_, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let (Some(deadline), Some(ctl)) = (self.deadline, self.ctl) {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            let _ = ctl.set_read_timeout(Some(deadline - now));
-        }
+        let Some(at) = self.deadline else {
+            return self.inner.read(buf);
+        };
+        // Enforced by the `ConnSocket` under `inner` at every socket read,
+        // which also makes a passed deadline final for the connection.
+        let _deadline = DeadlineScope::enter(Deadline { at, hard: true });
         self.inner.read(buf)
     }
 }
 
 /// Wait (at most `idle`) for the next request on a kept-alive connection.
 /// `false` — close the connection — on EOF, timeout, a shutdown, or when other
-/// connections are waiting for a worker (an idle connection yields its worker).
+/// connections are waiting for a worker (an idle connection yields its
+/// worker) — but only after a last short look ([`QUEUED_LOOK`]) finds
+/// nothing on its way: a request already in the socket, in the TLS layer's
+/// decrypted buffer or partly received is served, not reset by the close
+/// (review http#15; the response before promised keep-alive only while no
+/// connection waited, see `serve_connection`). `true` once the next request
+/// has begun: its first byte is readable, or — under TLS — bytes of the
+/// record carrying it have reached the socket (its head deadline then covers
+/// the rest of that record).
 fn wait_for_request<S: Read>(
     reader: &mut BufReader<S>,
     ctl: &TcpStream,
@@ -1175,15 +1873,24 @@ fn wait_for_request<S: Read>(
         return true; // a pipelined request is already buffered
     }
     let deadline = Instant::now() + idle;
+    let arrived = socket_bytes();
     loop {
-        if life.stopping() || waiting.load(Ordering::SeqCst) > 0 {
+        if life.stopping() {
             return false;
         }
+        let queued = waiting.load(Ordering::SeqCst) > 0;
         let now = Instant::now();
         if now >= deadline {
             return false;
         }
-        let _ = ctl.set_read_timeout(Some((deadline - now).min(IDLE_POLL)));
+        let poll = (deadline - now).min(if queued { QUEUED_LOOK } else { IDLE_POLL });
+        let _ = ctl.set_read_timeout(Some(poll));
+        // Bounds the whole poll, every socket read under TLS included, so a
+        // record trickling in cannot keep this wait from its checks above.
+        let _poll = DeadlineScope::enter(Deadline {
+            at: now + poll,
+            hard: false,
+        });
         match reader.fill_buf() {
             Ok(buf) => return !buf.is_empty(),
             Err(e)
@@ -1192,8 +1899,522 @@ fn wait_for_request<S: Read>(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                if socket_bytes() != arrived {
+                    return true; // part of a TLS record: the request has begun
+                }
+                if queued {
+                    return false; // nothing on its way: yield the worker
+                }
+            }
             Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A connected pair: (client, server side).
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (c, s)
+    }
+
+    /// review http#15: with a connection queued for a worker, an idle
+    /// kept-alive connection is yielded only if nothing is on its way — a
+    /// request already in the socket is served.
+    #[test]
+    fn a_queued_connection_does_not_drop_a_request_already_sent() {
+        let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
+        let waiting = AtomicUsize::new(1);
+        let (mut client, server) = pair();
+        client.write_all(b"GET /status HTTP/1.1\r\n\r\n").unwrap();
+        // The bytes are in the server's socket buffer (a blocking peek
+        // returns once they are).
+        let mut one = [0u8; 1];
+        assert_eq!(server.peek(&mut one).unwrap(), 1);
+        let ctl = server.try_clone().unwrap();
+        let mut reader = BufReader::new(server);
+        assert!(wait_for_request(
+            &mut reader,
+            &ctl,
+            &life,
+            Duration::from_secs(60),
+            &waiting
+        ));
+        assert!(reader.buffer().starts_with(b"GET /status"));
+
+        // Nothing on its way: yielded after the short look, not after the
+        // idle timeout (60 s here; the test's hang guard).
+        let (_quiet_client, quiet) = pair();
+        let ctl = quiet.try_clone().unwrap();
+        let mut reader = BufReader::new(quiet);
+        assert!(!wait_for_request(
+            &mut reader,
+            &ctl,
+            &life,
+            Duration::from_secs(60),
+            &waiting
+        ));
+    }
+
+    /// The response headers `serve_connection` writes for one request with
+    /// `waiting` connections queued for a worker.
+    fn response_with_waiting(waiting: usize) -> String {
+        let opts = HttpOptions::default();
+        let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
+        let env = ConnEnv {
+            life: Arc::clone(&life),
+            opts: Arc::new(opts.clone()),
+            ingest: Arc::new(crate::preauth::Ingest::new(&opts, None)),
+            waiting: Arc::new(AtomicUsize::new(waiting)),
+        };
+        let (mut client, server) = pair();
+        client
+            .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let ctl = server.try_clone().unwrap();
+        let serving = thread::spawn(move || {
+            serve_connection(
+                &server,
+                Some(&ctl),
+                None,
+                life.enter(),
+                &env,
+                |s, _req, meta| {
+                    write_response_ext(s, 200, "text/plain", &meta.headers(&[]), b"ok")?;
+                    Ok(true)
+                },
+            );
+        });
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(
+                client.read(&mut byte).unwrap(),
+                1,
+                "the response ended early"
+            );
+            head.push(byte[0]);
+        }
+        // Let the connection end (keep-alive: at its idle wait, by EOF).
+        drop(client);
+        serving.join().unwrap();
+        String::from_utf8(head).unwrap()
+    }
+
+    /// review http#15: while a connection waits for a worker, a response
+    /// does not promise keep-alive (the connection is closed after it, as
+    /// announced); otherwise it does.
+    #[test]
+    fn a_response_promises_keep_alive_only_while_no_connection_waits() {
+        let idle = response_with_waiting(0);
+        assert!(idle.contains("Connection: keep-alive"), "{idle}");
+        let busy = response_with_waiting(1);
+        assert!(busy.contains("Connection: close"), "{busy}");
+        assert!(!busy.contains("Keep-Alive"), "{busy}");
+    }
+}
+
+// --- read deadlines below the transport; the per-address cap ------------------
+
+/// A read deadline, published by the request reader for the socket reads it
+/// causes on this worker thread ([`DeadlineScope`], read by [`ConnSocket`]).
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    at: Instant,
+    /// `true`: the request has failed once `at` passes — the connection
+    /// reads nothing more (its head's deadline, see [`Timed`]). `false`: an
+    /// idle poll's, after which the waiting just re-checks
+    /// ([`wait_for_request`]).
+    hard: bool,
+}
+
+/// The request body being received on this worker thread ([`BodyScope`]).
+#[derive(Debug, Clone, Copy)]
+struct BodyClock {
+    /// When its first byte was awaited (the end of the head).
+    start: Instant,
+    /// Its `Content-Length` (`None` for a chunked body): the most its
+    /// allowance can grow to.
+    declared: Option<u64>,
+    /// Bytes read from the socket since `start`.
+    received: u64,
+}
+
+/// What the request reader on this worker thread expects of the socket
+/// reads underneath it. A worker serves one connection at a time, so this
+/// is the state of the connection it is serving; it travels beside the
+/// readers' signatures (which are generic over any [`BufRead`]) the way the
+/// peer address does ([`current_peer`]).
+#[derive(Debug, Clone, Copy)]
+struct ReadClock {
+    deadline: Option<Deadline>,
+    body: Option<BodyClock>,
+    /// Bytes read from connection sockets on this thread so far (wrapping).
+    socket_bytes: u64,
+}
+
+thread_local! {
+    static READ_CLOCK: Cell<ReadClock> = const {
+        Cell::new(ReadClock {
+            deadline: None,
+            body: None,
+            socket_bytes: 0,
+        })
+    };
+}
+
+fn with_read_clock<T>(f: impl FnOnce(&mut ReadClock) -> T) -> T {
+    READ_CLOCK.with(|c| {
+        let mut clock = c.get();
+        let out = f(&mut clock);
+        c.set(clock);
+        out
+    })
+}
+
+fn socket_bytes() -> u64 {
+    READ_CLOCK.with(|c| c.get().socket_bytes)
+}
+
+/// Publishes a [`Deadline`] for the socket reads made while it lives; the
+/// previous one is back when it is dropped.
+struct DeadlineScope(Option<Deadline>);
+
+impl DeadlineScope {
+    fn enter(deadline: Deadline) -> DeadlineScope {
+        DeadlineScope(with_read_clock(|c| c.deadline.replace(deadline)))
+    }
+}
+
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        let previous = self.0;
+        with_read_clock(|c| c.deadline = previous);
+    }
+}
+
+/// Starts the clock of a request body ([`HttpOptions::min_body_rate`]) for
+/// the socket reads made while it lives; the previous state is back when it
+/// is dropped.
+struct BodyScope(Option<BodyClock>);
+
+impl BodyScope {
+    fn enter(declared: Option<u64>) -> BodyScope {
+        let clock = BodyClock {
+            start: Instant::now(),
+            declared,
+            received: 0,
+        };
+        BodyScope(with_read_clock(|c| c.body.replace(clock)))
+    }
+}
+
+impl Drop for BodyScope {
+    fn drop(&mut self) {
+        let previous = self.0;
+        with_read_clock(|c| c.body = previous);
+    }
+}
+
+/// The clock of a streamed response being sent on this worker thread
+/// ([`write_response_streamed`]): when it started, how many bytes it has,
+/// and how many the connection has taken so far.
+#[derive(Debug, Clone, Copy)]
+struct SendClock {
+    start: Instant,
+    declared: u64,
+    sent: u64,
+}
+
+thread_local! {
+    static SEND_CLOCK: Cell<Option<SendClock>> = const { Cell::new(None) };
+}
+
+/// Starts the clock of a streamed response ([`HttpOptions::min_body_rate`])
+/// for the connection socket of this thread; restores the previous one when
+/// dropped.
+struct SendScope(Option<SendClock>);
+
+impl SendScope {
+    fn enter(declared: u64) -> SendScope {
+        let clock = SendClock {
+            start: Instant::now(),
+            declared,
+            sent: 0,
+        };
+        SendScope(SEND_CLOCK.with(|c| c.replace(Some(clock))))
+    }
+}
+
+impl Drop for SendScope {
+    fn drop(&mut self) {
+        let previous = self.0;
+        SEND_CLOCK.with(|c| c.set(previous));
+    }
+}
+
+/// The read (and streamed-send) limits of a connection, fixed when it is
+/// accepted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadLimits {
+    read_timeout: Duration,
+    write_timeout: Duration,
+    min_body_rate: u64,
+}
+
+impl ReadLimits {
+    /// When the next bytes of streamed response `send` must have been taken
+    /// by the connection: `write_timeout` after its start plus the bytes
+    /// taken so far (at most its length) at `min_body_rate` — the rule of
+    /// [`body_deadline`](Self::body_deadline) for sending; `None` when the
+    /// rate floor is off.
+    fn send_deadline(&self, send: &SendClock) -> Option<Instant> {
+        if self.min_body_rate == 0 {
+            return None;
+        }
+        let allowance = send.sent.min(send.declared);
+        let nanos = u128::from(allowance) * 1_000_000_000 / u128::from(self.min_body_rate);
+        let extra = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        send.start
+            .checked_add(self.write_timeout)?
+            .checked_add(extra)
+    }
+
+    /// When the next bytes of `body` must be in: `read_timeout` after its
+    /// start plus its allowance — the bytes received so far (at most its
+    /// declared length) — at `min_body_rate`; `None` when the rate floor is
+    /// off. The allowance is earned, not declared: a client announcing a
+    /// large `Content-Length` and dripping it is cut off after about
+    /// `read_timeout` (review robust#3's scenario), while one that keeps
+    /// sending at the rate keeps moving the deadline ahead of it.
+    fn body_deadline(&self, body: &BodyClock) -> Option<Instant> {
+        if self.min_body_rate == 0 {
+            return None;
+        }
+        let allowance = body
+            .declared
+            .map_or(body.received, |len| body.received.min(len));
+        let nanos = u128::from(allowance) * 1_000_000_000 / u128::from(self.min_body_rate);
+        let extra = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        body.start
+            .checked_add(self.read_timeout)?
+            .checked_add(extra)
+    }
+}
+
+/// An accepted connection's socket, the transport every connection is served
+/// on — directly, or under TLS. Each of its reads honours the deadline the
+/// request reader published for this worker thread: the head's ([`Timed`]),
+/// an idle poll's ([`wait_for_request`]) or the body's
+/// ([`HttpOptions::min_body_rate`], see [`read_body`]). It narrows the
+/// socket's read timeout to the time left before every single socket read,
+/// so the deadline also holds where one read above makes many below — a
+/// `rustls` stream drives a whole handshake, or waits for a whole record,
+/// inside one read — and after a head or body deadline has passed it fails
+/// every further read: the connection is done (even writing the error
+/// response cannot make a TLS stream wait for an unfinished handshake). It
+/// also holds the connection's place in its address's count
+/// ([`HttpOptions::max_conns_per_ip`]) until it is dropped — the connection
+/// ended. Dereferences to the [`TcpStream`].
+pub(crate) struct ConnSocket {
+    sock: TcpStream,
+    limits: ReadLimits,
+    /// A head or body deadline has passed: every read fails (an error
+    /// response may still be written).
+    expired: bool,
+    /// A streamed response's deadline has passed: every read and write
+    /// fails.
+    send_expired: bool,
+    /// The socket's write timeout was narrowed for a streamed response's
+    /// deadline (restored to `write_timeout` by the next write outside one).
+    write_narrowed: bool,
+    _slot: IpSlot,
+}
+
+impl ConnSocket {
+    fn new(sock: TcpStream, limits: ReadLimits, slot: IpSlot) -> ConnSocket {
+        ConnSocket {
+            sock,
+            limits,
+            expired: false,
+            send_expired: false,
+            write_narrowed: false,
+            _slot: slot,
+        }
+    }
+
+    /// Before a write: while a streamed response is being sent
+    /// ([`SendScope`]), narrow the socket's write timeout to the time left
+    /// before its deadline ([`ReadLimits::send_deadline`]), or fail once the
+    /// deadline has passed (the connection is then done).
+    fn before_write(&mut self) -> io::Result<()> {
+        if self.send_expired {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let deadline = SEND_CLOCK
+            .with(Cell::get)
+            .and_then(|send| self.limits.send_deadline(&send));
+        match deadline {
+            Some(at) => {
+                let now = Instant::now();
+                if now >= at {
+                    self.expired = true;
+                    self.send_expired = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the client reads the response too slowly ([server] min_body_rate)",
+                    ));
+                }
+                let wait = (at - now).min(self.limits.write_timeout);
+                let _ = self.sock.set_write_timeout(Some(wait));
+                self.write_narrowed = true;
+            }
+            None if self.write_narrowed => {
+                let _ = self.sock.set_write_timeout(Some(self.limits.write_timeout));
+                self.write_narrowed = false;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// After a write of `n` bytes: count them on the streamed response's
+    /// clock, if one runs.
+    fn wrote(n: usize) {
+        SEND_CLOCK.with(|c| {
+            if let Some(mut send) = c.get() {
+                send.sent = send.sent.saturating_add(n as u64);
+                c.set(Some(send));
+            }
+        });
+    }
+}
+
+impl std::ops::Deref for ConnSocket {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+impl Read for ConnSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.expired {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let clock = READ_CLOCK.with(Cell::get);
+        let body = clock.body.and_then(|b| self.limits.body_deadline(&b));
+        let deadline = match (clock.deadline, body) {
+            (Some(d), Some(at)) if at < d.at => Some(Deadline { at, hard: true }),
+            (Some(d), _) => Some(d),
+            (None, Some(at)) => Some(Deadline { at, hard: true }),
+            (None, None) => None,
+        };
+        if let Some(d) = deadline {
+            let now = Instant::now();
+            if now >= d.at {
+                self.expired |= d.hard;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let mut wait = d.at - now;
+            if clock.body.is_some() {
+                // Within a body, no single read waits longer than this either.
+                wait = wait.min(self.limits.read_timeout);
+            }
+            let _ = self.sock.set_read_timeout(Some(wait));
+        }
+        let n = self.sock.read(buf)?;
+        with_read_clock(|c| {
+            c.socket_bytes = c.socket_bytes.wrapping_add(n as u64);
+            if let Some(body) = &mut c.body {
+                body.received = body.received.saturating_add(n as u64);
+            }
+        });
+        Ok(n)
+    }
+}
+
+impl Write for ConnSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.before_write()?;
+        let n = self.sock.write(buf)?;
+        ConnSocket::wrote(n);
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.before_write()?;
+        let n = self.sock.write_vectored(bufs)?;
+        ConnSocket::wrote(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+type OpenPerIp = Arc<Mutex<std::collections::HashMap<IpAddr, usize>>>;
+
+/// The per-address connection cap of one accept loop
+/// ([`HttpOptions::max_conns_per_ip`]).
+struct IpLimiter {
+    max: usize,
+    open: OpenPerIp,
+}
+
+/// An open connection's place in its address's count, given back when it is
+/// dropped (with the connection's [`ConnSocket`]).
+pub(crate) struct IpSlot(Option<(OpenPerIp, IpAddr)>);
+
+impl IpLimiter {
+    fn new(max: usize) -> IpLimiter {
+        IpLimiter {
+            max,
+            open: Arc::default(),
+        }
+    }
+
+    /// A place for a connection from `ip`, or `None` when that address
+    /// already has `max` connections open. (An IPv4-mapped IPv6 address
+    /// counts as its IPv4 address.)
+    fn admit(&self, ip: IpAddr) -> Option<IpSlot> {
+        if self.max == 0 {
+            return Some(IpSlot(None));
+        }
+        let ip = ip.to_canonical();
+        let mut open = locked(&self.open);
+        let n = open.entry(ip).or_insert(0);
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        Some(IpSlot(Some((Arc::clone(&self.open), ip))))
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        if let Some((open, ip)) = &self.0 {
+            let mut open = locked(open);
+            if let Some(n) = open.get_mut(ip) {
+                *n -= 1;
+                if *n == 0 {
+                    open.remove(ip);
+                }
+            }
         }
     }
 }
@@ -1232,8 +2453,27 @@ fn keep_alive_hints(req: &Request) -> (Option<Duration>, Option<usize>) {
 }
 
 /// Answer a CORS preflight (`OPTIONS`) like upstream's `/file/upload` and
-/// `/file/download` routes: `200 ok` with `Access-Control-Allow-*` headers.
+/// `/file/download` routes — `200 ok` with `Access-Control-Allow-*` headers —
+/// when the request's `Origin` is allowed ([`HttpOptions::cors_allow_origin`]);
+/// a preflight from any other origin is refused (`403`, no CORS headers), as
+/// is one the browser policy refuses outright (a foreign `Host`). A
+/// preflight without `Origin` (no browser sent it) is answered without
+/// `Access-Control-Allow-Origin`.
 fn write_preflight<W: Write>(stream: &mut W, req: &Request, meta: &ConnMeta) -> io::Result<()> {
+    if let Some(why) = meta.refusal() {
+        return write_response_ext(
+            stream,
+            403,
+            "text/plain",
+            &meta.headers(&[]),
+            why.as_bytes(),
+        );
+    }
+    if req.header("origin").is_some() && meta.allow_origin.is_none() {
+        let body =
+            b"CORS preflight refused: the origin is not listed in [server] cors_allow_origin";
+        return write_response_ext(stream, 403, "text/plain", &meta.headers(&[]), body);
+    }
     let methods = if req.path == "/file/upload" {
         "POST"
     } else if req.path == "/file/download" || req.path.starts_with("/file/download/") {
@@ -1271,18 +2511,28 @@ struct Head {
     expect_continue: bool,
 }
 
-/// Read one request from a connection, answering `Expect: 100-continue`
-/// before the body is read. The request line and headers must arrive within
-/// `read_timeout` in total; the body only must not stall for longer than that
-/// between reads (a large upload may take longer overall). `Ok(None)` when the
-/// client closed the connection before sending anything.
+/// Read one request from a connection. The request line and headers must
+/// arrive within `read_timeout` in total; the body must not stall for
+/// longer than that between reads and must keep up
+/// [`HttpOptions::min_body_rate`] overall (see [`read_body`]; a large upload
+/// may take longer than `read_timeout`).
+/// `Ok(None)` when the client closed the connection before sending anything.
+///
+/// Between the head and the body, `ingest` decides the body's cap (see
+/// [`crate::preauth`]: the pre-authentication cap, or the upload cap for a
+/// request its server's pre-body hook authenticates from the head) — a
+/// larger `Content-Length` is answered `413` before a body byte is read, and
+/// `Expect: 100-continue` is answered only after that. The body is charged
+/// to the server's body budget as it arrives (`503` when it has no room);
+/// the returned [`BodyHold`](crate::preauth::BodyHold) keeps that charge
+/// until it is dropped.
 fn read_request<S: Read + Write>(
     reader: &mut BufReader<Timed<'_, S>>,
-    max_body: usize,
+    ingest: &crate::preauth::Ingest,
     read_timeout: Duration,
-) -> Result<Option<(Request, RequestInfo)>, BadRequest> {
+) -> Result<Option<(Request, RequestInfo, crate::preauth::BodyHold)>, BadRequest> {
     reader.get_mut().deadline = Some(Instant::now() + read_timeout);
-    let head = read_head(reader, max_body);
+    let head = read_head(reader, ingest.largest_body());
     reader.get_mut().deadline = None;
     if let Some(ctl) = reader.get_ref().ctl {
         let _ = ctl.set_read_timeout(Some(read_timeout));
@@ -1290,16 +2540,48 @@ fn read_request<S: Read + Write>(
     let Some(head) = head? else {
         return Ok(None);
     };
-    if head.expect_continue && (head.chunked || head.content_length > 0) {
-        let w = &mut reader.get_mut().inner;
-        w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .and_then(|_| w.flush())
-            .map_err(|_| BadRequest::MALFORMED)?;
-    }
-    let body = if head.chunked {
-        read_chunked_body(reader, max_body)?
+    let mut hold = ingest.hold();
+    let has_body = head.chunked || head.content_length > 0;
+    let body = if has_body {
+        let view = crate::preauth::HeadView {
+            method: &head.method,
+            path: &head.path,
+            query: head.query.as_deref(),
+            headers: &head.headers,
+        };
+        let declared = (!head.chunked).then_some(head.content_length);
+        let cap = ingest.body_cap(&view, declared)?;
+        if let Some(n) = declared {
+            if n > cap.max {
+                return Err(cap.too_large);
+            }
+            ingest.admit(n)?;
+        }
+        if head.expect_continue {
+            let w = &mut reader.get_mut().inner;
+            w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .and_then(|_| w.flush())
+                .map_err(|_| BadRequest::MALFORMED)?;
+        }
+        let read = {
+            let mut budgeted = crate::preauth::Budgeted::new(reader, &mut hold);
+            if head.chunked {
+                read_chunked_body(&mut budgeted, cap.max)
+            } else {
+                read_body(&mut budgeted, head.content_length)
+            }
+        };
+        read.map_err(|e| {
+            if hold.exhausted() {
+                crate::preauth::Ingest::budget_exhausted()
+            } else if e == BadRequest::TOO_LARGE {
+                cap.too_large
+            } else {
+                e
+            }
+        })?
     } else {
-        read_body(reader, head.content_length)?
+        Vec::new()
     };
     Ok(Some((
         Request {
@@ -1310,28 +2592,90 @@ fn read_request<S: Read + Write>(
             body,
         },
         head.info,
+        hold,
     )))
 }
 
 /// Read one bounded CRLF/LF-terminated line (without the terminator).
-/// `Ok(None)` at EOF before any byte.
+/// `Ok(None)` at EOF before any byte. A line holding a control character
+/// other than HTAB — a bare CR (RFC 9112 §2.2), a NUL, … — is refused: as a
+/// header value it could otherwise be reflected into a response header
+/// (review robust#14).
 fn read_line_bounded<R: BufRead>(r: &mut R) -> Result<Option<String>, BadRequest> {
     let mut buf = Vec::new();
     let n = r
         .by_ref()
         .take(MAX_HEADER_LINE)
         .read_until(b'\n', &mut buf)
-        .map_err(|_| BadRequest::MALFORMED)?;
+        .map_err(|e| BadRequest::from_read(&e))?;
     if n == 0 {
         return Ok(None);
     }
     if buf.last() != Some(&b'\n') {
         return Err(BadRequest::MALFORMED); // over-long line, or EOF mid-line
     }
-    let line = String::from_utf8(buf).map_err(|_| BadRequest::MALFORMED)?;
-    Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+    buf.pop();
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if buf.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(BadRequest::BAD_CONTROL);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| BadRequest::MALFORMED)
 }
 
+/// An RFC 9110 `tchar`: what a header field name is made of.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Split a header line into name and value (RFC 9112 §5): the name is a
+/// token directly followed by the colon — whitespace before it (§5.1), an
+/// obs-fold continuation line (§5.2) or a line without a colon is refused —
+/// and the value loses the optional whitespace around it.
+fn split_field(line: &str) -> Result<(&str, &str), BadRequest> {
+    let (name, value) = line.split_once(':').ok_or(BadRequest::BAD_FIELD)?;
+    if name.is_empty() || !name.bytes().all(is_tchar) {
+        return Err(BadRequest::BAD_FIELD);
+    }
+    Ok((name, value.trim_matches([' ', '\t'])))
+}
+
+/// A `Content-Length` value: decimal digits only (RFC 9110 §8.6 — no sign,
+/// no list). Digits too many for a `usize` are an absurd length: too large.
+fn content_length_value(v: &str) -> Result<usize, BadRequest> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BadRequest::BAD_FRAMING);
+    }
+    v.parse().map_err(|_| BadRequest::TOO_LARGE)
+}
+
+/// The size of a chunk from its chunk-size line (RFC 9112 §7.1): hex digits
+/// — no sign, prefix or leading whitespace — optionally followed by
+/// whitespace and `;` extensions, which are ignored.
+fn chunk_size(line: &str) -> Result<usize, BadRequest> {
+    let size = line
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '\t']);
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BadRequest::BAD_FRAMING);
+    }
+    usize::from_str_radix(size, 16).map_err(|_| BadRequest::TOO_LARGE)
+}
+
+/// Read a request line and its header fields. The body's framing must be
+/// unambiguous (RFC 9112 §6; review sec#16, http#14) — a front end that
+/// framed the request differently could otherwise make this server read part
+/// of one request as the next one — so these are refused (`400`, and the
+/// connection is closed): `Content-Length` together with
+/// `Transfer-Encoding`; `Content-Length` values that differ or are not plain
+/// decimal digits; a `Transfer-Encoding` other than exactly `chunked` (the
+/// only coding implemented), or in an HTTP/1.0 request; malformed header
+/// lines (see [`split_field`]).
 fn read_head<R: BufRead>(r: &mut R, max_body: usize) -> Result<Option<Head>, BadRequest> {
     let Some(line) = read_line_bounded(r)? else {
         return Ok(None);
@@ -1346,8 +2690,9 @@ fn read_head<R: BufRead>(r: &mut R, max_body: usize) -> Result<Option<Head>, Bad
         None => (target, None),
     };
 
-    let mut content_length = 0usize;
-    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    // The transfer codings of every `Transfer-Encoding` line, in order.
+    let mut codings: Option<Vec<String>> = None;
     let mut expect_continue = false;
     let mut headers = Vec::new();
     // EOF also ends the headers.
@@ -1358,27 +2703,36 @@ fn read_head<R: BufRead>(r: &mut R, max_body: usize) -> Result<Option<Head>, Bad
         if headers.len() >= MAX_HEADERS {
             return Err(BadRequest::MALFORMED);
         }
-        if let Some((k, v)) = h.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                // An absurd value (e.g. u64::MAX) overflows: refuse it as too
-                // large; anything else unparsable is malformed.
-                content_length = v.parse().map_err(|e: std::num::ParseIntError| {
-                    if *e.kind() == std::num::IntErrorKind::PosOverflow {
-                        BadRequest::TOO_LARGE
-                    } else {
-                        BadRequest::MALFORMED
-                    }
-                })?;
-            } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = !v.eq_ignore_ascii_case("identity");
-            } else if k.eq_ignore_ascii_case("expect") {
-                expect_continue = v.eq_ignore_ascii_case("100-continue");
+        let (k, v) = split_field(&h)?;
+        if k.eq_ignore_ascii_case("content-length") {
+            let n = content_length_value(v)?;
+            if content_length.is_some_and(|m| m != n) {
+                return Err(BadRequest::BAD_FRAMING);
             }
-            headers.push((k.to_ascii_lowercase(), v.to_string()));
+            content_length = Some(n);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            // A list; empty elements do not count (RFC 9110 §5.6.1).
+            codings.get_or_insert_with(Vec::new).extend(
+                v.split(',')
+                    .map(|c| c.trim_matches([' ', '\t']))
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_ascii_lowercase),
+            );
+        } else if k.eq_ignore_ascii_case("expect") {
+            expect_continue = v.eq_ignore_ascii_case("100-continue");
         }
+        headers.push((k.to_ascii_lowercase(), v.to_string()));
     }
+    let chunked = match codings {
+        None => false,
+        Some(codings) => {
+            if content_length.is_some() || http10 || codings != ["chunked"] {
+                return Err(BadRequest::BAD_FRAMING);
+            }
+            true
+        }
+    };
+    let content_length = content_length.unwrap_or(0);
 
     // Refuse an oversized Content-Length BEFORE allocating, so a client cannot
     // make the server reserve arbitrary memory with a single header — this runs
@@ -1399,29 +2753,72 @@ fn read_head<R: BufRead>(r: &mut R, max_body: usize) -> Result<Option<Head>, Bad
     }))
 }
 
+/// Read a `Content-Length` body of `len` bytes. On a connection it must
+/// keep up [`HttpOptions::min_body_rate`] on average after a grace of
+/// `read_timeout` from here — so it is in within `read_timeout + len /
+/// min_body_rate` at the latest, however it trickles in (enforced by
+/// [`ConnSocket`]).
 fn read_body<R: BufRead>(r: &mut R, len: usize) -> Result<Vec<u8>, BadRequest> {
     // Grow as the bytes actually arrive instead of trusting the header.
     let mut body = Vec::with_capacity(len.min(1 << 20));
     if len > 0 {
+        let _clock = BodyScope::enter(Some(len as u64));
         r.by_ref()
             .take(len as u64)
             .read_to_end(&mut body)
-            .map_err(|_| BadRequest::MALFORMED)?;
+            .map_err(|e| BadRequest::from_read(&e))?;
         if body.len() != len {
-            return Err(BadRequest::MALFORMED); // truncated (or timed out)
+            return Err(BadRequest::MALFORMED); // truncated
         }
     }
     Ok(body)
 }
 
+/// The framing a chunked body may carry besides its data
+/// ([`read_chunked_body`]): chunk-size lines with their extensions, the CRLFs
+/// and the trailer fields may take [`CHUNK_FRAMING_MIN`] plus a sixteenth of
+/// the body cap — ordinary chunking (a few bytes per chunk of kilobytes)
+/// stays far below, and a body near its cap in chunks of 128 bytes or more
+/// still fits.
+fn chunk_framing_allowance(max_body: usize) -> usize {
+    CHUNK_FRAMING_MIN.saturating_add(max_body / 16)
+}
+
+/// The fixed part of [`chunk_framing_allowance`]: 64 KiB.
+const CHUNK_FRAMING_MIN: usize = 64 * 1024;
+
 /// Decode a `Transfer-Encoding: chunked` request body (RFC 9112 §7.1), at most
-/// `max_body` bytes in total; chunk extensions and trailers are ignored.
+/// `max_body` bytes in total; chunk extensions and trailers are ignored, a
+/// malformed chunk size is refused. Everything it reads — data and framing
+/// (chunk-size lines, extensions, CRLFs, trailers) — counts against
+/// `max_body` plus [`chunk_framing_allowance`] (and at most one line of
+/// [`MAX_HEADER_LINE`] past it before the check), so megabytes of
+/// extensions or trailers cannot ride along a small body: such a body is
+/// answered as too large. On a connection it must keep up
+/// [`HttpOptions::min_body_rate`] on average: from here, `read_timeout` plus
+/// the bytes received so far — at most that wire bound — at that rate
+/// ([`ConnSocket`]), so it is in within `read_timeout + (max_body +
+/// allowance) / min_body_rate` at the latest.
 fn read_chunked_body<R: BufRead>(r: &mut R, max_body: usize) -> Result<Vec<u8>, BadRequest> {
+    let wire_max = max_body.saturating_add(chunk_framing_allowance(max_body));
+    let _clock = BodyScope::enter(Some(
+        wire_max.saturating_add(MAX_HEADER_LINE as usize) as u64
+    ));
     let mut body = Vec::new();
+    // The framing bytes read so far (a line counts with its CRLF).
+    let mut framing = 0usize;
+    let mut count_line = |line: &str, body_len: usize| {
+        framing = framing.saturating_add(line.len() + 2);
+        if body_len.saturating_add(framing) > wire_max {
+            Err(BadRequest::TOO_LARGE)
+        } else {
+            Ok(())
+        }
+    };
     loop {
         let line = read_line_bounded(r)?.ok_or(BadRequest::MALFORMED)?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16).map_err(|_| BadRequest::MALFORMED)?;
+        count_line(&line, body.len())?;
+        let size = chunk_size(&line)?;
         if size == 0 {
             break;
         }
@@ -1432,19 +2829,20 @@ fn read_chunked_body<R: BufRead>(r: &mut R, max_body: usize) -> Result<Vec<u8>, 
         r.by_ref()
             .take(size as u64)
             .read_to_end(&mut body)
-            .map_err(|_| BadRequest::MALFORMED)?;
+            .map_err(|e| BadRequest::from_read(&e))?;
         if body.len() - start != size {
             return Err(BadRequest::MALFORMED);
         }
         // The CRLF after the chunk data.
-        if read_line_bounded(r)?.is_none_or(|l| !l.is_empty()) {
-            return Err(BadRequest::MALFORMED);
+        match read_line_bounded(r)? {
+            Some(l) if l.is_empty() => count_line(&l, body.len())?,
+            _ => return Err(BadRequest::MALFORMED),
         }
     }
     // Trailer fields, up to the empty line that ends the message.
     for _ in 0..MAX_HEADERS {
         match read_line_bounded(r)? {
-            Some(l) if !l.is_empty() => {}
+            Some(l) if !l.is_empty() => count_line(&l, body.len())?,
             _ => return Ok(body),
         }
     }
@@ -1763,24 +3161,65 @@ impl ServerInner {
                 return Ok(false);
             }
         };
-        // Auth gate: when credentials are configured every request must present
-        // a matching `Authorization: Basic` header.
-        if let Some((user, pass)) = &self.auth {
-            if !req.authorized(user, pass) {
-                write_response_ext(
-                    stream,
-                    401,
-                    "text/plain",
-                    &meta.headers(&[("WWW-Authenticate", "Basic realm=\"gStore\"")]),
-                    b"unauthorized",
-                )?;
-                return Ok(true);
-            }
+        // The browser policy (HttpOptions): a foreign Host on a loopback
+        // connection, a foreign Origin on a state-changing request.
+        if let Some(why) = meta.refusal() {
+            write_response_ext(
+                stream,
+                403,
+                "text/plain",
+                &meta.headers(&[]),
+                why.as_bytes(),
+            )?;
+            return Ok(true);
         }
-        let reply = catch_unwind(AssertUnwindSafe(|| self.route(&req))).unwrap_or_else(|_| {
-            crate::gs_error!("request handler panicked: {} {}", req.method, req.path);
-            Reply::plain(500, "application/json", &err_json(PANIC_MSG))
-        });
+        // Auth gate: when credentials are configured every request must present
+        // a matching `Authorization: Basic` header; a user name locked out at
+        // the client's address (failed-login lockout) is refused `429`.
+        if let Some(auth) = &self.auth {
+            let ip = crate::http_api::peer_ip(current_peer());
+            match auth.check(&req, &ip) {
+                SingleAuthCheck::Valid => {}
+                SingleAuthCheck::Invalid => {
+                    write_response_ext(
+                        stream,
+                        401,
+                        "text/plain",
+                        &meta.headers(&[("WWW-Authenticate", "Basic realm=\"gStore\"")]),
+                        b"unauthorized",
+                    )?;
+                    return Ok(true);
+                }
+                SingleAuthCheck::Locked(refusal) => {
+                    let retry = crate::gapi::ipfilter::retry_after_secs(refusal.wait).to_string();
+                    write_response_ext(
+                        stream,
+                        429,
+                        "text/plain",
+                        &meta.headers(&[("Retry-After", retry.as_str())]),
+                        refusal.message().as_bytes(),
+                    )?;
+                    return Ok(true);
+                }
+            }
+        } else if meta.forwarded() {
+            // Without credentials the server relies on serving local clients
+            // only (gserver refuses to listen beyond loopback); a reverse
+            // proxy on this machine would hand that to anyone reaching it.
+            write_response_ext(
+                stream,
+                403,
+                "text/plain",
+                &meta.headers(&[]),
+                FORWARDED_REFUSED.as_bytes(),
+            )?;
+            return Ok(true);
+        }
+        let reply =
+            catch_unwind(AssertUnwindSafe(|| self.route(&req, meta))).unwrap_or_else(|_| {
+                crate::gs_error!("request handler panicked: {} {}", req.method, req.path);
+                Reply::plain(500, "application/json", &err_json(PANIC_MSG))
+            });
         // The client's `Accept-Encoding` (used to optionally compress buffered
         // bodies under the `gzip` feature; ignored without it).
         let enc = req.header("accept-encoding");
@@ -1800,17 +3239,36 @@ impl ServerInner {
             } => {
                 write_response_ext(stream, status, &ctype, &meta.headers(&[]), &body).map(|()| true)
             }
-            Reply::Stream(fmt, rs) => {
-                stream_select(stream, fmt, &rs, &meta.cors_headers()).map(|()| false)
-            }
+            Reply::Stream(fmt, rs) => stream_select(
+                stream,
+                fmt,
+                &rs,
+                &meta.cors_headers(),
+                self.max_result_bytes,
+            )
+            .map(|()| false),
         }
     }
 
     /// Route a parsed, authorized request to its handler.
-    fn route(&self, req: &Request) -> Reply {
+    fn route(&self, req: &Request, meta: &ConnMeta) -> Reply {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET" | "POST", "/sparql") => self.handle_sparql(req),
-            ("POST", "/update") => self.run_update(&req.body_string()),
+            ("GET" | "POST", "/sparql") => self.handle_sparql(req, meta.allow_get_update()),
+            ("POST", "/update") => {
+                if let Some(p) = req.first_param_of(UPDATE_DATASET_PARAMS) {
+                    return Reply::buffered(
+                        400,
+                        "application/json",
+                        err_json(&dataset_param_refusal(p)),
+                    );
+                }
+                match req.update_text(meta.allow_get_update()) {
+                    Ok(update) => self.run_update(&update),
+                    Err((status, msg)) => {
+                        Reply::buffered(status, "application/json", err_json(msg))
+                    }
+                }
+            }
             ("GET", "/status") => self.status_json(),
             ("GET", "/" | "/console") => Reply::buffered(
                 200,
@@ -1832,51 +3290,77 @@ impl ServerInner {
     /// Run a `/sparql` request: negotiate a result format, then answer with a
     /// buffered (`Content-Length`) body, or a chunked stream when `?stream=true`.
     /// The [`Database`] guard is released before any serialization or network
-    /// write, so it is held only for the statement itself.
-    fn handle_sparql(&self, req: &Request) -> Reply {
+    /// write, so it is held only for the statement itself. A `GET` never runs
+    /// an UPDATE (SPARQL 1.1 Protocol; a web page triggers a GET with a mere
+    /// `<img>`) unless `allow_get_update`: such a statement is classified by
+    /// a parse alone, before anything runs. Dataset parameters are refused.
+    fn handle_sparql(&self, req: &Request, allow_get_update: bool) -> Reply {
         let q = match req.query_string() {
             Some(q) => q,
             None => return Reply::plain(400, SPARQL_JSON, &err_json("missing query")),
         };
+        if let Some(p) = req.first_param_of(QUERY_DATASET_PARAMS) {
+            return Reply::plain(400, SPARQL_JSON, &err_json(&dataset_param_refusal(p)));
+        }
+        if req.method == "GET" && !allow_get_update && is_update_text(&q) {
+            return Reply::plain(400, SPARQL_JSON, &err_json(GET_UPDATE_REFUSED));
+        }
         let fmt = ResultFormat::negotiate(req.format_param().as_deref(), req.header("accept"));
         let (result, warning) = self.execute(&q);
+        // The result byte budget (review sec#10): serialization stops as
+        // soon as it passes `max_result_bytes`.
+        let limit = self.max_result_bytes;
+        type Budgeted = crate::http_api::CountingWriter<Vec<u8>>;
+        let budgeted = |ctype: &str, write: &dyn Fn(&mut Budgeted) -> io::Result<()>| {
+            let mut out = crate::http_api::CountingWriter::new(Vec::new(), limit);
+            if write(&mut out).is_err() && out.exceeded() {
+                return Reply::plain(
+                    503,
+                    SPARQL_JSON,
+                    &err_json(&crate::http_api::result_too_large_msg(limit)),
+                );
+            }
+            Reply::buffered(200, ctype, out.into_inner())
+        };
         match result {
             Ok(QueryResult::Select(rs)) => {
                 if req.wants_stream() {
                     Reply::Stream(fmt, rs)
                 } else {
-                    let mut buf = Vec::new();
-                    let _ = sparql_results::write_select(fmt, &rs, &mut buf);
-                    Reply::buffered(200, fmt.content_type(), buf)
+                    budgeted(fmt.content_type(), &|w| {
+                        sparql_results::write_select(fmt, &rs, w)
+                    })
                 }
             }
-            Ok(QueryResult::Ask(b)) => {
-                let mut buf = Vec::new();
-                let _ = sparql_results::write_ask(fmt, b, &mut buf);
-                Reply::buffered(200, fmt.content_type(), buf)
-            }
-            Ok(QueryResult::Construct(ts)) => {
-                Reply::buffered(200, "application/n-triples", ntriples_body(&ts))
-            }
-            Ok(QueryResult::Update { changed }) => {
-                Reply::buffered(200, "application/json", changed_json(changed, warning))
-            }
-            Err(e) => Reply::plain(400, SPARQL_JSON, &err_json(&e.to_string())),
+            Ok(QueryResult::Ask(b)) => budgeted(fmt.content_type(), &|w| {
+                sparql_results::write_ask(fmt, b, w)
+            }),
+            Ok(QueryResult::Construct(ts)) => budgeted("application/n-triples", &|w| {
+                crate::http_api::write_ntriples(&ts, w)
+            }),
+            Ok(QueryResult::Update { changed }) => update_reply(changed, warning),
+            // The status of the error's kind, as the REST endpoints answer
+            // it (review design#3): a syntax or evaluation error 400, a
+            // statement stopped by `query_timeout` — a refused request
+            // (SPARQL Protocol) — or cancelled 503, a storage failure or a
+            // write that could not be saved 500.
+            Err(e) => Reply::plain(e.http(), SPARQL_JSON, &err_json(&e.msg)),
         }
     }
 
     fn run_update(&self, u: &str) -> Reply {
         let (result, warning) = self.execute(u);
         match result {
-            Ok(QueryResult::Update { changed }) => {
-                Reply::buffered(200, "application/json", changed_json(changed, warning))
-            }
+            Ok(QueryResult::Update { changed }) => update_reply(changed, warning),
             Ok(_) => Reply::buffered(
                 400,
                 "application/json",
                 err_json("/update expects a SPARQL UPDATE request"),
             ),
-            Err(e) => Reply::buffered(400, "application/json", err_json(&e.to_string())),
+            // As on `/sparql`: stopped by `query_timeout` (also after
+            // applying part of its operations, which the message names, as
+            // REST's `/update` answers it) is a refused request, 503.
+            Err(e) => Reply::buffered(e.http(), "application/json", err_json(&e.msg)),
         }
     }
 
@@ -1889,40 +3373,128 @@ impl ServerInner {
     /// released, so the on-disk copy never lags an acknowledged write. That
     /// includes an UPDATE that failed part-way: its operations before the
     /// failing one stay applied (and visible), so they are saved too. A
-    /// failed save does not undo the (applied) update: it is reported as a
-    /// warning and the database stays dirty, to be retried on shutdown.
-    fn execute(&self, sparql: &str) -> (crate::Result<QueryResult>, Option<String>) {
+    /// failed save does not undo the (applied) update: it is returned as the
+    /// warning `"applied in memory but not durable: <cause>"` and the
+    /// database stays dirty: an in-memory snapshot database retries the save
+    /// on shutdown, while an on-disk database whose commit point failed stays
+    /// broken until it is reopened, which discards the write
+    /// ([`Database::storage_failure`]). The caller answers a
+    /// statement with a warning as a failure, HTTP 500 ([`update_reply`],
+    /// [`OpErrorKind::Persist`](crate::http_api::OpErrorKind::Persist)) —
+    /// never as an acknowledged write (review
+    /// durability#2).
+    ///
+    /// With check_point off an on-disk / RocksDB database's statement is made
+    /// durable by its own commit point ([`Database::execute_as`]). A failed
+    /// statement that changed data gets one more commit point
+    /// ([`Database::sync`], as REST's `DbSlot::wrote` runs): it fails while
+    /// the commit failure persists (a broken on-disk store refuses every
+    /// commit until reopened), and that is the same not-durable warning — so
+    /// a statement whose commit point failed is answered HTTP 500, not as a
+    /// query error.
+    ///
+    /// The statement runs under `query_timeout`
+    /// ([`Server::with_query_timeout`], review sec#10): its own cancel flag,
+    /// raised by its deadline or by the server's shutdown flag; one stopped
+    /// by its deadline fails as [`GStoreError::Timeout`](crate::GStoreError::Timeout).
+    /// Only the evaluation counts: the deadline is armed once the statement
+    /// holds the database's lock (a statement queued behind a long write is
+    /// not charged for the wait) and disarmed when the evaluation returned
+    /// (not during the save after an UPDATE).
+    ///
+    /// A failure is an [`OpError`](crate::http_api::OpError): the statement's
+    /// error classified by [`OpErrorKind::of`](crate::http_api::OpErrorKind::of)
+    /// — the same classification the REST endpoints use (review design#3) —
+    /// or, for a statement whose applied part could not be saved,
+    /// [`Persist`](crate::http_api::OpErrorKind::Persist).
+    fn execute(
+        &self,
+        sparql: &str,
+    ) -> (
+        Result<QueryResult, crate::http_api::OpError>,
+        Option<String>,
+    ) {
+        use crate::http_api::{OpError, OpErrorKind};
         let stmt = match Statement::parse(sparql) {
             Ok(stmt) => stmt,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(OpError::statement(&e)), None),
         };
-        let cancel = Some(Arc::clone(&self.cancel));
+        let timed_out = |r: crate::Result<QueryResult>,
+                         deadline: Option<crate::deadline::Deadline>| match (
+            &r, &deadline,
+        ) {
+            (Err(crate::GStoreError::Cancelled), Some(d)) if d.fired() => {
+                Err(crate::GStoreError::Timeout(d.timeout()))
+            }
+            _ => r,
+        };
+        use crate::http_api::{txn_park, TxnParkPoint};
+        txn_park(&self.name, TxnParkPoint::StatementQueued);
         if !stmt.is_update() {
             let db = read_locked(&self.db);
-            return (db.read_as(&stmt, cancel, None), None);
+            let (flag, deadline) = crate::deadline::arm_linked(&self.cancel, self.query_timeout);
+            txn_park(&self.name, TxnParkPoint::StatementHolding);
+            let result = db.read_as(&stmt, Some(flag), None);
+            return (
+                timed_out(result, deadline).map_err(|e| OpError::statement(&e)),
+                None,
+            );
         }
         let mut db = write_locked(&self.db);
         let before = db.mutation_count();
-        let mut result = db.execute_as(stmt, cancel, None);
+        let (flag, deadline) = crate::deadline::arm_linked(&self.cancel, self.query_timeout);
+        txn_park(&self.name, TxnParkPoint::StatementHolding);
+        let result = db.execute_as(stmt, Some(flag), None);
+        let mut result = timed_out(result, deadline).map_err(|e| OpError::statement(&e));
         let mut warning = None;
         if db.mutation_count() != before {
             self.dirty.store(true, Ordering::SeqCst);
             if self.check_point || self.closing.load(Ordering::SeqCst) {
                 if let Err((dir, e)) = self.save_locked(&db) {
                     let msg = format!(
-                        "update applied in memory but saving to '{}' failed: {e}",
+                        "{}: saving to '{}' failed: {e}",
+                        crate::http_api::NOT_DURABLE,
                         dir.display()
+                    );
+                    crate::gs_error!("{msg}");
+                    warning = Some(msg);
+                }
+            } else if result.is_err() {
+                // The statement's own commit point, or the one that committed
+                // the part applied before a failing operation, may have failed.
+                if let Err(e) = db.sync() {
+                    let msg = format!(
+                        "{}: the commit point of '{}' failed: {e}",
+                        crate::http_api::NOT_DURABLE,
+                        self.dir
+                            .as_deref()
+                            .map_or_else(|| self.name.clone(), |d| d.display().to_string())
                     );
                     crate::gs_error!("{msg}");
                     warning = Some(msg);
                 }
             }
             if let Err(e) = &result {
-                let note = match &warning {
-                    Some(w) => format!("operations before the failing one were applied; {w}"),
-                    None => "operations before the failing one were applied".to_string(),
-                };
-                result = Err(crate::GStoreError::Query(format!("{e} ({note})")));
+                result = Err(match &warning {
+                    // A persistence failure (answered 500), not a query error.
+                    // The failure may be the statement's commit point (then
+                    // every operation was applied) or one of its operations.
+                    Some(w) => OpError::new(
+                        OpErrorKind::Persist,
+                        format!(
+                            "{w} (the update failed: {}; the operations before the failing \
+                             one were applied — all of them when the commit point failed)",
+                            e.msg
+                        ),
+                    ),
+                    // The statement's own failure (a 400 query error, a 503
+                    // timeout, a 500 storage failure), naming its applied
+                    // part.
+                    None => OpError::new(
+                        e.kind,
+                        format!("{} (operations before the failing one were applied)", e.msg),
+                    ),
+                });
             }
             self.counters.publish(&db);
         }
@@ -1971,18 +3543,45 @@ impl ServerInner {
     }
 }
 
-/// `{"changed":N}` plus an optional `"warning"` (e.g. a failed check_point save).
+/// `{"changed":N}`, or — when persisting the change failed (`warning`, see
+/// [`ServerInner::execute`]) — `{"error":"applied in memory but not durable:
+/// <cause>","changed":N,"warning":…}`.
 fn changed_json(changed: usize, warning: Option<String>) -> Vec<u8> {
     match warning {
-        Some(w) => format!("{{\"changed\":{changed},\"warning\":{}}}", json_str(&w)).into_bytes(),
+        Some(w) => format!(
+            "{{\"error\":{},\"changed\":{changed},\"warning\":{}}}",
+            json_str(&w),
+            json_str(&w)
+        )
+        .into_bytes(),
         None => format!("{{\"changed\":{changed}}}").into_bytes(),
     }
+}
+
+/// The reply to an applied UPDATE: HTTP 200 `{"changed":N}` when it is
+/// durable; HTTP 500 when its check_point save failed (`warning`) — a write
+/// applied in memory but not saved is not acknowledged (review durability#2).
+fn update_reply(changed: usize, warning: Option<String>) -> Reply {
+    let status = if warning.is_some() { 500 } else { 200 };
+    Reply::buffered(status, "application/json", changed_json(changed, warning))
 }
 
 /// A parsed HTTP request (method, path, query string, headers, body).
 ///
 /// `pub(crate)` so the richer [`crate::http_api`] endpoint can reuse the same
 /// parser and accessors rather than re-implementing HTTP request parsing.
+///
+/// **Parameters** ([`param`](Self::param) and the accessors built on it) come
+/// from the URL query string and from a **form body** only: one labelled
+/// `application/x-www-form-urlencoded`, or an unlabelled one (no
+/// `Content-Type`) shaped like a form — see [`body_kind`](Self::body_kind).
+/// Any other body — `application/sparql-query`, `application/sparql-update`,
+/// RDF, JSON, `text/plain`, an unlabelled SPARQL text — is content, taken
+/// verbatim: text inside it that looks like `&update=…` or `&db_name=…` is
+/// never a parameter (review H-9). A lookup scans the form body once
+/// without copying it; nothing scans the body for a session token (http#4).
+/// (The upstream `/api` protocol reads its parameters with
+/// `gapi::params::Params`, which keeps upstream's own rules.)
 pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) path: String,
@@ -2021,40 +3620,31 @@ impl Request {
 
     /// Look up a header by (case-insensitive) name.
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
+        // The stored names are lowercase: no lowercased copy of `name`.
         self.headers
             .iter()
-            .find(|(k, _)| *k == name)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
     /// True iff the request carries valid `Authorization: Basic` credentials
     /// equal to `user:pass`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn authorized(&self, user: &str, pass: &str) -> bool {
-        let token = match self
-            .header("authorization")
-            .and_then(|h| strip_basic_prefix(h))
-        {
-            Some(t) => t.trim(),
-            None => return false,
-        };
-        let decoded = match base64_decode(token) {
-            Some(d) => d,
-            None => return false,
-        };
-        let expected = format!("{user}:{pass}");
-        ct_eq(&decoded, expected.as_bytes())
+        self.basic_token()
+            .is_some_and(|decoded| ct_eq(&decoded, format!("{user}:{pass}").as_bytes()))
+    }
+
+    /// The decoded `Authorization: Basic` token (`user:pass` bytes), if the
+    /// request carries a well-formed one.
+    fn basic_token(&self) -> Option<Vec<u8>> {
+        let token = strip_basic_prefix(self.header("authorization")?)?.trim();
+        base64_decode(token)
     }
 
     /// The negotiated result format token from `?format=` (URL or form body).
     pub(crate) fn format_param(&self) -> Option<String> {
-        if let Some(q) = &self.query {
-            if let Some(v) = form_get(q, "format") {
-                return Some(v);
-            }
-        }
-        let b = String::from_utf8_lossy(&self.body);
-        form_get(&b, "format")
+        self.param("format")
     }
 
     /// True when the URL query string requests a chunked stream
@@ -2068,18 +3658,61 @@ impl Request {
             .unwrap_or(false)
     }
 
+    /// What the body is, for parameter lookups (see the type's docs): by its
+    /// `Content-Type`, or — without one — by its shape (a legacy client's
+    /// unlabelled form body, versus raw SPARQL / RDF text).
+    pub(crate) fn body_kind(&self) -> BodyKind {
+        if self.body.is_empty() {
+            return BodyKind::Empty;
+        }
+        let Some(ct) = self.header("content-type") else {
+            return if looks_like_form(&self.body) {
+                BodyKind::Form
+            } else {
+                BodyKind::Untyped
+            };
+        };
+        let media = ct.split(';').next().unwrap_or_default().trim();
+        if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            BodyKind::Form
+        } else if media.eq_ignore_ascii_case("application/sparql-query") {
+            BodyKind::SparqlQuery
+        } else if media.eq_ignore_ascii_case("application/sparql-update") {
+            BodyKind::SparqlUpdate
+        } else if media.eq_ignore_ascii_case("text/plain")
+            || media.eq_ignore_ascii_case("multipart/form-data")
+        {
+            BodyKind::Simple
+        } else {
+            BodyKind::Other
+        }
+    }
+
+    /// The body, when it is a form ([`BodyKind::Form`]), without a trailing
+    /// line break (a literal one is never part of a form value).
+    fn form_body(&self) -> Option<&[u8]> {
+        if self.body_kind() != BodyKind::Form {
+            return None;
+        }
+        let end = self
+            .body
+            .iter()
+            .rposition(|&b| b != b'\r' && b != b'\n')
+            .map_or(0, |i| i + 1);
+        Some(&self.body[..end])
+    }
+
     /// Look up a parameter by name in the URL query string first, then in a
-    /// form-encoded body. Used by [`crate::http_api`] for its `db=`/`name=`/
-    /// `txn=`/`username=` … parameters. Returns `None` when the body is raw
-    /// (non-form) content.
+    /// form body ([`BodyKind::Form`]; never in any other body). Used by
+    /// [`crate::http_api`] for its `db=`/`name=`/`txn=`/`username=` …
+    /// parameters.
     pub(crate) fn param(&self, key: &str) -> Option<String> {
         if let Some(q) = &self.query {
             if let Some(v) = form_get(q, key) {
                 return Some(v);
             }
         }
-        let b = String::from_utf8_lossy(&self.body);
-        form_get(&b, key)
+        self.form_body().and_then(|b| form_lookup(b, key))
     }
 
     /// The raw request body as a UTF-8 (lossy) string.
@@ -2087,8 +3720,28 @@ impl Request {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
+    /// The body as a statement or document: its (lossy UTF-8, trimmed) text
+    /// when it is not a form and not empty.
+    pub(crate) fn raw_statement(&self) -> Option<String> {
+        if matches!(self.body_kind(), BodyKind::Form | BodyKind::Empty) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&self.body);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Whether the request was forwarded by a proxy: it carries a
+    /// `Forwarded`, `X-Forwarded-For` or `X-Real-IP` header
+    /// ([`FORWARDING_HEADERS`]).
+    pub(crate) fn is_forwarded(&self) -> bool {
+        FORWARDING_HEADERS.iter().any(|h| self.header(h).is_some())
+    }
+
     /// Extract a session/bearer token from `Authorization: Bearer …`, the
-    /// `X-Session-Token` header, or a `session=`/`token=` parameter.
+    /// `X-Session-Token` header, or a `session=`/`token=` parameter of the
+    /// URL. The body is never searched: the caller is not authenticated yet,
+    /// and the body is theirs to make as large as the cap allows (http#4).
     pub(crate) fn bearer_or_session_token(&self) -> Option<String> {
         if let Some(h) = self.header("authorization") {
             let h = h.trim_start();
@@ -2103,33 +3756,139 @@ impl Request {
         if let Some(h) = self.header("x-session-token") {
             return Some(h.trim().to_string());
         }
-        self.param("session").or_else(|| self.param("token"))
+        let q = self.query.as_deref()?;
+        form_get(q, "session").or_else(|| form_get(q, "token"))
     }
 
-    /// The query text: from the URL `?query=`, a form-encoded `query=` body, or
-    /// (for POST with a `application/sparql-query` body) the raw body.
+    /// The query text: from the URL `?query=`, a form body's `query=`, or
+    /// the raw body of any other kind (`application/sparql-query`, the SPARQL
+    /// Protocol's "POST directly"; an unlabelled one too). A form body
+    /// without `query=` has no query.
     pub(crate) fn query_string(&self) -> Option<String> {
         if let Some(q) = &self.query {
             if let Some(v) = form_get(q, "query") {
                 return Some(v);
             }
         }
-        let b = String::from_utf8_lossy(&self.body);
-        if let Some(v) = form_get(&b, "query") {
-            return Some(v);
+        if let Some(form) = self.form_body() {
+            return form_lookup(form, "query");
         }
-        let trimmed = b.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-        None
+        self.raw_statement()
     }
 
-    /// The update text: a form-encoded `update=` body, else the raw body.
-    fn body_string(&self) -> String {
-        let b = String::from_utf8_lossy(&self.body);
-        form_get(&b, "update").unwrap_or_else(|| b.into_owned())
+    /// The update text of a `POST /update`: an `application/sparql-update`
+    /// (or unlabelled, non-form) body verbatim, or the `update=` parameter
+    /// of a form body (or of the URL). A `text/plain` or
+    /// `multipart/form-data` body — the types a web page can send cross-site
+    /// without a CORS preflight ([`BodyKind::Simple`]) — is refused with
+    /// `415` unless `any_body` ([`HttpOptions::allow_get_update`]), which
+    /// takes it verbatim. Any other type needs a preflight (which follows
+    /// [`HttpOptions::cors_allow_origin`]) and is taken verbatim.
+    pub(crate) fn update_text(&self, any_body: bool) -> Result<String, (u16, &'static str)> {
+        const MISSING: (u16, &str) = (400, "missing update statement");
+        match self.body_kind() {
+            BodyKind::Form | BodyKind::Empty => self.param("update").ok_or(MISSING),
+            BodyKind::Simple if !any_body => Err((415, UPDATE_BODY_REFUSED)),
+            BodyKind::SparqlUpdate
+            | BodyKind::Untyped
+            | BodyKind::SparqlQuery
+            | BodyKind::Simple
+            | BodyKind::Other => self.raw_statement().ok_or(MISSING),
+        }
     }
+
+    /// The first of `keys` the request carries as a parameter with a
+    /// non-blank value (see [`param`](Self::param)): an empty one, such as a
+    /// blank "default graph" field of a query form (`default-graph-uri=`),
+    /// names nothing and does not count.
+    pub(crate) fn first_param_of(&self, keys: &[&'static str]) -> Option<&'static str> {
+        keys.iter()
+            .copied()
+            .find(|k| self.param(k).is_some_and(|v| !v.trim().is_empty()))
+    }
+}
+
+/// What a request body is, for parameter lookups ([`Request::body_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyKind {
+    /// No body.
+    Empty,
+    /// `application/x-www-form-urlencoded`, or an unlabelled body shaped
+    /// like one: it supplies parameters.
+    Form,
+    /// `application/sparql-query`.
+    SparqlQuery,
+    /// `application/sparql-update`.
+    SparqlUpdate,
+    /// No `Content-Type`, and not shaped like a form (SPARQL or RDF text).
+    Untyped,
+    /// `text/plain` or `multipart/form-data`: besides forms, the types a web
+    /// page can POST cross-site without a CORS preflight.
+    Simple,
+    /// Any other `Content-Type` (JSON, RDF, …).
+    Other,
+}
+
+/// The SPARQL Protocol's dataset parameters of a query
+/// (`default-graph-uri`, `named-graph-uri`), which the endpoints do not
+/// support: a request naming one is refused rather than answered over the
+/// whole default graph (review gap-doc-claims#2).
+pub(crate) const QUERY_DATASET_PARAMS: &[&str] = &["default-graph-uri", "named-graph-uri"];
+
+/// The dataset parameters of an update (`using-graph-uri`,
+/// `using-named-graph-uri`), refused likewise.
+pub(crate) const UPDATE_DATASET_PARAMS: &[&str] = &["using-graph-uri", "using-named-graph-uri"];
+
+/// The message refusing dataset parameter `param`.
+pub(crate) fn dataset_param_refusal(param: &str) -> String {
+    format!(
+        "the SPARQL Protocol dataset parameter '{param}' is not supported (this endpoint has no \
+         RDF dataset support; the query would run over the default graph instead)"
+    )
+}
+
+/// Whether an unlabelled body is shaped like an
+/// `application/x-www-form-urlencoded` form: `name=value` pairs joined by
+/// `&` in the characters such a form is written in (no whitespace, braces,
+/// angle brackets or quotes, which every SPARQL statement and RDF document
+/// contains), apart from a trailing line break.
+fn looks_like_form(body: &[u8]) -> bool {
+    let end = body
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(0, |i| i + 1);
+    let body = &body[..end];
+    // The character check first: it stops at the first space or brace of a
+    // SPARQL / RDF body, where a search for `=` would read all of it.
+    !body.is_empty()
+        && body.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'%'
+                        | b'+'
+                        | b'&'
+                        | b'='
+                        | b'*'
+                        | b'!'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'/'
+                        | b'?'
+                        | b'@'
+                        | b'$'
+                        | b'['
+                        | b']'
+                )
+        })
+        && body.contains(&b'=')
 }
 
 // --- response helpers --------------------------------------------------------
@@ -2183,9 +3942,22 @@ pub(crate) fn write_response_ext<W: Write>(
     extra: &[(&str, &str)],
     body: &[u8],
 ) -> std::io::Result<()> {
+    let head = response_head(status, ctype, extra, body.len() as u64);
+    // One write for head + body, so a kept-alive connection never waits on
+    // Nagle between them.
+    let mut buf = head.into_bytes();
+    buf.extend_from_slice(body);
+    stream.write_all(&buf)?;
+    stream.flush()
+}
+
+/// The status line and header block of a response with a `Content-Length`
+/// of `len` (see [`write_response_ext`]).
+fn response_head(status: u16, ctype: &str, extra: &[(&str, &str)], len: u64) -> String {
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -2193,14 +3965,13 @@ pub(crate) fn write_response_ext<W: Write>(
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
     };
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    let mut head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\n");
     let mut has_connection = false;
     for &(k, v) in extra {
         has_connection |= k.eq_ignore_ascii_case("connection");
@@ -2212,12 +3983,148 @@ pub(crate) fn write_response_ext<W: Write>(
         head.push_str("Connection: close\r\n");
     }
     head.push_str("\r\n");
-    // One write for head + body, so a kept-alive connection never waits on
-    // Nagle between them.
-    let mut buf = head.into_bytes();
-    buf.extend_from_slice(body);
-    stream.write_all(&buf)?;
+    head
+}
+
+/// The chunk size of [`write_response_streamed`].
+pub(crate) const STREAM_CHUNK: usize = 64 * 1024;
+
+/// Write a response whose body — exactly `len` bytes — is copied from
+/// `body` in chunks of [`STREAM_CHUNK`] bytes, never held in memory as a
+/// whole (a file download; review gapi#4, robust#7, sec#11). The head goes
+/// out with the first chunk. The body is sent as is, with its
+/// `Content-Length`: a streamed body is never compressed (its compressed
+/// length is not known before it has been read, and a `Range` answer must
+/// count the bytes of the file). A `body` that ends before `len` bytes
+/// fails with `UnexpectedEof` — the response cannot be completed, and the
+/// caller closes the connection.
+///
+/// On a connection socket the client must take the response at
+/// [`HttpOptions::min_body_rate`] on average, after a grace of
+/// `write_timeout` ([`ConnSocket`]): a client draining it a few bytes at a
+/// time fails the write with `TimedOut` once it falls behind, so it holds
+/// the worker — and a download's slot — for at most `write_timeout + len /
+/// min_body_rate` (review of round 1: only each single write was bounded,
+/// by `write_timeout`).
+pub(crate) fn write_response_streamed<W: Write, R: Read>(
+    stream: &mut W,
+    status: u16,
+    ctype: &str,
+    extra: &[(&str, &str)],
+    mut body: R,
+    len: u64,
+) -> std::io::Result<()> {
+    let head = response_head(status, ctype, extra, len);
+    let _clock = SendScope::enter((head.len() as u64).saturating_add(len));
+    let mut buf = Vec::with_capacity(head.len() + STREAM_CHUNK);
+    buf.extend_from_slice(head.as_bytes());
+    let mut left = len;
+    loop {
+        let start = buf.len();
+        let want = usize::try_from(left).map_or(STREAM_CHUNK, |l| l.min(STREAM_CHUNK));
+        buf.resize(start + want, 0);
+        let mut filled = start;
+        while filled < buf.len() {
+            match body.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(filled);
+        let got = (filled - start) as u64;
+        left -= got;
+        stream.write_all(&buf)?;
+        if left == 0 {
+            break;
+        }
+        if got == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the streamed body ended before its Content-Length",
+            ));
+        }
+        buf.clear();
+    }
     stream.flush()
+}
+
+#[cfg(test)]
+mod streamed_response_tests {
+    use super::*;
+
+    /// Records the size of every write.
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        largest_write: usize,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.largest_write = self.largest_write.max(buf.len());
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streamed_bodies_go_out_in_bounded_chunks() {
+        let body: Vec<u8> = (0..STREAM_CHUNK * 3 + 17).map(|i| i as u8).collect();
+        let mut sink = Sink::default();
+        write_response_streamed(
+            &mut sink,
+            206,
+            "application/octet-stream",
+            &[("Content-Range", "bytes 0-1/2")],
+            &body[..],
+            body.len() as u64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&sink.bytes);
+        assert!(
+            text.starts_with("HTTP/1.1 206 Partial Content\r\n"),
+            "{text:.80}"
+        );
+        assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(text.contains("Content-Range: bytes 0-1/2\r\n"));
+        let split = sink
+            .bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        assert_eq!(&sink.bytes[split..], &body[..]);
+        assert!(
+            sink.largest_write <= split + STREAM_CHUNK,
+            "{}",
+            sink.largest_write
+        );
+        // Only `len` bytes are sent, even from a longer reader.
+        let mut sink = Sink::default();
+        write_response_streamed(&mut sink, 200, "x", &[], &body[..], 10).unwrap();
+        let split = sink
+            .bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        assert_eq!(&sink.bytes[split..], &body[..10]);
+        // An empty body.
+        let mut sink = Sink::default();
+        write_response_streamed(&mut sink, 200, "x", &[], io::empty(), 0).unwrap();
+        assert!(String::from_utf8_lossy(&sink.bytes)
+            .ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"));
+        // A reader shorter than the announced length cannot complete the
+        // response.
+        let mut sink = Sink::default();
+        let err = write_response_streamed(&mut sink, 200, "x", &[], &body[..5], 6).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 }
 
 /// Stream a SELECT result with `Transfer-Encoding: chunked`, framing each
@@ -2228,6 +4135,7 @@ fn stream_select<W: Write>(
     fmt: ResultFormat,
     rs: &ResultSet,
     extra: &[(&str, &str)],
+    max_result_bytes: u64,
 ) -> std::io::Result<()> {
     let mut header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\n",
@@ -2238,9 +4146,13 @@ fn stream_select<W: Write>(
     }
     header.push_str("Connection: close\r\n\r\n");
     stream.write_all(header.as_bytes())?;
-    let mut cw = ChunkedWriter { inner: stream };
-    sparql_results::write_select(fmt, rs, &mut cw)?;
-    cw.finish()
+    // The result byte budget counts the result, not its chunk framing; past
+    // it the write fails and the stream ends without its closing chunk, so
+    // the client sees a truncated answer (review sec#10).
+    let mut counted =
+        crate::http_api::CountingWriter::new(ChunkedWriter { inner: stream }, max_result_bytes);
+    sparql_results::write_select(fmt, rs, &mut counted)?;
+    counted.into_inner().finish()
 }
 
 /// A [`Write`] adapter that frames each write as one HTTP/1.1 transfer chunk.
@@ -2378,10 +4290,16 @@ pub fn load_tls_config(
     Ok(Arc::new(config))
 }
 
+/// CONSTRUCT / DESCRIBE triples as an `application/n-triples` body, one
+/// statement per line through the shared escaping serializer
+/// ([`Triple::to_ntriples`](crate::model::Triple::to_ntriples)), so no term
+/// — an IRI built by `IRI()` from text holding `>` and a newline, say — can
+/// end its line and forge a statement (review sparqlconf#11).
 pub(crate) fn ntriples_body(triples: &[crate::model::Triple]) -> Vec<u8> {
     let mut s = String::new();
     for t in triples {
-        s.push_str(&format!("{} {} {} .\n", t.subject, t.predicate, t.object));
+        s.push_str(&t.to_ntriples());
+        s.push('\n');
     }
     s.into_bytes()
 }
@@ -2408,7 +4326,7 @@ pub(crate) fn parse_basic_auth(req: &Request) -> Option<(String, String)> {
 
 /// Strip a case-insensitive `Basic ` scheme prefix from an `Authorization`
 /// header value, returning the credentials token.
-fn strip_basic_prefix(h: &str) -> Option<&str> {
+pub(crate) fn strip_basic_prefix(h: &str) -> Option<&str> {
     let h = h.trim_start();
     // `get` (not byte slicing): a multi-byte character across the prefix
     // boundary must not panic.
@@ -2420,30 +4338,10 @@ fn strip_basic_prefix(h: &str) -> Option<&str> {
 }
 
 /// Decode standard (RFC 4648) base64, ignoring ASCII whitespace and stopping at
-/// padding. Returns `None` on an invalid alphabet character.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
+/// padding. Returns `None` on an invalid alphabet character. The crate's one
+/// decoder under its Basic-auth rules ([`crate::util::base64::BASIC_AUTH`]).
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    crate::util::base64::decode(s, crate::util::base64::BASIC_AUTH).ok()
 }
 
 /// Length-checked, byte-by-byte equality that does not short-circuit on the
@@ -2462,54 +4360,17 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 // --- URL form decoding -------------------------------------------------------
 
-/// Look up `key` in an `application/x-www-form-urlencoded` string.
+/// Look up `key` in an `application/x-www-form-urlencoded` string (see
+/// [`form_lookup`]).
 fn form_get(qs: &str, key: &str) -> Option<String> {
-    for pair in qs.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if url_decode(k) == key {
-                return Some(url_decode(v));
-            }
-        }
-    }
-    None
+    form_lookup(qs.as_bytes(), key)
 }
 
-fn url_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < b.len() => match (hex(b[i + 1]), hex(b[i + 2])) {
-                (Some(h), Some(l)) => {
-                    out.push(h * 16 + l);
-                    i += 3;
-                }
-                _ => {
-                    out.push(b'%');
-                    i += 1;
-                }
-            },
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+/// Look up `key` in an `application/x-www-form-urlencoded` byte string: the
+/// value of the first pair whose decoded name is `key` (the crate's one form
+/// decoder, [`crate::util::form`]).
+fn form_lookup(form: &[u8], key: &str) -> Option<String> {
+    crate::util::form::form_lookup(form, key)
 }
 
 #[cfg(test)]
@@ -2677,12 +4538,14 @@ mod tests {
     fn counters_are_read_whole() {
         let c = Arc::new(DbCounters::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let reading = Arc::new(AtomicUsize::new(0));
         let readers: Vec<_> = (0..3)
             .map(|_| {
                 let (c, stop) = (Arc::clone(&c), Arc::clone(&stop));
+                let reading = Arc::clone(&reading);
                 thread::spawn(move || {
                     let mut n = 0u64;
-                    while !stop.load(Ordering::SeqCst) {
+                    loop {
                         let s = c.read();
                         // Every publish stores the same value everywhere.
                         assert_eq!(s.triples, s.entities);
@@ -2690,15 +4553,26 @@ mod tests {
                         assert_eq!(s.triples, s.predicates);
                         assert_eq!(s.triples, s.generation);
                         n += 1;
+                        if n == 1 {
+                            reading.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if stop.load(Ordering::SeqCst) {
+                            return n;
+                        }
                     }
-                    n
                 })
             })
             .collect();
-        // Publish for a while, with every reader running meanwhile.
-        let t0 = Instant::now();
+        // Every reader is reading before the publishes start (a latch, not a
+        // time slice — review http#20); then a fixed number of publishes,
+        // with every reader running meanwhile.
+        let until = Instant::now() + Duration::from_secs(60);
+        while reading.load(Ordering::SeqCst) < 3 {
+            assert!(Instant::now() < until, "the readers never started");
+            thread::yield_now();
+        }
         let mut v = 0u64;
-        while t0.elapsed() < Duration::from_millis(150) {
+        while v < 200_000 {
             v += 1;
             c.store(CounterSnapshot {
                 triples: v,
@@ -2717,11 +4591,39 @@ mod tests {
         assert_eq!(c.read().generation, v);
     }
 
-    fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("gstore_server_unit_{tag}_{}", std::process::id()));
+    /// A unique temp path (pid and a counter), removed when dropped — also
+    /// when the test fails (review: no fixed temp paths, nothing left
+    /// behind).
+    struct TmpDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TmpDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TmpDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> TmpDir {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "gstore_server_unit_{tag}_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&d);
-        d
+        TmpDir(d)
     }
 
     fn ask(dir: &std::path::Path, q: &str) -> bool {
@@ -2735,7 +4637,7 @@ mod tests {
         let dir = tmp_dir("partial");
         let db = Database::build_from_str("srv", DATA).unwrap();
         db.save(&dir).unwrap();
-        let server = Arc::new(Server::bind(db, "127.0.0.1:0").unwrap().with_db_dir(&dir));
+        let server = Arc::new(Server::bind(db, "127.0.0.1:0").unwrap().with_db_dir(&*dir));
         let addr = server.local_addr().unwrap();
         let s2 = Arc::clone(&server);
         let serving = thread::spawn(move || s2.serve_forever());
@@ -2753,7 +4655,6 @@ mod tests {
         server.shutdown();
         let report = serving.join().unwrap();
         assert!(report.failed.is_empty(), "{report:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With check_point off, an update still in flight when the graceful
@@ -2767,7 +4668,7 @@ mod tests {
         let server = Arc::new(
             Server::bind(db, "127.0.0.1:0")
                 .unwrap()
-                .with_db_dir(&dir)
+                .with_db_dir(&*dir)
                 .with_check_point(false)
                 .with_shutdown_grace(Duration::from_millis(50)),
         );
@@ -2786,7 +4687,13 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        thread::sleep(Duration::from_millis(100));
+        // The connection is in flight before the shutdown begins (review
+        // http#20: a latch on the server's counter instead of a 100 ms sleep).
+        let until = Instant::now() + Duration::from_secs(60);
+        while server.life.in_flight.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "the connection was never accepted");
+            thread::sleep(Duration::from_millis(1));
+        }
         server.shutdown();
         let report = serving.join().unwrap();
         assert!(!report.drained && report.saved.is_empty(), "{report:?}");
@@ -2799,7 +4706,6 @@ mod tests {
             ask(&dir, "ASK { <http://ex/late> <http://ex/p> <http://ex/x> }"),
             "an acknowledged update is durable"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3366,43 +5272,78 @@ mod tests {
 
     #[test]
     fn an_idle_connection_times_out_and_never_delays_shutdown() {
+        // Idle timeout: the server closes a quiet kept-alive connection.
+        // review http#20: no wall-clock bound — the client's read timeout
+        // (30 s, a hundred times the 300 ms idle timeout) is only a hang
+        // guard: a server that never closed it fails the read instead.
         let opts = HttpOptions {
             keep_alive_timeout: Duration::from_millis(300),
             ..HttpOptions::default()
         };
         let (server, addr, serving) = start_with(opts);
-        // Idle timeout: the server closes a quiet kept-alive connection.
         let s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut w = s.try_clone().unwrap();
         let mut r = BufReader::new(s);
         w.write_all(get_status("").as_bytes()).unwrap();
         let (head, _) = read_one(&mut r);
         assert!(head.contains("Connection: keep-alive"), "{head}");
-        let t0 = Instant::now();
         let mut rest = Vec::new();
-        r.read_to_end(&mut rest).unwrap();
+        r.read_to_end(&mut rest)
+            .expect("the server closes the idle connection");
         assert!(rest.is_empty());
-        assert!(
-            t0.elapsed() < Duration::from_secs(5),
-            "closed after the idle timeout"
-        );
+        server.shutdown();
+        serving.join().unwrap();
 
-        // An idle connection does not hold up a graceful shutdown.
+        // An idle connection does not hold up a graceful shutdown — even one
+        // whose idle timeout (an hour) would outlast every hang guard here:
+        // a shutdown that returns at all, and closes the connection, did
+        // not wait for it.
+        let opts = HttpOptions {
+            keep_alive_timeout: Duration::from_secs(3600),
+            ..HttpOptions::default()
+        };
+        let (server, addr, serving) = start_with(opts);
         let s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut w = s.try_clone().unwrap();
         let mut r = BufReader::new(s);
         w.write_all(get_status("").as_bytes()).unwrap();
-        let _ = read_one(&mut r);
-        let t0 = Instant::now();
+        let (head, _) = read_one(&mut r);
+        assert!(head.contains("Connection: keep-alive"), "{head}");
         server.shutdown();
-        let report = serving.join().unwrap();
+        let report = join_within(serving, "the shutdown waited for the idle connection");
         assert!(report.drained, "{report:?}");
-        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
         let mut rest = Vec::new();
-        r.read_to_end(&mut rest).unwrap();
+        r.read_to_end(&mut rest)
+            .expect("the shutdown closes the idle connection");
         assert!(rest.is_empty(), "the idle connection was closed");
+    }
+
+    /// Join `h`, failing with `what` if it has not finished within a minute
+    /// (a hang guard, never the assertion).
+    fn join_within<T: Send + 'static>(h: thread::JoinHandle<T>, what: &str) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(h.join());
+        });
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(r) => r.unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => panic!("{what}"),
+        }
+    }
+
+    /// Wait until `srv` counts at least `n` accepted connections in flight
+    /// (a latch on the server's own counter; the deadline is a hang guard).
+    fn wait_in_flight(srv: &Server, n: usize) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while srv.life.in_flight.load(Ordering::SeqCst) < n {
+            assert!(
+                Instant::now() < until,
+                "{n} connections never got in flight"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -3412,7 +5353,7 @@ mod tests {
             queue_len: 8,
             ..HttpOptions::default()
         };
-        let (_srv, addr, _serving) = start_with(opts);
+        let (srv, addr, _serving) = start_with(opts);
         // Two slow clients occupy both workers: they send half a request.
         let mut slow: Vec<TcpStream> = (0..2)
             .map(|_| {
@@ -3421,7 +5362,9 @@ mod tests {
                 s
             })
             .collect();
-        thread::sleep(Duration::from_millis(200));
+        // Both accepted (the workers take connections in accept order) —
+        // review http#20: a latch instead of a 200 ms sleep.
+        wait_in_flight(&srv, 2);
         // The third (N+1-th) connection is accepted but must wait for a worker.
         let mut third = TcpStream::connect(addr).unwrap();
         third
@@ -3456,30 +5399,33 @@ mod tests {
 
     #[test]
     fn an_idle_keep_alive_connection_yields_its_worker() {
+        // review http#20: the idle timeout is an hour, so the second
+        // connection can only be served because the idle one yielded its
+        // worker; the 30 s read timeouts are hang guards, not the assertion
+        // (this used to be "served within 5 s" against a 60 s idle timeout).
         let opts = HttpOptions {
             threads: 1,
+            keep_alive_timeout: Duration::from_secs(3600),
             ..HttpOptions::default()
         };
         let (_srv, addr, _serving) = start_with(opts);
         // A kept-alive connection holds the only worker while idle …
         let a = TcpStream::connect(addr).unwrap();
-        a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut aw = a.try_clone().unwrap();
         let mut ar = BufReader::new(a);
         aw.write_all(get_status("").as_bytes()).unwrap();
         let (head, _) = read_one(&mut ar);
         assert!(head.contains("Connection: keep-alive"), "{head}");
-        // … until another connection needs it: then it closes, far sooner
-        // than its 60 s idle timeout.
-        let t0 = Instant::now();
+        // … until another connection needs it: then it closes.
         let mut b = TcpStream::connect(addr).unwrap();
-        b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         b.write_all(get_status("Connection: close\r\n").as_bytes())
             .unwrap();
         let mut resp = String::new();
-        b.read_to_string(&mut resp).unwrap();
+        b.read_to_string(&mut resp)
+            .expect("the second connection is served while the first idles");
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
         let mut rest = Vec::new();
         ar.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty(), "the idle connection was closed");
@@ -3492,19 +5438,30 @@ mod tests {
             read_timeout: Duration::from_millis(500),
             ..HttpOptions::default()
         };
-        let (_srv, addr, _serving) = start_with(opts);
-        // One byte of request head every 100 ms: each read is well within the
-        // read timeout, but the head as a whole is not.
+        let (srv, addr, _serving) = start_with(opts);
+        // One byte of request head every 100 ms, for as long as the server
+        // takes it: each read is well within the read timeout, but the head
+        // as a whole is not. review http#20: the drip never ends by itself
+        // (it used to stop after 4 s, with the other request bounded by a
+        // 3 s wall clock), so the other request can only be served once the
+        // server cut the dripping connection off; the read timeouts are
+        // hang guards.
         let mut drip = TcpStream::connect(addr).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
         let dripper = thread::spawn(move || {
-            for b in b"GET /status HTTP/1.1\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
-                if drip.write_all(&[*b]).is_err() {
+            let mut head = b"GET /status HTTP/1.1\r\nX-Slow: "
+                .iter()
+                .chain(std::iter::repeat(&b'a'));
+            while !stop2.load(Ordering::SeqCst) {
+                if drip.write_all(&[*head.next().unwrap()]).is_err() {
                     return true; // the server hung up
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             let mut buf = [0u8; 256];
-            drip.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            drip.set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
             // A response, EOF or a reset all mean the server let go; only a
             // timeout would mean it still holds the connection.
             !matches!(
@@ -3512,16 +5469,17 @@ mod tests {
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
             )
         });
-        thread::sleep(Duration::from_millis(150));
-        let t0 = Instant::now();
+        // The dripping connection holds the only worker first.
+        wait_in_flight(&srv, 1);
         let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         s.write_all(get_status("Connection: close\r\n").as_bytes())
             .unwrap();
         let mut resp = String::new();
-        s.read_to_string(&mut resp).unwrap();
+        s.read_to_string(&mut resp)
+            .expect("served once the dripping connection is cut off");
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        stop.store(true, Ordering::SeqCst);
         assert!(
             dripper.join().unwrap(),
             "the dripping connection was dropped"
@@ -3530,7 +5488,37 @@ mod tests {
 
     #[test]
     fn options_preflight_and_cors_headers() {
+        // review http#2 / sec#8 / infra#3: by default no origin is listed, so
+        // a browser's preflight from a foreign origin is refused and no
+        // response carries Access-Control-Allow-Origin (it used to be `*`
+        // on every response, letting any web page read the database).
         let (_srv, addr) = start();
+        let resp = http(
+            &addr,
+            "OPTIONS /file/upload HTTP/1.1\r\nOrigin: http://w\r\nConnection: close\r\n\r\n",
+        );
+        let (head, _) = split_resp(&resp);
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        assert!(!head.contains("Access-Control-Allow"), "{head}");
+        let resp = http(
+            &addr,
+            &get_status("Origin: http://w\r\nConnection: close\r\n"),
+        );
+        assert!(!resp.contains("Access-Control-Allow-Origin"), "{resp}");
+        // A preflight without Origin (no browser's) is still answered.
+        let resp = http(
+            &addr,
+            "OPTIONS /file/download/x.nt HTTP/1.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(resp.contains("Access-Control-Allow-Methods: GET"), "{resp}");
+
+        // `cors_allow_origin = *` restores upstream's headers (the compat
+        // switch): every response, and every preflight, as before.
+        let star = HttpOptions {
+            cors_allow_origin: vec!["*".to_string()],
+            ..HttpOptions::default()
+        };
+        let (_srv3, addr, _serving3) = start_with(star);
         let resp = http(
             &addr,
             "OPTIONS /file/upload HTTP/1.1\r\nOrigin: http://w\r\nConnection: close\r\n\r\n",
@@ -3564,6 +5552,7 @@ mod tests {
         // With CORS off: no header, and OPTIONS reaches the router (405 here).
         let opts = HttpOptions {
             cors: false,
+            cors_allow_origin: vec!["*".to_string()],
             ..HttpOptions::default()
         };
         let (_srv2, addr2, _serving) = start_with(opts);
@@ -3719,7 +5708,7 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         use std::io::{Read as _, Write as _};
         // Write the embedded cert+key to temp files and load them through the
         // crate's real `load_tls_config` path.
-        let dir = std::env::temp_dir().join(format!("gstore_tls_{}", std::process::id()));
+        let dir = tmp_dir("tls");
         std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
@@ -3769,8 +5758,6 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("200 OK"), "TLS response: {text}");
         assert!(text.contains("http://ex/b"), "TLS response: {text}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Keep-alive works over TLS too: two requests on one TLS connection.
@@ -3778,7 +5765,7 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
     #[test]
     fn tls_keep_alive_serves_two_requests() {
         use std::io::Write as _;
-        let dir = std::env::temp_dir().join(format!("gstore_tls_ka_{}", std::process::id()));
+        let dir = tmp_dir("tls_ka");
         std::fs::create_dir_all(&dir).unwrap();
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert, CERT_PEM).unwrap();
@@ -3817,7 +5804,6 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(body.contains("\"triples\":2"), "{body}");
         server.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `HEAD` response keeps its headers (`Content-Length` included) but

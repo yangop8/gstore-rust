@@ -62,8 +62,11 @@
 //! - `--password PW`: root's password when the user store is first created
 //!   (`root_password`).
 //! - `--password-file FILE`: the same, read from the first line of `FILE`
-//!   (also `$GSTORE_ROOT_PASSWORD_FILE`, e.g. a Docker secret), so it shows
-//!   in neither `ps` nor `docker inspect`.
+//!   (also `$GSTORE_ROOT_PASSWORD_FILE`, e.g. a Docker secret, or the
+//!   packages' first-start `/etc/gstore/root_password`), so it shows in
+//!   neither `ps` nor `docker inspect`. A file the environment variable
+//!   names but that does not exist is skipped with a warning (conf.ini's
+//!   `root_password` applies); `--password-file` must be readable.
 //!
 //! While `root` still has the default password `123456` (whatever
 //! `conf.ini` says now: it only seeds a new user store), the multi-database
@@ -81,8 +84,12 @@
 //!   endpoints (off by default: a client could otherwise make the server send
 //!   requests to internal hosts). It also lets `/api` `build` / `batchInsert`
 //!   / `batchRemove` with `remote=true` (update privilege) download
-//!   `http(s)://` sources — never from a loopback, link-local or other
-//!   host-local address.
+//!   `http(s)://` sources. Neither reaches a loopback, link-local or other
+//!   host-local address ([`gstore::http_client::is_local_addr`]).
+//! - `--allow-local-hosts`: with `--allow-service`, let `SERVICE` and those
+//!   downloads reach host-local addresses too (unsafe on a shared server: a
+//!   client can then make it contact services listening on loopback, or a
+//!   cloud metadata endpoint).
 //! - `--allow-unauthenticated`: let the single-database mode (`DIR` without
 //!   `--api`), which has no authentication, listen beyond loopback; without
 //!   it, that mode refuses to start on any other address.
@@ -147,13 +154,19 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `-b` waits for the detached server to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Exit status: `0` success, `1` the command failed (the server could not
+/// start, stop, …), `2` invalid arguments — the convention of every other
+/// tool (`src/bin/common/cli.rs`'s `EXIT_USAGE`, `load_config`'s bad
+/// `--db-home` / `--thread-num`; review bulkcli#18: an
+/// argument error was `1`, which a script or service manager could not tell
+/// from a failed start).
 fn main() -> ExitCode {
     let cli = match Cli::parse(std::env::args_os().skip(1)) {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("gserver: {msg}");
             eprintln!("Invalid arguments! Input \"gserver -h\" for help.");
-            return ExitCode::from(1);
+            return ExitCode::from(2);
         }
     };
     if cli.mode() == Mode::Help {
@@ -203,7 +216,10 @@ fn print_help() {
          \t--load-dir DIR\t\tLet LOAD, /build, /restore read files under DIR (repeatable).\n\
          \t--allow-service\t\tLet SPARQL SERVICE contact remote endpoints, and\n\
          \t\t\t\t/api build/batchInsert/batchRemove with remote=true download\n\
-         \t\t\t\thttp(s) sources (never from loopback or link-local hosts).\n\
+         \t\t\t\thttp(s) sources (never loopback, link-local or other\n\
+         \t\t\t\thost-local addresses).\n\
+         \t--allow-local-hosts\tWith --allow-service: let SERVICE and those downloads\n\
+         \t\t\t\treach host-local addresses too (unsafe on a shared server).\n\
          \t--allow-unauthenticated\tLet the single-database mode (no authentication) listen\n\
          \t\t\t\tbeyond loopback.\n\
          \t--pid-file FILE\t\tPid file (default <db_home>/gserver.pid).\n\
@@ -251,6 +267,9 @@ struct Cli {
     no_checkpoint: bool,
     load_dirs: Vec<String>,
     allow_service: bool,
+    /// `--allow-local-hosts`: with `--allow-service`, outbound requests may
+    /// reach host-local addresses (`LoadPolicy::allow_local_hosts`).
+    allow_local_hosts: bool,
     /// `--allow-unauthenticated`: the single-database mode, which has no
     /// authentication, may listen beyond loopback.
     allow_unauthenticated: bool,
@@ -336,6 +355,7 @@ impl Cli {
                     .load_dirs
                     .push(value(&mut i, &arg)?.to_string_lossy().into_owned()),
                 "--allow-service" => cli.allow_service = true,
+                "--allow-local-hosts" => cli.allow_local_hosts = true,
                 "--allow-unauthenticated" => cli.allow_unauthenticated = true,
                 "--pid-file" => cli.pid_file = Some(value(&mut i, &arg)?.into()),
                 "--log-file" => cli.log_file = Some(value(&mut i, &arg)?.into()),
@@ -358,11 +378,15 @@ impl Cli {
             cli.passthrough.extend(args[start..=i].iter().cloned());
             i += 1;
         }
+        // A build without TLS cannot serve HTTPS: the options are refused
+        // as an argument error, never ignored for plaintext HTTP (review
+        // http#19) — as a TLS build refuses a cert without its key.
         #[cfg(not(feature = "tls"))]
         if cli.tls_cert.is_some() || cli.tls_key.is_some() {
-            eprintln!(
-                "warning: --tls-cert/--tls-key ignored — gserver was built without the `tls` feature \
-                 (rebuild with `--features tls` to serve HTTPS)"
+            return Err(
+                "--tls-cert/--tls-key need a gserver built with the `tls` feature \
+                        (rebuild with `--features tls` to serve HTTPS)"
+                    .into(),
             );
         }
         // HTTPS needs BOTH a cert and a key; one without the other would
@@ -435,14 +459,35 @@ fn load_config(cli: &Cli) -> GStoreConfig {
     if let Some(a) = &cli.addr {
         cfg.listen_addr = a.clone();
     }
-    let password_file = cli.password_file.clone().or_else(|| {
+    // `--password-file` must be readable. A file named by the environment
+    // variable may be missing: the packages' systemd unit always names
+    // `/etc/gstore/root_password`, which only a fresh install has (and which
+    // the administrator deletes once root's password is changed); the
+    // password only seeds a new user store, and conf.ini's `root_password`
+    // seeds it then (gserver refuses the default one, see
+    // `refuse_default_password`).
+    let env_password_file = || {
         std::env::var_os(ENV_PASSWORD_FILE)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-    });
+            .filter(|file| {
+                let present = !matches!(
+                    file.symlink_metadata(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                );
+                if !present {
+                    cfg.warn(format!(
+                        "${ENV_PASSWORD_FILE} names '{}', which does not exist: root's \
+                         password for a new user store comes from conf.ini's root_password",
+                        file.display()
+                    ));
+                }
+                present
+            })
+    };
     if let Some(pw) = &cli.password {
         cfg.root_password = pw.clone();
-    } else if let Some(file) = password_file {
+    } else if let Some(file) = cli.password_file.clone().or_else(env_password_file) {
         match read_password_file(&file) {
             Ok(pw) => cfg.root_password = pw,
             Err(e) => {
@@ -491,6 +536,17 @@ fn report_config(cfg: &GStoreConfig) {
     for w in cfg.warnings() {
         gs_warn!("conf.ini warning: {w}");
     }
+    // A configured IP list file that cannot be read is an empty list.
+    for w in gstore::gapi::ipfilter::IpFilter::list_file_warnings(cfg) {
+        gs_warn!("conf.ini warning: {w}");
+    }
+    // The upstream-compat switches that are on (each restores an upstream
+    // behaviour a secure default turned off). A starting server reports the
+    // configuration after its diagnostic log is set up, so these reach the
+    // log in both modes.
+    for w in cfg.upstream_compat_warnings() {
+        gs_warn!("{w}");
+    }
 }
 
 /// Install `conf.ini`'s `[storage]` section as the process's default open
@@ -499,8 +555,9 @@ fn report_config(cfg: &GStoreConfig) {
 /// (`GSTORE_DISK_QUERY_MODE`, `GSTORE_DISK_CACHE_MB`) on top. A database
 /// already loaded keeps the mode it was opened in. So do the storage
 /// defaults that are not open options: `[system] id_reclaim` and the
-/// RocksDB keys `[storage] rocksdb_block_cache_mb` / `rocksdb_bloom`
-/// (`GSTORE_ID_RECLAIM` / `GSTORE_ROCKS_BLOCK_CACHE_MB` on top). `/api
+/// RocksDB keys `[storage] rocksdb_block_cache_mb` / `rocksdb_bloom` /
+/// `rocksdb_max_open_files` (`GSTORE_ID_RECLAIM` /
+/// `GSTORE_ROCKS_BLOCK_CACHE_MB` on top). `/api
 /// refreshconf` re-installs both (the API server is built
 /// `with_storage_refresh`).
 fn install_open_options(cfg: &GStoreConfig) {
@@ -573,7 +630,10 @@ impl Target {
             (Some(d), true) => Kind::Api(d.clone()),
             // The legacy `--api` without a directory served `.`.
             (None, true) if !cfg.is_set("db_home") => Kind::Api(PathBuf::from(".")),
-            (None, _) => Kind::Api(cfg.db_home.clone()),
+            // The databases' directory, as `GStoreConfig::db_path` places
+            // them (review design#11: one definition for the servers and
+            // the library).
+            (None, _) => Kind::Api(cfg.db_root().to_path_buf()),
         };
         let pid_file = cli.pid_file.clone().unwrap_or_else(|| match &kind {
             Kind::Api(root) => root.join("gserver.pid"),
@@ -1106,7 +1166,7 @@ fn supervise(cli: &Cli) -> u8 {
 /// (or, for `/restart`, re-execute in place) and exit.
 fn serve(cli: &Cli, cfg: &GStoreConfig, target: &Target, supervisor: u32) -> u8 {
     install_open_options(cfg);
-    let load_policy = load_policy_for(&cli.load_dirs, cli.allow_service);
+    let load_policy = load_policy_for(&cli.load_dirs, cli.allow_service, cli.allow_local_hosts);
     let background = std::env::var_os(ENV_BACKGROUND).is_some();
     let addr = (cfg.listen_addr.as_str(), cfg.port);
     let (report, handle) = match &target.kind {
@@ -1125,9 +1185,9 @@ fn serve(cli: &Cli, cfg: &GStoreConfig, target: &Target, supervisor: u32) -> u8 
             // default password and is refused again.
             if cfg.root_password == DEFAULT_ROOT_PASSWORD
                 && !root.join(gstore::sysdb::USERS_FILE).exists()
-                && !binds_loopback_only(addr)
+                && !default_password_allowed(cfg, binds_loopback_only(addr))
             {
-                refuse_default_password(&cfg.listen_addr);
+                refuse_default_password(cfg);
                 return 1;
             }
             let server = match ApiServer::bind_with_config(served) {
@@ -1147,17 +1207,20 @@ fn serve(cli: &Cli, cfg: &GStoreConfig, target: &Target, supervisor: u32) -> u8 
                 }
             };
             // Every gStore install shares the default root password: never
-            // serve it beyond this machine.
+            // serve it, unless allow_default_root_password=on — and even then
+            // only on loopback, where the servers accept it from local
+            // clients only (not from a reverse proxy, see
+            // `HttpOptions::trust_proxy_headers`).
             if server.root_has_default_password() {
-                let local = server.local_addr().ok();
-                if local.is_some_and(|a| !a.ip().is_loopback()) {
-                    refuse_default_password(&cfg.listen_addr);
+                let loopback = server.local_addr().is_ok_and(|a| a.ip().is_loopback());
+                if !default_password_allowed(cfg, loopback) {
+                    refuse_default_password(cfg);
                     return 1;
                 }
                 gs_warn!(
-                    "root is using the default password '{DEFAULT_ROOT_PASSWORD}'; change it \
-                     before exposing this server (gserver refuses to listen beyond loopback \
-                     with it)"
+                    "root is using the default password '{DEFAULT_ROOT_PASSWORD}' \
+                     (allow_default_root_password=on): it is accepted from local clients only; \
+                     change it and remove the switch"
                 );
             }
             let root_s = root.display();
@@ -1196,6 +1259,8 @@ fn serve(cli: &Cli, cfg: &GStoreConfig, target: &Target, supervisor: u32) -> u8 
                     .with_load_policy(load_policy)
                     .with_query_settings(cfg.query_settings())
                     .with_http_options(cfg.http_options())
+                    .with_query_timeout(cfg.query_timeout)
+                    .with_max_result_bytes(cfg.max_result_bytes)
                     .with_db_dir(dir),
                 Err(e) => {
                     gs_error!("failed to bind {}:{}: {e}", cfg.listen_addr, cfg.port);
@@ -1262,16 +1327,29 @@ fn binds_loopback_only(addr: (&str, u16)) -> bool {
         .unwrap_or(true)
 }
 
-/// Log why the API server will not serve root's default password on
-/// `listen_addr`.
-fn refuse_default_password(listen_addr: &str) {
+/// Whether the API server may start although root has the default password:
+/// only with `conf.ini`'s `allow_default_root_password=on` (an
+/// upstream-compat switch), and only on a loopback address.
+fn default_password_allowed(cfg: &GStoreConfig, loopback: bool) -> bool {
+    cfg.allow_default_root_password && loopback
+}
+
+/// Log why the API server will not serve root's default password, naming
+/// both remedies.
+fn refuse_default_password(cfg: &GStoreConfig) {
+    let listen_addr = &cfg.listen_addr;
+    let why = if cfg.allow_default_root_password {
+        format!("would listen on {listen_addr}, beyond loopback")
+    } else {
+        format!("would listen on {listen_addr}")
+    };
     gs_error!(
-        "root still has the default password '{DEFAULT_ROOT_PASSWORD}' and the \
-         server would listen on {listen_addr}: refusing to start. Set root's password \
-         first: for a new user store with --password-file FILE (or the \
-         {ENV_PASSWORD_FILE} environment variable, or conf.ini's root_password); \
-         for an existing one, start on 127.0.0.1 and change it with gconsole's \
-         setpswd or the /api userPassword operation."
+        "root still has the default password '{DEFAULT_ROOT_PASSWORD}' and the server \
+         {why}: refusing to start. Set root's password first: for a new user store with \
+         --password-file FILE (or the {ENV_PASSWORD_FILE} environment variable, or \
+         conf.ini's root_password); for an existing one, start once on 127.0.0.1 with \
+         [server] allow_default_root_password=on in conf.ini, change the password \
+         (gconsole's setpswd or the /api userPassword operation), then remove the switch."
     );
 }
 
@@ -1450,12 +1528,22 @@ fn print_report(report: &ShutdownReport) -> bool {
 
 /// The `LOAD` policy for the served databases: nothing may be loaded, except
 /// files inside the `--load-dir` directories; `SERVICE` may contact remote
-/// endpoints only with `--allow-service`.
-fn load_policy_for(dirs: &[String], allow_service: bool) -> LoadPolicy {
+/// endpoints only with `--allow-service`, and host-local addresses only with
+/// `--allow-local-hosts` too.
+fn load_policy_for(dirs: &[String], allow_service: bool, allow_local_hosts: bool) -> LoadPolicy {
     let mut policy = LoadPolicy::restricted();
     if allow_service {
         policy.allow_remote = true;
         gs_announce!("gserver: SPARQL SERVICE may contact remote endpoints");
+        if allow_local_hosts {
+            policy.allow_local_hosts = true;
+            gs_warn!(
+                "gserver: SPARQL SERVICE and remote downloads may reach loopback, link-local \
+                 and other host-local addresses (--allow-local-hosts)"
+            );
+        }
+    } else if allow_local_hosts {
+        gs_warn!("--allow-local-hosts has no effect without --allow-service");
     }
     for d in dirs {
         if !Path::new(d).is_dir() {
@@ -1672,6 +1760,27 @@ mod tests {
             assert!(cli(&bad).is_err(), "{bad:?}");
         }
         assert!(cli(&["--thread-num"]).is_err());
+    }
+
+    /// Review M8: `--allow-service` lets `SERVICE` and remote downloads out,
+    /// but not to host-local addresses unless `--allow-local-hosts` is
+    /// given too (which means nothing on its own).
+    #[test]
+    fn allow_local_hosts_extends_allow_service() {
+        let c = cli(&["--allow-service", "--allow-local-hosts"]).unwrap();
+        assert!(c.allow_service && c.allow_local_hosts);
+        assert_eq!(
+            c.start_args(),
+            ["--allow-service", "--allow-local-hosts", "-s"].map(OsString::from)
+        );
+        assert!(!cli(&["--allow-service"]).unwrap().allow_local_hosts);
+        let service = |remote, local| load_policy_for(&[], remote, local).service_policy();
+        assert_eq!(service(false, false), gstore::db::ServicePolicy::Denied);
+        assert_eq!(service(true, false), gstore::db::ServicePolicy::RemoteHosts);
+        assert_eq!(service(true, true), gstore::db::ServicePolicy::AnyHost);
+        assert_eq!(service(false, true), gstore::db::ServicePolicy::Denied);
+        assert!(!load_policy_for(&[], true, false).allow_local_hosts);
+        assert!(!load_policy_for(&[], false, true).allow_local_hosts);
     }
 
     #[test]

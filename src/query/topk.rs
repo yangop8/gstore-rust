@@ -28,13 +28,27 @@
 //! * **FILTER, BIND, UNION, `GRAPH`** — fully (`UNION` streams its left
 //!   branch, then its right one; `GRAPH ?g` each named graph in turn).
 //! * **OPTIONAL, MINUS** — the left side streams; the right side is
-//!   evaluated in full once, on the first left solution.
+//!   evaluated in full once, on the first left solution — except an
+//!   OPTIONAL property path whose end point the left side binds: it is
+//!   walked from each left solution's value, once per distinct value (the
+//!   materializing executor does the same, so the rows come in the same
+//!   order; round-3 review of sparqlconf#9).
 //! * **A group of several conjuncts** (`{ … } { … }`, a BGP next to
 //!   `VALUES`, a sub-SELECT, a path, …) — each conjunct is evaluated in full,
 //!   because their sizes decide the join order; the join itself then streams
-//!   (depth first over hash-indexed conjuncts, no intermediate result).
-//! * **VALUES, sub-SELECT, property path, SERVICE** — evaluated in full
-//!   (a sub-SELECT applies these optimizations to itself).
+//!   (depth first over hash-indexed conjuncts, no intermediate result). A
+//!   property path whose end point another conjunct binds is the exception:
+//!   it is walked from the value each streamed solution binds, once per
+//!   distinct value, in the order the full evaluation uses (`PathJoin`,
+//!   review sparqlconf#9).
+//! * **Property path** — its `(start, end)` pairs are walked in full, as
+//!   counts of routes, but the copies a pair reached by several routes
+//!   stands for are handed out one at a time, each past the first charged
+//!   to the query's path budget (`Evaluator::with_path_max_duplicates`),
+//!   so `ASK`, `EXISTS` and `LIMIT` stop after the copies they take
+//!   (round-3 review).
+//! * **VALUES, sub-SELECT, SERVICE** — evaluated in full (a sub-SELECT
+//!   applies these optimizations to itself).
 //!
 //! # Top-K with a bounded heap
 //!
@@ -178,6 +192,33 @@ impl Default for TopKOptions {
     }
 }
 
+thread_local! {
+    /// See [`force_streaming_on_this_thread`].
+    static FORCE_STREAMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every SELECT and CONSTRUCT (sub-SELECTs included) evaluated on this
+/// thread take the streaming fast paths as if it had an unbounded `LIMIT`
+/// (`true`), or only those with a `LIMIT` (`false`, the default) — under
+/// [`TopKOptions`] that allow them; [`TopKOptions::NONE`] still evaluates
+/// in full. A test hook for the executor differential suite
+/// (`tests/executor_differential.rs`, review query#17 / design#10): it runs
+/// the streaming executor on queries as written, without appending a
+/// `LIMIT` to their text. Returns the previous setting.
+#[doc(hidden)]
+pub fn force_streaming_on_this_thread(on: bool) -> bool {
+    FORCE_STREAMING.with(|f| f.replace(on))
+}
+
+/// The `LIMIT` a query without one streams under
+/// [`force_streaming_on_this_thread`]: unbounded.
+fn forced_limit() -> Option<usize> {
+    FORCE_STREAMING
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+        .then_some(usize::MAX)
+}
+
 /// Work counters of an [`Evaluator`] ([`Evaluator::stats`]), summed over
 /// every query it evaluated (and the `GRAPH` blocks inside them).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -196,6 +237,36 @@ pub struct EvalStats {
     pub dpb_topk: u64,
     /// Complete BGP matches DP-B enumerated (in score order).
     pub dpb_matches: u64,
+    /// Property-path steps: one per adjacency lookup a path's predicate or
+    /// negated property set makes from one node (a closure makes one per
+    /// node it expands, per step of its inner path) — the work a path
+    /// pattern costs.
+    pub path_steps: u64,
+    /// Rows of the hashed operand of an OPTIONAL, MINUS or join (its
+    /// `RowIndex`) looked at for left solutions: one per candidate handed
+    /// out, plus the rows a lookup on part of the shared variables scanned
+    /// or indexed — about the operators' output, where comparing every
+    /// left solution with every right one would count |left| × |right|.
+    /// Counted for the evaluation calls ([`Evaluator::evaluate`],
+    /// [`Evaluator::eval_update_modify`]) that ran them.
+    pub join_probe_rows: u64,
+}
+
+/// Adds the rows the `RowIndex`es of this thread looked at while it lived
+/// to an evaluator's [`EvalStats::join_probe_rows`]
+/// ([`Evaluator::count_join_probes`]).
+pub(super) struct JoinProbeCount {
+    stats: Rc<std::cell::Cell<EvalStats>>,
+    start: u64,
+}
+
+impl Drop for JoinProbeCount {
+    fn drop(&mut self) {
+        let n = probe::rows_visited_on_this_thread().wrapping_sub(self.start);
+        let mut s = self.stats.get();
+        s.join_probe_rows = s.join_probe_rows.wrapping_add(n);
+        self.stats.set(s);
+    }
 }
 
 /// What a streaming consumer tells the producer: go on, or stop.
@@ -252,6 +323,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.stats.set(s);
     }
 
+    /// Count the rows the operators' `RowIndex`es look at while the
+    /// returned guard lives into [`EvalStats::join_probe_rows`] (they are
+    /// counted per thread, when each index is dropped).
+    pub(super) fn count_join_probes(&self) -> JoinProbeCount {
+        JoinProbeCount {
+            stats: Rc::clone(&self.stats),
+            start: probe::rows_visited_on_this_thread(),
+        }
+    }
+
     /// Count `n` BGP solutions produced by a triple-pattern extension.
     pub(super) fn note_bindings(&self, n: usize) {
         if n > 0 {
@@ -264,6 +345,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Whether `gp` has a solution — for `ASK` and `EXISTS`: stops at the
     /// first one when early termination is on.
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
+        // Only existence matters: a property path hands each pair out once.
+        let _sets = self.path_set_mode(true);
         if !self.topk.early_termination {
             return !self.eval_pattern(gp, layout).is_empty();
         }
@@ -272,6 +355,33 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let _ = self.stream_pattern(gp, layout, &mut |_| {
             found = true;
             STOP
+        });
+        found
+    }
+
+    /// Whether `gp` has a solution that `accept` takes — as
+    /// [`pattern_has_solution`](Self::pattern_has_solution), stopping at the
+    /// first one taken (`EXISTS` whose pattern still binds a variable the
+    /// current solution binds, see [`eval_exists`](Self::eval_exists)).
+    pub(super) fn pattern_has_solution_where(
+        &self,
+        gp: &GraphPattern,
+        layout: &VarLayout,
+        accept: &dyn Fn(&Binding) -> bool,
+    ) -> bool {
+        let _sets = self.path_set_mode(true);
+        if !self.topk.early_termination {
+            return self.eval_pattern(gp, layout).iter().any(accept);
+        }
+        self.bump(|s| s.streamed += 1);
+        let mut found = false;
+        let _ = self.stream_pattern(gp, layout, &mut |b| {
+            if accept(&b) {
+                found = true;
+                STOP
+            } else {
+                GO
+            }
         });
         found
     }
@@ -348,6 +458,33 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphPattern::LeftJoin(a, b, filters) => {
                 let avars = pattern_vars(a, layout);
+                // A property path of the right side whose end point the
+                // left side binds: walked from each left solution's value
+                // (as the materializing executor does, in the same order).
+                if let Some(group) = self.bound_right(b, &avars, layout) {
+                    let mut probes: Option<Vec<JoinProbe<'_>>> = None;
+                    return self.stream_pattern(a, layout, &mut |l| {
+                        let probes = probes
+                            .get_or_insert_with(|| self.path_join_probes(&group, &avars, layout));
+                        let mut matched = false;
+                        self.path_join_dfs(probes, layout, l.clone(), &mut |m| {
+                            if filters
+                                .iter()
+                                .all(|f| self.eval_ebv(f, &m, layout) == Some(true))
+                            {
+                                matched = true;
+                                sink(m)
+                            } else {
+                                GO
+                            }
+                        })?;
+                        if matched {
+                            GO
+                        } else {
+                            sink(l)
+                        }
+                    });
+                }
                 let hint: Vec<usize> = pattern_vars(b, layout)
                     .into_iter()
                     .filter(|v| avars.contains(v))
@@ -387,10 +524,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     // No shared variable: MINUS removes nothing.
                     return self.stream_pattern(a, layout, sink);
                 }
-                let mut right: Option<Vec<Binding>> = None;
+                // The right side, hashed on the shared variables (review
+                // sparqlconf#2: this was a scan of it per left solution).
+                let mut right: Option<(Vec<Binding>, RowIndex)> = None;
                 self.stream_pattern(a, layout, &mut |l| {
-                    let right = right.get_or_insert_with(|| self.eval_pattern(b, layout));
-                    if minus_removes(&l, right, &shared) {
+                    let (rows, index) = right.get_or_insert_with(|| {
+                        let rows = self.eval_pattern(b, layout);
+                        let index = RowIndex::new(&rows, &shared);
+                        (rows, index)
+                    });
+                    if index.removes(rows, &l) {
                         GO
                     } else {
                         sink(l)
@@ -400,17 +543,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             GraphPattern::Extend(inner, var, expr) => {
                 let vi = layout.index[var];
                 self.stream_pattern(inner, layout, &mut |mut b| {
+                    // Each solution is one of its own for `BNODE(str)` (as
+                    // the materializing executor's `BIND`).
+                    let solution = self.ctx.solution_scope();
                     // BIND error/unbound leaves the variable unbound (no row drop).
                     if let Some(id) = self.eval_id(expr, &b, layout) {
                         b[vi] = Some(id);
                     }
+                    drop(solution);
                     sink(b)
                 })
             }
             GraphPattern::Graph(g, inner) => self.stream_graph(g, inner, layout, sink),
+            // A path's pairs are walked in full (their counts), but their
+            // copies are handed out one at a time.
+            GraphPattern::Path(p) => {
+                for ((s, o), k) in self.path_pattern_pairs(p) {
+                    let mut b = vec![None; layout.len()];
+                    if !bind_node(&mut b, &p.subject, s, layout)
+                        || !bind_node(&mut b, &p.object, o, layout)
+                    {
+                        continue;
+                    }
+                    self.emit_path_copies(b, self.path_copies(k), &mut |m| sink(m))?;
+                }
+                GO
+            }
             GraphPattern::Values(..)
             | GraphPattern::SubSelect(_)
-            | GraphPattern::Path(_)
             | GraphPattern::Service { .. } => {
                 for b in self.eval_pattern(gp, layout) {
                     sink(b)?;
@@ -448,6 +608,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 for (&gid, gstore) in named {
                     let sub = self.graph_sub_evaluator(gstore, named);
                     sub.stream_pattern(inner, layout, &mut |mut b| {
+                        // A solution binding ?g itself must bind it to this
+                        // graph (review query#3 / sparqlconf#1).
+                        if !self.graph_name_agrees(b[vi], gid, layout.is_pred[vi]) {
+                            return GO;
+                        }
                         b[vi] = Some(gid);
                         sink(b)
                     })?;
@@ -459,13 +624,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Stream a group of conjuncts (see [`eval_join`](Self::eval_join)):
     /// every conjunct is evaluated in full, as their sizes decide the join
-    /// order; the join then runs depth first.
+    /// order; the join then runs depth first. A property path whose end
+    /// point another conjunct binds is not evaluated in full but walked
+    /// from each bound value (see [`PathJoin`], review sparqlconf#9).
     fn stream_join(
         &self,
         conjuncts: &[&GraphPattern],
         layout: &VarLayout,
         sink: &mut Sink<'_>,
     ) -> Flow {
+        if let Some(group) = PathJoin::new(conjuncts, layout) {
+            return self.stream_path_join(&group, layout, sink);
+        }
         let mut parts: Vec<Option<(Vec<Binding>, Vec<usize>)>> = conjuncts
             .iter()
             .map(|c| Some((self.eval_pattern(c, layout), pattern_vars(c, layout))))
@@ -504,6 +674,151 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             join_dfs(&probes, b, sink)?;
         }
         GO
+    }
+
+    /// [`eval_path_join`](Self::eval_path_join), depth first: the first
+    /// part's solutions stream through the other parts in the same
+    /// [`PathJoin::order_from`] — a part evaluated on its own as a hash-indexed
+    /// [`Probe`], a bind-joined path walked from the end point each solution
+    /// binds — so the solutions come in the materializing executor's order.
+    fn stream_path_join(
+        &self,
+        group: &PathJoin<'_>,
+        layout: &VarLayout,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        let (mut rows, steps) = self.path_join_plan(group, layout);
+        let Some((&first, rest)) = steps.split_first() else {
+            return GO;
+        };
+        let mut part_rows = |i: usize| {
+            rows[i]
+                .take()
+                .unwrap_or_else(|| self.eval_pattern(&group.parts[i], layout))
+        };
+        let start = part_rows(first.part());
+        let mut acc_vars = group.vars[first.part()].clone();
+        let mut probes = Vec::with_capacity(rest.len());
+        for &step in rest {
+            let i = step.part();
+            probes.push(match step {
+                PathJoinStep::Rows(_) => {
+                    let shared: Vec<usize> = acc_vars
+                        .iter()
+                        .copied()
+                        .filter(|v| group.vars[i].contains(v))
+                        .collect();
+                    JoinProbe::Rows(Probe::new(part_rows(i), &shared))
+                }
+                PathJoinStep::Bound(_) => {
+                    let GraphPattern::Path(p) = group.parts[i].as_ref() else {
+                        unreachable!("only a path is joined from its bound end point");
+                    };
+                    JoinProbe::Path(p, std::cell::RefCell::default())
+                }
+            });
+            for &v in &group.vars[i] {
+                if !acc_vars.contains(&v) {
+                    acc_vars.push(v);
+                }
+            }
+        }
+        for b in start {
+            self.path_join_dfs(&probes, layout, b, sink)?;
+        }
+        GO
+    }
+
+    /// Join `b` with each step of a [`PathJoin`] in turn, depth first (as
+    /// [`join_dfs`] does for plain probes); a path pair reached by several
+    /// routes continues once per copy ([`path_copies`](Self::path_copies)).
+    pub(super) fn path_join_dfs(
+        &self,
+        probes: &[JoinProbe<'_>],
+        layout: &VarLayout,
+        b: Binding,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        match probes.split_first() {
+            None => sink(b),
+            Some((JoinProbe::Rows(probe), rest)) => {
+                probe.for_each_compatible(&b, &mut |m| self.path_join_dfs(rest, layout, m, sink))
+            }
+            Some((JoinProbe::Path(p, cache), rest)) => {
+                if self.cancelled() {
+                    return STOP;
+                }
+                let pairs = self.bound_path_pairs(p, &b, layout, &mut cache.borrow_mut());
+                for &(pair, k) in pairs.iter() {
+                    if let Some(m) = extend_by_path(&b, p, pair, layout) {
+                        self.emit_path_copies(m, self.path_copies(k), &mut |m| {
+                            self.path_join_dfs(rest, layout, m, sink)
+                        })?;
+                    }
+                }
+                GO
+            }
+        }
+    }
+
+    /// Hand `n` copies of path solution `b` to `next`, one at a time: each
+    /// past the first is charged to the query's budget
+    /// ([`charge_path_duplicates`](Self::charge_path_duplicates)) just
+    /// before it is handed out, so a consumer that stops early pays for
+    /// what it took. `STOP` once the budget is spent or the query is
+    /// cancelled.
+    fn emit_path_copies(&self, b: Binding, n: u64, next: &mut dyn FnMut(Binding) -> Flow) -> Flow {
+        for i in 1..n {
+            next(b.clone())?;
+            if (i % 4096 == 0 && self.cancelled()) || !self.charge_path_duplicates(1) {
+                return STOP;
+            }
+        }
+        next(b)
+    }
+
+    /// The probes of `group`, the right side of an OPTIONAL
+    /// ([`bound_right`](Self::bound_right)), for joining solutions that bind
+    /// (some of) `seed`: the parts evaluated on their own as hash-indexed
+    /// [`Probe`]s, the paths walked from the end point each solution binds,
+    /// in [`PathJoin::order_from`] — the same for both executors.
+    pub(super) fn path_join_probes<'g>(
+        &self,
+        group: &'g PathJoin<'_>,
+        seed: &[usize],
+        layout: &VarLayout,
+    ) -> Vec<JoinProbe<'g>> {
+        let (mut rows, steps) = self.path_join_plan_from(group, seed, layout);
+        let mut acc_vars = seed.to_vec();
+        let mut probes = Vec::with_capacity(steps.len());
+        for step in steps {
+            let i = step.part();
+            probes.push(match step {
+                PathJoinStep::Rows(_) => {
+                    let shared: Vec<usize> = acc_vars
+                        .iter()
+                        .copied()
+                        .filter(|v| group.vars[i].contains(v))
+                        .collect();
+                    let part = rows[i]
+                        .take()
+                        .unwrap_or_else(|| self.eval_pattern(&group.parts[i], layout));
+                    JoinProbe::Rows(Probe::new(part, &shared))
+                }
+                PathJoinStep::Bound(_) => {
+                    let GraphPattern::Path(p) = group.parts[i].as_ref() else {
+                        unreachable!("only a path is joined from its bound end point");
+                    };
+                    JoinProbe::Path(p, std::cell::RefCell::default())
+                }
+            });
+            for &v in &group.vars[i] {
+                if !acc_vars.contains(&v) {
+                    acc_vars.push(v);
+                }
+            }
+        }
+        probes
     }
 
     /// Stream a BGP with the plan [`eval_bgp_constrained`](Self::eval_bgp_constrained)
@@ -676,7 +991,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         result_vars: &[String],
     ) -> Result<Option<Vec<Vec<Option<u32>>>>> {
-        let Some(limit) = q.limit else {
+        let Some(limit) = q.limit.or_else(forced_limit) else {
             return Ok(None);
         };
         let k = q.offset.unwrap_or(0).saturating_add(limit);
@@ -688,26 +1003,27 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let mut rows = Vec::new();
             let mut seen = HashSet::new();
             let mut failed = None;
+            // The SELECT expressions extend each solution left to right, as
+            // in the full path (review query#6 / sparqlconf#6).
+            let exprs = OrderCtx::new(layout, &q.order_by, Some(&q.projection));
             if k > 0 {
-                let _ = self.stream_pattern(pattern, layout, &mut |b| match self.project_items(
-                    &b,
-                    layout,
-                    q,
-                    result_vars,
-                ) {
-                    Ok(row) => {
-                        if !q.distinct || seen.insert(row.clone()) {
-                            rows.push(row);
+                let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+                    self.order_extend(&exprs, &mut b);
+                    match self.project_items(&b, &exprs.full, layout.len(), q, result_vars) {
+                        Ok(row) => {
+                            if !q.distinct || seen.insert(row.clone()) {
+                                rows.push(row);
+                            }
+                            if rows.len() >= k {
+                                STOP
+                            } else {
+                                GO
+                            }
                         }
-                        if rows.len() >= k {
+                        Err(e) => {
+                            failed = Some(e);
                             STOP
-                        } else {
-                            GO
                         }
-                    }
-                    Err(e) => {
-                        failed = Some(e);
-                        STOP
                     }
                 });
             }
@@ -729,7 +1045,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.bump(|s| s.dpb_topk += 1);
                 return sols
                     .iter()
-                    .map(|b| self.project_items(b, &ctx.full, q, result_vars))
+                    .map(|b| self.project_items(b, &ctx.full, layout.len(), q, result_vars))
                     .collect::<Result<Vec<_>>>()
                     .map(Some);
             }
@@ -744,7 +1060,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let best = self.heap_top_k(pattern, layout, &ctx, k);
             self.check_cancel()?;
             best.iter()
-                .map(|b| self.project_items(b, &ctx.full, q, result_vars))
+                .map(|b| self.project_items(b, &ctx.full, layout.len(), q, result_vars))
                 .collect::<Result<Vec<_>>>()?
         };
         Ok(Some(rows))
@@ -758,7 +1074,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         c: &ConstructQuery,
         layout: &VarLayout,
     ) -> Result<Option<Vec<Binding>>> {
-        let Some(limit) = c.limit else {
+        let Some(limit) = c.limit.or_else(forced_limit) else {
             return Ok(None);
         };
         let k = c.offset.unwrap_or(0).saturating_add(limit);
@@ -782,6 +1098,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Extend a WHERE solution with the SELECT-expression columns the full
     /// path adds before sorting (see [`OrderCtx`]).
     fn order_extend(&self, ctx: &OrderCtx<'_>, b: &mut Binding) {
+        // One solution, one identity for `BNODE(str)` (as the full path
+        // gives each solution in its SELECT-expression passes).
+        let _solution = self.ctx.solution_scope();
         for (e, lay) in &ctx.aliases {
             // The full path evaluates the expression before its column
             // exists; an unbound column reads the same (and a reference to
@@ -868,7 +1187,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
             self.order_extend(ctx, &mut b);
             let key = std::rc::Rc::new(self.sort_key(ctx.order_by, &b, &ctx.full));
-            let row = match self.project_items(&b, &ctx.full, q, result_vars) {
+            let row = match self.project_items(&b, &ctx.full, layout.len(), q, result_vars) {
                 Ok(row) => row,
                 Err(e) => {
                     failed = Some(e);
@@ -995,7 +1314,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             self.order_extend(ctx, &mut b);
             if q.distinct {
-                if seen.insert(self.project_items(&b, &ctx.full, q, result_vars)?) {
+                if seen.insert(self.project_items(&b, &ctx.full, layout.len(), q, result_vars)?) {
                     counted += 1;
                 }
             } else {
@@ -1556,52 +1875,31 @@ fn tree_leaves(tree: &JoinTree, out: &mut Vec<usize>) {
 
 /// One materialized join operand, indexed for probing: yields, for a left
 /// solution, every compatible right solution merged with it, in the right
-/// operand's order — what [`join_sets`] pairs it with.
-struct Probe {
+/// operand's order — what [`join_sets`] pairs it with. The index is the
+/// shared [`RowIndex`]: hashed on the shared variables each row binds, so a
+/// left solution or right rows that leave a shared variable unbound cost no
+/// scan of the operand (review query#10).
+pub(super) struct Probe {
     rows: Vec<Binding>,
-    /// Shared variables bound in every row (the hash key).
-    key: Vec<usize>,
-    index: HashMap<Vec<u32>, Vec<usize>>,
+    index: RowIndex,
 }
 
 impl Probe {
-    /// Index `rows` on the variables of `hint` (the shared variables) that
-    /// every row binds. Which variables are used only affects speed: a left
-    /// solution that leaves one of them unbound is matched by a scan.
+    /// Index `rows` on the variables of `hint` (the shared variables).
+    /// Which variables are used only affects speed: every candidate is
+    /// still checked by the full compatible-merge.
     fn new(rows: Vec<Binding>, hint: &[usize]) -> Probe {
-        let key: Vec<usize> = hint
-            .iter()
-            .copied()
-            .filter(|&i| rows.iter().all(|r| r[i].is_some()))
-            .collect();
-        let mut index: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
-        if !key.is_empty() {
-            for (ri, r) in rows.iter().enumerate() {
-                let k = key.iter().map(|&i| r[i].unwrap_or(u32::MAX)).collect();
-                index.entry(k).or_default().push(ri);
-            }
-        }
-        Probe { rows, key, index }
+        let index = RowIndex::new(&rows, hint);
+        Probe { rows, index }
     }
 
     fn for_each_compatible(&self, l: &Binding, f: &mut Sink<'_>) -> Flow {
-        if !self.key.is_empty() {
-            let k: Option<Vec<u32>> = self.key.iter().map(|&i| l[i]).collect();
-            if let Some(k) = k {
-                for &ri in self.index.get(&k).map(Vec::as_slice).unwrap_or(&[]) {
-                    if let Some(m) = merge_bindings(l, &self.rows[ri]) {
-                        f(m)?;
-                    }
-                }
-                return GO;
+        self.index.for_each_candidate(&self.rows, l, |ri| {
+            match merge_bindings(l, &self.rows[ri]) {
+                Some(m) => f(m),
+                None => GO,
             }
-        }
-        for r in &self.rows {
-            if let Some(m) = merge_bindings(l, r) {
-                f(m)?;
-            }
-        }
-        GO
+        })
     }
 }
 
@@ -1611,6 +1909,14 @@ fn join_dfs(probes: &[Probe], b: Binding, sink: &mut Sink<'_>) -> Flow {
         None => sink(b),
         Some((p, rest)) => p.for_each_compatible(&b, &mut |m| join_dfs(rest, m, sink)),
     }
+}
+
+/// One step of a streamed [`PathJoin`] after its first part.
+pub(super) enum JoinProbe<'g> {
+    /// A part evaluated on its own.
+    Rows(Probe),
+    /// A path walked from the end point each solution binds, with its memo.
+    Path(&'g PathPattern, std::cell::RefCell<BoundPathCache>),
 }
 
 /// The columns and layouts the full path's `ORDER BY` uses: SELECT

@@ -340,7 +340,9 @@ impl VsTree {
     /// [`candidates`](Self::candidates)), reading only the nodes a query traverses.
     /// Equivalent (as a candidate filter) to [`build`](Self::build) over the same
     /// entries — the result set is identical; only the tree shape and residency
-    /// differ. An existing file at `path` is overwritten.
+    /// differ. An existing file at `path` is replaced, its write-ahead log
+    /// removed first (review disk#5: the old tree's pages used to stay in the
+    /// file and a stale log was replayed into it).
     pub fn build_disk<P: AsRef<Path>>(
         path: P,
         entries: Vec<(EntityLiteralId, Signature)>,
@@ -354,6 +356,15 @@ impl VsTree {
 
     /// Open an existing out-of-core VS-tree previously written by
     /// [`build_disk`](Self::build_disk).
+    ///
+    /// A missing or empty file is an error, and nothing is created at `path`
+    /// (review disk#15). A header naming a root outside the file, or more
+    /// entities than the file can hold, is refused as corrupt; a damaged
+    /// node page is found by the scan that reads it, and [`candidates`]
+    /// then answers `None` ("no filtering", sound) rather than panicking
+    /// (review disk#4).
+    ///
+    /// [`candidates`]: Self::candidates
     pub fn open_disk<P: AsRef<Path>>(path: P) -> Result<VsTree> {
         let disk = DiskTree::open(path.as_ref())?;
         Ok(VsTree {
@@ -1049,12 +1060,40 @@ mod tests {
 
     // ---- out-of-core VS-tree (task 1) -------------------------------------
 
+    /// The store files [`diskvs_tmp`] handed out on this thread, removed
+    /// when the thread ends — also when its test fails (round-5 review
+    /// follow-up: they were removed only after the last assertion, and the
+    /// `.wal` never), as `disk_vstree`'s test files are.
+    struct TmpFiles(std::cell::RefCell<Vec<std::path::PathBuf>>);
+
+    impl Drop for TmpFiles {
+        fn drop(&mut self) {
+            for p in self.0.borrow().iter() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    thread_local! {
+        static TMP_FILES: TmpFiles = const { TmpFiles(std::cell::RefCell::new(Vec::new())) };
+    }
+
+    /// A store path unique to this process and call (review disk#13: the
+    /// fixed `gstore_vstree_disk_<tag>.kv` was shared by concurrent test
+    /// processes), and its `.wal`, removed when the test's thread ends.
     fn diskvs_tmp(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("gstore_vstree_disk_{tag}.kv"));
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "gstore_vstree_disk_{tag}_{}_{n}.kv",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&p);
         let mut wal = p.clone().into_os_string();
         wal.push(".wal");
-        let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
+        let wal = std::path::PathBuf::from(wal);
+        let _ = std::fs::remove_file(&wal);
+        TMP_FILES.with(|t| t.0.borrow_mut().extend([p.clone(), wal]));
         p
     }
 

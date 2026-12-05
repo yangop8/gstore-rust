@@ -26,6 +26,10 @@
 //! `kvstore.kv`** (the triple/quad difference is applied) on open; an older
 //! shadow is ignored. Either way the shadow files are then renamed to
 //! `<file>.legacy` so the decision is made once and the data is never deleted.
+//! The reconcile patches `kvstore.kv` in place in several page commits; the
+//! decision to apply a shadow is recorded first (`SHADOW.apply`, bound to
+//! that store file), so an open after a crash part-way finishes it instead
+//! of comparing mtimes the partial commits changed.
 //!
 //! ## On-disk databases: Stream and Materialize mode, commit points
 //!
@@ -82,7 +86,15 @@
 //! way before it is deleted, so a crash mid-deletion never leaves a partial
 //! store that layout detection would prefer over the newly committed layout.
 //! [`Database::restore_into`] stages and validates the copy beside the target
-//! and swaps it in as a whole directory.
+//! and swaps it in as a whole directory. Builds never write over the
+//! database they replace: the bulk builds and the incremental disk build
+//! stage the new files in `.bulk-tmp/` and install them crash-safely
+//! ([`crate::bulk::commit`]); the incremental RocksDB build writes
+//! `rocksdb.tmp/` and swaps it in. A dropped database directory is renamed
+//! aside (`<dir>.drop-old`) durably before it is deleted
+//! ([`Database::drop_dir`]). A backup copy removes the destination's
+//! VS-tree and write-ahead logs durably before the new store lands, and
+//! copies `meta.bin` last.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -115,9 +127,23 @@ const SNAPSHOT_FILES: &[&str] = &[DICT_FILE, STORE_FILE, NAMED_FILE, VSTREE_FILE
 /// Suffix legacy shadow-snapshot files are renamed to (see the module docs).
 const LEGACY_SUFFIX: &str = ".legacy";
 
+/// The marker a legacy-shadow reconcile writes before it changes
+/// `kvstore.kv` (see [`reconcile_legacy_shadow`]): the decision to apply the
+/// shadow, bound to the store file it was taken for.
+const SHADOW_APPLY_FILE: &str = "SHADOW.apply";
+
+/// Test hook of the reconcile crash test: with this environment variable
+/// set to `n`, a legacy-shadow reconcile commits after its first `n`
+/// changes and parks for good (see [`fsutil::park_for_crash_test`]).
+const SHADOW_PARK_ENV: &str = "GSTORE_SHADOW_PARK";
+
 /// The lock file beside a database directory that a restore creating the
 /// database holds ([`Database::lock_restore_target`]).
 const RESTORE_LOCK_SUFFIX: &str = ".restore-lock";
+/// The reclamation candidates [`Database::drain_rocks_pending`] checks and
+/// frees per batch.
+#[cfg(feature = "rocksdb")]
+const PENDING_BATCH: usize = 65_536;
 
 /// What a restore holds from before it stages a backup until the staged copy
 /// is installed ([`Database::lock_restore_target`]): the target directory's
@@ -180,9 +206,11 @@ impl fmt::Display for StorageKind {
     }
 }
 
-/// `<path>.wal`, the pager write-ahead log beside a paged file.
+/// `<path>.wal`, the pager write-ahead log beside a paged file (the rule
+/// lives in [`Pager::wal_path`](crate::kvstore::Pager::wal_path) only,
+/// review disk#9).
 pub(crate) fn wal_of(path: &Path) -> PathBuf {
-    fsutil::with_suffix(path, ".wal")
+    crate::kvstore::Pager::wal_path(path)
 }
 
 // ---- disk write-through sink --------------------------------------------------
@@ -233,11 +261,16 @@ pub(super) struct DiskSink {
     pub(super) store: DiskStore,
     /// Mutations of the open transaction, applied at commit.
     pending: Vec<DiskOp>,
-    /// Set once a write-through failed: the store may no longer match the
-    /// working set, so every later commit point fails.
+    /// Set once a write-through or a commit (flush) failed: the store may no
+    /// longer match the working set — or its pager is failed, half-applied
+    /// until a reopen replays its write-ahead log — so every later commit
+    /// point fails and nothing is flushed again (not on drop either).
     broken: Option<String>,
     /// Whether mutations reached `store` since its last flush.
     dirty: bool,
+    /// Mutations applied (or, once broken, skipped) since the last successful
+    /// flush: what reopening without a commit point drops.
+    unflushed: u64,
 }
 
 impl fmt::Debug for DiskSink {
@@ -248,6 +281,7 @@ impl fmt::Debug for DiskSink {
             .field("pending", &self.pending.len())
             .field("dirty", &self.dirty)
             .field("broken", &self.broken)
+            .field("unflushed", &self.unflushed)
             .finish()
     }
 }
@@ -259,7 +293,20 @@ impl DiskSink {
             pending: Vec::new(),
             broken: None,
             dirty: false,
+            unflushed: 0,
         }
+    }
+
+    /// Why the sink is broken, with how many mutations since its last
+    /// successful commit point did not reach the file (see
+    /// [`Database::storage_failure`]).
+    fn failure(&self) -> Option<String> {
+        self.broken.as_ref().map(|e| {
+            format!(
+                "{e}; {} change(s) since the last successful commit point are not durable",
+                self.unflushed
+            )
+        })
     }
 
     fn fail(&mut self, msg: impl Into<String>) {
@@ -269,6 +316,7 @@ impl DiskSink {
     }
 
     fn apply(&mut self, op: &DiskOp) {
+        self.unflushed += 1;
         if self.broken.is_some() {
             return;
         }
@@ -289,8 +337,10 @@ impl DiskSink {
             },
             DiskOp::Free { space, key } => self.store.free_key(*space, key),
         };
-        if let Err(e) = res {
-            self.fail(e.to_string());
+        match res {
+            Ok(_) => {}
+            Err(GStoreError::StorageFailed(why)) => self.fail(why),
+            Err(e) => self.fail(e.to_string()),
         }
     }
 
@@ -313,18 +363,28 @@ impl DiskSink {
         self.pending.clear();
     }
 
-    /// Commit the store's dirty pages to `kvstore.kv` (WAL-protected).
+    /// Commit the store's dirty pages to `kvstore.kv` (WAL-protected). A
+    /// failure breaks the sink: the pages may be half-applied (the pager is
+    /// then failed and only a reopen, replaying its log, repairs the file),
+    /// and a retry must never commit them again on top.
     fn flush(&mut self) -> Result<()> {
         if let Some(e) = &self.broken {
-            return Err(GStoreError::Database(format!(
+            return Err(GStoreError::StorageFailed(format!(
                 "an update could not be written to the on-disk store ({e}); its contents may \
-                 no longer match this session, so nothing more is committed — reopen the database"
+                 no longer match this session, so nothing more is committed"
             )));
         }
         if self.dirty {
-            self.store.flush()?;
+            if let Err(e) = self.store.flush() {
+                self.fail(match &e {
+                    GStoreError::StorageFailed(why) => why.clone(),
+                    other => other.to_string(),
+                });
+                return Err(e);
+            }
             self.dirty = false;
         }
+        self.unflushed = 0;
         Ok(())
     }
 }
@@ -347,7 +407,9 @@ fn sink_mut(disk: &mut Mutex<Option<DiskSink>>) -> &mut Option<DiskSink> {
 impl Drop for DiskSink {
     /// Best-effort: commit mutations applied since the last commit point, so a
     /// tool that inserts through the API and exits without `save()` loses
-    /// nothing. Queued (uncommitted-transaction) mutations are dropped.
+    /// nothing. Queued (uncommitted-transaction) mutations are dropped. A
+    /// broken sink commits nothing: the file keeps its last committed state
+    /// (or the batch its write-ahead log holds, replayed by the next open).
     fn drop(&mut self) {
         if self.broken.is_none() && self.dirty {
             let _ = self.store.flush();
@@ -371,23 +433,34 @@ fn key_triple(dict: &Dictionary, t: IdTriple) -> Option<KeyTriple> {
 
 /// Remove the artifacts of every layout other than `keep` from `dir`.
 pub(crate) fn remove_other_layouts(dir: &Path, keep: StorageKind) -> Result<()> {
+    // A legacy-shadow reconcile's marker (see `reconcile_legacy_shadow`)
+    // concerns the store and the snapshot of the layouts being replaced.
+    fsutil::remove_file_if_exists(&dir.join(SHADOW_APPLY_FILE))?;
     if keep != StorageKind::Snapshot {
-        for name in SNAPSHOT_FILES {
+        // The commit record first (it would roll leftover temp files
+        // forward), then `store.bin` (the file a legacy-shadow reconcile is
+        // triggered by), then the rest.
+        fsutil::remove_file_if_exists(&dir.join(fsutil::SNAPSHOT_COMMIT_FILE))?;
+        for name in std::iter::once(STORE_FILE)
+            .chain(SNAPSHOT_FILES.iter().copied().filter(|n| *n != STORE_FILE))
+        {
             let path = dir.join(name);
             fsutil::remove_file_if_exists(&path)?;
             fsutil::remove_file_if_exists(&fsutil::tmp_path(&path))?;
         }
-        fsutil::remove_file_if_exists(&dir.join(fsutil::SNAPSHOT_COMMIT_FILE))?;
     }
     if keep != StorageKind::Disk {
         let kv = dir.join(KV_FILE);
         if kv.exists() || wal_of(&kv).exists() {
             // The out-of-core VS-tree file belongs to the disk layout; leave a
             // `vstree.kv` alone otherwise (it may be a memory database's
-            // opted-in streaming index).
+            // opted-in streaming index). Each file before its WAL: a crash
+            // between the two leaves a log beside no store (removed by the
+            // next build or save here), never a store whose committed log
+            // is gone — a torn file a legacy-shadow reconcile would patch.
             for path in [kv, dir.join(VSTREE_KV_FILE)] {
-                fsutil::remove_file_if_exists(&wal_of(&path))?;
                 fsutil::remove_file_if_exists(&path)?;
+                fsutil::remove_file_if_exists(&wal_of(&path))?;
             }
         }
     }
@@ -511,10 +584,10 @@ impl Database {
     /// released. Fails when another process holds `dir`.
     pub fn hold_dir_lock<P: AsRef<Path>>(&mut self, dir: P) -> Result<()> {
         let dir = dir.as_ref();
-        if let (Some(held), Ok(canonical)) = (&self.dir_lock, fs::canonicalize(dir)) {
-            if held.dir() == canonical {
-                return Ok(());
-            }
+        // The file `<dir>/LOCK` names now, not the path the lock was taken
+        // under: a directory moved away is not `dir` any more (review db#10).
+        if self.dir_lock.as_ref().is_some_and(|held| held.holds(dir)) {
+            return Ok(());
         }
         self.dir_lock = Some(super::dirlock::DirLock::acquire(dir)?);
         Ok(())
@@ -583,6 +656,10 @@ impl Database {
     /// snapshot of an in-memory one. Errors if the database has no home (it was
     /// built in memory and never opened from a directory) or if an earlier
     /// update could not be persisted.
+    ///
+    /// For a RocksDB database it also flushes the memtables to table files
+    /// (a [`save`](Self::save) at home only syncs the WAL): no more durable,
+    /// but the next open has no log to replay.
     pub fn checkpoint(&self) -> Result<()> {
         let Some(home) = self.home.clone() else {
             return Err(GStoreError::Database(format!(
@@ -591,7 +668,12 @@ impl Database {
             )));
         };
         let _persist = self.persist_guard();
-        self.save_locked(&home)
+        self.save_locked(&home)?;
+        #[cfg(feature = "rocksdb")]
+        if let Some(rocks) = self.store.as_rocks() {
+            rocks.flush()?;
+        }
+        Ok(())
     }
 
     /// A commit point without a full save: make every mutation applied so far
@@ -600,10 +682,14 @@ impl Database {
     /// recorded since the previous commit point. Auto-commit SPARQL UPDATEs and
     /// [`commit`](Self::commit) already do this; call it after mutating through
     /// the direct API ([`insert_triple`](Self::insert_triple), …). A no-op for an
-    /// in-memory database — persist that with [`save`](Self::save).
+    /// in-memory database — persist that with [`save`](Self::save) — except
+    /// for its redo and update logs: what they are still owed is appended
+    /// and they are `fdatasync`ed (see
+    /// [`enable_redo_log`](Self::enable_redo_log)).
     pub fn sync(&self) -> Result<()> {
         let _persist = self.persist_guard();
-        self.commit_point()
+        self.commit_point()?;
+        self.sync_logs()
     }
 
     /// Detach this database from its on-disk storage, returning a purely
@@ -673,9 +759,11 @@ impl Database {
     /// * On-disk database: at its home directory, commits the write-through to
     ///   `kvstore.kv` — no shadow `store.bin` is written. Into another
     ///   directory, it commits and then copies the store files there.
-    /// * RocksDB database: at its home directory, commits (flushes) RocksDB.
-    ///   Into another directory, it writes a RocksDB checkpoint to
-    ///   `dir/rocksdb` — a consistent, openable copy of every column family.
+    /// * RocksDB database: at its home directory, a commit point (RocksDB's
+    ///   WAL is fsynced; memtables are flushed by [`checkpoint`](Self::checkpoint)
+    ///   and when the database is closed). Into another directory, it writes
+    ///   a RocksDB checkpoint to `dir/rocksdb` — a consistent, openable copy
+    ///   of every column family.
     ///
     /// Inside an open transaction, the persistent layouts save only what has
     /// been committed; an in-memory snapshot captures the live state.
@@ -686,20 +774,43 @@ impl Database {
 
     /// [`save`](Self::save), with `persist_lock` held by the caller.
     pub(super) fn save_locked(&self, dir: &Path) -> Result<()> {
-        fs::create_dir_all(dir)?;
         let at_home = self
             .home
             .as_deref()
             .is_some_and(|h| fsutil::same_dir(h, dir));
+        // A new directory's entry is made durable too (review db#12), and so
+        // is the entry of one that is not the database's home but already
+        // existed: its creator (`gbuild`'s claim, a caller's
+        // `create_dir_all`) may not have synced it.
+        if at_home {
+            fsutil::create_dir_durable(dir)?;
+        } else {
+            fsutil::ensure_dir_durable(dir)?;
+        }
         // Saving over a database another process has open — replacing its
         // files, removing its other layouts — would strand every write it
-        // acknowledges later: that directory's lock is taken first (a
-        // database of this process shares it). A directory without a
-        // database has nothing to lock.
-        let _lock = if !at_home && Database::storage_kind(dir).is_some() {
-            Some(super::dirlock::DirLock::acquire(dir)?)
-        } else {
+        // acknowledges later; saving into a new (or empty) directory another
+        // saver is filling would mix both saves' files, or delete the files
+        // the other one staged (review db#11). So every save into a
+        // directory that is not the database's home takes that directory's
+        // lock first, whatever it holds — an empty directory is locked too —
+        // (a database of this process shares it), and every save that
+        // writes files there holds the lock's writer exclusion, which also
+        // serializes savers within this process. A save at home writes
+        // files only as a snapshot; it uses the database's own lock.
+        let lock = if at_home {
             None
+        } else {
+            Some(super::dirlock::DirLock::acquire(dir)?)
+        };
+        let _writing = match &lock {
+            Some(lock) => Some(lock.writing()),
+            None if self.storage() == StorageKind::Snapshot => self
+                .dir_lock
+                .as_ref()
+                .filter(|own| own.holds(dir))
+                .map(|own| own.writing()),
+            None => None,
         };
         if self.is_disk_backed() {
             self.commit_point()?;
@@ -713,7 +824,12 @@ impl Database {
         if let Some(rocks) = self.store.as_rocks() {
             self.commit_point()?;
             if at_home {
-                return rocks.flush();
+                // The commit point (a WAL fsync) is all the durability a save
+                // at home needs: a memtable flush per save — check_point's
+                // save after every write — would leave a few small table
+                // files (and descriptors) behind per write. Memtables are
+                // flushed by an explicit `checkpoint`, a backup and close.
+                return Ok(());
             }
             let target = dir.join(ROCKS_SUBDIR);
             let staged = fsutil::tmp_path(&target);
@@ -722,11 +838,21 @@ impl Database {
             fsutil::install_staged_dir(&staged, &target)?;
             return remove_other_layouts(dir, StorageKind::RocksDb);
         }
-        self.save_snapshot(dir)?;
         // Reasoning rules held in memory (see `reason_db_dir`) go with the
-        // snapshot; with none, the directory's own are left alone.
-        if self.reason_db_dir().is_none() && !self.reason_home.mem.is_empty() {
-            crate::reason::store::write_memory_rules(&self.reason_home.mem, dir)?;
+        // snapshot; with none, the directory's own are left alone. Whether
+        // they can be written is decided before anything is (round-4
+        // review): the destination's rule lock, taken without waiting —
+        // so contract C8's order is kept — refuses the whole save while
+        // another operation changes those rules, instead of installing the
+        // snapshot and then leaving the directory's old rules beside it.
+        let rules = if self.reason_db_dir().is_none() && !self.reason_home.mem.is_empty() {
+            Some(crate::reason::store::try_lock_rules(dir)?)
+        } else {
+            None
+        };
+        self.save_snapshot(dir)?;
+        if let Some(held) = &rules {
+            crate::reason::store::write_memory_rules_locked(&self.reason_home.mem, dir, held)?;
         }
         Ok(())
     }
@@ -779,18 +905,24 @@ impl Database {
                 .is_none_or(|s| s.store.vstree_stale()),
         };
         let kv_dst = dir.join(KV_FILE);
-        // A stale WAL beside the destination would replay into the new copy.
-        fsutil::remove_file_if_exists(&wal_of(&kv_dst))?;
-        fsutil::copy_file_atomic(&home.join(KV_FILE), &kv_dst)?;
         let vs_src = home.join(VSTREE_KV_FILE);
         let vs_dst = dir.join(VSTREE_KV_FILE);
-        fsutil::remove_file_if_exists(&wal_of(&vs_dst))?;
+        // Removed durably before the new store lands: a stale WAL beside the
+        // destination (it would replay into the new copy) and the
+        // destination's VS-tree — an old tree must never pair with the new
+        // `kvstore.kv`, whose header may say "fresh" (review durability#4).
+        // A copy that stops after the store and before the tree leaves a
+        // store without a VS-tree, which an open rebuilds.
+        for path in [wal_of(&kv_dst), wal_of(&vs_dst), vs_dst.clone()] {
+            fsutil::remove_file_if_exists(&path)?;
+        }
+        fsutil::sync_dir(dir)?;
+        fsutil::copy_file_atomic(&home.join(KV_FILE), &kv_dst)?;
         if !stale && vs_src.is_file() {
             fsutil::copy_file_atomic(&vs_src, &vs_dst)?;
-        } else {
-            // The copy's header says the VS-tree is stale; it is rebuilt on open.
-            fsutil::remove_file_if_exists(&vs_dst)?;
         }
+        // (Otherwise the copy's header says the VS-tree is stale; it is
+        // rebuilt on open.)
         remove_other_layouts(dir, StorageKind::Disk)
     }
 
@@ -837,9 +969,10 @@ impl Database {
         let meta: Meta = fsutil::read_bincode(&dir.join(META_FILE))?;
         let dict: Dictionary = fsutil::read_bincode(&dir.join(DICT_FILE))?;
         let store: TripleStore = fsutil::read_bincode(&dir.join(STORE_FILE))?;
-        // Named graphs are optional (older databases / no GRAPH data).
-        let named: BTreeMap<u32, TripleStore> =
-            fsutil::read_bincode(&dir.join(NAMED_FILE)).unwrap_or_default();
+        // Only a missing named.bin means "no named graphs" (databases written
+        // before named graphs existed); any other read error fails the open
+        // (review db#1 / robust#4 / durability#3).
+        let named = Database::read_named_graphs(dir)?;
         // Sanity check that the snapshot is internally consistent.
         if store.triple_count() != meta.triple_num {
             return Err(GStoreError::Database(format!(
@@ -880,6 +1013,35 @@ impl Database {
         db.index_valid = true;
         db.home = Some(dir.to_path_buf());
         Ok(db)
+    }
+
+    /// The named graphs stored in `dir`'s `named.bin`.
+    ///
+    /// Every snapshot save writes `named.bin`, so only a database written
+    /// before named graphs existed lacks it: a missing file (and only that —
+    /// not a dangling symlink) reads as "no named graphs". Every other error
+    /// — EIO, EACCES, EMFILE, a truncated or undecodable file — is returned
+    /// with the file's path: treating it as "no named graphs" would let the
+    /// next save or `gcompact --reclaim` overwrite the graphs with an empty
+    /// map and free their terms (review db#1 / robust#4 / durability#3). The
+    /// snapshot format records no per-member length or checksum, so a file
+    /// that decodes is trusted as it is.
+    pub(super) fn read_named_graphs(dir: &Path) -> Result<BTreeMap<u32, TripleStore>> {
+        let path = dir.join(NAMED_FILE);
+        match fsutil::read_bincode(&path) {
+            Ok(named) => Ok(named),
+            Err(GStoreError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&path).is_err() =>
+            {
+                Ok(BTreeMap::new())
+            }
+            Err(e) => Err(GStoreError::Database(format!(
+                "cannot read the named graphs of the database at '{}' from '{}': {e}",
+                dir.display(),
+                path.display()
+            ))),
+        }
     }
 
     // ---- on-disk B+ tree KVstore ---------------------------------------------
@@ -976,7 +1138,10 @@ impl Database {
     }
 
     /// [`build_disk_incremental`](Self::build_disk_incremental) from
-    /// `sources` (the pre-Phase-6 body of the disk build).
+    /// `sources` (the pre-Phase-6 body of the disk build). The new store is
+    /// built in the bulk build's staging area and installed by the bulk
+    /// build's crash-safe install, so a build that fails or is interrupted
+    /// leaves the database `dir` held before as it was.
     #[doc(hidden)]
     pub fn build_disk_from_sources_incremental<P: AsRef<Path>>(
         dir: P,
@@ -985,32 +1150,55 @@ impl Database {
         log: &mut dyn import::ErrorLog,
     ) -> Result<import::ImportReport> {
         let dir = dir.as_ref();
-        fs::create_dir_all(dir)?;
-        // Replacing the files of a database another process serves (or one
-        // of this process has open) would strand its later writes: refused,
-        // as the bulk build refuses, and the directory held meanwhile.
-        if super::dirlock::DirLock::held_here(dir) {
-            return Err(GStoreError::Database(format!(
-                "database directory '{}' is open in this process; close it before rebuilding it",
+        // The directory's entry durably, whoever created it (round-5 review
+        // follow-up of tests-b#3: this build used a plain `create_dir_all`).
+        fsutil::ensure_dir_durable(dir)?;
+        // Another build of this process rebuilding `dir` would share the
+        // staging area below, and replacing the files of a database another
+        // process serves (or one of this process has open) would strand its
+        // later writes: refused, as the bulk build refuses, the claim and the
+        // lock taken in one step and held meanwhile (review bulkcli#13).
+        let (_guard, _lock) = super::dirlock::BuildGuard::lock(dir)?;
+        crate::bulk::commit::refuse_open_store(dir)?;
+        // The new store and VS-tree are built in the bulk build's staging
+        // area, which no layout detection reads, and installed by its
+        // install (review durability#5): until the new `kvstore.kv` is
+        // renamed into place the old database — whatever its layout — is
+        // untouched, so a build that fails (a strict parse error, ENOSPC) or
+        // a crash leaves it as it was.
+        let staging = dir.join(crate::bulk::STAGING_DIR);
+        fsutil::remove_dir_if_exists(&staging)?;
+        fs::create_dir_all(&staging)?;
+        let built = (|| -> Result<import::ImportReport> {
+            let kv = staging.join(KV_FILE);
+            let mut ds = DiskStore::open(&kv, DISK_CACHE_PAGES)?;
+            let report = ds.import_sources(sources, opts, log)?;
+            ds.flush()?;
+            // The out-of-core VS-tree alongside the store, so a later
+            // `load_disk` filters through it on disk instead of
+            // materializing it.
+            drop(write_vstree_kv(
+                &staging.join(VSTREE_KV_FILE),
+                disk_vstree_entries(&ds)?,
+            )?);
+            ds.mark_vstree_fresh();
+            ds.flush()?;
+            Ok(report)
+        })();
+        let report = match built {
+            Ok(report) => report,
+            Err(e) => {
+                let _ = fsutil::remove_dir_if_exists(&staging);
+                return Err(e);
+            }
+        };
+        for w in crate::bulk::commit::install_staged_disk(dir, &staging)? {
+            crate::gs_warn!(
+                "incremental disk build of '{}': built (the new database is in place), but \
+                 its install did not finish: {w}",
                 dir.display()
-            )));
+            );
         }
-        let _lock = super::dirlock::DirLock::acquire(dir)?;
-        remove_other_layouts(dir, StorageKind::Disk)?;
-        // Fresh build: remove any prior store/VS-tree files *and* their WALs, so a
-        // leftover WAL from a crashed earlier build can't replay into the new file.
-        let kv = dir.join(KV_FILE);
-        super::remove_file_and_wal(&kv);
-        let mut ds = DiskStore::open(&kv, DISK_CACHE_PAGES)?;
-        let report = ds.import_sources(sources, opts, log)?;
-        ds.flush()?;
-        // Build the out-of-core VS-tree alongside the store, so a later
-        // `load_disk` filters through it on disk instead of materializing it.
-        let vskv = dir.join(VSTREE_KV_FILE);
-        super::remove_file_and_wal(&vskv);
-        drop(write_vstree_kv(&vskv, disk_vstree_entries(&ds)?)?);
-        ds.mark_vstree_fresh();
-        ds.flush()?;
         Ok(report)
     }
 
@@ -1019,10 +1207,10 @@ impl Database {
         dir.as_ref().join(KV_FILE).is_file()
     }
 
-    /// Open an on-disk database without taking the directory lock (see
-    /// [`open`](Self::open), which does), in the mode of the process's
+    /// Open an on-disk database in the mode of the process's
     /// [`default_open_options`]; see
-    /// [`load_disk_with`](Self::load_disk_with).
+    /// [`load_disk_with`](Self::load_disk_with). Takes the directory's lock
+    /// as [`open`](Self::open) does.
     pub fn load_disk<P: AsRef<Path>>(dir: P) -> Result<Database> {
         Database::load_disk_with(dir, &default_open_options())
     }
@@ -1045,6 +1233,14 @@ impl Database {
     ///   (`vstree.kv`) is opened — or rebuilt first if an update made it stale,
     ///   or if the dictionary's ids had a gap (its entries are keyed by the
     ///   store's ids).
+    ///
+    /// Opening writes (a WAL replay, a legacy-shadow reconcile, a VS-tree
+    /// rebuild), and the database writes every committed update through, so
+    /// the directory's inter-process lock ([`dirlock`](super::dirlock)) is
+    /// taken first and held for as long as the database lives, as
+    /// [`open`](Self::open) holds it (shared with `open`'s own when it calls
+    /// this): fails, touching nothing, while another process holds it
+    /// (review db#17).
     pub fn load_disk_with<P: AsRef<Path>>(dir: P, options: &OpenOptions) -> Result<Database> {
         let dir = dir.as_ref();
         let kv = dir.join(KV_FILE);
@@ -1054,12 +1250,15 @@ impl Database {
                 kv.display()
             )));
         }
-        let mut ds = DiskStore::open(&kv, options.disk_cache_pages)?;
+        let lock = super::dirlock::DirLock::acquire(dir)?;
+        let mut ds = DiskStore::open_with(&kv, options.disk_cache_pages, options.free_ids_if_new)?;
         reconcile_legacy_shadow(dir, &mut ds)?;
-        match options.disk_query_mode {
+        let mut db = match options.disk_query_mode {
             DiskQueryMode::Stream => Database::load_disk_stream(dir, ds, options),
             DiskQueryMode::Materialize => Database::load_disk_materialize(dir, ds),
-        }
+        }?;
+        db.dir_lock = Some(lock);
+        Ok(db)
     }
 
     /// The Stream-mode half of [`load_disk_with`](Self::load_disk_with).
@@ -1220,7 +1419,9 @@ impl Database {
     }
 
     /// Write an encoded build (`db`'s dictionary, `acc`'s ids) into a fresh
-    /// RocksDB store in `dir`.
+    /// RocksDB store, staged as `dir/rocksdb.tmp` and swapped in for
+    /// `dir/rocksdb` once complete: a build that fails leaves the database
+    /// `dir` held as it was.
     #[cfg(feature = "rocksdb")]
     fn create_rocksdb(
         mut db: Database,
@@ -1234,41 +1435,95 @@ impl Database {
             default: ids,
             named,
         } = acc;
-        fs::create_dir_all(dir)?;
+        // The database directory's entry durably (review tests-b#3: the
+        // fsync audit found it was not), also when it already existed.
+        fsutil::ensure_dir_durable(dir)?;
         // A database of this process serving `dir` would lose its files below
-        // (and a RocksDB one its store) — refused, like a bulk build; another
-        // process holding `dir` is refused by the lock, which the new database
-        // then keeps for as long as it lives (as `open` does).
-        if super::dirlock::DirLock::held_here(dir) {
-            return Err(GStoreError::Database(format!(
-                "database directory '{}' is open in this process; close it before rebuilding it",
-                dir.display()
-            )));
-        }
-        let lock = super::dirlock::DirLock::acquire(dir)?;
-        // Fresh build: replace any previous database in `dir`.
-        remove_other_layouts(dir, StorageKind::RocksDb)?;
+        // (and a RocksDB one its store), and another build of this process
+        // would share the staging directory — refused, like a bulk build, the
+        // claim and the lock taken in one step (review bulkcli#13); another
+        // process holding `dir` is refused by the lock, which the new
+        // database then keeps for as long as it lives (as `open` does).
+        let (_guard, lock) = super::dirlock::BuildGuard::lock(dir)?;
         let rocks_dir = dir.join(ROCKS_SUBDIR);
-        fsutil::discard_dir(&rocks_dir)?;
-
-        let mut rocks = RocksStore::open(&rocks_dir)?;
-        // Dictionary first: a term without a triple is harmless, the reverse not.
-        rocks.replace_dictionary(rocks_layout::dict_entries(&db.dict))?;
-        crate::store::MutableStore::bulk_load(&mut rocks, ids);
-        if let Some(e) = rocks.take_error() {
-            return Err(GStoreError::Database(e));
-        }
-        // Named graphs: the `gspo` CF and the in-memory map.
-        for (gid, quads) in named {
-            for &id in &quads {
-                rocks.insert_quad(gid, id)?;
+        // Finish a swap a crash interrupted (as every open does) before
+        // anything is staged: its `rocksdb.new` may be the database.
+        fsutil::recover_dir_swap(&rocks_dir)?;
+        // An older binary serving the store takes only `rocksdb/LOCK`.
+        crate::bulk::commit::refuse_open_store(dir)?;
+        // The new store is written into `rocksdb.tmp` and swapped in as a
+        // whole (review durability#5, #15): until the swap the database
+        // `dir` held — whatever its layout — is untouched, so a build that
+        // fails or is interrupted leaves it as it was.
+        let staged = fsutil::StagedDir::begin(&rocks_dir, &fsutil::STORE_SWAP)?;
+        {
+            let mut rocks = RocksStore::open(staged.path())?;
+            // Dictionary first: a term without a triple is harmless, the
+            // reverse not.
+            rocks.replace_dictionary(rocks_layout::dict_entries(&db.dict))?;
+            crate::store::MutableStore::bulk_load(&mut rocks, ids);
+            if let Some(e) = rocks.take_error() {
+                return Err(GStoreError::Database(e));
             }
-            db.named.bulk_load(gid, quads);
+            // Named graphs: the `gspo` CF and the in-memory map.
+            for (gid, quads) in named {
+                for &id in &quads {
+                    rocks.insert_quad(gid, id)?;
+                }
+                db.named.bulk_load(gid, quads);
+            }
+            rocks.put_meta(rocks_layout::NAME_KEY, db.name.as_bytes())?;
+            rocks.put_meta(rocks_layout::LAYOUT_KEY, rocks_layout::LAYOUT_VERSION)?;
+            rocks.flush()?;
+            // Closed before its directory is renamed.
         }
-        rocks.put_meta(rocks_layout::NAME_KEY, db.name.as_bytes())?;
-        rocks.put_meta(rocks_layout::LAYOUT_KEY, rocks_layout::LAYOUT_VERSION)?;
-        rocks.flush()?;
-        db.store = Backend::Rocks(rocks);
+        // Again, right before the swap (see `refuse_open_store`).
+        crate::bulk::commit::refuse_open_store(dir)?;
+        match staged.install() {
+            Ok(()) => {}
+            Err(e) if e.committed => {
+                // Past the commit point the new store is `rocksdb/`, or
+                // `rocksdb.new` with no `rocksdb/` (which every open's
+                // recovery moves into place). Finish the move now; while
+                // `rocksdb/` is missing the build must not open it (that
+                // would create an empty store there, and the next open's
+                // recovery would then delete `rocksdb.new`, the real
+                // build) nor remove the other layouts: refuse, and leave
+                // `rocksdb.new` for the next open.
+                if let Err(again) = fsutil::recover_dir_swap(&rocks_dir) {
+                    crate::gs_warn!(
+                        "RocksDB build of '{}': moving the new store into place failed \
+                         again: {again}",
+                        dir.display()
+                    );
+                }
+                if !rocks_dir.is_dir() {
+                    return Err(GStoreError::Database(format!(
+                        "RocksDB build of '{}': the new store is built, but it could not be \
+                         moved into place ({}); the next open of the database moves it",
+                        dir.display(),
+                        e.error
+                    )));
+                }
+                crate::gs_warn!(
+                    "RocksDB build of '{}': the new store is in place, but its swap did not \
+                     finish: {}",
+                    dir.display(),
+                    e.error
+                );
+            }
+            Err(e) => return Err(e.error),
+        }
+        // `rocksdb/` takes precedence in layout detection: the new store is
+        // the database now, whatever else the directory still holds.
+        if let Err(e) = remove_other_layouts(dir, StorageKind::RocksDb) {
+            crate::gs_warn!(
+                "RocksDB build of '{}': built (the new store is in place), but the other \
+                 layouts could not be removed: {e}",
+                dir.display()
+            );
+        }
+        db.store = Backend::Rocks(RocksStore::open(&rocks_dir)?);
         db.home = Some(dir.to_path_buf());
         db.dir_lock = Some(lock);
         db.rebuild_index();
@@ -1311,7 +1566,11 @@ impl Database {
                 rocks_dir.display()
             )));
         }
-        let rocks = RocksStore::open(&rocks_dir)?;
+        // A journal a crash left behind is undone by the open, in bounded
+        // chunks; the terms the undo may have left unreferenced wait in the
+        // store's pending range (see `drain_rocks_pending` below).
+        let rocks =
+            RocksStore::open_with(&rocks_dir, &crate::backend::rocks::RocksTuning::default())?;
         let (dict, named, name) = if rocks.get_meta(rocks_layout::LAYOUT_KEY)?.is_some() {
             let dict = rocks_layout::dictionary_from_terms(rocks.load_terms()?)?;
             let named = rocks_layout::named_from_quads(rocks.quads()?);
@@ -1329,13 +1588,15 @@ impl Database {
         db.named = named.into();
         db.home = Some(dir.to_path_buf());
         db.dir_lock = Some(lock);
-        // A transaction a crash interrupted was undone by the open: the terms
-        // of what it had inserted are reclamation candidates.
-        db.note_rocks_replayed();
-        if !db.reclaim.is_empty() && db.reclaims_ids() {
-            db.flush_reclaim();
-            db.commit_point()?;
-        }
+        // A transaction or statement a crash interrupted was undone by the
+        // open: the terms of what it had inserted (and the terms it wrote
+        // new) are reclamation candidates, kept in the store's pending
+        // range. They are checked in bounded batches, each deleted from the
+        // range in one batch with the `dict` CF entries of its unreferenced
+        // terms — a crash before it keeps them pending — so none is left as
+        // an orphan.
+        db.drain_rocks_pending()?;
+        db.commit_point()?;
         // The VS-tree is not rebuilt at open (it walks every entity's edges
         // in RocksDB): queries evaluate without it until `rebuild_index()`.
         // `vstree_on_open` (`[storage]`, or `GSTORE_VSTREE_ON_OPEN=1` through
@@ -1365,11 +1626,30 @@ impl Database {
     /// (a `gbuild --force`, a bulk install, which hold the lock), whose staged
     /// files the repair would delete. Fails, touching nothing, while another
     /// process holds it.
+    ///
+    /// Refused, touching nothing, when `dst` is `src` or lies inside it (a
+    /// "backup" that would delete the source's own write-ahead logs, review
+    /// bulkcli#4), and while another process has a database in `dst` open.
+    /// The copy never pairs files of two states (review durability#4): what
+    /// must not meet the new files — `dst`'s write-ahead logs, its
+    /// `vstree.kv` (an old VS-tree beside a new `kvstore.kv` whose header
+    /// says "fresh" would prune the entities added since), a snapshot commit
+    /// record, and every database file `src` lacks — is removed durably
+    /// first, and `meta.bin`, the file the snapshot layout is detected by,
+    /// is copied last; so a copy that fails part-way leaves no stale
+    /// VS-tree and no mixed snapshot.
     pub fn backup_dir<P: AsRef<Path>, Q: AsRef<Path>>(src: P, dst: Q) -> Result<()> {
         let (src, dst) = (src.as_ref(), dst.as_ref());
         if !src.is_dir() {
             return Err(GStoreError::Database(format!(
                 "backup source '{}' is not a directory",
+                src.display()
+            )));
+        }
+        if fsutil::is_within(dst, src) {
+            return Err(GStoreError::Database(format!(
+                "backup destination '{}' is the database directory '{}' or lies inside it",
+                dst.display(),
                 src.display()
             )));
         }
@@ -1384,44 +1664,94 @@ impl Database {
         } else {
             None
         };
-        fs::create_dir_all(dst)?;
+        // The directory's entry durably (review tests-b#3: the fsync audit
+        // found it was not), also when it already existed.
+        fsutil::ensure_dir_durable(dst)?;
+        // A database another process has open in `dst` is not rewritten
+        // under it (as a save into another directory refuses).
+        let _dst_lock = if Database::storage_kind(dst).is_some() {
+            Some(super::dirlock::DirLock::acquire(dst)?)
+        } else {
+            None
+        };
 
         let kv = Path::new(KV_FILE);
         let vs = Path::new(VSTREE_KV_FILE);
-        let mut names: Vec<PathBuf> = SNAPSHOT_FILES.iter().map(PathBuf::from).collect();
-        // Each paged file before its WAL, so a stale destination WAL is gone
-        // before the new main file lands (see `wal_of`).
+        // The copy order: the snapshot members with `meta.bin` (the file the
+        // layout is detected by) last of all; each paged file before its WAL
+        // and `kvstore.kv` before `vstree.kv` (a store without its VS-tree
+        // just rebuilds it).
+        let mut names: Vec<PathBuf> = SNAPSHOT_FILES
+            .iter()
+            .filter(|n| **n != META_FILE)
+            .map(PathBuf::from)
+            .collect();
         for paged in [kv, vs] {
             names.push(paged.to_path_buf());
             names.push(wal_of(paged));
         }
-        for extra in [UPDATE_LOG_FILE, REDO_LOG_FILE, BACKUP_OFFSET_FILE] {
+        for extra in [
+            UPDATE_LOG_FILE,
+            REDO_LOG_FILE,
+            BACKUP_OFFSET_FILE,
+            META_FILE,
+        ] {
             names.push(PathBuf::from(extra));
         }
-        // A destination WAL must never meet a newly copied main file: drop them
-        // all first; the source's own WALs (if any) are copied after their file.
-        for paged in [kv, vs] {
-            fsutil::remove_file_if_exists(&dst.join(wal_of(paged)))?;
+        // Removed durably before anything is copied: a destination WAL (it
+        // would replay into the new main file), the destination VS-tree (it
+        // must never pair with the new store), a snapshot commit record (it
+        // would roll stale temp files forward over the copies), `meta.bin`
+        // (copied last), and every file the source lacks.
+        let mut stale: Vec<PathBuf> = vec![
+            wal_of(kv),
+            wal_of(vs),
+            vs.to_path_buf(),
+            PathBuf::from(fsutil::SNAPSHOT_COMMIT_FILE),
+            PathBuf::from(META_FILE),
+        ];
+        stale.extend(names.iter().filter(|n| !src.join(n).is_file()).cloned());
+        for name in &stale {
+            fsutil::remove_file_if_exists(&dst.join(name))?;
+        }
+        // So is a `rocksdb/` store (and its swap siblings) the source lacks:
+        // it takes precedence in layout detection, so a copy failing
+        // part-way must not leave it to be served beside the new files.
+        let (rocks_src, rocks_dst) = (src.join(ROCKS_SUBDIR), dst.join(ROCKS_SUBDIR));
+        if !rocks_src.is_dir() {
+            fsutil::discard_dir(&rocks_dst)?;
         }
         fsutil::sync_dir(dst)?;
         for name in &names {
-            let (from, to) = (src.join(name), dst.join(name));
+            let from = src.join(name);
             if from.is_file() {
-                fsutil::copy_file_atomic(&from, &to)?;
-            } else {
-                fsutil::remove_file_if_exists(&to)?;
+                fsutil::copy_file_atomic(&from, &dst.join(name))?;
             }
         }
-        let (rocks_src, rocks_dst) = (src.join(ROCKS_SUBDIR), dst.join(ROCKS_SUBDIR));
         if rocks_src.is_dir() {
             fsutil::replace_dir_with_copy(&rocks_src, &rocks_dst)?;
-        } else {
-            fsutil::discard_dir(&rocks_dst)?;
         }
         // The reasoning rules (`reason_rule_files/`), as upstream's
         // whole-directory copy carries them.
         crate::reason::store::copy_rule_dir(src, dst)?;
         fsutil::sync_dir(dst)
+    }
+
+    /// Delete the database directory `dir` crash-safely: it is renamed aside
+    /// to `<dir>.drop-old` (a name no database scan reads), the rename is
+    /// made durable, and only then is the tree deleted — so neither a crash
+    /// nor an error part-way leaves a half-deleted database under its live
+    /// name (review durability#10). A leftover `<dir>.drop-old` of an
+    /// earlier interrupted drop is removed first, also when `dir` no longer
+    /// exists. Returns whether `dir` existed. Takes `dir`'s lock first
+    /// (shared with one this process holds): fails, touching nothing, while
+    /// another process has the database open. Once the rename is durable the
+    /// database is gone: a failure deleting the moved-aside files is logged,
+    /// and they go with the next drop of the name.
+    pub fn drop_dir<P: AsRef<Path>>(dir: P) -> Result<bool> {
+        let dir = dir.as_ref();
+        let _lock = super::dirlock::DirLock::acquire_existing(dir)?;
+        fsutil::discard_db_dir(dir)
     }
 
     /// Restore the database held in `backup` (any layout) into directory
@@ -1497,7 +1827,9 @@ impl Database {
         // Finish (or clean up after) an interrupted earlier restore of `target`.
         Database::recover_restore(target)?;
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+            // The swap below syncs the parent; a parent created here is made
+            // durable in its own parent (round-5 review follow-up of db#12).
+            fsutil::create_dir_durable(parent)?;
         }
         let staged = fsutil::RESTORE_SWAP.staging(target);
         fsutil::remove_dir_if_exists(&staged)?;
@@ -1622,7 +1954,9 @@ impl Database {
             return Err(crate::zipio::ZipError::FeatureMissing.into());
         }
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+            // Durably, as the restore's own parent (round-5 review follow-up
+            // of db#12).
+            fsutil::create_dir_durable(parent)?;
         }
         let mut scratch = target.as_os_str().to_owned();
         scratch.push(".unzip-tmp");
@@ -1715,13 +2049,107 @@ impl Database {
         false
     }
 
-    /// Roll back the journaled transaction (replay its undo journal).
+    /// Roll back the journaled transaction: replay its undo journal, which
+    /// stays on disk until [`rocks_commit_journal_with`](Self::rocks_commit_journal_with)
+    /// deletes it with the terms the rollback frees.
     pub(super) fn rocks_rollback_journal(&mut self) -> Result<()> {
         #[cfg(feature = "rocksdb")]
         if let Some(rocks) = self.store.as_rocks_mut() {
-            return rocks.rollback_journal();
+            return rocks.rollback_keeping_journal();
         }
         Ok(())
+    }
+
+    /// Roll back a transaction whose commit could not delete its undo
+    /// journal (review gap-rocksdb-exec#5): replay the stale journal now —
+    /// it stays on disk until [`rocks_commit_journal_with`](Self::rocks_commit_journal_with)
+    /// deletes it with the terms the replay leaves unreferenced — so the
+    /// transaction is undone instead of being committed by the next write's
+    /// cleanup or undone by the next open, whichever comes first. If the
+    /// replay fails the journal stays stale for replay (writes are refused;
+    /// the next write or open finishes the rollback). No-op for the other
+    /// layouts.
+    pub(super) fn rocks_rollback_uncleared_journal(&mut self) -> Result<()> {
+        #[cfg(feature = "rocksdb")]
+        if let Some(rocks) = self.store.as_rocks_mut() {
+            return rocks.rollback_uncleared_journal();
+        }
+        Ok(())
+    }
+
+    /// RocksDB, outside a transaction: journal the auto-commit statement
+    /// about to run (a SPARQL UPDATE request, `insert_sources` /
+    /// `remove_sources`), so that it is crash-atomic as a whole — a crash
+    /// before [`rocks_end_statement`](Self::rocks_end_statement) undoes all
+    /// of it at the next open, never a prefix, whatever its size (a
+    /// disk-layout statement is crash-atomic only while its dirty pages fit
+    /// the page cache; a larger one is committed in several batches, D12).
+    /// While the journal
+    /// records, freed ids wait for the statement's end (as in a
+    /// transaction). `Ok(false)` (nothing to end) for the other layouts and
+    /// inside a transaction (whose own journal records the statement); an
+    /// error — a stale journal that cannot be cleaned up — before anything
+    /// is applied.
+    pub(super) fn rocks_begin_statement(&mut self) -> Result<bool> {
+        #[cfg(feature = "rocksdb")]
+        if self.txn.is_none() {
+            if let Some(rocks) = self.store.as_rocks_mut() {
+                rocks.begin_journal()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// End the auto-commit statement [`rocks_begin_statement`](Self::rocks_begin_statement)
+    /// journaled — also when it failed part-way: what it applied stays
+    /// applied, as documented for a failed statement — by deleting its
+    /// journal in one batch with the `dict` CF entries of the ids it left
+    /// unreferenced, then retiring those ids. Durable at the next commit
+    /// point. On error the journal stays stale (writes are refused until it
+    /// is deleted) and the ids stay allocated.
+    pub(super) fn rocks_end_statement(&mut self) -> Result<()> {
+        let dead = self.committed_dead();
+        let ended = self.rocks_commit_journal_with(&dead);
+        if ended.is_ok() {
+            self.free_dead(dead, true);
+        }
+        ended
+    }
+
+    /// Run `body`, the work of an auto-commit statement that
+    /// [`rocks_begin_statement`](Self::rocks_begin_statement) journaled
+    /// (`journaled`), so that a panic inside it — a bug, which the servers
+    /// answer with a 500 while they keep serving the database — ends the
+    /// statement like a failed one before the unwind goes on: what it
+    /// applied stays applied (on the disk layout the next commit point
+    /// writes it too), and the journal is not left recording outside a
+    /// transaction, where it would refuse every later statement and
+    /// transaction ("already being journaled"), hold every freed id, and be
+    /// replayed by the next open — undoing writes acknowledged after the
+    /// panic. Just `body(self)` when nothing is journaled.
+    pub(super) fn rocks_statement_body<T>(
+        &mut self,
+        journaled: bool,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if !journaled {
+            return body(self);
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self))) {
+            Ok(done) => done,
+            Err(panic) => {
+                if self.txn.is_none() && self.rocks_journaling() {
+                    let ended = self.rocks_end_statement();
+                    if let Err(e) = ended.and_then(|()| self.commit_point()) {
+                        crate::gs_warn!(
+                            "the journal of a statement that panicked could not be deleted: {e}"
+                        );
+                    }
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     /// Apply the queued write-through of a committing transaction.
@@ -1765,6 +2193,34 @@ impl Database {
         }
     }
 
+    /// Why the on-disk (`kvstore.kv`) store of this database is broken, if it
+    /// is: a write or a commit failed — in Stream mode the store refuses
+    /// every statement, in Materialize mode the working set may hold changes
+    /// the file does not — so every later commit point fails until the
+    /// database is reopened. The text names the failure and how many changes
+    /// since the last successful commit point are not durable.
+    ///
+    /// Such a database is retired *without* a commit point (a server's
+    /// `unload`, or simply dropping it): its file is consistent through its
+    /// write-ahead log, and reopening replays a complete log (so the batch of
+    /// a commit that failed after its log was written survives) and drops
+    /// everything else that was not committed. `None` for a healthy store
+    /// and for the other layouts.
+    pub fn storage_failure(&self) -> Option<String> {
+        if let Some(sink) = self.disk_guard().as_ref() {
+            if let Some(f) = sink.failure() {
+                return Some(f);
+            }
+        }
+        let dt = self.store.as_disk()?;
+        dt.broken().map(|e| {
+            format!(
+                "{e}; {} change(s) since the last successful commit point are not durable",
+                dt.unsynced_writes()
+            )
+        })
+    }
+
     /// The pending persistence failure, through its lock (a plain value: a
     /// poisoned lock is taken over).
     fn persist_error_slot(&self) -> MutexGuard<'_, Option<String>> {
@@ -1778,7 +2234,24 @@ impl Database {
     /// on-disk store's dirty pages / fsync RocksDB's WAL), then report the first
     /// persistence failure recorded since the previous commit point.
     pub(super) fn commit_point(&self) -> Result<()> {
+        self.commit_point_report().0
+    }
+
+    /// [`commit_point`](Self::commit_point), and whether every failure it
+    /// met was the on-disk store's flush (no RocksDB error, no recorded
+    /// write error): only then can a failed commit point have left its
+    /// whole batch in a write-ahead log the next open replays (see
+    /// `CommitFate::Replayed`).
+    pub(super) fn commit_point_report(&self) -> (Result<()>, bool) {
         let mut failure: Option<GStoreError> = None;
+        let mut only_flush = true;
+        // Write errors recorded before this commit point (taken first: a
+        // Stream-mode store also records the error that breaks its flush,
+        // which is the flush's own failure, not another one).
+        let prior = self
+            .persist_error_slot()
+            .take()
+            .or_else(|| self.store.take_write_error());
         {
             let mut disk = self.disk_guard();
             if let Some(sink) = disk.as_mut() {
@@ -1797,24 +2270,28 @@ impl Database {
         #[cfg(feature = "rocksdb")]
         if let Some(rocks) = self.store.as_rocks() {
             if let Err(e) = rocks.sync_wal() {
+                only_flush = false;
                 failure.get_or_insert(e);
             }
             // Not `take`n: a stale journal keeps failing commit points until
             // it is cleaned up.
             if let Some(e) = rocks.journal_error() {
+                only_flush = false;
                 failure.get_or_insert(GStoreError::Database(format!("rocksdb: {e}")));
             }
         }
-        let recorded = self
+        let during = self
             .persist_error_slot()
             .take()
             .or_else(|| self.store.take_write_error());
+        let recorded = prior.or(if failure.is_none() { during } else { None });
         if let Some(msg) = recorded {
+            only_flush = false;
             failure.get_or_insert(GStoreError::Database(format!(
                 "an update could not be persisted: {msg}"
             )));
         }
-        failure.map_or(Ok(()), Err)
+        (failure.map_or(Ok(()), Err), only_flush)
     }
 
     /// Intern a triple's terms (and its graph IRI) for an insert. Errs once a
@@ -1901,7 +2378,10 @@ impl Database {
                 .map(|(sp, id, k)| (*sp, *id, k.as_str()))
                 .collect();
             if let Some(rocks) = self.store.as_rocks() {
-                if let Err(e) = rocks.put_terms(&terms) {
+                // New to the store (fresh, or never written): journaled as
+                // such inside a transaction or statement, so a crash before
+                // the triple lets the next open free them.
+                if let Err(e) = rocks.put_new_terms(&terms) {
                     // Forget the terms again, so that a retry interns them
                     // afresh and persists them: a known-but-unpersisted term
                     // would let a later triple reference an id RocksDB has no
@@ -2098,6 +2578,61 @@ impl Database {
         }
     }
 
+    /// RocksDB: check the reclamation candidates a journal replay at open
+    /// left in the store's pending range, [`PENDING_BATCH`] at a time, and
+    /// free the ones nothing references: each batch leaves the range in one
+    /// atomic batch with the `dict` CF entries of its dead terms
+    /// (`RocksStore::settle_pending`), then the dictionary retires them.
+    /// Bounded memory however many candidates a long journal left; a crash
+    /// part-way keeps the rest pending for the next open. Called before the
+    /// database serves anything (no transaction, no statement), so no write
+    /// can re-reference a term between its check and its free. Without id
+    /// reclamation the candidates are only dropped; one whose reference
+    /// check fails stays allocated (`gcompact --reclaim` frees it).
+    #[cfg(feature = "rocksdb")]
+    pub(super) fn drain_rocks_pending(&mut self) -> Result<()> {
+        loop {
+            let Some(rocks) = self.store.as_rocks() else {
+                return Ok(());
+            };
+            let batch = rocks.pending_reclaim(PENDING_BATCH)?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let mut cands: Vec<crate::dict::TermId> = batch
+                .iter()
+                .map(|&(space, id)| crate::dict::TermId {
+                    space: rocks_layout::dict_space(space),
+                    id,
+                })
+                .collect();
+            cands.sort_unstable();
+            cands.dedup();
+            let dead = if self.reclaims_ids() {
+                let check = self.dead_of(&cands);
+                if !check.failed.is_empty() {
+                    crate::gs_warn!(
+                        "id reclamation: the reference check of {} term(s) a journal replay left \
+                         failed ({}); their ids stay allocated until `gcompact --reclaim`",
+                        check.failed.len(),
+                        check.error.as_deref().unwrap_or("a read error")
+                    );
+                }
+                check.dead
+            } else {
+                Vec::new()
+            };
+            let frees: Vec<_> = dead
+                .iter()
+                .map(|t| (rocks_layout::term_space(t.space), t.id))
+                .collect();
+            if let Some(rocks) = self.store.as_rocks() {
+                rocks.settle_pending(&batch, &frees)?;
+            }
+            self.free_dead(dead, true);
+        }
+    }
+
     /// Stream mode: free the unreferenced terms `dead` inside the on-disk
     /// store, by id, under its writer gate ([`DiskTriples::free_ids`]); returns
     /// how many were freed. A refusal or a write error breaks the store and is
@@ -2118,9 +2653,11 @@ impl Database {
         }
     }
 
-    /// RocksDB: commit the journaled transaction, deleting the `dict` CF
-    /// entries of the terms it freed (`dead`) in the same atomic batch as the
-    /// journal. Other layouts: nothing to do.
+    /// RocksDB: commit the journaled transaction (or statement), deleting
+    /// the `dict` CF entries of the terms it freed (`dead`) in the same
+    /// atomic batch as the journal — or delete a journal that was replayed
+    /// and kept (a rollback, an open) with the terms the replay left
+    /// unreferenced. Other layouts: nothing to do.
     #[cfg_attr(not(feature = "rocksdb"), allow(unused_variables))]
     pub(super) fn rocks_commit_journal_with(&mut self, dead: &[crate::dict::TermId]) -> Result<()> {
         #[cfg(feature = "rocksdb")]
@@ -2216,35 +2753,107 @@ fn read_whole_disk_store(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// What identifies the store file `kv` in a [`SHADOW_APPLY_FILE`] marker:
+/// its device and inode (a store replaced by a build, a copy or a restore —
+/// renamed into place — is another file; one the reconcile patches in place
+/// is the same). Off unix, where there is no such identity, every marker
+/// counts.
+fn store_identity(kv: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(kv).ok()?;
+        Some(format!("{KV_FILE} dev={} ino={}\n", m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(kv).ok().map(|_| format!("{KV_FILE}\n"))
+    }
+}
+
 /// Reconcile a legacy shadow snapshot found next to `kvstore.kv` (see the
 /// module docs), then retire the shadow files.
+///
+/// Crash-atomic (review durability#9): the store is patched in place, in as
+/// many page commits as the difference needs, which changes its mtime — so
+/// once the decision to apply the shadow is taken (by mtime, for a shadow a
+/// legacy build wrote), it is first recorded durably in
+/// [`SHADOW_APPLY_FILE`], bound to this store file. An open after a crash
+/// part-way finds the marker and applies the shadow again (the difference
+/// is recomputed: applying it is idempotent) instead of comparing mtimes
+/// the partial commits have changed — which used to serve a mix of the two
+/// states. The shadow files are retired once the store equals the shadow,
+/// `store.bin` last, and the marker after them.
 fn reconcile_legacy_shadow(dir: &Path, ds: &mut DiskStore) -> Result<()> {
     let shadow = dir.join(STORE_FILE);
+    let marker = dir.join(SHADOW_APPLY_FILE);
+    let kv = dir.join(KV_FILE);
     if !shadow.is_file() {
+        // The marker of a reconcile that retired its shadow but crashed
+        // before removing it.
+        if marker.exists() {
+            fsutil::remove_file_if_exists(&marker)?;
+            fsutil::sync_dir(dir)?;
+        }
         return Ok(());
     }
-    let newer = match (mtime(&shadow), mtime(&dir.join(KV_FILE))) {
-        (Some(s), Some(k)) => s >= k,
-        _ => false,
-    };
-    if newer {
-        // An unreadable / inconsistent shadow cannot be trusted: keep the store.
+    let identity = store_identity(&kv);
+    let pending =
+        identity.is_some() && fs::read_to_string(&marker).ok().as_deref() == identity.as_deref();
+    let apply = pending
+        || match (mtime(&shadow), mtime(&kv)) {
+            (Some(s), Some(k)) => s >= k,
+            _ => false,
+        };
+    if apply {
+        // An unreadable / inconsistent shadow cannot be trusted: keep the
+        // store. (With a marker, the store already holds a part of it —
+        // which only happens once the shadow was read whole before.)
         if let Ok(snap) = Database::load_snapshot(dir) {
+            if !pending {
+                if let Some(identity) = &identity {
+                    fsutil::atomic_write(&marker, identity.as_bytes())?;
+                }
+            }
             apply_snapshot_to_disk(&snap, ds)?;
             ds.flush()?;
         }
     }
-    for name in SNAPSHOT_FILES {
+    for name in SNAPSHOT_FILES
+        .iter()
+        .copied()
+        .filter(|n| *n != STORE_FILE)
+        .chain(std::iter::once(STORE_FILE))
+    {
         let path = dir.join(name);
         if path.is_file() {
             let _ = fs::rename(&path, fsutil::with_suffix(&path, LEGACY_SUFFIX));
         }
     }
+    fsutil::sync_dir(dir)?;
+    fsutil::remove_file_if_exists(&marker)?;
     fsutil::sync_dir(dir)
 }
 
 /// Make the disk store's default and named graphs equal those of `snap`.
+/// Idempotent: the difference is computed from what the store holds now.
 fn apply_snapshot_to_disk(snap: &Database, ds: &mut DiskStore) -> Result<()> {
+    // The reconcile crash test's hook (read once per reconcile).
+    let park_after: Option<usize> = std::env::var(SHADOW_PARK_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    let mut changes = 0usize;
+    let mut changed = |ds: &mut DiskStore| -> Result<()> {
+        changes += 1;
+        if park_after == Some(changes) {
+            ds.flush()?;
+            fsutil::park_for_crash_test(
+                SHADOW_PARK_ENV,
+                &format!("after {changes} changes of a legacy-shadow reconcile"),
+            );
+        }
+        Ok(())
+    };
     let disk_dict = ds.dictionary()?;
     let disk_triples: HashSet<KeyTriple> = ds
         .iter_all()?
@@ -2259,9 +2868,11 @@ fn apply_snapshot_to_disk(snap: &Database, ds: &mut DiskStore) -> Result<()> {
         .collect();
     for (s, p, o, lit) in disk_triples.difference(&snap_triples) {
         ds.delete_keys(s, p, o, *lit)?;
+        changed(ds)?;
     }
     for (s, p, o, lit) in snap_triples.difference(&disk_triples) {
         ds.insert_keys(s, p, o, *lit)?;
+        changed(ds)?;
     }
 
     let quad = |dict: &Dictionary, g: u32, t: IdTriple| -> Option<KeyQuad> {
@@ -2281,9 +2892,11 @@ fn apply_snapshot_to_disk(snap: &Database, ds: &mut DiskStore) -> Result<()> {
         .collect();
     for (g, s, p, o, lit) in disk_quads.difference(&snap_quads) {
         ds.delete_quad_keys(g, s, p, o, *lit)?;
+        changed(ds)?;
     }
     for (g, s, p, o, lit) in snap_quads.difference(&disk_quads) {
         ds.insert_quad_keys(g, s, p, o, *lit)?;
+        changed(ds)?;
     }
     Ok(())
 }
@@ -2480,25 +3093,48 @@ mod rocks_layout {
     /// exactly as stored ([`Dictionary::from_slots`]). Gaps (ids freed by
     /// reclamation, or interned but never used by a persisted triple) become
     /// free ids; a term stored under two ids is refused.
+    ///
+    /// Every id is checked against its space's bound
+    /// ([`ENTITY_ID_LIMIT`](crate::dict::ENTITY_ID_LIMIT) and the others)
+    /// *before* its slot is allocated, and the slots are reserved fallibly:
+    /// one corrupt entry with an id near `u32::MAX` used to size a vector of
+    /// ~100 GB and abort the process (review db#18); it now fails the open
+    /// as a corrupt dictionary.
     pub(super) fn dictionary_from_terms(
         terms: Vec<(TermSpace, u32, String)>,
     ) -> Result<Dictionary> {
+        use crate::dict::{ENTITY_ID_LIMIT, LITERAL_INDEX_LIMIT, PREDICATE_ID_LIMIT};
         let mut slots: [Vec<Option<String>>; 3] = Default::default();
         for (space, id, key) in terms {
-            let (i, first) = match space {
-                TermSpace::Entity => (0, 0),
-                TermSpace::Literal => (1, LITERAL_FIRST_ID),
-                TermSpace::Predicate => (2, 0),
+            let (i, first, limit) = match space {
+                TermSpace::Entity => (0, 0, ENTITY_ID_LIMIT),
+                TermSpace::Literal => (1, LITERAL_FIRST_ID, LITERAL_INDEX_LIMIT),
+                TermSpace::Predicate => (2, 0, PREDICATE_ID_LIMIT),
             };
             let Some(index) = id.checked_sub(first) else {
                 return Err(GStoreError::Database(format!(
                     "corrupt RocksDB dictionary: literal id {id} below the literal range"
                 )));
             };
+            if index >= limit {
+                return Err(GStoreError::Database(format!(
+                    "corrupt RocksDB dictionary: {} id {id} is beyond its id space",
+                    dict_space(space).name()
+                )));
+            }
             let v = &mut slots[i];
             if (index as usize) < v.len() {
                 return Err(GStoreError::Database(format!(
                     "corrupt RocksDB dictionary: id {id} stored out of order"
+                )));
+            }
+            let grow = index as usize + 1 - v.len();
+            if v.try_reserve(grow).is_err() {
+                return Err(GStoreError::Database(format!(
+                    "corrupt RocksDB dictionary: {} id {id} leaves a gap of {} ids that \
+                     cannot be allocated",
+                    dict_space(space).name(),
+                    grow - 1
                 )));
             }
             v.resize(index as usize, None);
@@ -2549,8 +3185,10 @@ mod rocks_layout {
             ))
         })?;
         let meta: Option<Meta> = fsutil::read_bincode(&dir.join(META_FILE)).ok();
-        let named: BTreeMap<u32, TripleStore> =
-            fsutil::read_bincode(&dir.join(NAMED_FILE)).unwrap_or_default();
+        // As for a snapshot: only a missing named.bin means "no named graphs";
+        // an unreadable one stops the migration before anything is retired
+        // (review db#1 / robust#4).
+        let named = super::Database::read_named_graphs(dir)?;
         if meta.as_ref().map(|m| m.triple_num) != Some(rocks.triple_count()) {
             // The old build applied updates to RocksDB but saved its dictionary
             // only on an explicit save; triples with terms it never saved cannot

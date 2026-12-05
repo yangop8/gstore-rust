@@ -8,11 +8,33 @@
 //!   whitespace-trimmed, `"` characters removed from values (upstream's
 //!   `setGlobalConfig` does `replace_all(value, "\"", "")`), and the **first**
 //!   occurrence of a key in a section wins (upstream inserts into a
-//!   `std::map`). Lines starting with `#` or `;` are comments, as is the rest of
-//!   an unquoted value after whitespace + `#`/`;`. Upstream has no comment
-//!   syntax as such — a commented-out `# db_home=…` simply becomes a key named
-//!   `#db_home` that nothing looks up — so treating those lines as comments is
-//!   equivalent for every real file.
+//!   `std::map`). Lines starting with `#` or `;` are comments. Upstream has
+//!   no comment syntax as such — a commented-out `# db_home=…` simply becomes
+//!   a key named `#db_home` that nothing looks up — so treating those lines
+//!   as comments is equivalent for every real file.
+//!
+//!   **Inline comments** (a gstore-rust extension; review bulkcli#9): the
+//!   rest of an unquoted value is a comment from a `#` or `;` that follows
+//!   whitespace, comes after some of the value, and is followed by
+//!   whitespace or the end of the line — `port = 9000  # the HTTP port`
+//!   reads `9000`. A marker that is not a word of its own stays part of the
+//!   value, as upstream reads it: `Tr0ub4dor #3`, `/srv/a ;b`, `#x`. Inside
+//!   double quotes nothing is a comment (`"a # b"` reads `a # b`). The value
+//!   of `root_password` is never cut: a password may contain ` # `. Every
+//!   inline comment that cuts a value is reported as a
+//!   [warning](GStoreConfig::warnings) (upstream gStore reads it as part of
+//!   the value), so a value copied from an upstream file is never shortened
+//!   silently.
+//!
+//!   Earlier gstore-rust versions cut an unquoted value at *any* whitespace
+//!   followed by `#` or `;` (after some of the value), glued marker or not:
+//!   `db_home=/srv/gstore #primary` read `/srv/gstore`. Wherever that rule
+//!   would cut and this one keeps more of the value, a warning says so
+//!   (review of bulkcli#9's fix: `db_home`, `backup_path` or `ip_deny_path`
+//!   changed on upgrade without a word) — for `root_password` too, without
+//!   quoting it. Quote the whole value to keep the text in it without the
+//!   warning, or put whitespace after the marker (or the comment on a line
+//!   of its own) to keep it a comment.
 //! * [`GStoreConfig`] — every key of upstream's `conf/conf.ini` as a typed field,
 //!   with upstream's built-in defaults (the `Util::configure()` defaults, i.e.
 //!   what an empty `conf.ini` gives). An empty value means "unset" (upstream:
@@ -25,6 +47,27 @@
 //! [`GStoreConfig::set`] (same parsing as the file) or by assigning the public
 //! fields.
 //!
+//! **The environment overrides `conf.ini`** for the storage defaults a
+//! process installs ([`GStoreConfig::install_storage_defaults`],
+//! [`set_default_open_options`](crate::db::set_default_open_options)):
+//! `GSTORE_DISK_QUERY_MODE` and `GSTORE_DISK_CACHE_MB` over `[storage]
+//! disk_query_mode` / `disk_cache_mb`, `GSTORE_VSTREE_ON_OPEN` over
+//! `vstree_on_open`, `GSTORE_ID_RECLAIM` over `[system] id_reclaim`,
+//! `GSTORE_ROCKS_BLOCK_CACHE_MB` over `rocksdb_block_cache_mb` — applied
+//! whenever a database is opened, so a variable left in a service's
+//! environment wins over the file (review design#11: documented, not
+//! changed; the tools without a `conf.ini` — `gadd`, `gsub`, `gquery`, … —
+//! follow the variables only). `gserver` logs the effective values at
+//! startup. `GSTORE_VS_POLICY` has no `conf.ini` key.
+//!
+//! **Accepted but not acted on**: `tcp_port` (upstream's socket API, not
+//! built in gStore 1.4), `min_memory`, `min_million_disk`,
+//! `min_million_memory` and `resource_check` (gstore-rust performs no
+//! resource check: `resource_check=on` is a [warning](GStoreConfig::warnings)),
+//! `db_suffix` (databases always end with `.db`; `gserver` warns about
+//! another value) and `root_username` (the root user is `root`; `gserver`
+//! warns).
+//!
 //! Relative paths (`db_home`, `backup_path`, log paths, …) are relative to the
 //! process's working directory, exactly as upstream (which is run from its
 //! install directory). A shipped, commented example lives in
@@ -34,12 +77,27 @@
 //! in a properties file, or not at all:
 //!
 //! * `[server]`: the HTTP layer — `listen_addr`, `keep_alive_timeout`,
-//!   `keep_alive_max`, `queue_size` and `cors`;
+//!   `keep_alive_max`, `queue_size`, `cors`, the slow-client limits
+//!   `min_body_rate` and `max_conns_per_ip` — and the browser-facing secure
+//!   defaults with their upstream-compat switches (`cors_allow_origin`,
+//!   `allowed_hosts`, `allow_get_update`, `trust_proxy_headers`,
+//!   `allow_default_root_password`; see
+//!   [`GStoreConfig::upstream_compat_warnings`]);
 //! * `[log]`: the diagnostic log that upstream configures in a log4cplus
 //!   properties file — `log_level`, `log_file`, `log_days`, `log_stderr`
 //!   (see [`crate::logging`]);
-//! * `[upload]`: the limits a zip package must stay within —
-//!   `unzip_max_entries`, `unzip_max_size` (see [`crate::zipio`]);
+//! * `[upload]`: the request body caps before authentication and in all
+//!   (`preauth_max_body_size`, `request_body_budget`; see
+//!   [`crate::preauth`]), the limits a zip package must stay within —
+//!   `unzip_max_entries`, `unzip_max_size` (see [`crate::zipio`]) — the
+//!   parser limits `rdf_max_token_size` (one token of the streaming RDF
+//!   readers, [`crate::parser::stream::default_max_token_bytes`]) and
+//!   `sparql_max_size` (one SPARQL request,
+//!   [`crate::parser::sparql::lexer::max_request_bytes`]), and the
+//!   download and file-retention policy of the `/api` layer
+//!   (`anonymous_download`, an upstream-compat switch;
+//!   `download_max_concurrent`, `file_retention_hours`,
+//!   `upload_user_quota`);
 //! * `[query]`: how every served database evaluates queries
 //!   ([`GStoreConfig::query_settings`], applied to each database the servers
 //!   open, build, create or restore) — `integer_division`,
@@ -48,9 +106,10 @@
 //!   query cache budget, 100 MB, is a constant in `QueryCache.h`);
 //! * `[pfn]`: the sandbox limits of PFN user functions (applied the same
 //!   way, `crate::pfn`) — `pfn_fuel_per_call`, `pfn_max_memory_pages`,
-//!   `pfn_max_module_bytes` and `pfn_max_functions`. Upstream's only PFN key
-//!   is `[system]`'s `pfn_base_path`, the directory the functions live in —
-//!   read here too.
+//!   `pfn_max_module_bytes`, `pfn_max_functions` and `pfn_fuel_per_query`
+//!   (the fuel budget of all PFN calls of one query, review ext#1).
+//!   Upstream's only PFN key is `[system]`'s `pfn_base_path`, the directory
+//!   the functions live in — read here too.
 //!
 //! They are documented on the fields below and in the example file.
 
@@ -99,7 +158,23 @@ pub struct Ini {
     /// Lines that were neither blank, a comment, a section header nor a
     /// `key=value` pair (1-based line number, text).
     malformed: Vec<(usize, String)>,
+    /// Inline comments cut from values: (1-based line number, key, the
+    /// comment as written).
+    inline_comments: Vec<(usize, String, String)>,
+    /// Values of [`VERBATIM_KEYS`] kept whole although they hold what
+    /// earlier gstore-rust versions read as the start of an inline comment
+    /// ([`legacy_comment_start`]): (1-based line number, key).
+    verbatim_markers: Vec<(usize, String)>,
+    /// Text earlier gstore-rust versions cut from a value as a comment
+    /// ([`legacy_comment_start`]) that is part of the value now — a marker
+    /// glued to the next word: (1-based line number, key, the text as
+    /// written). [`VERBATIM_KEYS`] are in `verbatim_markers` instead.
+    legacy_cuts: Vec<(usize, String, String)>,
 }
+
+/// Keys whose value is taken whole, an inline-comment marker included (see
+/// the module docs): a password may contain ` # `.
+const VERBATIM_KEYS: &[&str] = &["root_password"];
 
 impl Ini {
     /// Parse INI text. Never fails: lines that make no sense are recorded in
@@ -135,10 +210,31 @@ impl Ini {
                 ini.malformed.push((line_no, raw.to_string()));
                 continue;
             }
+            let (value, comment) = if VERBATIM_KEYS.contains(&key) {
+                if legacy_comment_start(v).is_some() {
+                    ini.verbatim_markers.push((line_no, key.to_string()));
+                }
+                (clean_value(v), None)
+            } else {
+                // Where the old rule cut, the new rule cuts there too or
+                // later (a word-like marker is also a marker after
+                // whitespace); text between the two cuts is now kept.
+                let cut = comment_start(v);
+                if let Some(old) = legacy_comment_start(v).filter(|&old| cut != Some(old)) {
+                    let kept = v[old..cut.unwrap_or(v.len())].trim_end();
+                    ini.legacy_cuts
+                        .push((line_no, key.to_string(), kept.to_string()));
+                }
+                split_comment(v)
+            };
+            if let Some(c) = comment {
+                ini.inline_comments
+                    .push((line_no, key.to_string(), c.to_string()));
+            }
             ini.entries.push(IniEntry {
                 section: section.clone(),
                 key: key.to_string(),
-                value: clean_value(v),
+                value,
                 line: line_no,
             });
         }
@@ -153,6 +249,12 @@ impl Ini {
     /// Lines that could not be understood, as `(line number, text)`.
     pub fn malformed(&self) -> &[(usize, String)] {
         &self.malformed
+    }
+
+    /// The inline comments cut from values (see the module docs), as `(line
+    /// number, key, comment)`.
+    pub fn inline_comments(&self) -> &[(usize, String, String)] {
+        &self.inline_comments
     }
 
     /// The value of `key` in `section`: the first occurrence wins, as in
@@ -176,29 +278,69 @@ impl Ini {
     }
 }
 
-/// Normalize a raw value: drop a trailing comment (whitespace followed by `#`
-/// or `;`, outside quotes), trim, and remove every `"` (upstream behaviour).
-/// A value wrapped in single quotes loses that pair too.
-fn clean_value(raw: &str) -> String {
+/// Split a raw value into the value and its inline comment, if any (see the
+/// module docs for the rule), and normalize the value ([`clean_value`]).
+fn split_comment(raw: &str) -> (String, Option<&str>) {
+    match comment_start(raw) {
+        Some(at) => (clean_value(&raw[..at]), Some(raw[at..].trim_end())),
+        None => (clean_value(raw), None),
+    }
+}
+
+/// Where the inline comment of `raw` starts: a `#` or `;` outside double
+/// quotes that follows whitespace, comes after some of the value, and is
+/// followed by whitespace or the end — a word of its own. Upstream has no
+/// inline comments, so a marker glued to more text (`Tr0ub4dor #3`) stays
+/// part of the value, as does one at the start (`key = #x`).
+fn comment_start(raw: &str) -> Option<usize> {
     let mut in_quotes = false;
     let mut prev_ws = false;
-    // A comment needs some value before it: `key = #x` keeps `#x` (upstream has
-    // no inline comments, so a value may legitimately start with `#`).
     let mut seen_content = false;
-    let mut cut = raw.len();
-    for (i, c) in raw.char_indices() {
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match c {
             '"' => in_quotes = !in_quotes,
-            '#' | ';' if !in_quotes && prev_ws && seen_content => {
-                cut = i;
-                break;
+            '#' | ';'
+                if !in_quotes
+                    && prev_ws
+                    && seen_content
+                    && chars.peek().is_none_or(|(_, n)| n.is_whitespace()) =>
+            {
+                return Some(i);
             }
             _ => {}
         }
         prev_ws = c.is_whitespace();
         seen_content |= !prev_ws;
     }
-    let v = raw[..cut].trim().replace('"', "");
+    None
+}
+
+/// Where earlier gstore-rust versions cut `raw` as an inline comment: at the
+/// first `#` or `;` outside double quotes that follows whitespace and comes
+/// after some of the value, whatever follows it. Only used to warn about
+/// values that rule cut and [`comment_start`] keeps (see the module docs).
+fn legacy_comment_start(raw: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut prev_ws = false;
+    let mut seen_content = false;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '#' | ';' if !in_quotes && prev_ws && seen_content => return Some(i),
+            _ => {}
+        }
+        prev_ws = c.is_whitespace();
+        seen_content |= !prev_ws;
+    }
+    None
+}
+
+/// Normalize a value (its inline comment already removed): trim, and remove
+/// every `"` (upstream behaviour). A value wrapped in single quotes loses
+/// that pair too.
+fn clean_value(raw: &str) -> String {
+    let v = raw.trim().replace('"', "");
     let v = v.trim();
     match v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         Some(inner) if v.len() >= 2 => inner.to_string(),
@@ -220,8 +362,13 @@ pub const KNOWN_KEYS: &[(&str, &str)] = &[
     ("server", "max_user_num"),
     ("server", "deamon"),
     ("server", "max_output_size"),
+    ("server", "query_timeout"),
+    ("server", "max_result_bytes"),
     ("server", "ip_allow_path"),
     ("server", "ip_deny_path"),
+    ("server", "upstream_login_lockout"),
+    ("server", "login_lockout_failures"),
+    ("server", "login_lockout_max_seconds"),
     ("system", "min_memory"),
     ("system", "min_million_disk"),
     ("system", "min_million_memory"),
@@ -234,6 +381,7 @@ pub const KNOWN_KEYS: &[(&str, &str)] = &[
     ("system", "pfn_base_path"),
     ("system", "licensetype"),
     ("system", "check_point"),
+    ("system", "txn_idle_timeout"),
     ("system", "build_multi_thread"),
     ("log", "log_mode"),
     ("log", "querylog_mode"),
@@ -246,20 +394,35 @@ pub const KNOWN_KEYS: &[(&str, &str)] = &[
     ("backup", "max_backups"),
     ("upload", "upload_path"),
     ("upload", "upload_max_body_size"),
+    ("upload", "preauth_max_body_size"),
+    ("upload", "request_body_budget"),
     ("upload", "upload_allow_extensions"),
     ("upload", "upload_allow_compress_packages"),
     // Rust-only extensions.
     ("upload", "unzip_max_entries"),
     ("upload", "unzip_max_size"),
+    ("upload", "rdf_max_token_size"),
+    ("upload", "sparql_max_size"),
+    ("upload", "anonymous_download"),
+    ("upload", "download_max_concurrent"),
+    ("upload", "file_retention_hours"),
+    ("upload", "upload_user_quota"),
     ("system", "build_memory_mb"),
     ("system", "build_threads"),
     ("system", "build_tmp_dir"),
     ("system", "build_fill_factor"),
     ("server", "listen_addr"),
     ("server", "keep_alive_timeout"),
+    ("server", "min_body_rate"),
+    ("server", "max_conns_per_ip"),
     ("server", "keep_alive_max"),
     ("server", "queue_size"),
     ("server", "cors"),
+    ("server", "cors_allow_origin"),
+    ("server", "allowed_hosts"),
+    ("server", "allow_get_update"),
+    ("server", "trust_proxy_headers"),
+    ("server", "allow_default_root_password"),
     ("log", "log_level"),
     ("log", "log_file"),
     ("log", "log_days"),
@@ -274,6 +437,7 @@ pub const KNOWN_KEYS: &[(&str, &str)] = &[
     ("pfn", "pfn_max_memory_pages"),
     ("pfn", "pfn_max_module_bytes"),
     ("pfn", "pfn_max_functions"),
+    ("pfn", "pfn_fuel_per_query"),
     ("storage", "disk_query_mode"),
     ("storage", "disk_cache_mb"),
     ("storage", "dict_cache_mb"),
@@ -281,6 +445,7 @@ pub const KNOWN_KEYS: &[(&str, &str)] = &[
     ("storage", "default_layout"),
     ("storage", "rocksdb_block_cache_mb"),
     ("storage", "rocksdb_bloom"),
+    ("storage", "rocksdb_max_open_files"),
     ("system", "id_reclaim"),
 ];
 
@@ -295,6 +460,12 @@ fn section_of(key: &str) -> Option<&'static str> {
 /// Upstream's default `root_password` (`conf.ini`), which every gStore
 /// install shares: `gserver` refuses to expose a root that still uses it.
 pub const DEFAULT_ROOT_PASSWORD: &str = "123456";
+
+/// The default [`GStoreConfig::query_timeout`]: one hour.
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// The default [`GStoreConfig::max_result_bytes`]: 1 GiB.
+pub const DEFAULT_MAX_RESULT_BYTES: u64 = 1 << 30;
 
 /// gStore's server configuration: every key of upstream's `conf/conf.ini`
 /// (plus a few Rust-only HTTP knobs), typed, with upstream's defaults.
@@ -330,38 +501,110 @@ pub struct GStoreConfig {
     pub deamon: bool,
     /// Maximum number of result rows returned by a query (default `100000`).
     pub max_output_size: usize,
+    /// *(Rust extension)* How long one SPARQL statement may run (default
+    /// 1 h; `conf.ini`: seconds, fractions allowed, `0` = no limit). A
+    /// statement still running then is stopped at its next cancellation
+    /// check — releasing the database it holds, so a writer queued behind a
+    /// long read is not blocked for good — and answered as timed out (REST
+    /// `503`, `/api` `1005`).
+    pub query_timeout: Duration,
+    /// *(Rust extension)* The most bytes one serialized query answer may
+    /// take (default 1 GiB; `0` = no limit). Serialization stops as soon as
+    /// it passes the budget, and the request is answered "result too large"
+    /// (REST `503`; a streamed `?stream=true` answer is cut off) — ask for
+    /// less, or page with LIMIT / OFFSET.
+    pub max_result_bytes: u64,
     /// IP allow-list file; when set it takes precedence over the deny list
     /// (default unset).
     pub ip_allow_path: Option<PathBuf>,
     /// IP deny-list file (default `conf/ipDeny.config`).
     pub ip_deny_path: Option<PathBuf>,
+    /// *(Rust extension, upstream-compat switch)* Upstream's failed-login
+    /// lockout: counted per address, every operation but `login` /
+    /// `testConnect` (and REST `/login`) refused from an address with more
+    /// than four failures until a successful login or a restart (default off:
+    /// counted per account and address, every password check refused while
+    /// locked, with an expiring back-off; see `crate::gapi::ipfilter`).
+    pub upstream_login_lockout: bool,
+    /// *(Rust extension)* Failed logins of one account from one address that
+    /// are let through before the account is locked for that address
+    /// (default `4`, upstream's count).
+    pub login_lockout_failures: u32,
+    /// *(Rust extension)* The longest lock of the default lockout, in seconds
+    /// (default `900`): the first lock lasts one second, each further failure
+    /// doubles it up to this.
+    pub login_lockout_max_seconds: u64,
     /// *(Rust extension)* Address the HTTP listener binds (default
     /// `127.0.0.1`; upstream binds every interface — set `0.0.0.0` for that).
     pub listen_addr: String,
     /// *(Rust extension)* Keep-alive idle timeout in seconds; `0` turns
     /// keep-alive off (default `60`, upstream workflow's default).
     pub keep_alive_timeout: u64,
+    /// *(Rust extension)* Minimum average rate, in bytes per second, at which
+    /// a request body must arrive after a 30 s grace (the allowance grows
+    /// with the bytes received, not with the declared `Content-Length`), so
+    /// a client trickling it in cannot hold a worker thread; `0` turns this
+    /// off (default `65536`, 64 KiB/s). See
+    /// [`HttpOptions::min_body_rate`].
+    pub min_body_rate: u64,
+    /// *(Rust extension)* Most connections one client IP address may have
+    /// open at once (waiting for a worker included); further ones are closed
+    /// at once. Clients behind one NAT or proxy share an address. `0`: no
+    /// limit (default `64`). See [`HttpOptions::max_conns_per_ip`].
+    pub max_conns_per_ip: usize,
     /// *(Rust extension)* Maximum requests served on one connection (default `100`).
     pub keep_alive_max: usize,
     /// *(Rust extension)* Accepted connections that may wait for a free worker
     /// before the server stops accepting (default `128`).
     pub queue_size: usize,
-    /// *(Rust extension)* Send CORS headers and answer `OPTIONS` preflights
-    /// (default on).
+    /// *(Rust extension)* CORS processing: answer `OPTIONS` preflights and
+    /// send `Access-Control-Allow-Origin` — to the origins of
+    /// [`cors_allow_origin`](Self::cors_allow_origin) only (default on).
     pub cors: bool,
+    /// *(Rust extension)* The origins (`scheme://host[:port]`, separated by
+    /// `|`, `,` or spaces) whose web pages may call the server cross-origin
+    /// ([`HttpOptions::cors_allow_origin`]). Empty by default; `*` is
+    /// upstream's `Access-Control-Allow-Origin: *` (an upstream-compat
+    /// switch: gserver warns at startup).
+    pub cors_allow_origin: Vec<String>,
+    /// *(Rust extension)* Host names a loopback request may carry besides IP
+    /// literals, `localhost` and names without a dot (the DNS-rebinding
+    /// guard, [`HttpOptions::allowed_hosts`]); `*` turns the check off.
+    /// Empty by default (the listen address, when it is a name, is added).
+    pub allowed_hosts: Vec<String>,
+    /// *(Rust extension, upstream-compat switch)* Let `GET /sparql` run an
+    /// UPDATE and `/update` take a body of any type, as upstream does
+    /// (default off, [`HttpOptions::allow_get_update`]).
+    pub allow_get_update: bool,
+    /// *(Rust extension, upstream-compat switch)* Treat a loopback peer as
+    /// local even when it forwards `Forwarded` / `X-Forwarded-For` /
+    /// `X-Real-IP` (default off, [`HttpOptions::trust_proxy_headers`]).
+    pub trust_proxy_headers: bool,
+    /// *(Rust extension, upstream-compat switch)* Let `gserver` start the
+    /// API server although root still has the default password
+    /// ([`DEFAULT_ROOT_PASSWORD`]) — on a loopback address only, and the
+    /// password is then accepted from local clients only (default off:
+    /// refused on every address).
+    pub allow_default_root_password: bool,
 
     // ---- [system] -------------------------------------------------------
-    /// Minimum free memory in MB for the resource check (default `512`).
+    /// Minimum free memory in MB for upstream's resource check (default
+    /// `512`). Parsed for compatibility; no check uses it (see
+    /// [`resource_check`](Self::resource_check)).
     pub min_memory: u64,
-    /// Disk needed per million triples, MB (default `50`).
+    /// Disk needed per million triples, MB (default `50`). Parsed only.
     pub min_million_disk: u64,
-    /// Memory needed per million triples, MB (default `20`).
+    /// Memory needed per million triples, MB (default `20`). Parsed only.
     pub min_million_memory: u64,
-    /// Check resources before building/loading (default off).
+    /// Upstream: check resources before building/loading (default off).
+    /// gstore-rust performs no such check: `on` is accepted with a
+    /// [warning](Self::warnings) (review design#11).
     pub resource_check: bool,
     /// Directory holding the databases (default `./dbhome/`).
     pub db_home: PathBuf,
-    /// Database directory suffix (default `.db`).
+    /// Database directory suffix (default `.db`). Accepted for upstream
+    /// compatibility; the databases always use `.db` (`gserver` warns about
+    /// another value, and [`db_path`](Self::db_path) follows the servers).
     pub db_suffix: String,
     /// The root user's name (default `root`).
     pub root_username: String,
@@ -379,8 +622,20 @@ pub struct GStoreConfig {
     pub licensetype: String,
     /// Save every write before it is acknowledged (default on).
     pub check_point: bool,
-    /// Build with multiple threads (default on). `off` makes `gbuild`'s
-    /// bulk build use one thread.
+    /// *(Rust extension)* Seconds after which an open HTTP transaction
+    /// (`/begin`, `/api` `begin`) with no statement running is rolled back
+    /// and logged as aborted — by the next `begin` on its database, the
+    /// next request, or a background pass every `min(timeout / 4, 30 s)` —
+    /// so a vanished client cannot block its database's writes and
+    /// maintenance indefinitely (default `600`; `0` = never, upstream's
+    /// behaviour). A transaction whose owner was deleted is rolled back
+    /// too.
+    pub txn_idle_timeout: u64,
+    /// Build with multiple threads (default on). `off` makes the bulk
+    /// builds use one thread, whatever `build_threads` says (a conflicting
+    /// `build_threads` is reported as a [warning](Self::warnings); upstream's
+    /// shipped `conf.ini` has `off`, the example shipped here leaves it at
+    /// the default, review bulkcli#8).
     pub build_multi_thread: bool,
     /// *(Rust extension)* Memory budget of `gbuild --disk`'s bulk build in
     /// MiB: its sort buffers stay within it (spilling sorted runs to disk);
@@ -436,8 +691,26 @@ pub struct GStoreConfig {
     // ---- [upload] -------------------------------------------------------
     /// Upload staging directory (default `./upload/`).
     pub upload_path: PathBuf,
-    /// Maximum upload / request body size in bytes (default 1 GiB).
+    /// Maximum upload / request body size in bytes (default 256 MiB;
+    /// upstream ships 1 GiB). The HTTP layer lets a request carry this much
+    /// only when it is authenticated from its head (credentials in the URL
+    /// query string or an `Authorization` header) on a route that carries
+    /// payloads; every other request is held to
+    /// [`preauth_max_body_size`](Self::preauth_max_body_size) (see
+    /// [`crate::preauth`]).
     pub upload_max_body_size: u64,
+    /// *(Rust extension)* The largest body a request may have before it is
+    /// authenticated (default 64 MiB; at most
+    /// [`upload_max_body_size`](Self::upload_max_body_size)) — every route.
+    /// Upstream clients send their credentials inside the body (`/api` JSON,
+    /// the `/file/upload` form), so this is also the most they can upload;
+    /// set it to `upload_max_body_size` for upstream's limit.
+    pub preauth_max_body_size: u64,
+    /// *(Rust extension)* The request-body bytes all connections may hold in
+    /// memory at once (default 512 MiB; at least
+    /// [`upload_max_body_size`](Self::upload_max_body_size)): a request that
+    /// would exceed it is answered `503`.
+    pub request_body_budget: u64,
     /// Allowed upload extensions, and the extensions `build` / `batchInsert`
     /// / `batchRemove` sources may carry (default `nt|ttl|n3|rdf|txt|nq|trig`:
     /// upstream's, plus the quad formats — so a database's own export, N-Quads
@@ -451,6 +724,41 @@ pub struct GStoreConfig {
     /// *(Rust extension)* Bytes the files of a zip package may unpack to, in
     /// all (default 10 GiB) — the zip-bomb guard of `crate::zipio`.
     pub unzip_max_size: u64,
+    /// *(Rust extension)* Bytes one token (a literal, IRI, name, number or
+    /// language tag) of the streaming RDF readers — N-Triples, N-Quads,
+    /// Turtle, TriG — and one N-Triples / N-Quads line may take: a longer
+    /// one fails its statement, after the reader held only this much of it
+    /// (default 64 MiB; `0` = no limit; review parser#5). Installed as the
+    /// process default by [`GStoreConfig::install_storage_defaults`].
+    pub rdf_max_token_size: u64,
+    /// *(Rust extension)* Bytes a SPARQL query or update may have: a longer
+    /// one is refused before it is tokenized (default 16 MiB; `0` = no
+    /// limit; review parser#8). Installed as the process limit by
+    /// [`GStoreConfig::install_storage_defaults`] (`gserver`, `gbuild`); a
+    /// process that installs none has no limit.
+    pub sparql_max_size: u64,
+    /// *(Rust extension; upstream-compat switch)* Serve `/file/download`
+    /// without credentials, as upstream does: the export directory (exports
+    /// and `format=file` query results) to anyone. Default **off**: a
+    /// download needs a valid user, who may read a file only when it holds
+    /// the matching privilege on the database the file came from (review
+    /// sec#4, gapi#2). `gserver` warns at startup while it is on.
+    pub anonymous_download: bool,
+    /// *(Rust extension)* `/file/download` responses streamed at once
+    /// (each holds a worker while it lasts); more are answered `503`
+    /// with `Retry-After`. `0` = no limit (default `8`).
+    pub download_max_concurrent: usize,
+    /// *(Rust extension)* Hours after which the files the server wrote for
+    /// clients — uploads, exports, `format=file` query results — are
+    /// removed (checked lazily on uploads, exports, downloads and
+    /// asynchronous submissions, at most once a minute). Files an operator
+    /// put there are never removed. `0` keeps them forever (default `168`,
+    /// one week).
+    pub file_retention_hours: u64,
+    /// *(Rust extension)* Bytes of uploads each user may keep in the
+    /// upload directory; an upload beyond it is refused (`1005`). `0` = no
+    /// quota (the default).
+    pub upload_user_quota: u64,
 
     // ---- [query] (Rust extension) ---------------------------------------
     /// *(Rust extension)* How `/` divides two integers: `decimal` (SPARQL
@@ -472,10 +780,13 @@ pub struct GStoreConfig {
     /// expression> LIMIT` over a tree-shaped BGP: `auto` (when the
     /// statistics predict it pays off, the default), `always` or `off`.
     pub topk_dpb: DpbMode,
-    /// *(Rust extension)* The most bytes of JSON one graph-function call
-    /// (`shortestPaths(…)`, `kHopEnumerate(…)`, …) may produce before the
-    /// query fails (default [`DEFAULT_GFUN_MAX_OUTPUT_BYTES`], 64 MiB).
-    /// Also bounds the text one PFN function call may emit.
+    /// *(Rust extension)* The most bytes of JSON the graph-function calls
+    /// (`shortestPaths(…)`, `kHopEnumerate(…)`, …) of one query may produce
+    /// together — every call, `GROUP BY` group and `GRAPH` block of the
+    /// query charged against one budget — before the query fails (default
+    /// [`DEFAULT_GFUN_MAX_OUTPUT_BYTES`], 64 MiB; review gap-gfun-fuzz#5).
+    /// The text the PFN function calls of the query emit counts against it
+    /// too.
     pub gfun_max_output_bytes: usize,
 
     // ---- [pfn] (Rust extension) -----------------------------------------
@@ -492,6 +803,11 @@ pub struct GStoreConfig {
     /// *(Rust extension)* The most PFN functions one user may own (default
     /// 100).
     pub pfn_max_functions: usize,
+    /// *(Rust extension)* The most fuel (instructions, host work and
+    /// instantiation) the PFN calls of one query may use together; `0` =
+    /// unlimited. Default [`crate::pfn::DEFAULT_FUEL_PER_QUERY`] (10^10;
+    /// review ext#1).
+    pub pfn_fuel_per_query: u64,
 
     // ---- [storage] (Rust extension) -------------------------------------
     /// *(Rust extension)* How an on-disk (`kvstore.kv`) database answers
@@ -524,6 +840,11 @@ pub struct GStoreConfig {
     /// its point-lookup column families (default 10; `0` / `off` = none,
     /// `on` = 10). Options only: files open with or without them.
     pub rocksdb_bloom: u32,
+    /// *(Rust extension)* The most files a RocksDB database keeps open
+    /// (default 4096; `0` = unlimited, RocksDB's own default, which holds a
+    /// descriptor per table file for as long as the database is open).
+    /// Options only: files open with any value.
+    pub rocksdb_max_open_files: u32,
     /// *(Rust extension, `[system]`)* Free the ids of terms a delete leaves
     /// unreferenced, for reuse (`on`, the default), or keep them until an
     /// explicit `gcompact --reclaim` (`off`). The `GSTORE_ID_RECLAIM`
@@ -550,13 +871,25 @@ impl Default for GStoreConfig {
             max_user_num: 1000,
             deamon: false,
             max_output_size: 100_000,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
+            max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
             ip_allow_path: None,
             ip_deny_path: Some(PathBuf::from("conf/ipDeny.config")),
+            upstream_login_lockout: false,
+            login_lockout_failures: crate::gapi::ipfilter::MAX_AUTH_FAILURES,
+            login_lockout_max_seconds: 900,
             listen_addr: "127.0.0.1".to_string(),
             keep_alive_timeout: 60,
+            min_body_rate: crate::server::DEFAULT_MIN_BODY_RATE,
+            max_conns_per_ip: crate::server::DEFAULT_MAX_CONNS_PER_IP,
             keep_alive_max: 100,
             queue_size: 128,
             cors: true,
+            cors_allow_origin: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allow_get_update: false,
+            trust_proxy_headers: false,
+            allow_default_root_password: false,
             min_memory: 512,
             min_million_disk: 50,
             min_million_memory: 20,
@@ -569,6 +902,7 @@ impl Default for GStoreConfig {
             pfn_base_path: PathBuf::from("./pfn/"),
             licensetype: "opensource".to_string(),
             check_point: true,
+            txn_idle_timeout: 600,
             build_multi_thread: true,
             build_memory_mb: crate::bulk::DEFAULT_MEMORY_BUDGET as u64 >> 20,
             build_threads: 0,
@@ -588,11 +922,20 @@ impl Default for GStoreConfig {
             backup_path: PathBuf::from("./backups/"),
             max_backups: 3,
             upload_path: PathBuf::from("./upload/"),
-            upload_max_body_size: 1_073_741_824,
+            // 256 MiB (upstream: 1 GiB; review infra#1).
+            upload_max_body_size: 268_435_456,
+            preauth_max_body_size: crate::preauth::PREAUTH_MAX_BODY as u64,
+            request_body_budget: crate::preauth::DEFAULT_BODY_BUDGET as u64,
             upload_allow_extensions: split_list("nt|ttl|n3|rdf|txt|nq|trig"),
             upload_allow_compress_packages: split_list("zip"),
             unzip_max_entries: crate::zipio::DEFAULT_MAX_ENTRIES,
             unzip_max_size: crate::zipio::DEFAULT_MAX_SIZE,
+            rdf_max_token_size: crate::parser::stream::DEFAULT_MAX_TOKEN_BYTES as u64,
+            sparql_max_size: crate::parser::sparql::lexer::DEFAULT_MAX_REQUEST_BYTES as u64,
+            anonymous_download: false,
+            download_max_concurrent: 8,
+            file_retention_hours: 168,
+            upload_user_quota: 0,
             integer_division: IntegerDivision::default(),
             query_cache_size: DEFAULT_QUERY_CACHE_BYTES,
             early_termination: true,
@@ -603,6 +946,7 @@ impl Default for GStoreConfig {
             pfn_max_memory_pages: crate::pfn::DEFAULT_MAX_MEMORY_PAGES,
             pfn_max_module_bytes: crate::pfn::DEFAULT_MAX_MODULE_BYTES,
             pfn_max_functions: crate::pfn::DEFAULT_MAX_FUNCTIONS,
+            pfn_fuel_per_query: crate::pfn::DEFAULT_FUEL_PER_QUERY,
             disk_query_mode: crate::db::DEFAULT_DISK_QUERY_MODE,
             disk_cache_mb: (crate::db::DEFAULT_DISK_CACHE_PAGES * crate::kvstore::PAGE_SIZE) >> 20,
             dict_cache_mb: crate::db::DEFAULT_DICT_CACHE_BYTES >> 20,
@@ -610,6 +954,7 @@ impl Default for GStoreConfig {
             default_layout: None,
             rocksdb_block_cache_mb: 256,
             rocksdb_bloom: 10,
+            rocksdb_max_open_files: 4096,
             id_reclaim: IdReclaim::Immediate,
             source: None,
             explicit: BTreeSet::new(),
@@ -679,6 +1024,38 @@ impl GStoreConfig {
                 text.trim()
             ));
         }
+        // Review bulkcli#9: a value cut at an inline comment is never
+        // shortened silently — upstream reads the comment as part of it.
+        for (line, key, comment) in ini.inline_comments() {
+            self.warnings.push(format!(
+                "line {line}: '{comment}' after the value of '{key}' is read as a comment \
+                 (upstream gStore reads it as part of the value; quote the value to keep it)"
+            ));
+        }
+        // Text earlier gstore-rust versions cut as a comment (any whitespace
+        // + `#`/`;`) that is part of the value now (a marker glued to the
+        // next word): `db_home=/srv/gstore #primary` read `/srv/gstore` and
+        // now reads all of it, as upstream does (round-4 review of
+        // bulkcli#9's fix: such a path changed on upgrade without a word).
+        for (line, key, kept) in &ini.legacy_cuts {
+            self.warnings.push(format!(
+                "line {line}: '{kept}' after the value of '{key}' is part of the value, as \
+                 upstream gStore reads it (earlier gstore-rust versions read it as a comment; \
+                 put whitespace after the '#' or ';', or the comment on a line of its own, to \
+                 keep it a comment, or quote the whole value to keep it in the value)"
+            ));
+        }
+        // A password kept whole where earlier gstore-rust versions cut it at
+        // the marker (a quoted `root_password="pw"  # note` read `pw`, and
+        // `root_password=pw #x` read `pw`; both now read all of it, as
+        // upstream does): said, without quoting it.
+        for (line, key) in &ini.verbatim_markers {
+            self.warnings.push(format!(
+                "line {line}: the value of '{key}' holds a '#' or ';' after whitespace; all of \
+                 it is the value ({key} is never cut at an inline comment, as upstream gStore \
+                 reads it; earlier gstore-rust versions read the rest as a comment)"
+            ));
+        }
         // Keys in their own section first, so a correctly placed key always
         // beats a misplaced copy; within a section the first occurrence wins.
         let in_home = |e: &&IniEntry| section_of(canonical_key(&e.key)) == Some(e.section.as_str());
@@ -727,6 +1104,28 @@ impl GStoreConfig {
                     .push(format!("line {}: {err}; keeping the default", e.line));
             }
         }
+        self.warn_inert_settings();
+    }
+
+    /// Warn about settings this configuration accepts but cannot honour as
+    /// written (review design#11, bulkcli#8): a key whose upstream meaning
+    /// is not implemented, or one another key overrides.
+    fn warn_inert_settings(&mut self) {
+        if self.resource_check {
+            self.warnings.push(
+                "resource_check=on has no effect: gstore-rust does not check free memory or disk \
+                 space before a build or load (min_memory, min_million_disk and \
+                 min_million_memory are not used either)"
+                    .to_string(),
+            );
+        }
+        if !self.build_multi_thread && self.is_set("build_threads") && self.build_threads != 1 {
+            self.warnings.push(format!(
+                "build_threads={} has no effect: build_multi_thread=off makes bulk builds use one \
+                 thread (set build_multi_thread=on, or remove build_threads)",
+                self.build_threads
+            ));
+        }
     }
 
     /// Set one key from its textual form, exactly as if it appeared in
@@ -760,8 +1159,27 @@ impl GStoreConfig {
             "max_output_size" => {
                 self.max_output_size = parse_num(v).ok_or_else(|| bad("an integer"))?
             }
+            "query_timeout" => {
+                self.query_timeout =
+                    parse_seconds(v).ok_or_else(|| bad("seconds (fractions allowed; 0 = off)"))?
+            }
+            "max_result_bytes" => {
+                self.max_result_bytes =
+                    parse_num(v).ok_or_else(|| bad("a size in bytes (0 = no limit)"))?
+            }
             "ip_allow_path" => self.ip_allow_path = parse_opt_path(v),
             "ip_deny_path" => self.ip_deny_path = parse_opt_path(v),
+            "upstream_login_lockout" => {
+                self.upstream_login_lockout = parse_switch(v).ok_or_else(|| bad("on or off"))?
+            }
+            "login_lockout_failures" => {
+                self.login_lockout_failures = parse_num(v).ok_or_else(|| bad("an integer"))?
+            }
+            "login_lockout_max_seconds" => {
+                self.login_lockout_max_seconds = parse_num(v)
+                    .filter(|n: &u64| *n >= 1)
+                    .ok_or_else(|| bad("a positive number of seconds"))?
+            }
             "listen_addr" => {
                 if v.is_empty() || v.contains(char::is_whitespace) {
                     return Err(bad("a host name or IP address"));
@@ -770,6 +1188,14 @@ impl GStoreConfig {
             }
             "keep_alive_timeout" => {
                 self.keep_alive_timeout = parse_num(v).ok_or_else(|| bad("seconds (0 = off)"))?
+            }
+            "min_body_rate" => {
+                self.min_body_rate =
+                    parse_num(v).ok_or_else(|| bad("bytes per second (0 = off)"))?
+            }
+            "max_conns_per_ip" => {
+                self.max_conns_per_ip =
+                    parse_num(v).ok_or_else(|| bad("an integer (0 = no limit)"))?
             }
             "keep_alive_max" => {
                 self.keep_alive_max = v
@@ -780,6 +1206,18 @@ impl GStoreConfig {
             }
             "queue_size" => self.queue_size = parse_num(v).ok_or_else(|| bad("an integer"))?,
             "cors" => self.cors = parse_switch(v).ok_or_else(|| bad("on or off"))?,
+            "cors_allow_origin" => self.cors_allow_origin = split_words(v),
+            "allowed_hosts" => self.allowed_hosts = split_words(v),
+            "allow_get_update" => {
+                self.allow_get_update = parse_switch(v).ok_or_else(|| bad("on or off"))?
+            }
+            "trust_proxy_headers" => {
+                self.trust_proxy_headers = parse_switch(v).ok_or_else(|| bad("on or off"))?
+            }
+            "allow_default_root_password" => {
+                self.allow_default_root_password =
+                    parse_switch(v).ok_or_else(|| bad("on or off"))?
+            }
             "min_memory" => self.min_memory = parse_num(v).ok_or_else(|| bad("an integer (MB)"))?,
             "min_million_disk" => {
                 self.min_million_disk = parse_num(v).ok_or_else(|| bad("an integer (MB)"))?
@@ -812,6 +1250,11 @@ impl GStoreConfig {
             }
             "licensetype" => self.licensetype = v.to_string(),
             "check_point" => self.check_point = parse_switch(v).ok_or_else(|| bad("on or off"))?,
+            "txn_idle_timeout" => {
+                self.txn_idle_timeout = v
+                    .parse()
+                    .map_err(|_| bad("a number of seconds (0 = never)"))?
+            }
             "build_multi_thread" => {
                 self.build_multi_thread = parse_switch(v).ok_or_else(|| bad("on or off"))?
             }
@@ -877,6 +1320,12 @@ impl GStoreConfig {
             "upload_max_body_size" => {
                 self.upload_max_body_size = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
             }
+            "preauth_max_body_size" => {
+                self.preauth_max_body_size = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
+            }
+            "request_body_budget" => {
+                self.request_body_budget = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
+            }
             "upload_allow_extensions" => self.upload_allow_extensions = split_list(v),
             "upload_allow_compress_packages" => self.upload_allow_compress_packages = split_list(v),
             "unzip_max_entries" => {
@@ -884,6 +1333,25 @@ impl GStoreConfig {
             }
             "unzip_max_size" => {
                 self.unzip_max_size = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
+            }
+            "rdf_max_token_size" => {
+                self.rdf_max_token_size = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
+            }
+            "sparql_max_size" => {
+                self.sparql_max_size = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
+            }
+            "anonymous_download" => {
+                self.anonymous_download = parse_switch(v).ok_or_else(|| bad("on or off"))?
+            }
+            "download_max_concurrent" => {
+                self.download_max_concurrent =
+                    parse_num(v).ok_or_else(|| bad("a number of downloads"))?
+            }
+            "file_retention_hours" => {
+                self.file_retention_hours = parse_num(v).ok_or_else(|| bad("a number of hours"))?
+            }
+            "upload_user_quota" => {
+                self.upload_user_quota = parse_num(v).ok_or_else(|| bad("a size in bytes"))?
             }
             "integer_division" => {
                 self.integer_division =
@@ -916,6 +1384,10 @@ impl GStoreConfig {
             }
             "pfn_max_functions" => {
                 self.pfn_max_functions = parse_num(v).ok_or_else(|| bad("an integer"))?
+            }
+            "pfn_fuel_per_query" => {
+                self.pfn_fuel_per_query =
+                    parse_num(v).ok_or_else(|| bad("a number of instructions (0 = unlimited)"))?
             }
             "disk_query_mode" => {
                 self.disk_query_mode =
@@ -960,6 +1432,13 @@ impl GStoreConfig {
                         .ok_or_else(|| bad("on, off or bits per key (0..=64)"))?,
                 }
             }
+            "rocksdb_max_open_files" => {
+                self.rocksdb_max_open_files = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n == 0 || (20..=1 << 20).contains(n))
+                    .ok_or_else(|| bad("a number of files (20..=1048576; 0 = unlimited)"))?
+            }
             "id_reclaim" => {
                 self.id_reclaim = v.parse::<IdReclaim>().map_err(|_| bad("on or off"))?
             }
@@ -987,13 +1466,25 @@ impl GStoreConfig {
             "max_user_num" => self.max_user_num.to_string(),
             "deamon" => switch(self.deamon),
             "max_output_size" => self.max_output_size.to_string(),
+            "query_timeout" => seconds(self.query_timeout),
+            "max_result_bytes" => self.max_result_bytes.to_string(),
             "ip_allow_path" => opt_path(&self.ip_allow_path),
             "ip_deny_path" => opt_path(&self.ip_deny_path),
+            "upstream_login_lockout" => switch(self.upstream_login_lockout),
+            "login_lockout_failures" => self.login_lockout_failures.to_string(),
+            "login_lockout_max_seconds" => self.login_lockout_max_seconds.to_string(),
             "listen_addr" => self.listen_addr.clone(),
             "keep_alive_timeout" => self.keep_alive_timeout.to_string(),
+            "min_body_rate" => self.min_body_rate.to_string(),
+            "max_conns_per_ip" => self.max_conns_per_ip.to_string(),
             "keep_alive_max" => self.keep_alive_max.to_string(),
             "queue_size" => self.queue_size.to_string(),
             "cors" => switch(self.cors),
+            "cors_allow_origin" => self.cors_allow_origin.join("|"),
+            "allowed_hosts" => self.allowed_hosts.join("|"),
+            "allow_get_update" => switch(self.allow_get_update),
+            "trust_proxy_headers" => switch(self.trust_proxy_headers),
+            "allow_default_root_password" => switch(self.allow_default_root_password),
             "min_memory" => self.min_memory.to_string(),
             "min_million_disk" => self.min_million_disk.to_string(),
             "min_million_memory" => self.min_million_memory.to_string(),
@@ -1006,6 +1497,7 @@ impl GStoreConfig {
             "pfn_base_path" => path(&self.pfn_base_path),
             "licensetype" => self.licensetype.clone(),
             "check_point" => switch(self.check_point),
+            "txn_idle_timeout" => self.txn_idle_timeout.to_string(),
             "build_multi_thread" => switch(self.build_multi_thread),
             "build_memory_mb" => self.build_memory_mb.to_string(),
             "build_threads" => self.build_threads.to_string(),
@@ -1026,10 +1518,18 @@ impl GStoreConfig {
             "max_backups" => self.max_backups.to_string(),
             "upload_path" => path(&self.upload_path),
             "upload_max_body_size" => self.upload_max_body_size.to_string(),
+            "preauth_max_body_size" => self.preauth_max_body_size.to_string(),
+            "request_body_budget" => self.request_body_budget.to_string(),
             "upload_allow_extensions" => self.upload_allow_extensions.join("|"),
             "upload_allow_compress_packages" => self.upload_allow_compress_packages.join("|"),
             "unzip_max_entries" => self.unzip_max_entries.to_string(),
             "unzip_max_size" => self.unzip_max_size.to_string(),
+            "rdf_max_token_size" => self.rdf_max_token_size.to_string(),
+            "sparql_max_size" => self.sparql_max_size.to_string(),
+            "anonymous_download" => switch(self.anonymous_download),
+            "download_max_concurrent" => self.download_max_concurrent.to_string(),
+            "file_retention_hours" => self.file_retention_hours.to_string(),
+            "upload_user_quota" => self.upload_user_quota.to_string(),
             "integer_division" => match self.integer_division {
                 IntegerDivision::Decimal => "decimal",
                 IntegerDivision::Truncate => "truncate",
@@ -1049,6 +1549,7 @@ impl GStoreConfig {
             "pfn_max_memory_pages" => self.pfn_max_memory_pages.to_string(),
             "pfn_max_module_bytes" => self.pfn_max_module_bytes.to_string(),
             "pfn_max_functions" => self.pfn_max_functions.to_string(),
+            "pfn_fuel_per_query" => self.pfn_fuel_per_query.to_string(),
             "disk_query_mode" => self.disk_query_mode.name().to_string(),
             "disk_cache_mb" => self.disk_cache_mb.to_string(),
             "dict_cache_mb" => self.dict_cache_mb.to_string(),
@@ -1060,6 +1561,7 @@ impl GStoreConfig {
                 .to_string(),
             "rocksdb_block_cache_mb" => self.rocksdb_block_cache_mb.to_string(),
             "rocksdb_bloom" => self.rocksdb_bloom.to_string(),
+            "rocksdb_max_open_files" => self.rocksdb_max_open_files.to_string(),
             "id_reclaim" => self.id_reclaim.to_string(),
             _ => return None,
         })
@@ -1087,25 +1589,131 @@ impl GStoreConfig {
         self.warnings.push(msg.into());
     }
 
-    /// The directory of database `name`: `db_home/<name><db_suffix>`
-    /// (upstream `GlobalTypedef::db_path`).
+    /// The directory the databases live in: `db_home` — what `gserver`
+    /// serves (its API root when no directory is named) and what
+    /// [`db_path`](Self::db_path) puts a database's directory in.
+    pub fn db_root(&self) -> &Path {
+        &self.db_home
+    }
+
+    /// The directory of database `name` (upstream `GlobalTypedef::db_path`):
+    /// `db_home/<name>.db`, where the servers look for it (review design#11:
+    /// this used `db_suffix`, which the servers do not honour — they always
+    /// use [`DB_SUFFIX`](crate::DB_SUFFIX) and `gserver` warns about another
+    /// suffix — so it named a directory no server would open). A name that
+    /// already ends with `.db` is taken as is, as the servers take it.
     pub fn db_path(&self, name: &str) -> PathBuf {
-        self.db_home.join(format!("{name}{}", self.db_suffix))
+        self.db_root().join(crate::db_dir_for(name))
     }
 
     /// The HTTP connection settings implied by this configuration: the worker
     /// pool (`thread_num`, `queue_size`), keep-alive, CORS, and the request
-    /// body cap (`upload_max_body_size`).
+    /// body caps (`upload_max_body_size`, `preauth_max_body_size`) and budget
+    /// (`request_body_budget`).
     pub fn http_options(&self) -> HttpOptions {
         HttpOptions {
             threads: self.thread_num.max(1),
             queue_len: self.queue_size,
             keep_alive_timeout: Duration::from_secs(self.keep_alive_timeout),
             keep_alive_max: self.keep_alive_max.max(1),
+            min_body_rate: self.min_body_rate,
+            max_conns_per_ip: self.max_conns_per_ip,
             max_body: usize::try_from(self.upload_max_body_size).unwrap_or(usize::MAX),
+            preauth_max_body: usize::try_from(self.preauth_max_body_size).unwrap_or(usize::MAX),
+            body_budget: usize::try_from(self.request_body_budget).unwrap_or(usize::MAX),
             cors: self.cors,
+            cors_allow_origin: self.cors_allow_origin.clone(),
+            allowed_hosts: self.allowed_hosts_with_listen_addr(),
+            allow_get_update: self.allow_get_update,
+            trust_proxy_headers: self.trust_proxy_headers,
             ..HttpOptions::default()
         }
+    }
+
+    /// One warning line per upstream-compat switch that is on (the D1 secure
+    /// defaults of the review fixes, each restoring an upstream behaviour):
+    /// `gserver` logs them at startup, each containing
+    /// `upstream-compat: <key>=<value>`.
+    pub fn upstream_compat_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.cors_allow_origin.iter().any(|o| o.trim() == "*") {
+            out.push(
+                "upstream-compat: cors_allow_origin=* (every web page may read this server's \
+                 answers and send it writes through a visitor's browser)"
+                    .to_string(),
+            );
+        } else if !self.cors_allow_origin.is_empty() {
+            out.push(format!(
+                "upstream-compat: cors_allow_origin={} (these origins may call this server \
+                 from a browser)",
+                self.cors_allow_origin.join("|")
+            ));
+        }
+        if !self.allowed_hosts.is_empty() {
+            out.push(format!(
+                "upstream-compat: allowed_hosts={} (accepted in the Host header of loopback \
+                 requests)",
+                self.allowed_hosts.join("|")
+            ));
+        }
+        if self.allow_get_update {
+            out.push(
+                "upstream-compat: allow_get_update=on (GET /sparql runs SPARQL UPDATE and \
+                 /update takes any body type: a web page can change data through a visitor's \
+                 browser)"
+                    .to_string(),
+            );
+        }
+        if self.trust_proxy_headers {
+            out.push(
+                "upstream-compat: trust_proxy_headers=on (a loopback peer forwarding \
+                 X-Forwarded-For / Forwarded / X-Real-IP counts as a local client)"
+                    .to_string(),
+            );
+        }
+        if self.allow_default_root_password {
+            out.push(format!(
+                "upstream-compat: allow_default_root_password=on (root may keep the default \
+                 password '{DEFAULT_ROOT_PASSWORD}' on a loopback server: change it and remove \
+                 the switch)"
+            ));
+        }
+        if self.txn_idle_timeout == 0 {
+            out.push(
+                "upstream-compat: txn_idle_timeout=0 (an open transaction never expires: a \
+                 client that vanishes after begin blocks its database's writes until root \
+                 rolls it back)"
+                    .to_string(),
+            );
+        }
+        if self.anonymous_download {
+            out.push(
+                "upstream-compat: anonymous_download=on (anyone may download the files of \
+                 the export directory through /file/download without credentials)"
+                    .to_string(),
+            );
+        }
+        if self.upstream_login_lockout {
+            out.push(
+                "upstream-compat: upstream_login_lockout=on (failed logins lock out an address \
+                 until a successful login or a restart, but login and testConnect keep \
+                 checking passwords from it: unlimited guessing, and behind a proxy anyone \
+                 locks out every client)"
+                    .to_string(),
+            );
+        }
+        out
+    }
+
+    /// [`allowed_hosts`](Self::allowed_hosts) plus `listen_addr` when that is
+    /// a host name (an address is accepted anyway).
+    fn allowed_hosts_with_listen_addr(&self) -> Vec<String> {
+        let mut hosts = self.allowed_hosts.clone();
+        let listen = self.listen_addr.trim();
+        if !listen.is_empty() && listen.parse::<std::net::IpAddr>().is_err() {
+            hosts.push(listen.to_string());
+        }
+        hosts
     }
 
     /// The query-evaluation settings of the `[query]` section, which the
@@ -1126,6 +1734,7 @@ impl GStoreConfig {
                 max_memory_pages: self.pfn_max_memory_pages,
                 max_module_bytes: self.pfn_max_module_bytes,
                 max_functions: self.pfn_max_functions,
+                fuel_per_query: self.pfn_fuel_per_query,
             },
         }
     }
@@ -1143,6 +1752,7 @@ impl GStoreConfig {
             },
             temp_dir: self.build_tmp_dir.clone(),
             fill_percent: self.build_fill_factor,
+            ..crate::bulk::BulkOptions::default()
         }
     }
 
@@ -1160,20 +1770,32 @@ impl GStoreConfig {
             dict_cache_bytes: self.dict_cache_mb.saturating_mul(1 << 20),
             vstree_on_open: self.vstree_on_open,
             default_layout: self.default_layout,
+            ..OpenOptions::default()
         }
     }
 
     /// Install this configuration's process-wide storage defaults that are
     /// not [`OpenOptions`]: the id-reclamation policy (`[system]
-    /// id_reclaim`, [`crate::db::set_default_id_reclaim`]) and, with the
+    /// id_reclaim`, [`crate::db::set_default_id_reclaim`]), the parser
+    /// limits (`[upload] rdf_max_token_size`,
+    /// [`crate::parser::stream::set_default_max_token_bytes`];
+    /// `sparql_max_size`,
+    /// [`crate::parser::sparql::lexer::set_max_request_bytes`]) and, with the
     /// `rocksdb` feature, the RocksDB tuning (`[storage]
-    /// rocksdb_block_cache_mb` / `rocksdb_bloom`). The environment
+    /// rocksdb_block_cache_mb` / `rocksdb_bloom` / `rocksdb_max_open_files`).
+    /// The environment
     /// (`GSTORE_ID_RECLAIM`, `GSTORE_ROCKS_BLOCK_CACHE_MB`) still overrides
     /// them. A server calls it where it installs
     /// [`open_options`](Self::open_options); databases opened afterwards use
     /// them.
     pub fn install_storage_defaults(&self) {
         crate::db::set_default_id_reclaim(self.id_reclaim);
+        crate::parser::stream::set_default_max_token_bytes(
+            usize::try_from(self.rdf_max_token_size).unwrap_or(usize::MAX),
+        );
+        crate::parser::sparql::lexer::set_max_request_bytes(
+            usize::try_from(self.sparql_max_size).unwrap_or(usize::MAX),
+        );
         #[cfg(feature = "rocksdb")]
         crate::backend::rocks::set_default_rocks_tuning(self.rocks_tuning());
     }
@@ -1184,6 +1806,10 @@ impl GStoreConfig {
         crate::backend::rocks::RocksTuning {
             block_cache_bytes: self.rocksdb_block_cache_mb.saturating_mul(1 << 20),
             bloom_bits_per_key: f64::from(self.rocksdb_bloom),
+            max_open_files: match self.rocksdb_max_open_files {
+                0 => -1,
+                n => i32::try_from(n).unwrap_or(i32::MAX),
+            },
         }
     }
 
@@ -1249,6 +1875,26 @@ fn parse_num<T: std::str::FromStr>(v: &str) -> Option<T> {
     v.parse::<T>().ok()
 }
 
+/// A duration in seconds, fractions allowed (`30`, `0.5`); `0` is zero.
+fn parse_seconds(v: &str) -> Option<Duration> {
+    let secs = v.parse::<f64>().ok()?;
+    (secs.is_finite() && secs >= 0.0)
+        .then(|| Duration::try_from_secs_f64(secs).ok())
+        .flatten()
+}
+
+/// A duration as [`parse_seconds`] reads it: whole seconds as an integer,
+/// otherwise with the fraction (to the nanosecond, trailing zeros dropped —
+/// a sub-millisecond timeout must not read back as `0`, which is "off").
+fn seconds(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        d.as_secs().to_string()
+    } else {
+        let s = format!("{}.{:09}", d.as_secs(), d.subsec_nanos());
+        s.trim_end_matches('0').to_string()
+    }
+}
+
 /// `on`/`off` switches (upstream compares with `"on"`; the log modes with
 /// `"1"`). Both spellings, plus `true`/`false`/`yes`/`no`, are accepted for
 /// every switch.
@@ -1271,6 +1917,14 @@ fn parse_opt_path(v: &str) -> Option<PathBuf> {
 
 fn nonempty(v: &str) -> Option<&str> {
     (!v.is_empty()).then_some(v)
+}
+
+/// A list separated by `|`, `,` or whitespace, dropping empty items.
+fn split_words(v: &str) -> Vec<String> {
+    v.split(|c: char| c == '|' || c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Split a `|`-separated list (upstream `getline(ss, item, '|')`), dropping
@@ -1361,6 +2015,26 @@ upload_allow_extensions = "nt|ttl|n3|rdf|txt"
 upload_allow_compress_packages = "zip"
 "#;
 
+    /// `query_timeout` reads back as it was set — also below a millisecond,
+    /// which used to print as `0.` and so read back as `0`, "no limit".
+    #[test]
+    fn query_timeout_values_round_trip() {
+        for (set, shown) in [
+            ("2.5", "2.5"),
+            ("0.0005", "0.0005"),
+            ("1.125", "1.125"),
+            ("60", "60"),
+            ("0", "0"),
+        ] {
+            let mut c = GStoreConfig::default();
+            c.set("query_timeout", set).unwrap();
+            assert_eq!(c.value("query_timeout").as_deref(), Some(shown), "{set}");
+            let mut again = GStoreConfig::default();
+            again.set("query_timeout", shown).unwrap();
+            assert_eq!(again.query_timeout, c.query_timeout, "{set}");
+        }
+    }
+
     #[test]
     fn ini_sections_comments_trimming_and_quotes() {
         let ini = Ini::parse(
@@ -1398,6 +2072,61 @@ upload_allow_compress_packages = "zip"
         assert_eq!(ini.malformed(), &[(11, "garbage line".to_string())]);
     }
 
+    /// Round-4 review of bulkcli#9's fix: earlier gstore-rust versions cut an
+    /// unquoted value at any whitespace + `#`/`;`; the narrower rule keeps a
+    /// glued marker in the value, as upstream does. A path that changes
+    /// meaning on upgrade (`db_home`, `backup_path`, `ip_deny_path` — a
+    /// deny list that silently names no file lets every address in) must
+    /// not change silently.
+    #[test]
+    fn a_value_earlier_versions_cut_at_a_glued_marker_is_kept_and_reported() {
+        let c = GStoreConfig::from_ini_str(
+            "[system]\ndb_home=/x #y\n\
+             [backup]\nbackup_path=./backups ;nightly\n\
+             [server]\nip_deny_path=\"./conf/ipDeny.config\" #blocked hosts\n",
+        );
+        assert_eq!(c.db_home, PathBuf::from("/x #y"));
+        assert_eq!(c.backup_path, PathBuf::from("./backups ;nightly"));
+        assert_eq!(
+            c.ip_deny_path,
+            Some(PathBuf::from("./conf/ipDeny.config #blocked hosts"))
+        );
+        let w = c.warnings();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(
+            w[0].starts_with("line 2: '#y' after the value of 'db_home' is part of the value"),
+            "{w:?}"
+        );
+        assert!(w[1].starts_with("line 4: ';nightly' after the value of 'backup_path'"));
+        assert!(w[2].starts_with("line 6: '#blocked hosts' after the value of 'ip_deny_path'"));
+        assert!(w.iter().all(|w| w.contains("earlier gstore-rust versions")));
+
+        // Text between the old cut and a later word-like comment is kept and
+        // reported once; the comment itself is reported as cut.
+        let c = GStoreConfig::from_ini_str("[system]\ndb_home=/x #y # note\n");
+        assert_eq!(c.db_home, PathBuf::from("/x #y"));
+        assert_eq!(c.warnings().len(), 2, "{:?}", c.warnings());
+        assert!(
+            c.warnings()[0].contains("'# note' after the value of 'db_home' is read as a comment")
+        );
+        assert!(c.warnings()[1].contains("'#y' after the value of 'db_home' is part of the value"));
+
+        // A glued marker in root_password: reported without quoting it.
+        let c = GStoreConfig::from_ini_str("[system]\nroot_password=pw #x\n");
+        assert_eq!(c.root_password, "pw #x");
+        assert_eq!(c.warnings().len(), 1, "{:?}", c.warnings());
+        assert!(c.warnings()[0].starts_with("line 2: the value of 'root_password' holds"));
+        assert!(!c.warnings()[0].contains("pw") && !c.warnings()[0].contains("#x"));
+
+        // Where both rules agree, nothing is said: a quoted value, a marker
+        // at the start, a marker without whitespace before it.
+        let c = GStoreConfig::from_ini_str(
+            "[system]\ndb_home=\"/x #y\"\nlicensetype=#x\n[backup]\nbackup_path=/a#b\n",
+        );
+        assert_eq!(c.db_home, PathBuf::from("/x #y"));
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+    }
+
     #[test]
     fn defaults_mirror_upstream_util_configure() {
         let c = GStoreConfig::default();
@@ -1433,7 +2162,12 @@ upload_allow_compress_packages = "zip"
         assert_eq!(c.backup_path, PathBuf::from("./backups/"));
         assert_eq!(c.max_backups, 3);
         assert_eq!(c.upload_path, PathBuf::from("./upload/"));
-        assert_eq!(c.upload_max_body_size, 1_073_741_824);
+        // review infra#1: the upload cap is lowered from upstream's 1 GiB, and
+        // what a request may carry before it is authenticated, and all
+        // bodies in memory at once, are bounded on their own.
+        assert_eq!(c.upload_max_body_size, 256 << 20);
+        assert_eq!(c.preauth_max_body_size, 64 << 20);
+        assert_eq!(c.request_body_budget, 512 << 20);
         assert_eq!(
             c.upload_allow_extensions,
             ["nt", "ttl", "n3", "rdf", "txt", "nq", "trig"]
@@ -1535,11 +2269,30 @@ upload_allow_compress_packages = "zip"
         assert!(c.warnings().is_empty(), "{:?}", c.warnings());
         let upstream = GStoreConfig::from_ini_str(UPSTREAM_CONF);
         for (_, key) in KNOWN_KEYS {
-            if *key == "upload_allow_extensions" {
+            // review infra#1: the shipped upload cap is lowered (see below).
+            // review bulkcli#8: the shipped example no longer forces
+            // single-threaded bulk builds (see below).
+            if *key == "upload_allow_extensions"
+                || *key == "upload_max_body_size"
+                || *key == "build_multi_thread"
+            {
                 continue;
             }
             assert_eq!(c.value(key), upstream.value(key), "{key}");
         }
+        // review bulkcli#8: upstream ships build_multi_thread=off, which made
+        // every bulk build of an installed example single-threaded; the
+        // example leaves it at the default, on.
+        assert!(!upstream.build_multi_thread);
+        assert!(c.build_multi_thread && !c.is_set("build_multi_thread"));
+        assert_eq!(c.bulk_options().threads, 0, "every core");
+        // review infra#1: the shipped example lowers upstream's 1 GiB upload
+        // cap to the built-in default, 256 MiB.
+        assert_eq!(upstream.upload_max_body_size, 1 << 30);
+        assert_eq!(
+            c.upload_max_body_size,
+            GStoreConfig::default().upload_max_body_size
+        );
         // The one deliberate difference: the quad formats are allowed too,
         // so an export of a database with named graphs (N-Quads) builds
         // again.
@@ -1551,6 +2304,21 @@ upload_allow_compress_packages = "zip"
             ]
             .concat()
         );
+    }
+
+    /// Upstream's test scripts (`tests/upstream_scripts/*.sh`, run by
+    /// `scripts/conformance.sh`) take the server's port from the first line
+    /// of `conf.ini` that contains `port=` (`grep -m 1 'port='`), and the
+    /// harness sets the port by replacing the line `port=9000`: in the
+    /// shipped example that line must come first, so no comment above it
+    /// may contain `port=` (review bulkcli#9: the inline-comment example
+    /// added to the header once did, and every upstream suite then talked
+    /// to port "9000  # the HTTP port …").
+    #[test]
+    fn the_shipped_example_names_the_http_port_first() {
+        let text = include_str!("../conf/conf.ini.example");
+        let first = text.lines().find(|l| l.contains("port="));
+        assert_eq!(first, Some("port=9000"));
     }
 
     /// The shipped example documents every key the code reads, in the
@@ -1600,31 +2368,48 @@ upload_allow_compress_packages = "zip"
     #[test]
     fn every_key_is_read_from_its_section() {
         let text = "[server]\nport=9100\ntcp_port=9200\nthread_num=4\nmax_database_num=5\n\
+                    min_body_rate=0\nmax_conns_per_ip=5\n\
                     max_user_num=6\ndeamon=on\nmax_output_size=7\nip_allow_path=allow.txt\n\
+                    query_timeout=2.5\nmax_result_bytes=4096\n\
+                    upstream_login_lockout=on\nlogin_lockout_failures=3\n\
+                    login_lockout_max_seconds=60\n\
                     ip_deny_path=off\nlisten_addr=0.0.0.0\nkeep_alive_timeout=0\nkeep_alive_max=3\n\
-                    queue_size=0\ncors=off\n\
+                    queue_size=0\ncors=off\ncors_allow_origin=https://a.example|http://b.example:81\n\
+                    allowed_hosts=gs.example, gs2.example\nallow_get_update=on\n\
+                    trust_proxy_headers=on\nallow_default_root_password=on\n\
                     [system]\nmin_memory=1\nmin_million_disk=2\nmin_million_memory=3\n\
                     resource_check=on\ndb_home=/data/gs\ndb_suffix=.gdb\nroot_username=admin\n\
                     root_password=s3cret\nsystem_username=sys\npfn_base_path=/p\nlicensetype=x\n\
-                    check_point=off\nbuild_multi_thread=off\nbuild_memory_mb=128\n\
-                    build_threads=3\nbuild_tmp_dir=/scratch\nbuild_fill_factor=75\nid_reclaim=off\n\
+                    check_point=off\ntxn_idle_timeout=30\nbuild_multi_thread=off\n\
+                    build_memory_mb=128\nbuild_threads=3\nbuild_tmp_dir=/scratch\n\
+                    build_fill_factor=75\nid_reclaim=off\n\
                     [log]\nlog_mode=l.properties\nquerylog_mode=0\nquerylog_path=q/\n\
                     querylog_days=9\naccesslog_mode=0\naccesslog_path=a/\naccesslog_days=8\n\
                     log_level=DEBUG\nlog_file=diag/gs.log\nlog_days=7\nlog_stderr=off\n\
                     [backup]\nbackup_path=/b\nmax_backups=11\n\
                     [upload]\nupload_path=/u\nupload_max_body_size=1024\n\
+                    preauth_max_body_size=512\nrequest_body_budget=4096\n\
                     upload_allow_extensions=nt | ttl\nupload_allow_compress_packages=zip|tar\n\
                     unzip_max_entries=12\nunzip_max_size=4096\n\
+                    rdf_max_token_size=2048\nsparql_max_size=0\n\
+                    anonymous_download=on\ndownload_max_concurrent=2\nfile_retention_hours=5\n\
+                    upload_user_quota=77\n\
                     [query]\ninteger_division=truncate\nquery_cache_size=0\n\
                     early_termination=off\ntopk_bounded_heap=off\ntopk_dpb=always\n\
                     gfun_max_output_bytes=4096\n\
                     [pfn]\npfn_fuel_per_call=0\npfn_max_memory_pages=2\n\
-                    pfn_max_module_bytes=5000\npfn_max_functions=3\n\
+                    pfn_max_module_bytes=5000\npfn_max_functions=3\npfn_fuel_per_query=9\n\
                     [storage]\ndisk_query_mode=stream\ndisk_cache_mb=64\ndict_cache_mb=32\n\
                     vstree_on_open=on\ndefault_layout=disk\nrocksdb_block_cache_mb=64\n\
-                    rocksdb_bloom=off\n";
+                    rocksdb_bloom=off\nrocksdb_max_open_files=512\n";
         let c = GStoreConfig::from_ini_str(text);
-        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+        // review design#11, bulkcli#8: every key is read without a parse
+        // warning; two of these values are accepted but cannot be honoured
+        // (resource_check=on, build_threads=3 under build_multi_thread=off),
+        // which is now said instead of ignored silently.
+        assert_eq!(c.warnings().len(), 2, "{:?}", c.warnings());
+        assert!(c.warnings()[0].starts_with("resource_check=on has no effect"));
+        assert!(c.warnings()[1].starts_with("build_threads=3 has no effect"));
         assert!(
             KNOWN_KEYS.iter().all(|(_, k)| c.is_set(k)),
             "every key counted as set"
@@ -1635,19 +2420,37 @@ upload_allow_compress_packages = "zip"
             (5, 6, 7)
         );
         assert!(c.deamon);
+        assert_eq!(
+            (c.query_timeout, c.max_result_bytes),
+            (Duration::from_millis(2500), 4096)
+        );
+        assert_eq!(c.value("query_timeout").as_deref(), Some("2.5"));
+        assert!(c.upstream_login_lockout);
+        assert_eq!(
+            (c.login_lockout_failures, c.login_lockout_max_seconds),
+            (3, 60)
+        );
         assert_eq!(c.ip_allow_path, Some(PathBuf::from("allow.txt")));
         assert_eq!(c.ip_deny_path, None, "`off` disables the deny list");
         assert_eq!(c.listen_addr, "0.0.0.0");
+        assert_eq!((c.min_body_rate, c.max_conns_per_ip), (0, 5));
         assert_eq!(
             (c.keep_alive_timeout, c.keep_alive_max, c.queue_size),
             (0, 3, 0)
         );
         assert!(!c.cors);
         assert_eq!(
+            c.cors_allow_origin,
+            ["https://a.example", "http://b.example:81"]
+        );
+        assert_eq!(c.allowed_hosts, ["gs.example", "gs2.example"]);
+        assert!(c.allow_get_update && c.trust_proxy_headers && c.allow_default_root_password);
+        assert_eq!(
             (c.min_memory, c.min_million_disk, c.min_million_memory),
             (1, 2, 3)
         );
         assert!(c.resource_check && !c.check_point && !c.build_multi_thread);
+        assert_eq!(c.txn_idle_timeout, 30);
         assert_eq!(
             (c.build_memory_mb, c.build_threads, c.build_fill_factor),
             (128, 3, 75)
@@ -1660,7 +2463,10 @@ upload_allow_compress_packages = "zip"
         assert_eq!(bulk.temp_dir, Some(PathBuf::from("/scratch")));
         assert_eq!(c.db_home, PathBuf::from("/data/gs"));
         assert_eq!(c.db_suffix, ".gdb");
-        assert_eq!(c.db_path("lubm"), PathBuf::from("/data/gs/lubm.gdb"));
+        // review design#11: db_path names the directory the servers use; a
+        // db_suffix other than ".db" is not honoured (gserver warns), and
+        // this assertion used to pin the suffix the servers ignore.
+        assert_eq!(c.db_path("lubm"), PathBuf::from("/data/gs/lubm.db"));
         assert_eq!(c.root_username, "admin");
         assert_eq!(c.root_password, "s3cret");
         assert_eq!(c.system_username, "sys");
@@ -1679,6 +2485,10 @@ upload_allow_compress_packages = "zip"
         assert_eq!(c.max_backups, 11);
         assert_eq!(c.upload_path, PathBuf::from("/u"));
         assert_eq!(c.upload_max_body_size, 1024);
+        assert_eq!(
+            (c.preauth_max_body_size, c.request_body_budget),
+            (512, 4096)
+        );
         assert_eq!(c.upload_allow_extensions, ["nt", "ttl"]);
         assert_eq!(c.upload_allow_compress_packages, ["zip", "tar"]);
         assert_eq!(
@@ -1686,6 +2496,17 @@ upload_allow_compress_packages = "zip"
             "zip|tar"
         );
         assert_eq!((c.unzip_max_entries, c.unzip_max_size), (12, 4096));
+        assert_eq!((c.rdf_max_token_size, c.sparql_max_size), (2048, 0));
+        assert!(c.anonymous_download);
+        assert_eq!(c.value("anonymous_download").unwrap(), "on");
+        assert_eq!(
+            (
+                c.download_max_concurrent,
+                c.file_retention_hours,
+                c.upload_user_quota
+            ),
+            (2, 5, 77)
+        );
         assert_eq!(c.value("querylog_mode").unwrap(), "0");
         assert_eq!(c.value("deamon").unwrap(), "on");
         assert!(c.upload_allowed("data.TTL") && c.upload_allowed("x.tar"));
@@ -1698,11 +2519,15 @@ upload_allow_compress_packages = "zip"
                 dict_cache_bytes: 32 << 20,
                 vstree_on_open: true,
                 default_layout: Some(StorageKind::Disk),
+                ..OpenOptions::default()
             }
         );
         assert_eq!(c.value("disk_query_mode").unwrap(), "stream");
         assert_eq!(c.id_reclaim, IdReclaim::Off);
         assert_eq!((c.rocksdb_block_cache_mb, c.rocksdb_bloom), (64, 0));
+        // review gap-rocksdb-exec#2: the new `[storage] rocksdb_max_open_files`
+        // key (in the text above too, so that every key is counted as set).
+        assert_eq!(c.rocksdb_max_open_files, 512);
         assert_eq!(c.value("id_reclaim").unwrap(), "off");
         assert_eq!(c.value("default_layout").unwrap(), "disk");
 
@@ -1722,6 +2547,7 @@ upload_allow_compress_packages = "zip"
                     max_memory_pages: 2,
                     max_module_bytes: 5000,
                     max_functions: 3,
+                    fuel_per_query: 9,
                 },
             }
         );
@@ -1733,8 +2559,32 @@ upload_allow_compress_packages = "zip"
         assert_eq!(h.queue_len, 0);
         assert_eq!(h.keep_alive_timeout, Duration::ZERO);
         assert_eq!(h.keep_alive_max, 3);
+        assert_eq!((h.min_body_rate, h.max_conns_per_ip), (0, 5));
         assert_eq!(h.max_body, 1024);
+        assert_eq!((h.preauth_max_body, h.body_budget), (512, 4096));
         assert!(!h.cors);
+        assert_eq!(h.cors_allow_origin, c.cors_allow_origin);
+        // listen_addr (0.0.0.0) is an address: nothing to add.
+        assert_eq!(h.allowed_hosts, c.allowed_hosts);
+        assert!(h.allow_get_update && h.trust_proxy_headers);
+        let compat = c.upstream_compat_warnings();
+        for key in [
+            "cors_allow_origin",
+            "allowed_hosts",
+            "allow_get_update",
+            "trust_proxy_headers",
+            "allow_default_root_password",
+        ] {
+            assert!(
+                compat
+                    .iter()
+                    .any(|w| w.starts_with(&format!("upstream-compat: {key}="))),
+                "{key}: {compat:?}"
+            );
+        }
+        assert!(GStoreConfig::default()
+            .upstream_compat_warnings()
+            .is_empty());
     }
 
     #[test]
@@ -1817,6 +2667,47 @@ upload_allow_compress_packages = "zip"
         assert_eq!(c.source(), Some(path.as_path()));
         assert!(GStoreConfig::load(dir.join("missing.ini")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Convention 3/13c of the review-fix campaign: every D1 upstream-compat
+    /// switch, when on, yields exactly one startup warning line
+    /// `upstream-compat: <key>=<value>` from
+    /// [`GStoreConfig::upstream_compat_warnings`] (gserver prints them and
+    /// `scripts/conformance.sh` checks them), and none is reported while
+    /// the secure defaults are in place. A package adding a switch adds it
+    /// to `SWITCHES`.
+    #[test]
+    fn every_upstream_compat_switch_reports_one_startup_warning() {
+        const SWITCHES: &[(&str, &str)] = &[
+            ("cors_allow_origin", "*"),
+            ("allowed_hosts", "gstore.example"),
+            ("allow_get_update", "on"),
+            ("trust_proxy_headers", "on"),
+            ("allow_default_root_password", "on"),
+            ("anonymous_download", "on"),
+            // Round 2: r2-limits-auth's lockout switch and r2-txn's
+            // upstream value of the transaction idle timeout.
+            ("upstream_login_lockout", "on"),
+            ("txn_idle_timeout", "0"),
+        ];
+        let defaults = GStoreConfig::default();
+        assert_eq!(
+            defaults.upstream_compat_warnings(),
+            Vec::<String>::new(),
+            "the secure defaults report no compat switch"
+        );
+        for (key, value) in SWITCHES {
+            let mut c = GStoreConfig::default();
+            c.set(key, value).unwrap();
+            let lines = c.upstream_compat_warnings();
+            let prefix = format!("upstream-compat: {key}={value}");
+            assert_eq!(
+                lines.iter().filter(|l| l.starts_with(&prefix)).count(),
+                1,
+                "{key}: {lines:?}"
+            );
+            assert_eq!(lines.len(), 1, "{key} alone: {lines:?}");
+        }
     }
 
     /// `[pfn]`: the PFN sandbox limits reach the query settings; bad values

@@ -81,6 +81,11 @@ use std::sync::{MutexGuard, OnceLock};
 use std::time::Instant;
 
 pub use envelope::{GBody, GResp, Status};
+#[doc(hidden)]
+pub use ops_db::stats_refresh_hook;
+pub(crate) use ops_db::stop_stats_refreshes;
+#[doc(hidden)]
+pub use ops_db::{set_unloaded_stats_hook, unloaded_stats_reads};
 pub use params::{Params, UploadedFile};
 
 use crate::http_api::{ApiInner, ApiState};
@@ -139,6 +144,12 @@ pub struct Ctx<'a> {
     pub(crate) req: &'a Request,
     /// The client's IP address (`"unknown"` when the transport has none).
     pub remote_ip: String,
+    /// Whether the client counts as local (`server::peer_is_trusted_local`:
+    /// a loopback peer that is not a reverse proxy, unless `conf.ini`'s
+    /// `trust_proxy_headers`): the loopback privileges — upstream's *inner*
+    /// requests ([`GapiConfig::trust_inner_localhost`]) and root's default
+    /// password — are granted to it only.
+    pub local_trusted: bool,
     /// The operation being served (for a path route: its registered name).
     pub op: String,
     /// The authenticated user (`None` before authentication, or for a public
@@ -149,6 +160,10 @@ pub struct Ctx<'a> {
     /// Whether the caller was let in as an upstream *inner* request (see
     /// [`GapiConfig::trust_inner_localhost`]).
     pub inner_request: bool,
+    /// Whether the caller authenticated with a `POST /login` session token
+    /// instead of a password ([`auth::authenticate`]): no password was
+    /// checked, so the request must not clear the failed-login lockout.
+    pub session_auth: bool,
     /// A snapshot of the layer's settings, taken when the request arrived.
     pub config: GapiConfig,
     /// When the request arrived.
@@ -438,9 +453,15 @@ fn requote_query(q: &str) -> String {
     out
 }
 
-/// Serve one `/api` request (no lock held). Returns the response and the
-/// caller's display name for the access log.
-pub(crate) fn serve(inner: &ApiInner, req: &Request, peer: Option<SocketAddr>) -> (GResp, String) {
+/// Serve one `/api` request (no lock held). `local_trusted`: whether the
+/// client counts as local (see [`Ctx::local_trusted`]). Returns the response
+/// and the caller's display name for the access log.
+pub(crate) fn serve(
+    inner: &ApiInner,
+    req: &Request,
+    peer: Option<SocketAddr>,
+    local_trusted: bool,
+) -> (GResp, String) {
     let config = {
         let mut st = locked(&inner.state);
         st.requests += 1;
@@ -450,10 +471,12 @@ pub(crate) fn serve(inner: &ApiInner, req: &Request, peer: Option<SocketAddr>) -
         inner,
         req,
         remote_ip: peer.map_or_else(|| "unknown".to_string(), |a| a.ip().to_string()),
+        local_trusted,
         op: String::new(),
         user: None,
         db_name: None,
         inner_request: false,
+        session_auth: false,
         config,
         started: Instant::now(),
     };
@@ -498,7 +521,11 @@ fn route(ctx: &mut Ctx<'_>, params: &Params) -> GResp {
         return (spec.handler)(ctx, params);
     }
     // Upstream exempts login / testConnect from the second (operation-level)
-    // IP check.
+    // IP check — upstream's per-address lockout, in force only under
+    // `upstream_login_lockout`. The default lockout refuses a locked
+    // account's password check in `auth::verify` instead, for every
+    // operation, login / testConnect included, before any hash runs
+    // (review gapi#5 / sec#7).
     if !matches!(op.as_str(), "login" | "testConnect") {
         if let Err(r) = auth::check_ip(ctx, auth::IpStage::Operation) {
             return r;

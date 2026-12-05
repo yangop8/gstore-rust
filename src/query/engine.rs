@@ -164,21 +164,20 @@
 //! solution; the [`Database`](crate::Database) chooses the WHERE dataset
 //! (`WITH`, `USING`, `USING NAMED`) and applies the quads.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
-
 use crate::analytics::csr::CsrGraph;
 use crate::analytics::gfun::{self, GCall, GFnKind, GFunCtx, GFunValue, GNode};
-use crate::analytics::GraphView;
+use crate::analytics::{GraphView, Interrupt};
 use crate::dict::{Dictionary, Space, TermStr};
 use crate::error::{GStoreError, Result};
-use crate::kvstore::StringIndex;
+use crate::kvstore::{string_index, StringIndex};
 use crate::model::id::is_entity_id;
 use crate::model::id::{PredId, LITERAL_FIRST_ID};
 use crate::model::{Term, Triple};
@@ -215,7 +214,13 @@ fn key_term(s: &str) -> Option<Term> {
 #[path = "topk.rs"]
 mod topk;
 use topk::PreparedBgp;
-pub use topk::{DpbMode, EvalStats, TopKOptions};
+pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
+
+// The hash index of OPTIONAL, MINUS and the joins over maybe-unbound
+// variables, shared by both executors (review sparqlconf#2 / query#10).
+#[path = "probe.rs"]
+mod probe;
+use probe::RowIndex;
 
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -437,6 +442,277 @@ impl Extras {
     }
 }
 
+/// What identifies one `BNODE(str)` node: the solution mapping (see
+/// [`QueryCtx::solution_key`]: its bindings and its identity) and the
+/// string.
+type BnodeKey = (SolutionKey, String);
+
+/// A solution mapping as `BNODE(str)` tells it from the others
+/// ([`QueryCtx::solution_key`]): its bindings (without the blank nodes
+/// `BNODE` minted, without trailing unbound slots) and the identity of the
+/// solution among equal ones (a [`QueryCtx::solution_scope`]; `0` outside
+/// any).
+type SolutionKey = (Rc<[Option<u32>]>, u64);
+
+/// Per-query state of the built-ins whose answer belongs to the query
+/// execution rather than to their arguments — `NOW`, `BNODE`, `RAND`,
+/// `UUID` / `STRUUID` (SPARQL 1.1 §17.4) — and the compiled patterns of
+/// `REGEX` / `REPLACE`. One value per evaluator, shared (`Rc`) with its
+/// `GRAPH` sub-evaluators, so a `GRAPH` block sees the same `NOW()`, the
+/// same `BNODE(str)` nodes and the same pattern cache as the rest of the
+/// query. The execution-bound part (`NOW()`'s instant, the `BNODE` nodes)
+/// starts afresh with every [`Evaluator::evaluate`] /
+/// [`Evaluator::eval_update_modify`] call (see
+/// [`begin_execution`](Self::begin_execution)), so an evaluator a caller
+/// reuses for another query does not hand that query the first one's
+/// instant or nodes.
+#[derive(Default)]
+struct QueryCtx {
+    /// `NOW()`: the instant of the first call (Unix seconds), returned by
+    /// every later call of the query (§17.4.5.1; review query#16).
+    now: std::cell::Cell<Option<i64>>,
+    /// `BNODE(str)`: the blank node minted for a string within one solution
+    /// mapping, keyed by the solution (see [`QueryCtx::solution_key`]) and
+    /// the string (§17.4.2.9; review query#5).
+    bnode_by_str: std::cell::RefCell<HashMap<BnodeKey, String>>,
+    /// The (synthetic) ids of the blank nodes `BNODE` minted in this query,
+    /// with the identity of the solution each was minted for. They are left
+    /// out of a solution's bindings in its key, so `BIND(BNODE("x") AS ?a)
+    /// BIND(BNODE("x") AS ?b)` — where the second call sees `?a` bound —
+    /// still gives one node per solution; the identity they carry tells
+    /// that solution from an equal one (see [`solution_key`](Self::solution_key)).
+    minted: std::cell::RefCell<HashMap<u32, u64>>,
+    /// The bindings (as in a [`SolutionKey`]) of the solution each identity
+    /// minted a node for.
+    minted_for: std::cell::RefCell<HashMap<u64, Rc<[Option<u32>]>>>,
+    /// The identity of the solution whose expressions are being evaluated
+    /// ([`solution_scope`](Self::solution_scope)); `0` outside any.
+    scope: std::cell::Cell<u64>,
+    /// The last identity handed out.
+    scopes: std::cell::Cell<u64>,
+    /// `RAND()`: xoshiro256** state, seeded from OS randomness at the first
+    /// call. Per query, so concurrent queries never share (and race on) a
+    /// generator (review conc#1).
+    rng: std::cell::Cell<Option<[u64; 4]>>,
+    /// `UUID()` / `STRUUID()`: OS randomness read ahead in blocks (see
+    /// [`QueryCtx::uuid_bytes`]); the bytes not yet used and where they start.
+    entropy: std::cell::RefCell<(Vec<u8>, usize)>,
+    /// `REGEX` / `REPLACE` patterns compiled for this query, so a pattern
+    /// is compiled once per query rather than once per solution (review
+    /// query#11).
+    regex: std::cell::RefCell<super::xpath_regex::RegexCache>,
+}
+
+impl QueryCtx {
+    /// How many random bytes [`uuid_bytes`](Self::uuid_bytes) reads at once.
+    const ENTROPY_BLOCK: usize = 512;
+
+    /// A new query execution starts: forget the previous one's `NOW()`
+    /// instant and `BNODE` nodes. The generators and the pattern cache
+    /// carry over (they hold no answer of the previous query).
+    fn begin_execution(&self) {
+        self.now.set(None);
+        self.bnode_by_str.borrow_mut().clear();
+        self.minted.borrow_mut().clear();
+        self.minted_for.borrow_mut().clear();
+        self.scope.set(0);
+    }
+
+    /// Give the solution whose expressions are evaluated while the returned
+    /// guard lives an identity of its own, so `BNODE(str)` tells it from an
+    /// equal solution — a solution sequence is a multiset (§18.1.7: a
+    /// `VALUES` block with a repeated row, a path reached by two routes),
+    /// and `BNODE(str)` gives each solution its own node (§17.4.2.9;
+    /// round-3 review of query#5: equal solutions shared one). Taken per
+    /// solution by every pass that binds an expression's value — `BIND`,
+    /// the SELECT expressions — in both executors; dropping the guard
+    /// restores the enclosing identity (an `EXISTS` evaluated inside an
+    /// expression runs passes of its own).
+    fn solution_scope(&self) -> SolutionScope<'_> {
+        let id = self.scopes.get() + 1;
+        self.scopes.set(id);
+        SolutionScope {
+            ctx: self,
+            prev: self.scope.replace(id),
+        }
+    }
+
+    /// `NOW()`'s instant for this query.
+    fn now(&self) -> i64 {
+        match self.now.get() {
+            Some(t) => t,
+            None => {
+                let t = now_unix_secs();
+                self.now.set(Some(t));
+                t
+            }
+        }
+    }
+
+    /// The next `RAND()` draw: 64 bits of the query's generator.
+    fn next_u64(&self) -> u64 {
+        let mut s = self.rng.get().unwrap_or_else(|| {
+            let mut s = [0u64; 4];
+            for w in &mut s {
+                let mut bytes = [0u8; 8];
+                os_random(&mut bytes);
+                *w = u64::from_le_bytes(bytes);
+            }
+            if s == [0; 4] {
+                s[0] = 0x9E37_79B9_7F4A_7C15; // xoshiro's state must not be all zero
+            }
+            s
+        });
+        let out = xoshiro256starstar(&mut s);
+        self.rng.set(Some(s));
+        out
+    }
+
+    /// 16 bytes of OS randomness for a `UUID()` / `STRUUID()`: every call
+    /// gets bytes no other call got. Read [`ENTROPY_BLOCK`](Self::ENTROPY_BLOCK)
+    /// bytes at a time so a query minting many UUIDs does not pay a system
+    /// call for each.
+    fn uuid_bytes(&self) -> [u8; 16] {
+        let mut pool = self.entropy.borrow_mut();
+        let (buf, at) = &mut *pool;
+        if buf.len() < *at + 16 {
+            buf.resize(Self::ENTROPY_BLOCK, 0);
+            os_random(buf);
+            *at = 0;
+        }
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&buf[*at..*at + 16]);
+        // Used bytes are wiped, so they cannot be handed out twice.
+        buf[*at..*at + 16].fill(0);
+        *at += 16;
+        out
+    }
+
+    /// `pattern` compiled under the XPath `flags` (from the query's cache);
+    /// `None` for an invalid pattern or flags.
+    fn regex(&self, pattern: &str, flags: &str) -> Option<Rc<super::xpath_regex::Compiled>> {
+        self.regex.borrow_mut().get(pattern, flags)
+    }
+
+    /// The key identifying the solution mapping `b` for `BNODE(str)`: its
+    /// bindings, without the blank nodes `BNODE` itself minted (see
+    /// [`minted`](Self::minted)) and without trailing unbound slots, and its
+    /// identity. A solution's columns only grow at the end while it is
+    /// evaluated — the SELECT expressions extend it left to right, each
+    /// alias appended unbound before its expression runs (§18.2.4.4) — and
+    /// an unbound column is no part of the mapping, so `(BNODE(?v) AS ?a)
+    /// (BNODE(?v) AS ?b)` sees one solution in both calls.
+    ///
+    /// The identity: the solution's own ([`solution_scope`](Self::solution_scope))
+    /// — unless it holds nodes `BNODE` minted for one solution whose
+    /// bindings were these (and for no other such solution): then it is
+    /// that solution, extended since only by `BNODE`'s nodes (a later
+    /// `BIND` or SELECT expression of it, a join with a solution holding
+    /// nothing else), and keeps its identity. A solution whose bindings
+    /// changed since — joined with another, say, which may repeat it — is a
+    /// new one.
+    fn solution_key(&self, b: &Binding) -> SolutionKey {
+        let minted = self.minted.borrow();
+        let mut scopes: Vec<u64> = Vec::new();
+        let mut key: Vec<Option<u32>> = b
+            .iter()
+            .map(|slot| match slot.and_then(|id| minted.get(&id)) {
+                Some(&scope) => {
+                    if scope != 0 && !scopes.contains(&scope) {
+                        scopes.push(scope);
+                    }
+                    None
+                }
+                None => *slot,
+            })
+            .collect();
+        while key.last() == Some(&None) {
+            key.pop();
+        }
+        let key: Rc<[Option<u32>]> = key.into();
+        let minted_for = self.minted_for.borrow();
+        let mut same = scopes
+            .into_iter()
+            .filter(|s| minted_for.get(s).is_some_and(|k| *k == key));
+        let identity = match (same.next(), same.next()) {
+            (Some(scope), None) => scope,
+            _ => self.scope.get(),
+        };
+        (key, identity)
+    }
+
+    /// Record `id` as a node `BNODE` minted for the solution `key`.
+    fn note_minted(&self, id: u32, key: &SolutionKey) {
+        self.minted.borrow_mut().insert(id, key.1);
+        if key.1 != 0 {
+            self.minted_for
+                .borrow_mut()
+                .entry(key.1)
+                .or_insert_with(|| Rc::clone(&key.0));
+        }
+    }
+}
+
+/// The identity of the solution being evaluated, while it lives (see
+/// [`QueryCtx::solution_scope`]).
+struct SolutionScope<'c> {
+    ctx: &'c QueryCtx,
+    prev: u64,
+}
+
+impl Drop for SolutionScope<'_> {
+    fn drop(&mut self) {
+        self.ctx.scope.set(self.prev);
+    }
+}
+
+/// One step of xoshiro256** (Blackman and Vigna): a fast, statistically
+/// strong non-cryptographic generator, for `RAND()`.
+fn xoshiro256starstar(s: &mut [u64; 4]) -> u64 {
+    let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+    let t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = s[3].rotate_left(45);
+    result
+}
+
+/// Fill `buf` with randomness from the operating system: `/dev/urandom`
+/// (one handle for the process) where it exists; elsewhere, or if it cannot
+/// be read, the standard library's hasher keys, which it draws from the
+/// operating system's generator once per thread, run over a process-wide
+/// counter (SipHash keyed with secret random keys, a pseudo-random function).
+fn os_random(buf: &mut [u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        static URANDOM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+        if let Some(mut f) = URANDOM
+            .get_or_init(|| std::fs::File::open("/dev/urandom").ok())
+            .as_ref()
+        {
+            if f.read_exact(buf).is_ok() {
+                return;
+            }
+        }
+    }
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for chunk in buf.chunks_mut(8) {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(COUNTER.fetch_add(1, AtomicOrdering::Relaxed));
+        h.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
+    }
+}
+
 /// The query evaluator binds a dictionary and a store for the duration of a
 /// query. It is generic over the [`TripleSource`] so the same optimizer and
 /// executor run against the in-memory [`TripleStore`] or the on-disk store,
@@ -460,9 +736,11 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// e.g. a BGP repeated across sub-SELECTs — reuse the DP-optimized plan
     /// instead of re-running plan enumeration. Keyed by the compiled patterns.
     plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan>>,
-    /// Lazily-built CSR adjacency view, shared across rows so the graph
-    /// built-ins (`SHORTESTPATHLEN`, `KHOPREACHABLE`, `CYCLEBOOLEAN`, …) pay the
-    /// O(E) build cost once per query rather than once per solution.
+    /// Lazily-built full adjacency view (literal objects as nodes), shared
+    /// across rows so the legacy graph built-ins that need it (`rs:WCC`,
+    /// `rs:BFSCOUNT`, …) pay the O(E) build cost once per query rather than
+    /// once per solution; the literal-independent ones use the entity view
+    /// of the query's CSR instead (see [`graph_view`](Self::graph_view)).
     graph_cache: std::cell::RefCell<Option<Rc<GraphView>>>,
     /// User-defined scalar functions (gStore's `pfnQuery`, but a safe in-process
     /// closure registry rather than dlopen/.so plugins). Consulted by the
@@ -499,9 +777,9 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// probe or a page read. Shared with `GRAPH` sub-evaluators (same
     /// dictionary), so one byte budget bounds the whole query.
     memo: Rc<std::cell::RefCell<IdMemo>>,
-    /// Whether `SERVICE` may contact remote endpoints (see
-    /// [`with_service_allowed`](Self::with_service_allowed)).
-    allow_service: bool,
+    /// What `SERVICE` may contact (see
+    /// [`with_service_policy`](Self::with_service_policy)).
+    service_policy: crate::db::ServicePolicy,
     /// Set when a `SERVICE` was refused; like a cancel, it cuts evaluation
     /// short and is reported as an error. Shared with `GRAPH` sub-evaluators.
     service_denied: Rc<std::cell::Cell<bool>>,
@@ -528,13 +806,42 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// Work counters ([`stats`](Self::stats)), shared with `GRAPH`
     /// sub-evaluators so their work counts too.
     stats: Rc<std::cell::Cell<EvalStats>>,
-    /// The most bytes of JSON one graph-function call may produce
+    /// The most bytes of JSON the graph-function and PFN calls of one query
+    /// may produce together
     /// ([`with_gfun_max_output_bytes`](Self::with_gfun_max_output_bytes)).
     gfun_max_output: usize,
+    /// The graph-function output this query produced so far (bytes): every
+    /// graph-function and PFN call charges its text against
+    /// `gfun_max_output` — each GROUP BY group, and calls inside `GRAPH`
+    /// sub-evaluators (shared `Rc`) — so the bound is a per-query budget
+    /// (review gap-gfun-fuzz#5).
+    gfun_spent: Rc<std::cell::Cell<usize>>,
     /// Who calls `PFN.name(…)` functions, from which registry
     /// ([`with_pfn`](Self::with_pfn)); `None` = PFN calls fail.
     pfn: Option<crate::pfn::PfnCaller>,
+    /// The query's `NOW()` instant, `BNODE` nodes, `RAND()` generator,
+    /// `UUID()` randomness and compiled `REGEX` patterns (see [`QueryCtx`]).
+    /// Shared with `GRAPH` sub-evaluators: one query, one state.
+    ctx: Rc<QueryCtx>,
+    /// The most repeated property-path solutions one query may hand out
+    /// ([`with_path_max_duplicates`](Self::with_path_max_duplicates)).
+    path_max_duplicates: u64,
+    /// The repeated property-path solutions this query handed out so far
+    /// (shared with `GRAPH` sub-evaluators): every copy of a `(start, end)`
+    /// pair past its first, which a `/` or `|` path reaching the pair by
+    /// several routes produces (round-3 review).
+    path_duplicates: Rc<std::cell::Cell<u64>>,
+    /// Whether only existence or distinctness of the solutions being
+    /// computed matters (`ASK`, `EXISTS`, a qualifying `SELECT DISTINCT`):
+    /// then a property path hands each `(start, end)` pair out once,
+    /// whatever its number of routes. Shared with `GRAPH` sub-evaluators;
+    /// a sub-`SELECT` decides for itself (see [`PathSetMode`]).
+    path_sets: Rc<std::cell::Cell<bool>>,
 }
+
+/// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
+/// repeated property-path solutions per query.
+pub const PATH_MAX_DUPLICATES: u64 = 1 << 22;
 
 /// A source of the per-predicate CSR the advanced graph functions run on
 /// (see [`Evaluator::with_csr_provider`]).
@@ -545,16 +852,278 @@ pub type CsrProvider<'a> = dyn Fn() -> Result<Arc<CsrGraph>> + 'a;
 /// (an out-of-core dictionary, or one too small to index).
 pub type StringIndexProvider<'a> = dyn Fn() -> Option<Arc<StringIndex>> + 'a;
 
+/// The evaluation settings of a database — or of a read snapshot taken
+/// from it — that every [`Evaluator`] it builds must carry: captured once
+/// ([`Database::eval_settings`](crate::Database::eval_settings)), stored
+/// by every snapshot (transaction reads, [`ConcurrentDb`](crate::ConcurrentDb)
+/// snapshots), and applied by one call,
+/// [`Evaluator::with_settings`], at every construction site. A new
+/// per-database setting is one field here — it cannot be forgotten at one
+/// of the sites (review design#9: the chain of `with_*` calls was copied at
+/// six places, and a transaction read once missed the `SERVICE` policy).
+///
+/// The data (dictionary, store, named graphs) and the per-request inputs
+/// (cancel flag, the requesting user's PFN caller) are not settings; the
+/// CSR and substring-index caches are borrowed per evaluation
+/// ([`EvalProviders`]). [`Default`] is what [`Evaluator::new`] starts with.
+#[derive(Clone)]
+pub struct EvalSettings {
+    /// What `SERVICE` may contact
+    /// ([`with_service_policy`](Evaluator::with_service_policy); a
+    /// database's [`LoadPolicy::service_policy`](crate::db::LoadPolicy::service_policy)).
+    pub service_policy: crate::db::ServicePolicy,
+    /// How `/` divides two integers
+    /// ([`with_integer_division`](Evaluator::with_integer_division)).
+    pub integer_division: IntegerDivision,
+    /// The `LIMIT` / `ORDER BY` / `ASK` optimizations
+    /// ([`with_topk_options`](Evaluator::with_topk_options)).
+    pub topk: TopKOptions,
+    /// The graph-function / PFN output budget of one query
+    /// ([`with_gfun_max_output_bytes`](Evaluator::with_gfun_max_output_bytes)).
+    pub gfun_max_output_bytes: usize,
+    /// The repeated property-path solutions one query may hand out
+    /// ([`with_path_max_duplicates`](Evaluator::with_path_max_duplicates)).
+    pub path_max_duplicates: u64,
+    /// The sandbox limits every PFN call runs under, whoever the caller.
+    pub pfn_limits: crate::pfn::PfnLimits,
+    /// The database's own PFN caller ([`Database::set_pfn_caller`](crate::Database::set_pfn_caller)):
+    /// used when a request brings none.
+    pub pfn: Option<crate::pfn::PfnCaller>,
+    /// User-defined scalar functions ([`with_functions`](Evaluator::with_functions)).
+    pub functions: FunctionRegistry,
+    /// How a VS-tree is used ([`with_vs_policy`](Evaluator::with_vs_policy));
+    /// `None` = the thread's / process's policy.
+    pub vs_policy: Option<VsPolicy>,
+}
+
+impl Default for EvalSettings {
+    fn default() -> EvalSettings {
+        EvalSettings {
+            service_policy: crate::db::ServicePolicy::AnyHost,
+            integer_division: IntegerDivision::default(),
+            topk: TopKOptions::default(),
+            gfun_max_output_bytes: crate::analytics::gfun::paths::MAX_OUTPUT_BYTES,
+            path_max_duplicates: PATH_MAX_DUPLICATES,
+            pfn_limits: crate::pfn::PfnLimits::default(),
+            pfn: None,
+            functions: FunctionRegistry::new(),
+            vs_policy: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for EvalSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvalSettings")
+            .field("service_policy", &self.service_policy)
+            .field("integer_division", &self.integer_division)
+            .field("topk", &self.topk)
+            .field("gfun_max_output_bytes", &self.gfun_max_output_bytes)
+            .field("path_max_duplicates", &self.path_max_duplicates)
+            .field("pfn_limits", &self.pfn_limits)
+            .field("pfn", &self.pfn)
+            .field("functions", &self.functions.len())
+            .field("vs_policy", &self.vs_policy)
+            .finish()
+    }
+}
+
+/// The caches an evaluation borrows from whoever builds it
+/// ([`Evaluator::with_settings`]): the per-predicate CSR of the graph
+/// functions and the dictionary substring index. Both fields must be
+/// given, so every construction site decides about both: `None` makes the
+/// evaluator build its own on first use (the right choice when the store
+/// is not the one a cache covers — a `WITH` graph, a `USING` merge).
+#[derive(Clone, Copy)]
+pub struct EvalProviders<'a> {
+    /// See [`Evaluator::with_csr_provider`].
+    pub csr: Option<&'a CsrProvider<'a>>,
+    /// See [`Evaluator::with_string_index_provider`].
+    pub string_index: Option<&'a StringIndexProvider<'a>>,
+}
+
+impl EvalProviders<'_> {
+    /// No cache: the evaluator builds what it needs per query.
+    pub const NONE: EvalProviders<'static> = EvalProviders {
+        csr: None,
+        string_index: None,
+    };
+}
+
+/// The dictionary substring index of a read snapshot, kept across its
+/// queries: seeded with the database's cached index when the snapshot is
+/// taken ([`seeded`](Self::seeded)), else built on first use and kept —
+/// unless the build was cancelled. It serves only the dictionary state it
+/// was made for (equal [`Dictionary::generation`]); a query over another
+/// state (a [`ConcurrentDb`](crate::ConcurrentDb) version that interned
+/// new terms) gets an index built for it and not kept (review design#9:
+/// transaction and `ConcurrentDb` reads rebuilt the index on every
+/// substring query). As the database's own cache does, a query that finds
+/// the first build still running goes on without the prefilter (exact all
+/// the same) instead of waiting for it.
+#[derive(Default)]
+pub struct StringIndexCell {
+    slot: std::sync::Mutex<IndexSlot>,
+}
+
+/// The state of a [`StringIndexCell`].
+#[derive(Default)]
+struct IndexSlot {
+    /// The generation it serves and its index (`None` inside: no index
+    /// helps, a small or out-of-core dictionary).
+    entry: Option<(u64, Option<Arc<StringIndex>>)>,
+    /// A first build is running.
+    building: bool,
+}
+
+impl StringIndexCell {
+    /// An empty cell (built on first use).
+    pub fn new() -> StringIndexCell {
+        StringIndexCell::default()
+    }
+
+    /// A cell holding `index`, built for a dictionary at `generation`.
+    pub fn seeded(generation: u64, index: Arc<StringIndex>) -> StringIndexCell {
+        StringIndexCell {
+            slot: std::sync::Mutex::new(IndexSlot {
+                entry: Some((generation, Some(index))),
+                building: false,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, IndexSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The index for `dict` as it is now (see the type docs); a raised
+    /// `cancel` stops a build, which gives `None` and keeps nothing.
+    pub fn get(&self, dict: &Dictionary, cancel: Option<&AtomicBool>) -> Option<Arc<StringIndex>> {
+        let generation = dict.generation();
+        {
+            let mut slot = self.lock();
+            match &slot.entry {
+                Some((g, index)) if *g == generation => return index.clone(),
+                // Another state: an index of its own, not kept.
+                Some(_) => {}
+                None if slot.building => return None,
+                None => {
+                    slot.building = true;
+                    drop(slot);
+                    /// Ends the first build — also when it panics.
+                    struct Building<'c>(&'c StringIndexCell);
+                    impl Drop for Building<'_> {
+                        fn drop(&mut self) {
+                            self.0.lock().building = false;
+                        }
+                    }
+                    let _building = Building(self);
+                    let built = dictionary_string_index_cancellable(dict, cancel).ok()?;
+                    self.lock().entry = Some((generation, built.clone()));
+                    return built;
+                }
+            }
+        }
+        dictionary_string_index_cancellable(dict, cancel)
+            .ok()
+            .flatten()
+    }
+}
+
+/// What an evaluator was configured with, as [`watch_evaluator_settings`]
+/// reports it for every evaluation (a test hook, review design#9: every
+/// read and UPDATE construction site must apply the database's
+/// [`EvalSettings`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeenSettings {
+    pub service_policy: crate::db::ServicePolicy,
+    pub integer_division: IntegerDivision,
+    pub topk: TopKOptions,
+    pub gfun_max_output_bytes: usize,
+    pub path_max_duplicates: u64,
+    /// The limits of the PFN caller (`None`: no caller).
+    pub pfn_limits: Option<crate::pfn::PfnLimits>,
+    /// How many user-defined functions it sees.
+    pub functions: usize,
+    pub vs_policy: Option<VsPolicy>,
+    pub csr_provider: bool,
+    pub string_index_provider: bool,
+}
+
+impl SeenSettings {
+    /// What an evaluator configured with `settings` (and a PFN caller iff
+    /// `settings.pfn` is set) and providers `csr` / `string_index` reports.
+    pub fn of(settings: &EvalSettings, csr: bool, string_index: bool) -> SeenSettings {
+        SeenSettings {
+            service_policy: settings.service_policy,
+            integer_division: settings.integer_division,
+            topk: settings.topk,
+            gfun_max_output_bytes: settings.gfun_max_output_bytes,
+            path_max_duplicates: settings.path_max_duplicates,
+            pfn_limits: settings.pfn.as_ref().map(|_| settings.pfn_limits),
+            functions: settings.functions.len(),
+            vs_policy: settings.vs_policy,
+            csr_provider: csr,
+            string_index_provider: string_index,
+        }
+    }
+}
+
+static WATCHING: AtomicBool = AtomicBool::new(false);
+static WATCHED: std::sync::Mutex<Vec<SeenSettings>> = std::sync::Mutex::new(Vec::new());
+/// One watch at a time (a second waits for the first to end).
+static WATCH_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// While the returned guard lives, every evaluation of the process — each
+/// [`Evaluator::evaluate`] and [`Evaluator::eval_update_modify`] call, on
+/// any thread — records the settings its evaluator was configured with
+/// ([`EvalWatch::take`]). A test hook (review design#9); off, it costs one
+/// relaxed atomic load per evaluation. Watches do not overlap: a second
+/// waits until the first guard is dropped.
+#[doc(hidden)]
+pub fn watch_evaluator_settings() -> EvalWatch {
+    let turn = WATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WATCHING.store(true, AtomicOrdering::SeqCst);
+    EvalWatch { _turn: turn }
+}
+
+/// A running [`watch_evaluator_settings`].
+#[doc(hidden)]
+pub struct EvalWatch {
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EvalWatch {
+    /// The settings recorded since the watch began (or since the last
+    /// `take`), in evaluation order.
+    pub fn take(&self) -> Vec<SeenSettings> {
+        std::mem::take(&mut *WATCHED.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for EvalWatch {
+    fn drop(&mut self) {
+        WATCHING.store(false, AtomicOrdering::SeqCst);
+        WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 /// Per-query memoization of whole-graph analytics results (see
 /// [`Evaluator::algo_cache`]). All maps are keyed by dense node id
 /// ([`EntityLiteralId`](crate::model::id::EntityLiteralId) = `u32`).
 #[derive(Default)]
 struct AlgoCache {
+    /// The entity view of the query's CSR ([`Evaluator::entity_view`]).
+    entity_view: Option<Rc<GraphView>>,
+    has_cycle: Option<bool>,
     wcc: Option<Rc<HashMap<u32, u32>>>,
     louvain: Option<Rc<HashMap<u32, usize>>>,
     labelprop: Option<Rc<HashMap<u32, usize>>>,
     betweenness: Option<Rc<HashMap<u32, f64>>>,
-    closeness: Option<Rc<HashMap<u32, f64>>>,
+    /// Per node (one BFS each; `None`: not a node).
+    closeness: HashMap<u32, Option<f64>>,
     ppr: HashMap<u32, Rc<HashMap<u32, f64>>>,
     degree_assortativity: Option<f64>,
     diameter: Option<u32>,
@@ -580,7 +1149,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             string_index_tried: std::cell::Cell::new(false),
             string_index_provider: None,
             memo: Rc::default(),
-            allow_service: true,
+            service_policy: crate::db::ServicePolicy::AnyHost,
             service_denied: Rc::new(std::cell::Cell::new(false)),
             failed: Rc::default(),
             csr_provider: None,
@@ -589,39 +1158,95 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             topk: TopKOptions::default(),
             stats: Rc::default(),
             gfun_max_output: crate::analytics::gfun::paths::MAX_OUTPUT_BYTES,
+            gfun_spent: Rc::default(),
             pfn: None,
+            ctx: Rc::default(),
+            path_max_duplicates: PATH_MAX_DUPLICATES,
+            path_duplicates: Rc::default(),
+            path_sets: Rc::default(),
         }
     }
 
     /// Build an evaluator that uses `vstree` to prune entity-variable bindings.
     pub fn with_vstree(dict: &'a Dictionary, store: &'a S, vstree: &'a VsTree) -> Evaluator<'a, S> {
         Evaluator {
-            dict,
-            store,
             vstree: Some(vstree),
-            vs_policy: None,
-            named: None,
-            extras: Rc::new(std::cell::RefCell::new(Extras::default())),
-            plan_cache: std::cell::RefCell::new(HashMap::new()),
-            graph_cache: std::cell::RefCell::new(None),
-            functions: Rc::new(FunctionRegistry::new()),
-            cancel: None,
-            algo_cache: std::cell::RefCell::new(AlgoCache::default()),
-            string_index: std::cell::RefCell::new(None),
-            string_index_tried: std::cell::Cell::new(false),
-            string_index_provider: None,
-            memo: Rc::default(),
-            allow_service: true,
-            service_denied: Rc::new(std::cell::Cell::new(false)),
-            failed: Rc::default(),
-            csr_provider: None,
-            gfun_csr: std::cell::RefCell::new(None),
-            integer_division: IntegerDivision::default(),
-            topk: TopKOptions::default(),
-            stats: Rc::default(),
-            gfun_max_output: crate::analytics::gfun::paths::MAX_OUTPUT_BYTES,
-            pfn: None,
+            ..Evaluator::new(dict, store)
         }
+    }
+
+    /// Apply a database's (or snapshot's) evaluation settings in one call
+    /// (see [`EvalSettings`]): the `SERVICE` policy, integer division,
+    /// Top-K options, graph-function budget, path budget, user-defined
+    /// functions, VS-tree policy and the PFN caller — `request_pfn` (the
+    /// requesting user's) if given, else the settings' own, under the
+    /// settings' PFN limits either way; `request_pfn` keeps its
+    /// [fuel count](crate::pfn::PfnLimits::fuel_per_query), which the
+    /// request's evaluators share, while the settings' own caller starts a
+    /// new one — plus the CSR and substring-index
+    /// caches of `providers`. Every database read and UPDATE path and
+    /// every read snapshot builds its evaluator with this (review
+    /// design#9); the per-request cancel flag and named graphs are set
+    /// apart ([`with_cancel`](Self::with_cancel), [`with_named`](Self::with_named)).
+    pub fn with_settings(
+        mut self,
+        settings: EvalSettings,
+        providers: EvalProviders<'a>,
+        request_pfn: Option<&crate::pfn::PfnCaller>,
+    ) -> Evaluator<'a, S> {
+        let EvalSettings {
+            service_policy,
+            integer_division,
+            topk,
+            gfun_max_output_bytes,
+            path_max_duplicates,
+            pfn_limits,
+            pfn,
+            functions,
+            vs_policy,
+        } = settings;
+        self.service_policy = service_policy;
+        self.integer_division = integer_division;
+        self.topk = topk;
+        self.gfun_max_output = gfun_max_output_bytes;
+        self.path_max_duplicates = path_max_duplicates;
+        // The request's caller keeps its fuel count, the request's, which
+        // every evaluator of the request shares — each operation of an
+        // UPDATE included (round-4 review of ext#1: each started from
+        // zero); the request's entry started it. The database's installed
+        // caller gets a count of its own for this evaluation.
+        self.pfn = match request_pfn {
+            Some(caller) => Some(caller.limited(pfn_limits)),
+            None => pfn.map(|caller| caller.with_limits(pfn_limits)),
+        };
+        self.functions = Rc::new(functions);
+        if vs_policy.is_some() {
+            self.vs_policy = vs_policy;
+        }
+        self.csr_provider = providers.csr;
+        self.string_index_provider = providers.string_index;
+        self
+    }
+
+    /// Record this evaluator's settings for a running
+    /// [`watch_evaluator_settings`] (a test hook).
+    fn note_settings(&self) {
+        if !WATCHING.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let seen = SeenSettings {
+            service_policy: self.service_policy,
+            integer_division: self.integer_division,
+            topk: self.topk,
+            gfun_max_output_bytes: self.gfun_max_output,
+            path_max_duplicates: self.path_max_duplicates,
+            pfn_limits: self.pfn.as_ref().map(crate::pfn::PfnCaller::limits),
+            functions: self.functions.len(),
+            vs_policy: self.vs_policy,
+            csr_provider: self.csr_provider.is_some(),
+            string_index_provider: self.string_index_provider.is_some(),
+        };
+        WATCHED.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
     }
 
     /// Use the VS-tree under `policy` (see [`VsPolicy`]) instead of the
@@ -665,11 +1290,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Allow or forbid federated `SERVICE` patterns (allowed by default). A
     /// server that must not make outbound requests on a client's behalf
     /// forbids them: a query using `SERVICE` then fails with an error — no
-    /// connection is attempted, `SILENT` or not. [`Database`](crate::Database)
-    /// sets this from its [`LoadPolicy`](crate::db::LoadPolicy)'s
-    /// `allow_remote`.
+    /// connection is attempted, `SILENT` or not. `true` allows any endpoint
+    /// (host-local addresses included, [`ServicePolicy::AnyHost`](crate::db::ServicePolicy::AnyHost));
+    /// see [`with_service_policy`](Self::with_service_policy) for the
+    /// policy [`Database`](crate::Database) applies.
     pub fn with_service_allowed(mut self, allowed: bool) -> Evaluator<'a, S> {
-        self.allow_service = allowed;
+        self.service_policy = if allowed {
+            crate::db::ServicePolicy::AnyHost
+        } else {
+            crate::db::ServicePolicy::Denied
+        };
+        self
+    }
+
+    /// What federated `SERVICE` patterns may contact (default
+    /// [`AnyHost`](crate::db::ServicePolicy::AnyHost)).
+    /// [`Database`](crate::Database) sets this from its
+    /// [`LoadPolicy`](crate::db::LoadPolicy)
+    /// ([`LoadPolicy::service_policy`](crate::db::LoadPolicy::service_policy)):
+    /// a server on the restricted policy denies `SERVICE`, and
+    /// `gserver --allow-service` allows it except to host-local addresses.
+    pub fn with_service_policy(mut self, policy: crate::db::ServicePolicy) -> Evaluator<'a, S> {
+        self.service_policy = policy;
         self
     }
 
@@ -715,13 +1357,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self
     }
 
-    /// Bound the JSON one call of a gStore advanced graph function may
-    /// produce (default
-    /// [`paths::MAX_OUTPUT_BYTES`](crate::analytics::gfun::paths::MAX_OUTPUT_BYTES));
-    /// a call that would exceed it fails the query (see
-    /// [`GFunCtx::with_max_output_bytes`]).
+    /// Bound the JSON the gStore advanced graph functions (and `PFN.name`
+    /// calls) of one query may produce together (default
+    /// [`paths::MAX_OUTPUT_BYTES`](crate::analytics::gfun::paths::MAX_OUTPUT_BYTES)):
+    /// a per-query budget that every call is charged against — each GROUP
+    /// BY group and every call inside a `GRAPH` block — and that each call
+    /// also checks while it builds its text (see
+    /// [`GFunCtx::with_max_output_bytes`]). A query that would exceed it
+    /// fails.
     pub fn with_gfun_max_output_bytes(mut self, bytes: usize) -> Evaluator<'a, S> {
         self.gfun_max_output = bytes;
+        self
+    }
+
+    /// Bound the repeated solutions the property paths of one query may hand
+    /// out (default [`PATH_MAX_DUPLICATES`]). A `/` or `|` path is a
+    /// multiset (SPARQL 1.1 §18.4): a pair of nodes reached by `k` routes is
+    /// `k` solutions, and `k` grows as the product of the steps' fan-outs —
+    /// `<a> (:p|:p)/…/(:p|:p) ?x` with 30 steps over one triple is 2³⁰
+    /// solutions. The walk keeps `k` as a count; the copies past the first
+    /// of each pair are charged here as they are handed out, so `ASK`,
+    /// `EXISTS` and `LIMIT` stop after the copies they take, and a query
+    /// that would hand out more fails with a query error instead of
+    /// exhausting the memory. Where only existence or distinctness matters
+    /// (`ASK`, `EXISTS`, `SELECT DISTINCT` without aggregates or
+    /// per-solution functions such as `BNODE`/`RAND`), each pair is handed
+    /// out once and nothing is charged.
+    pub fn with_path_max_duplicates(mut self, max: u64) -> Evaluator<'a, S> {
+        self.path_max_duplicates = max;
         self
     }
 
@@ -736,6 +1399,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self
     }
 
+    /// How many `REGEX` / `REPLACE` patterns this evaluator compiled so far:
+    /// each distinct (pattern, flags) of the query once, however many
+    /// solutions call it (a work counter, like [`stats`](Self::stats)).
+    pub fn regex_compilations(&self) -> u64 {
+        self.ctx.regex.borrow().compiled()
+    }
+
     /// The CSR for the advanced graph functions of this query (see
     /// [`with_csr_provider`](Self::with_csr_provider)).
     fn gfun_csr(&self) -> Result<Arc<CsrGraph>> {
@@ -744,7 +1414,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         let csr = match self.csr_provider {
             Some(provider) => provider()?,
-            None => Arc::new(CsrGraph::build(self.store)?),
+            // This query's own CSR, read one predicate at a time; the
+            // query's cancel flag stops the build (review conc#5).
+            None => {
+                let never = std::sync::atomic::AtomicBool::new(false);
+                let cancel = self.cancel.as_deref().unwrap_or(&never);
+                let preds = Space::Predicate.first_id()..self.dict.id_limit(Space::Predicate);
+                Arc::new(CsrGraph::build_cancellable(self.store, preds, cancel)?)
+            }
         };
         *self.gfun_csr.borrow_mut() = Some(Arc::clone(&csr));
         Ok(csr)
@@ -819,6 +1496,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Evaluate a read query (SELECT / ASK / CONSTRUCT). Updates are handled in
     /// the db layer.
     pub fn evaluate(&self, query: &Query) -> Result<QueryResult> {
+        self.note_settings();
+        let _probes = self.count_join_probes();
+        self.ctx.begin_execution();
         self.check_cancel()?;
         self.check_calls(query)?;
         let result = match query {
@@ -879,7 +1559,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // A triple with a literal subject or a non-IRI predicate is
                 // not RDF and is left out (§16.2).
                 if let Some(t) = self
-                    .instantiate_template(tp, b, &layout, &mut fresh)
+                    .instantiate_template(tp, b, &layout, &mut fresh, true)
                     .filter(|t| !t.subject.is_literal() && matches!(t.predicate, Term::Iri(_)))
                 {
                     if seen.insert(t.to_string()) {
@@ -894,10 +1574,27 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Evaluate DESCRIBE: collect the resource ids (explicit terms + variable
     /// targets bound by the WHERE pattern) and return every triple having one of
     /// them as subject (the outgoing description), de-duplicated.
+    ///
+    /// SPARQL 1.1 §16.4 leaves the form of a description to the service;
+    /// this one is not a Concise Bounded Description: blank-node objects
+    /// are not followed, so `DESCRIBE :f` over `:f :p _:b . _:b :q "x"`
+    /// returns `:f :p _:b` only, and since a blank-node label cannot be
+    /// named in a later query, `_:b`'s own triples are reachable only
+    /// through a pattern (`SELECT … { :f :p ?b . ?b ?q ?o }`). Incoming
+    /// triples and named graphs are not described either (review
+    /// sparqlconf#19; CBD is in docs/REFACTOR_BACKLOG.md). A request's
+    /// syntax tree is bounded too ([`MAX_TREE_HEIGHT`](crate::parser::sparql::MAX_TREE_HEIGHT)
+    /// links, counting every `UNION` branch or `||` operand of a chain), so
+    /// a generated DESCRIBE — or any query — with more than about a
+    /// thousand chained alternatives is refused as nested too deeply.
     fn eval_describe(&self, d: &DescribeQuery) -> Result<Vec<Triple>> {
+        // The resources in first-seen order, de-duplicated through a hash
+        // set (a linear `contains` per solution was quadratic in the number
+        // of resources — review sparqlconf#10 / query#12).
         let mut ids: Vec<u32> = Vec::new();
-        let add = |id: u32, ids: &mut Vec<u32>| {
-            if !ids.contains(&id) {
+        let mut seen_ids: HashSet<u32> = HashSet::new();
+        let mut add = |id: u32, ids: &mut Vec<u32>| {
+            if seen_ids.insert(id) {
                 ids.push(id);
             }
         };
@@ -997,6 +1694,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         insert: &[QuadPattern],
         pattern: &GraphPattern,
     ) -> Result<(Vec<(Option<String>, Triple)>, Vec<(Option<String>, Triple)>)> {
+        self.note_settings();
+        let _probes = self.count_join_probes();
+        self.ctx.begin_execution();
         self.check_pattern_calls(pattern)?;
         let layout = VarLayout::build(pattern);
         let sols = self.eval_pattern(pattern, &layout);
@@ -1008,14 +1708,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for b in &sols {
             // One map per solution: a `[ … ]` / `( … )` node of the
             // templates is the same fresh blank node across this solution's
-            // quads, and a new one for the next solution.
+            // quads, and a new one for the next solution. A labelled `_:v`
+            // is fresh in the INSERT template only. SPARQL forbids blank
+            // nodes in a DELETE template, `DELETE WHERE` and `DELETE DATA`,
+            // and the parser refuses them there (review sparqlconf#16 /
+            // parser#13), so only an operation built in code reaches this
+            // with one: in its DELETE template a labelled `_:v` names the
+            // stored node, as in the WHERE pattern.
             let mut fresh = HashMap::new();
-            for (templates, out, seen) in [
-                (delete, &mut dels, &mut seen_d),
-                (insert, &mut ins, &mut seen_i),
+            for (templates, out, seen, fresh_labels) in [
+                (delete, &mut dels, &mut seen_d, false),
+                (insert, &mut ins, &mut seen_i, true),
             ] {
                 for q in templates {
-                    let Some(quad) = self.instantiate_quad(q, b, &layout, &mut fresh) else {
+                    let Some(quad) = self.instantiate_quad(q, b, &layout, &mut fresh, fresh_labels)
+                    else {
                         continue;
                     };
                     if seen.insert((quad.0.clone(), quad.1.to_string())) {
@@ -1029,14 +1736,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Fill a quad template from a solution (see
     /// [`eval_update_modify`](Self::eval_update_modify)); `None` if a
-    /// variable is unbound or the result is not a legal quad. `fresh` is as
-    /// for [`instantiate_template`](Self::instantiate_template).
+    /// variable is unbound or the result is not a legal quad. `fresh` and
+    /// `fresh_labels` are as for
+    /// [`instantiate_template`](Self::instantiate_template).
     fn instantiate_quad(
         &self,
         q: &QuadPattern,
         b: &Binding,
         layout: &VarLayout,
         fresh: &mut HashMap<String, Term>,
+        fresh_labels: bool,
     ) -> Option<(Option<String>, Triple)> {
         let graph = match &q.graph {
             None => None,
@@ -1046,7 +1755,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 _ => return None,
             },
         };
-        let t = self.instantiate_template(&q.triple, b, layout, fresh)?;
+        let t = self.instantiate_template(&q.triple, b, layout, fresh, fresh_labels)?;
         if t.subject.is_literal() || !matches!(t.predicate, Term::Iri(_)) {
             return None;
         }
@@ -1063,19 +1772,32 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Fill a template triple from a solution; `None` if any position is
     /// unbound. A hidden blank-node variable (`[ … ]` / `( … )` in the
-    /// template, see [`ANON_VAR_PREFIX`]) the solution does not bind becomes
-    /// a fresh blank node, the same one for every template triple of this
-    /// solution: `fresh` holds them, and the caller starts a new map per
-    /// solution.
+    /// template, see [`ANON_VAR_PREFIX`]) the solution does not bind, and —
+    /// with `fresh_labels`, in a CONSTRUCT or INSERT template — a labelled
+    /// blank node `_:v` of the template, become a fresh blank node, the
+    /// same one for every template triple of this solution (SPARQL 1.1
+    /// Query §16.2.1, Update §3.1.3; a labelled node was copied verbatim,
+    /// so every solution and every request wrote the same stored node —
+    /// review query#5): `fresh` holds them, and the caller starts a new map
+    /// per solution. Without `fresh_labels` (a DELETE template) `_:v` is
+    /// the stored node of that label.
     fn instantiate_template(
         &self,
         tp: &TriplePattern,
         b: &Binding,
         layout: &VarLayout,
         fresh: &mut HashMap<String, Term>,
+        fresh_labels: bool,
     ) -> Option<Triple> {
         let mut resolve = |pt: &PatternTerm| -> Option<Term> {
             match pt {
+                // Keyed apart from the hidden variables (named `_:…`).
+                PatternTerm::Term(Term::Blank(label)) if fresh_labels => Some(
+                    fresh
+                        .entry(format!("label {label}"))
+                        .or_insert_with(|| Term::Blank(fresh_bnode_label()))
+                        .clone(),
+                ),
                 PatternTerm::Term(t) => Some(t.clone()),
                 PatternTerm::Var(v) => match self.binding_term(v, b, layout) {
                     None if is_anon_var(v) => Some(
@@ -1206,6 +1928,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             || (gfns.is_empty()
                 && (!q.having.is_empty()
                     || q.order_by.iter().any(|o| expr_has_aggregate(&o.expr))));
+        // Whether its property paths may hand each pair out once (a
+        // sub-SELECT decides for itself, whatever the enclosing pattern
+        // does; the guard restores the enclosing mode).
+        let _path_sets =
+            self.path_set_mode(self.select_wants_path_sets(q, has_agg, !gfns.is_empty()));
         // A trailing `VALUES` block joins the solutions before the SELECT
         // expressions, ORDER BY and projection (§18.2.4.3): without grouping
         // that is a join with the WHERE pattern; after grouping it joins the
@@ -1342,38 +2069,49 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                     }
                 }
-                // SPARQL evaluates ORDER BY over the *pre-projection* solution
-                // sequence, so it may sort by a pattern variable that is not selected
-                // (e.g. `SELECT ?x … ORDER BY DESC(?sal)`), or by a SELECT-clause
-                // alias. Extend the layout + bindings with the aliases, sort, then
-                // project — a stable sort preserves the resulting order.
-                if !q.order_by.is_empty() {
-                    if let Projection::Items(items) = &q.projection {
-                        for it in items {
-                            if let SelectItem::Expr(e, alias) = it {
-                                if !layout.index.contains_key(alias) {
-                                    let idx = layout.names.len();
-                                    layout.index.insert(alias.clone(), idx);
-                                    layout.names.push(alias.clone());
-                                    layout.is_pred.push(false);
-                                    for b in solutions.iter_mut() {
-                                        // The column exists (unbound) while its
-                                        // expression is evaluated, so a reference
-                                        // to the alias itself reads unbound
-                                        // instead of indexing past the end — as
-                                        // the Top-K path (`order_extend`) does.
-                                        b.push(None);
-                                        b[idx] = self.eval_id(e, b, &layout);
-                                    }
+                // The SELECT expressions extend the solutions left to right
+                // (SPARQL 1.1 §18.2.4.4): each becomes a column under its
+                // alias, evaluated once, seeing the aliases before it and
+                // only those — with or without ORDER BY (review query#6 /
+                // sparqlconf#6: without ORDER BY an expression could not see
+                // an earlier alias, with it every expression was evaluated
+                // again at projection, seeing later aliases too). An alias
+                // that is already a WHERE variable gets no column and is
+                // evaluated at projection, as before.
+                let where_len = layout.names.len();
+                if let Projection::Items(items) = &q.projection {
+                    for it in items {
+                        if let SelectItem::Expr(e, alias) = it {
+                            if !layout.index.contains_key(alias) {
+                                let idx = layout.names.len();
+                                layout.index.insert(alias.clone(), idx);
+                                layout.names.push(alias.clone());
+                                layout.is_pred.push(false);
+                                for b in solutions.iter_mut() {
+                                    // The column exists (unbound) while its
+                                    // expression is evaluated, so a reference
+                                    // to the alias itself reads unbound
+                                    // instead of indexing past the end — as
+                                    // the Top-K path (`order_extend`) does.
+                                    b.push(None);
+                                    let _solution = self.ctx.solution_scope();
+                                    b[idx] = self.eval_id(e, b, &layout);
                                 }
                             }
                         }
                     }
+                }
+                // SPARQL evaluates ORDER BY over the *pre-projection* solution
+                // sequence, so it may sort by a pattern variable that is not selected
+                // (e.g. `SELECT ?x … ORDER BY DESC(?sal)`), or by a SELECT-clause
+                // alias: sort the extended solutions, then project — a stable
+                // sort preserves the resulting order.
+                if !q.order_by.is_empty() {
                     self.sort_solutions(&mut solutions, &q.order_by, &layout);
                 }
                 solutions
                     .iter()
-                    .map(|b| self.project_items(b, &layout, q, &result_vars))
+                    .map(|b| self.project_items(b, &layout, where_len, q, &result_vars))
                     .collect::<Result<Vec<_>>>()?
             };
 
@@ -1491,10 +2229,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Project a single solution into result-variable order (no aggregation).
+    ///
+    /// `b` / `layout` hold the WHERE variables in their first `where_len`
+    /// columns, then the SELECT-expression columns the caller added (see
+    /// `eval_select_solutions`, and `OrderCtx` / `order_extend` in the
+    /// streaming executor): an expression item reads its column — so each
+    /// expression is evaluated once per solution, left to right — and only
+    /// one whose alias is a WHERE variable (no column of its own) is
+    /// evaluated here.
     fn project_items(
         &self,
         b: &Binding,
         layout: &VarLayout,
+        where_len: usize,
         q: &SelectQuery,
         result_vars: &[String],
     ) -> Result<Vec<Option<u32>>> {
@@ -1512,7 +2259,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     SelectItem::Expr(Expr::GraphFn { .. } | Expr::Pfn { .. }, alias) => {
                         Ok(layout.index.get(alias).and_then(|&i| b[i]))
                     }
-                    SelectItem::Expr(e, _) => Ok(self.eval_id(e, b, layout)),
+                    SelectItem::Expr(e, alias) => match layout.index.get(alias) {
+                        Some(&i) if i >= where_len && i < b.len() => Ok(b[i]),
+                        _ => Ok(self.eval_id(e, b, layout)),
+                    },
                 })
                 .collect(),
         }
@@ -1560,15 +2310,31 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     lang: None,
                 },
             };
+            self.charge_gfun_output(call.kind.name(), value.lexical().len())?;
             return Ok(Some(self.value_to_id(&value)));
         }
         let mut args = call.to_gargs(srcs, dsts, self.dict);
         args.where_empty = constant;
-        let mut ctx = GFunCtx::new(&csr, self.dict).with_max_output_bytes(self.gfun_max_output);
+        // The call is bounded by what is left of the query's budget.
+        let left = self.gfun_output_left();
+        let mut ctx = GFunCtx::new(&csr, self.dict).with_max_output_bytes(left);
         if let Some(flag) = &self.cancel {
             ctx = ctx.with_cancel(flag);
         }
-        let value = match gfun::eval(call.kind, &ctx, &args)? {
+        let out = gfun::eval(call.kind, &ctx, &args).map_err(|e| {
+            // The call's own bound error, once earlier calls of the query
+            // spent part of the budget, is the query's budget error.
+            let at_budget = matches!(&e, GStoreError::Query(m)
+                if m.starts_with(&format!("{}: more than ", call.kind.name()))
+                    && m.contains(&format!(" {left} bytes of output"))
+                    && !m.contains(" paths or "));
+            if left < self.gfun_max_output && at_budget {
+                gfun::query_output_budget_exceeded(call.kind.name(), self.gfun_max_output)
+            } else {
+                e
+            }
+        })?;
+        let value = match out {
             // Upstream stores the JSON text as a plain literal (GE:1578,
             // GE:2019). `confidenceDegree`'s `pfn_type` result replaces the
             // whole upstream response with `{"results": …}`; this engine has
@@ -1581,7 +2347,32 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             GFunValue::Int(v) => Value::Int(v),
             GFunValue::Num(v) => Value::Double(v),
         };
+        let bytes = match &value {
+            Value::Str { value, .. } => value.len(),
+            v => v.lexical().len(),
+        };
+        self.charge_gfun_output(call.kind.name(), bytes)?;
         Ok(Some(self.value_to_id(&value)))
+    }
+
+    /// The graph-function output this query may still produce (see
+    /// [`with_gfun_max_output_bytes`](Self::with_gfun_max_output_bytes)).
+    fn gfun_output_left(&self) -> usize {
+        self.gfun_max_output.saturating_sub(self.gfun_spent.get())
+    }
+
+    /// Charge `bytes` of graph-function / PFN output (by the call `label`)
+    /// to the query's budget; an error once the query's output passes it.
+    fn charge_gfun_output(&self, label: &str, bytes: usize) -> Result<()> {
+        let spent = self.gfun_spent.get().saturating_add(bytes);
+        if spent > self.gfun_max_output {
+            return Err(gfun::query_output_budget_exceeded(
+                label,
+                self.gfun_max_output,
+            ));
+        }
+        self.gfun_spent.set(spent);
+        Ok(())
     }
 
     /// Evaluate a projected graph function or PFN call (see
@@ -1644,6 +2435,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         })?;
         let csr = self.gfun_csr()?;
         let graph = crate::pfn::CsrGraphCtx::new(&csr, self.dict);
+        // Bounded by what is left of the query's graph-function budget.
+        let left = self.gfun_output_left();
         let var_values = |var: &str| -> Option<Vec<String>> {
             let &idx = layout.index.get(var)?;
             if bind_only.contains(var) {
@@ -1668,27 +2461,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // (`SLOG_ERROR("run dynamic function fail: …")`).
             crate::gs_debug!("PFN.{name}: calling with {params}");
             caller
-                .run(
-                    &func,
-                    params,
-                    &graph,
-                    self.cancel.as_deref(),
-                    self.gfun_max_output,
-                )
+                .run(&func, params, &graph, self.cancel.as_deref(), left)
                 .inspect_err(|e| {
                     if !matches!(e, GStoreError::Cancelled) {
                         crate::gs_warn!("PFN.{name}: the call failed: {e}");
                     }
                 })
         };
-        let text = crate::pfn::call::evaluate(
-            name,
-            &args,
-            constant,
-            var_values,
-            run,
-            self.gfun_max_output,
-        )?;
+        let text = crate::pfn::call::evaluate(name, &args, constant, var_values, run, left)?;
+        self.charge_gfun_output(&format!("PFN.{name}"), text.len())?;
         Ok(Some(self.value_to_id(&Value::Str {
             value: text,
             lang: None,
@@ -1749,8 +2530,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// in order (a later one may use an earlier alias) and ORDER BY sees the
     /// aliases. A group row binds each GROUP BY variable to the group's key
     /// and, as before, every other WHERE variable to its value in the group's
-    /// first solution. `bind_only` is [`bind_only_vars`] of the pattern, for
-    /// the projected graph functions.
+    /// first solution — which the projection cannot show: projecting a
+    /// non-grouped variable, or using one in a SELECT expression outside an
+    /// aggregate, is a query error (§11.4, review sparqlconf#15; HAVING and
+    /// ORDER BY still see the first solution's value). `bind_only` is
+    /// [`bind_only_vars`] of the pattern, for the projected graph functions.
     fn eval_aggregation(
         &self,
         solutions: &[Binding],
@@ -1766,6 +2550,79 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 ))
             }
         };
+        // SPARQL 1.1 §11.4 (Aggregate Projection Restrictions): a variable
+        // of the WHERE pattern may be projected — or used in a SELECT
+        // expression outside an aggregate — only when it is a GROUP BY key.
+        // Anything else would show the value of an arbitrary solution of
+        // its group (the first one), so it is a query error (review
+        // sparqlconf#15). Allowed besides the keys: a variable of a
+        // trailing VALUES block (joined after grouping, §18.2.4.3), an
+        // earlier SELECT alias, a sub-expression equal to a GROUP BY
+        // expression (`(STR(?o) AS ?k) … GROUP BY STR(?o)`), and what the
+        // pattern never binds (unbound in every group). Graph-function and
+        // PFN projections and EXISTS are not looked into.
+        fn ungrouped<'e>(
+            e: &'e Expr,
+            keys: &[Expr],
+            allowed: &HashSet<&str>,
+            layout: &VarLayout,
+        ) -> Option<&'e str> {
+            if keys.contains(e) {
+                return None;
+            }
+            let free = |x: &'e Expr| ungrouped(x, keys, allowed, layout);
+            match e {
+                Expr::Var(v) => (layout.index.contains_key(v) && !allowed.contains(v.as_str()))
+                    .then_some(v.as_str()),
+                Expr::Const(_)
+                | Expr::Aggregate { .. }
+                | Expr::GraphFn { .. }
+                | Expr::Pfn { .. }
+                | Expr::Exists(..) => None,
+                Expr::Or(a, b)
+                | Expr::And(a, b)
+                | Expr::Compare(_, a, b)
+                | Expr::Arith(_, a, b) => free(a).or_else(|| free(b)),
+                Expr::Not(a) | Expr::Unary(_, a) => free(a),
+                Expr::Builtin(_, args) | Expr::IriCall { args, .. } => args.iter().find_map(free),
+                Expr::In { expr, list, .. } => free(expr).or_else(|| list.iter().find_map(free)),
+            }
+        }
+        let mut allowed: HashSet<&str> = q
+            .group_by
+            .iter()
+            .filter_map(|e| match e {
+                Expr::Var(v) => Some(v.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some((vars, _)) = &q.values {
+            allowed.extend(vars.iter().map(String::as_str));
+        }
+        for it in items {
+            let bad = match it {
+                SelectItem::Var(v) => (layout.index.contains_key(v)
+                    && !allowed.contains(v.as_str()))
+                .then_some(v.as_str()),
+                SelectItem::Expr(e, _) => ungrouped(e, &q.group_by, &allowed, layout),
+            };
+            if let Some(v) = bad {
+                let what = if q.group_by.is_empty() {
+                    "an aggregate query without GROUP BY (one group)"
+                } else {
+                    "a GROUP BY query"
+                };
+                return Err(GStoreError::Query(format!(
+                    "?{v} is not grouped: {what} may project a variable of the WHERE \
+                     pattern, or use it in a SELECT expression, only as a GROUP BY key or \
+                     inside an aggregate (SPARQL 1.1 §11.4); group by ?{v} or project \
+                     (SAMPLE(?{v}) AS ?…)"
+                )));
+            }
+            if let SelectItem::Expr(_, alias) = it {
+                allowed.insert(alias);
+            }
+        }
 
         // Group key = the GROUP BY expression values (empty ⇒ one group). A
         // plain variable keys by its bound term itself (RDF term identity, in
@@ -1852,6 +2709,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         };
 
         let mut grows: Vec<Binding> = Vec::new();
+        // Variable-free graph-function values: item index → (id, bytes).
+        let mut fixed_gfn: HashMap<usize, (Option<u32>, usize)> = HashMap::new();
         for key in &order {
             let sols: Vec<&Binding> = groups[key].iter().map(|&i| &solutions[i]).collect();
             let gb = self.group_row(&sols, layout, &glayout, &aggs);
@@ -1863,13 +2722,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 continue;
             }
             // An advanced graph function over the group's solutions
-            // (upstream: once per GROUP BY group, GE:2546-2620).
+            // (upstream: once per GROUP BY group, GE:2546-2620). One whose
+            // vertex arguments name no variable has the same value in every
+            // group: it is computed once, and its output is charged to the
+            // query's budget for every group that shows it (review
+            // gap-gfun-fuzz#5).
             let mut gfn_values: Vec<Option<Option<u32>>> = Vec::with_capacity(items.len());
-            for it in items {
+            for (idx, it) in items.iter().enumerate() {
                 gfn_values.push(match it {
                     SelectItem::Expr(Expr::GraphFn { func, args }, _) => {
                         let call = GCall::from_ast(*func, args)?;
-                        Some(self.eval_graph_fn(&call, &sols, layout, bind_only, false)?)
+                        let fixed = !matches!(call.src, Some(VarOrIri::Var(_)))
+                            && !matches!(call.dst, Some(VarOrIri::Var(_)));
+                        match fixed_gfn.get(&idx) {
+                            Some(&(id, bytes)) if fixed => {
+                                self.check_cancel()?;
+                                self.charge_gfun_output(call.kind.name(), bytes)?;
+                                Some(id)
+                            }
+                            _ => {
+                                let before = self.gfun_spent.get();
+                                let id =
+                                    self.eval_graph_fn(&call, &sols, layout, bind_only, false)?;
+                                if fixed {
+                                    fixed_gfn.insert(idx, (id, self.gfun_spent.get() - before));
+                                }
+                                Some(id)
+                            }
+                        }
                     }
                     SelectItem::Expr(Expr::Pfn { name, json }, _) => {
                         Some(self.eval_pfn(name, json, &sols, layout, bind_only, false)?)
@@ -1888,6 +2768,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .collect(),
             };
             for (mut gb, vrow) in joined {
+                // One grouped solution, one identity for `BNODE(str)`.
+                let _solution = self.ctx.solution_scope();
                 for ((lifted, gfn), col) in lifted_items.iter().zip(&gfn_values).zip(&alias_cols) {
                     let Some(col) = *col else { continue };
                     gb[col] = match (gfn, lifted) {
@@ -1947,16 +2829,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 sep,
             } = a
             {
-                gb[layout.len() + i] = self
-                    .eval_aggregate(
-                        *func,
-                        *distinct,
-                        arg.as_deref(),
-                        sep.as_deref(),
-                        sols,
-                        layout,
-                    )
-                    .map(|v| self.value_to_id(&v));
+                gb[layout.len() + i] = self.eval_aggregate(
+                    *func,
+                    *distinct,
+                    arg.as_deref(),
+                    sep.as_deref(),
+                    sols,
+                    layout,
+                );
             }
         }
         gb
@@ -1981,7 +2861,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .all(|h| self.eval_ebv(h, &gb, &glayout) == Some(true))
     }
 
-    /// Compute one aggregate over a group's solutions.
+    /// Compute one aggregate over a group's solutions, as the id of its
+    /// value (`None`: an error, which leaves the column unbound).
+    ///
+    /// `DISTINCT` drops repeated RDF terms (hash-based; it compared values
+    /// pairwise, which was quadratic and counted `"01"` and `"1"` as one —
+    /// review query#12, sparqlconf#10). `MIN` / `MAX` pick by the `ORDER BY`
+    /// order (§18.5.1.7 / §18.5.1.8: blank nodes < IRIs < literals, then
+    /// by value, ties by the term), so the answer no longer depends on the
+    /// order of the input (review query#8, sparqlconf#7); they, `SAMPLE` and
+    /// `GROUP_CONCAT` keep the terms as stored (`"5"^^xsd:int` stays an
+    /// `xsd:int`, `"01"` stays `"01"`). `SUM` / `AVG` skip non-numeric
+    /// values — an extension: SPARQL makes the aggregate an error there —
+    /// and `AVG` divides by the number of values it summed (review query#7).
     fn eval_aggregate(
         &self,
         func: AggFunc,
@@ -1990,7 +2882,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         sep: Option<&str>,
         sols: &[&Binding],
         layout: &VarLayout,
-    ) -> Option<Value> {
+    ) -> Option<u32> {
         // COUNT(*) counts solutions; COUNT(DISTINCT *) counts the distinct
         // solution mappings (SPARQL 1.1 §18.5.1.1), so dedup bindings before
         // counting when the DISTINCT modifier is present. A mapping holds
@@ -2018,195 +2910,238 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         )
                     })
                     .count();
-                return Some(Value::Int(n as i64));
+                return Some(self.value_to_id(&Value::Int(n as i64)));
             }
-            return Some(Value::Int(sols.len() as i64));
+            return Some(self.value_to_id(&Value::Int(sols.len() as i64)));
         }
         let arg = arg?;
-        let mut vals: Vec<Value> = sols
-            .iter()
-            .filter_map(|b| self.eval_value(arg, b, layout))
-            .collect();
-        if distinct {
-            let mut seen: Vec<Value> = Vec::new();
-            vals.retain(|v| {
-                if seen.contains(v) {
-                    false
-                } else {
-                    seen.push(v.clone());
-                    true
-                }
-            });
+        // COUNT / SUM / AVG over every value need only the values.
+        if !distinct && matches!(func, AggFunc::Count | AggFunc::Sum | AggFunc::Avg) {
+            let vals: Vec<Value> = sols
+                .iter()
+                .filter_map(|b| self.eval_value(arg, b, layout))
+                .collect();
+            return self
+                .numeric_aggregate(func, &vals)
+                .map(|v| self.value_to_id(&v));
         }
-        Some(match func {
-            AggFunc::Count => Value::Int(vals.len() as i64),
-            AggFunc::Sum => sum_values(&vals),
-            // Avg(S) = Sum(S) / Count(S) with the query's division (so an
-            // integer average is a decimal, or truncated in upstream mode);
-            // 0 for an empty group (§18.5.1.4).
-            AggFunc::Avg => {
-                if vals.is_empty() {
-                    Value::Int(0)
-                } else {
-                    sum_values(&vals).arith_with(
-                        ArithOp::Div,
-                        &Value::Int(vals.len() as i64),
-                        self.integer_division,
-                    )?
-                }
+        let items = self.aggregate_terms(arg, sols, layout);
+        let items: Vec<&AggTerm> = if distinct {
+            let mut seen: HashSet<&AggTerm> = HashSet::with_capacity(items.len());
+            items.iter().filter(|it| seen.insert(*it)).collect()
+        } else {
+            items.iter().collect()
+        };
+        match func {
+            AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
+                let vals: Vec<Value> = items.iter().filter_map(|it| self.agg_value(it)).collect();
+                self.numeric_aggregate(func, &vals)
+                    .map(|v| self.value_to_id(&v))
             }
-            AggFunc::Min => vals.into_iter().reduce(|a, b| {
-                if b.sparql_cmp(&a) == Some(std::cmp::Ordering::Less) {
-                    b
+            AggFunc::Min | AggFunc::Max => {
+                let want = if func == AggFunc::Min {
+                    std::cmp::Ordering::Less
                 } else {
-                    a
+                    std::cmp::Ordering::Greater
+                };
+                let mut best: Option<(_, &AggTerm)> = None;
+                for it in items {
+                    let Some(v) = self.agg_value(it) else {
+                        continue;
+                    };
+                    let key = order_key(&Some(v));
+                    let replace = match &best {
+                        None => true,
+                        Some((best_key, best_it)) => {
+                            key.cmp(best_key).then_with(|| {
+                                if it == *best_it {
+                                    std::cmp::Ordering::Equal
+                                } else {
+                                    self.agg_term(it).cmp(&self.agg_term(best_it))
+                                }
+                            }) == want
+                        }
+                    };
+                    if replace {
+                        best = Some((key, it));
+                    }
                 }
-            })?,
-            AggFunc::Max => vals.into_iter().reduce(|a, b| {
-                if b.sparql_cmp(&a) == Some(std::cmp::Ordering::Greater) {
-                    b
-                } else {
-                    a
-                }
-            })?,
-            AggFunc::Sample => vals.into_iter().next()?,
+                best.map(|(_, it)| self.agg_id(it))
+            }
+            AggFunc::Sample => items.first().map(|it| self.agg_id(it)),
+            // The lexical forms (`STR`) of the terms, as a simple literal.
             AggFunc::GroupConcat => {
-                let s = sep.unwrap_or(" ");
-                let joined = vals.iter().map(Value::lexical).collect::<Vec<_>>().join(s);
-                Value::Str {
-                    value: joined,
+                let parts: Vec<String> = items
+                    .iter()
+                    .filter_map(|it| self.agg_term(it))
+                    .map(|t| match t {
+                        Term::Literal { value, .. } => value,
+                        Term::Iri(s) | Term::Blank(s) => s,
+                    })
+                    .collect();
+                Some(self.value_to_id(&Value::Str {
+                    value: parts.join(sep.unwrap_or(" ")),
                     lang: None,
+                }))
+            }
+        }
+    }
+
+    /// `COUNT` / `SUM` / `AVG` of `vals` (`None` for another function, or
+    /// an arithmetic error). `AVG` is the sum of the numeric values divided
+    /// by how many there are, with the query's division (so an integer
+    /// average is a decimal, or truncated in upstream mode); 0 when there
+    /// are none (§18.5.1.4).
+    fn numeric_aggregate(&self, func: AggFunc, vals: &[Value]) -> Option<Value> {
+        match func {
+            AggFunc::Count => Some(Value::Int(vals.len() as i64)),
+            AggFunc::Sum => Some(sum_values(vals)),
+            AggFunc::Avg => {
+                let (sum, n) = sum_numeric(vals);
+                if n == 0 {
+                    Some(Value::Int(0))
+                } else {
+                    sum.arith_with(ArithOp::Div, &Value::Int(n as i64), self.integer_division)
                 }
             }
-        })
+            _ => None,
+        }
+    }
+
+    /// What an aggregate collects from each solution (errors skipped): the
+    /// ids a variable is bound to, or the terms an expression evaluates to.
+    fn aggregate_terms(&self, arg: &Expr, sols: &[&Binding], layout: &VarLayout) -> Vec<AggTerm> {
+        let column = match arg {
+            Expr::Var(v) => layout.index.get(v).copied().filter(|&i| !layout.is_pred[i]),
+            _ => None,
+        };
+        match column {
+            Some(i) => sols
+                .iter()
+                .filter_map(|b| b.get(i).copied().flatten())
+                .map(AggTerm::Id)
+                .collect(),
+            None => sols
+                .iter()
+                .filter_map(|b| self.eval_term(arg, b, layout))
+                .map(AggTerm::Term)
+                .collect(),
+        }
+    }
+
+    fn agg_value(&self, it: &AggTerm) -> Option<Value> {
+        match it {
+            AggTerm::Id(id) => self.id_to_value(*id, false),
+            AggTerm::Term(t) => Some(Value::from_term(t)),
+        }
+    }
+
+    fn agg_term(&self, it: &AggTerm) -> Option<Term> {
+        match it {
+            AggTerm::Id(id) => self.id_to_term(*id, false),
+            AggTerm::Term(t) => Some(t.clone()),
+        }
+    }
+
+    fn agg_id(&self, it: &AggTerm) -> u32 {
+        match it {
+            AggTerm::Id(id) => *id,
+            AggTerm::Term(t) => self.term_to_id(t),
+        }
     }
 
     // ---- property paths --------------------------------------------------
+    //
+    // SPARQL 1.1 §18.4 defines a path pattern's solutions as a multiset:
+    // a predicate step is a triple pattern, `inv(P)` swaps the end points,
+    // `seq(P, Q)` is a join through a fresh variable and `alt(P, Q)` a union
+    // (so both keep every route: review query#9 / sparqlconf#4), while the
+    // closures (`*`, `+`, ALP) and `?` and a negated property set produce
+    // each solution once. A walk keeps the multiset as counts ([`Reached`]:
+    // each node once, with the number of routes to it), so `/` and `|` cost
+    // the distinct nodes of each step, not the routes — which grow as
+    // degree^length, inside a closure too. The `(start, end)` pairs keep
+    // their counts too ([`CountedPairs`]) until a consumer takes their
+    // copies one at a time: the streaming executor hands each copy to its
+    // sink, so `ASK`, `EXISTS` and `LIMIT` stop after the copies they take;
+    // the materializing one pushes them. Every copy past a pair's first is
+    // charged to the query's budget ([`with_path_max_duplicates`](Self::with_path_max_duplicates)),
+    // and where only existence or distinctness matters each pair is handed
+    // out once (round-3 review: the pairs were expanded eagerly, so a short
+    // `ASK` over one triple used exponential memory). Reached nodes come out
+    // in a fixed order — the stores' sorted lists, followed breadth first —
+    // never in a hash set's iteration order, so `LIMIT` / `OFFSET` pages
+    // and `ORDER BY` ties are the same on every run (review
+    // gap-accel-soundness#1).
 
-    /// Evaluate a single property-path pattern into bindings over the layout.
+    /// Evaluate a single property-path pattern into bindings over the layout
+    /// (each pair's copies, see [`path_copies`](Self::path_copies)).
     fn eval_path_pattern(&self, p: &PathPattern, layout: &VarLayout) -> Vec<Binding> {
-        let subj_const = match &p.subject {
-            PatternTerm::Term(t) => Some(self.dict.term_id(t)),
-            PatternTerm::Var(_) => None,
-        };
-        let obj_const = match &p.object {
-            PatternTerm::Term(t) => Some(self.dict.term_id(t)),
-            PatternTerm::Var(_) => None,
-        };
-        // A constant endpoint absent from the dictionary ⇒ no matches.
-        if matches!(subj_const, Some(None)) || matches!(obj_const, Some(None)) {
-            return Vec::new();
+        let mut out = Vec::new();
+        for ((s, o), k) in self.path_pattern_pairs(p) {
+            let mut b = vec![None; layout.len()];
+            if !bind_node(&mut b, &p.subject, s, layout) || !bind_node(&mut b, &p.object, o, layout)
+            {
+                continue;
+            }
+            let n = self.path_copies(k);
+            if !self.charge_path_duplicates(n - 1) {
+                return Vec::new();
+            }
+            for _ in 1..n {
+                out.push(b.clone());
+            }
+            out.push(b);
         }
-        let subj_id = subj_const.flatten();
-        let obj_id = obj_const.flatten();
-
-        let pairs = self.path_pairs(&p.path, subj_id, obj_id);
-
-        pairs
-            .into_iter()
-            .filter_map(|(s, o)| {
-                let mut b = vec![None; layout.len()];
-                if !bind_node(&mut b, &p.subject, s, layout)
-                    || !bind_node(&mut b, &p.object, o, layout)
-                {
-                    return None;
-                }
-                Some(b)
-            })
-            .collect()
+        out
     }
 
-    /// All `(start, end)` pairs matching `path`, constrained by known endpoints.
-    fn path_pairs(&self, path: &PathExpr, subj: Option<u32>, obj: Option<u32>) -> Vec<(u32, u32)> {
+    /// The `(start, end)` pairs of a path pattern, with their numbers of
+    /// routes and its constant end points fixed. A constant that is not in
+    /// the dictionary still matches itself at length zero (`<unknown> :p*
+    /// ?x` binds `?x` to `<unknown>`, §18.4 ZeroLengthPath / ALP): it gets a
+    /// synthetic id, which has no edges, so only the zero-length matches
+    /// reach it (review sparqlconf#13).
+    fn path_pattern_pairs(&self, p: &PathPattern) -> CountedPairs {
+        let end = |t: &PatternTerm| match t {
+            PatternTerm::Term(t) => Some(self.term_to_id(t)),
+            PatternTerm::Var(_) => None,
+        };
+        self.path_pairs(&p.path, end(&p.subject), end(&p.object))
+    }
+
+    /// All `(start, end)` pairs matching `path`, constrained by known
+    /// endpoints — a multiset kept as counts (each pair once, with its
+    /// number of routes), in a deterministic order.
+    fn path_pairs(&self, path: &PathExpr, subj: Option<u32>, obj: Option<u32>) -> CountedPairs {
+        let mut out = Vec::new();
         match (subj, obj) {
             (Some(s), _) => {
-                let ends = self.path_reach(path, s, false);
-                ends.into_iter()
-                    .filter(|e| obj.is_none_or(|o| o == *e))
-                    .map(|e| (s, e))
-                    .collect()
+                for (e, k) in self.path_reach_counted(path, s, false).nodes {
+                    if obj.is_none_or(|o| o == e) {
+                        out.push(((s, e), k));
+                    }
+                }
             }
             (None, Some(o)) => {
                 // Walk the path backwards from the object.
-                let starts = self.path_reach(path, o, true);
-                starts.into_iter().map(|s| (s, o)).collect()
+                for (s, k) in self.path_reach_counted(path, o, true).nodes {
+                    out.push(((s, o), k));
+                }
             }
             (None, None) => {
-                // Both ends free: enumerate from every entity node.
+                // Both ends free: enumerate from every node of the graph
+                // (§18.4: the zero-length matches are `nodes(G)`).
                 let mut nodes: Vec<u32> = self.store.subject_keys();
                 nodes.extend(self.store.object_keys());
                 nodes.sort_unstable();
                 nodes.dedup();
-                let mut out = Vec::new();
                 for s in nodes {
-                    for e in self.path_reach(path, s, false) {
-                        out.push((s, e));
+                    if self.cancelled() {
+                        break;
                     }
-                }
-                out
-            }
-        }
-    }
-
-    /// Nodes reachable from `start` by following `path` (or, if `reverse`, the
-    /// nodes from which `start` is reachable via `path`).
-    fn path_reach(
-        &self,
-        path: &PathExpr,
-        start: u32,
-        reverse: bool,
-    ) -> std::collections::HashSet<u32> {
-        let mut out = std::collections::HashSet::new();
-        match path {
-            PathExpr::Pred(iri) => {
-                if let Some(pid) = self.path_pred_id(iri) {
-                    if reverse {
-                        out.extend(self.store.s_by_po(pid, start));
-                    } else {
-                        out.extend(self.store.o_by_sp(start, pid));
-                    }
-                }
-            }
-            PathExpr::Inverse(inner) => return self.path_reach(inner, start, !reverse),
-            PathExpr::Seq(a, b) => {
-                // forward: a then b; reverse: b then a (with reverse traversal).
-                let (first, second) = if reverse { (b, a) } else { (a, b) };
-                for mid in self.path_reach(first, start, reverse) {
-                    out.extend(self.path_reach(second, mid, reverse));
-                }
-            }
-            PathExpr::Alt(a, b) => {
-                out.extend(self.path_reach(a, start, reverse));
-                out.extend(self.path_reach(b, start, reverse));
-            }
-            PathExpr::ZeroOrOne(inner) => {
-                out.insert(start);
-                out.extend(self.path_reach(inner, start, reverse));
-            }
-            PathExpr::ZeroOrMore(inner) => {
-                self.path_closure(inner, start, reverse, true, &mut out);
-            }
-            PathExpr::OneOrMore(inner) => {
-                self.path_closure(inner, start, reverse, false, &mut out);
-            }
-            PathExpr::NegatedSet(preds) => {
-                // One step via any predicate not in the negated set.
-                let banned: std::collections::HashSet<u32> = preds
-                    .iter()
-                    .filter(|(_, inv)| *inv == reverse) // direction match
-                    .filter_map(|(iri, _)| self.path_pred_id(iri))
-                    .collect();
-                if reverse {
-                    for (p, s) in self.store.ps_by_o(start) {
-                        if !banned.contains(&p) {
-                            out.insert(s);
-                        }
-                    }
-                } else {
-                    for (p, o) in self.store.po_by_s(start) {
-                        if !banned.contains(&p) {
-                            out.insert(o);
-                        }
+                    for (e, k) in self.path_reach_counted(path, s, false).nodes {
+                        out.push(((s, e), k));
                     }
                 }
             }
@@ -2214,34 +3149,320 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         out
     }
 
-    /// Transitive closure for `*`/`+` via BFS over the inner path.
+    /// How many copies of a path solution reached by `k` routes are handed
+    /// out: `k` — a multiset (§18.4) — or one where only existence or
+    /// distinctness matters ([`path_sets`](Self::path_sets)).
+    fn path_copies(&self, k: u64) -> u64 {
+        if self.path_sets.get() {
+            1
+        } else {
+            k.max(1)
+        }
+    }
+
+    /// Charge `extra` repeated path solutions to the query's budget
+    /// ([`with_path_max_duplicates`](Self::with_path_max_duplicates)):
+    /// `false` — and the query fails with a query error — once it is spent.
+    fn charge_path_duplicates(&self, extra: u64) -> bool {
+        if extra == 0 {
+            return true;
+        }
+        let spent = self.path_duplicates.get().saturating_add(extra);
+        self.path_duplicates.set(spent);
+        if spent <= self.path_max_duplicates {
+            return true;
+        }
+        let mut failed = self.failed.borrow_mut();
+        if failed.is_none() {
+            *failed = Some(GStoreError::Query(format!(
+                "a property path of this query has more than {} repeated solutions: a `/` or \
+                 `|` path reaches the same pair of nodes by that many routes, each a solution \
+                 of its own (SPARQL 1.1 §18.4); ask for distinct solutions (DISTINCT, ASK, \
+                 EXISTS), a LIMIT, or a closure (`*`, `+`) instead",
+                self.path_max_duplicates
+            )));
+        }
+        false
+    }
+
+    /// Make the solutions computed while the returned guard lives handed
+    /// out by path pair (`sets`) or by route (see [`PathSetMode`]).
+    fn path_set_mode(&self, sets: bool) -> PathSetMode {
+        PathSetMode {
+            prev: self.path_sets.replace(sets),
+            cell: Rc::clone(&self.path_sets),
+        }
+    }
+
+    /// Whether the solutions of SELECT `q` only matter as distinct rows, so
+    /// its property paths may hand each pair out once: `DISTINCT` without
+    /// aggregation or projected graph function, and no function anywhere in
+    /// the query that gives each solution a value of its own (`BNODE`,
+    /// `RAND`, `UUID`, `STRUUID`, a user or PFN function) — every other
+    /// operator keeps the set of distinct solutions whatever their
+    /// multiplicities. Sub-`SELECT`s decide for themselves.
+    fn select_wants_path_sets(&self, q: &SelectQuery, has_agg: bool, gfns: bool) -> bool {
+        if !q.distinct || has_agg || gfns {
+            return false;
+        }
+        let items = match &q.projection {
+            Projection::All => Vec::new(),
+            Projection::Items(items) => items
+                .iter()
+                .filter_map(|it| match it {
+                    SelectItem::Expr(e, _) => Some(e),
+                    SelectItem::Var(_) => None,
+                })
+                .collect(),
+        };
+        !(items.into_iter().any(|e| self.expr_is_volatile(e))
+            || q.having
+                .iter()
+                .chain(q.order_by.iter().map(|o| &o.expr))
+                .any(|e| self.expr_is_volatile(e))
+            || self.pattern_is_volatile(&q.pattern))
+    }
+
+    /// Whether `gp` evaluates an expression that gives each solution a
+    /// value of its own (see [`select_wants_path_sets`](Self::select_wants_path_sets)).
+    fn pattern_is_volatile(&self, gp: &GraphPattern) -> bool {
+        match gp {
+            GraphPattern::Empty
+            | GraphPattern::Bgp(_)
+            | GraphPattern::Path(_)
+            | GraphPattern::Values(_, _) => false,
+            GraphPattern::Join(a, b) | GraphPattern::Union(a, b) | GraphPattern::Minus(a, b) => {
+                self.pattern_is_volatile(a) || self.pattern_is_volatile(b)
+            }
+            GraphPattern::LeftJoin(a, b, fs) => {
+                self.pattern_is_volatile(a)
+                    || self.pattern_is_volatile(b)
+                    || fs.iter().any(|e| self.expr_is_volatile(e))
+            }
+            GraphPattern::Filter(fs, inner) => {
+                fs.iter().any(|e| self.expr_is_volatile(e)) || self.pattern_is_volatile(inner)
+            }
+            GraphPattern::Extend(inner, _, e) => {
+                self.pattern_is_volatile(inner) || self.expr_is_volatile(e)
+            }
+            GraphPattern::SubSelect(sq) => {
+                let items = match &sq.projection {
+                    Projection::All => false,
+                    Projection::Items(items) => items.iter().any(|it| match it {
+                        SelectItem::Expr(e, _) => self.expr_is_volatile(e),
+                        SelectItem::Var(_) => false,
+                    }),
+                };
+                items
+                    || sq
+                        .group_by
+                        .iter()
+                        .chain(&sq.having)
+                        .chain(sq.order_by.iter().map(|o| &o.expr))
+                        .any(|e| self.expr_is_volatile(e))
+                    || self.pattern_is_volatile(&sq.pattern)
+            }
+            GraphPattern::Graph(_, inner) => self.pattern_is_volatile(inner),
+            GraphPattern::Service { pattern, .. } => self.pattern_is_volatile(pattern),
+        }
+    }
+
+    /// Whether expression `e` gives each solution a value of its own.
+    fn expr_is_volatile(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(_) | Expr::Const(_) => false,
+            Expr::Or(a, b) | Expr::And(a, b) | Expr::Arith(_, a, b) | Expr::Compare(_, a, b) => {
+                self.expr_is_volatile(a) || self.expr_is_volatile(b)
+            }
+            Expr::Not(a) | Expr::Unary(_, a) => self.expr_is_volatile(a),
+            Expr::In { expr, list, .. } => {
+                self.expr_is_volatile(expr) || list.iter().any(|x| self.expr_is_volatile(x))
+            }
+            Expr::Builtin(name, args) => {
+                matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "BNODE" | "RAND" | "UUID" | "STRUUID"
+                ) || self.functions.get(name).is_some()
+                    || args.iter().any(|x| self.expr_is_volatile(x))
+            }
+            Expr::Exists(_, gp) => self.pattern_is_volatile(gp),
+            Expr::Aggregate { arg, .. } => arg.as_deref().is_some_and(|a| self.expr_is_volatile(a)),
+            // User, PFN and graph functions: whatever they compute.
+            Expr::IriCall { .. } | Expr::Pfn { .. } | Expr::GraphFn { .. } => true,
+        }
+    }
+
+    /// The nodes reached from `start` by following `path` (or, if `reverse`,
+    /// the nodes from which `start` is reached via `path`), each once, with
+    /// the number of routes to it for `/` and `|` (see the section comment),
+    /// in a deterministic order.
+    fn path_reach_counted(&self, path: &PathExpr, start: u32, reverse: bool) -> Reached {
+        let mut out = Reached::default();
+        self.path_reach_into(path, start, reverse, 1, &mut out);
+        out
+    }
+
+    /// [`path_reach_counted`](Self::path_reach_counted), adding every node
+    /// reached to `out` `k` times (the routes that led to `start`).
+    fn path_reach_into(
+        &self,
+        path: &PathExpr,
+        start: u32,
+        reverse: bool,
+        k: u64,
+        out: &mut Reached,
+    ) {
+        // Cooperative cancellation (a deadline or `/cancel`): a path over
+        // every node, or a closure, can run long (review robust#5); the
+        // Result-returning caller turns the cut-short result into Cancelled.
+        if self.cancelled() {
+            return;
+        }
+        match path {
+            PathExpr::Pred(iri) => {
+                self.note_path_step();
+                if let Some(pid) = self.path_pred_id(iri) {
+                    // A triple pattern: each node once (the triples are a set).
+                    if reverse {
+                        out.add_distinct(self.store.s_by_po(pid, start), k);
+                    } else {
+                        out.add_distinct(self.store.o_by_sp(start, pid), k);
+                    }
+                }
+            }
+            PathExpr::Inverse(inner) => self.path_reach_into(inner, start, !reverse, k, out),
+            PathExpr::Seq(a, b) => {
+                // forward: a then b; reverse: b then a (with reverse
+                // traversal). A join through a fresh variable: every route
+                // to an intermediate node continues along every route from
+                // it, so their numbers multiply — counted once per distinct
+                // intermediate node, not walked once per route.
+                let (first, second) = if reverse { (b, a) } else { (a, b) };
+                for (mid, m) in self.path_reach_counted(first, start, reverse).nodes {
+                    if self.cancelled() {
+                        break;
+                    }
+                    self.path_reach_into(second, mid, reverse, k.saturating_mul(m), out);
+                }
+            }
+            PathExpr::Alt(a, b) => {
+                // A union: a node reached by both branches comes twice.
+                self.path_reach_into(a, start, reverse, k, out);
+                self.path_reach_into(b, start, reverse, k, out);
+            }
+            PathExpr::ZeroOrOne(inner) => {
+                // A set (§18.4 ZeroOrOnePath): `start` itself, then every
+                // other node one step away, each once.
+                let mut seen = PathSeen::default();
+                seen.insert(start);
+                let mut nodes = vec![start];
+                for (n, _) in self.path_reach_counted(inner, start, reverse).nodes {
+                    if seen.insert(n) {
+                        nodes.push(n);
+                    }
+                }
+                out.add_distinct(nodes, k);
+            }
+            PathExpr::ZeroOrMore(inner) => {
+                out.add_distinct(self.path_closure(inner, start, reverse, true), k);
+            }
+            PathExpr::OneOrMore(inner) => {
+                out.add_distinct(self.path_closure(inner, start, reverse, false), k);
+            }
+            PathExpr::NegatedSet(members) => {
+                // §18.2.2.3: `!(p₁|…|pᵢ|^pᵢ₊₁|…|^pₘ)` is
+                // `alt(NPS({p₁…pᵢ}), inv(NPS({pᵢ₊₁…pₘ})))`: the forward
+                // members are excluded from one step in the walk's own
+                // direction, the inverse members from one step against it.
+                // `!^p` alone has no forward branch, `!p` and `!()` no
+                // inverse one (review query#2 / sparqlconf#3).
+                let forward: Vec<&str> = members
+                    .iter()
+                    .filter(|(_, inv)| !*inv)
+                    .map(|(iri, _)| iri.as_str())
+                    .collect();
+                let inverse: Vec<&str> = members
+                    .iter()
+                    .filter(|(_, inv)| *inv)
+                    .map(|(iri, _)| iri.as_str())
+                    .collect();
+                if !forward.is_empty() || inverse.is_empty() {
+                    out.add_distinct(self.negated_step(&forward, start, reverse), k);
+                }
+                if !inverse.is_empty() {
+                    out.add_distinct(self.negated_step(&inverse, start, !reverse), k);
+                }
+            }
+        }
+    }
+
+    /// One step of `NPS(banned)` from `start` — forward along a triple, or
+    /// backward when `reverse` — over every predicate not in `banned`. The
+    /// step is a set (§18.4: `{ μ | ∃ triple(x, p, y), p ∉ S }`), so a node
+    /// linked through several such predicates comes once.
+    fn negated_step(&self, banned: &[&str], start: u32, reverse: bool) -> Vec<u32> {
+        self.note_path_step();
+        let banned: Vec<PredId> = banned
+            .iter()
+            .filter_map(|iri| self.path_pred_id(iri))
+            .collect();
+        let edges = if reverse {
+            self.store.ps_by_o(start)
+        } else {
+            self.store.po_by_s(start)
+        };
+        let mut seen = PathSeen::default();
+        edges
+            .into_iter()
+            .filter(|&(p, n)| !banned.contains(&p) && seen.insert(n))
+            .map(|(_, n)| n)
+            .collect()
+    }
+
+    /// Transitive closure for `*`/`+` (§18.4 ALP): every node reached from
+    /// `start` in one or more steps of `inner` (plus `start` itself when
+    /// `reflexive`), each once, breadth first in discovery order.
     fn path_closure(
         &self,
         inner: &PathExpr,
         start: u32,
         reverse: bool,
         reflexive: bool,
-        out: &mut std::collections::HashSet<u32>,
-    ) {
-        let mut frontier = vec![start];
-        let mut visited = std::collections::HashSet::new();
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut frontier = std::collections::VecDeque::from([start]);
+        let mut visited = PathSeen::default();
         if reflexive {
-            out.insert(start);
+            out.push(start);
             visited.insert(start);
         }
-        while let Some(n) = frontier.pop() {
-            for next in self.path_reach(inner, n, reverse) {
+        while let Some(n) = frontier.pop_front() {
+            // One cancellation check per frontier step (review robust#5).
+            if self.cancelled() {
+                break;
+            }
+            // The inner path's multiplicities do not matter here: only
+            // which nodes it reaches.
+            for (next, _) in self.path_reach_counted(inner, n, reverse).nodes {
                 if visited.insert(next) {
-                    out.insert(next);
-                    frontier.push(next);
+                    out.push(next);
+                    frontier.push_back(next);
                 }
             }
         }
+        out
     }
 
     fn path_pred_id(&self, iri: &str) -> Option<PredId> {
         self.dict
             .predicate_id(&Term::iri(iri.to_string()).dict_key())
+    }
+
+    /// Count one property-path step ([`EvalStats::path_steps`]).
+    fn note_path_step(&self) {
+        let mut s = self.stats.get();
+        s.path_steps += 1;
+        self.stats.set(s);
     }
 
     // ---- graph-pattern algebra -------------------------------------------
@@ -2294,6 +3515,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphPattern::LeftJoin(a, b, filters) => {
                 let left = self.eval_pattern(a, layout);
+                // A property path of the right side whose end point the
+                // left side binds is walked from each left solution's value
+                // (round-3 review of sparqlconf#9): evaluated on its own it
+                // ran from every node of the graph.
+                let avars = pattern_vars(a, layout);
+                if let Some(group) = self.bound_right(b, &avars, layout) {
+                    if left.is_empty() {
+                        return left;
+                    }
+                    let probes = self.path_join_probes(&group, &avars, layout);
+                    return self.eval_left_join_bound(left, &probes, filters, layout);
+                }
                 let right = self.eval_pattern(b, layout);
                 self.eval_left_join(left, b, right, filters, layout)
             }
@@ -2308,6 +3541,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut sols = self.eval_pattern(inner, layout);
                 let vi = layout.index[var];
                 for b in &mut sols {
+                    // Each solution is one of its own for `BNODE(str)`, also
+                    // when another one is equal to it.
+                    let _solution = self.ctx.solution_scope();
                     // BIND error/unbound leaves the variable unbound (no row drop).
                     if let Some(id) = self.eval_id(expr, b, layout) {
                         b[vi] = Some(id);
@@ -2334,9 +3570,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// decoded into bindings over this query's [`VarLayout`] (each returned term
     /// interned via the shared dictionary/extras so it joins with outer
     /// solutions). On any failure (variable endpoint, unserializable inner
-    /// pattern, connection or parse error) a non-`SILENT` service yields no
-    /// solutions, while a `SILENT` one yields the single identity solution so the
-    /// outer query still returns.
+    /// pattern, connection, HTTP or parse error) a non-`SILENT` service is
+    /// the query's error, naming the endpoint and the cause (SPARQL 1.1
+    /// Federated Query §4; review robust#6 / tests-b#2 / sec#17: it used to
+    /// yield no solutions, so the query answered as if the endpoint had no
+    /// data), while a `SILENT` one yields the single identity solution so the
+    /// outer query still returns. A refusal by policy is the query's error
+    /// too, `SILENT` or not: `SERVICE` denied altogether, or an endpoint
+    /// at a host-local address under [`ServicePolicy::RemoteHosts`](crate::db::ServicePolicy::RemoteHosts).
     fn eval_service(
         &self,
         endpoint: &ServiceRef,
@@ -2344,42 +3585,90 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         inner: &GraphPattern,
         layout: &VarLayout,
     ) -> Vec<Binding> {
-        // The identity solution: one all-unbound row (preserves outer bindings
-        // under a join). Returned for SILENT failures.
-        let identity = || vec![vec![None; layout.len()]];
-        let fail = |silent: bool| -> Vec<Binding> {
+        // A failure: under SILENT the identity solution, one all-unbound row
+        // (preserves outer bindings under a join); otherwise the query's
+        // error (see `failed`, reported by `check_cancel`), carrying `why`.
+        let fail = |silent: bool, why: String| -> Vec<Binding> {
             if silent {
-                identity()
-            } else {
-                Vec::new()
+                return vec![vec![None; layout.len()]];
             }
+            let mut failed = self.failed.borrow_mut();
+            if failed.is_none() {
+                *failed = Some(GStoreError::Query(why));
+            }
+            Vec::new()
         };
+
+        // A query that an earlier failure (or a cancel) already doomed
+        // contacts no further endpoint: an `EXISTS` evaluated per solution
+        // (in a projection, BIND or ORDER BY, where no FILTER loop polls the
+        // failure) would otherwise repeat a request already known to fail
+        // once per solution, each up to the client's timeouts.
+        if self.cancelled() {
+            return Vec::new();
+        }
 
         // Refused outright when this evaluator may not contact remote
         // endpoints (reported as an error by `check_cancel`).
-        if !self.allow_service {
-            self.service_denied.set(true);
-            return Vec::new();
-        }
+        let refuse_local = match self.service_policy {
+            crate::db::ServicePolicy::Denied => {
+                self.service_denied.set(true);
+                return Vec::new();
+            }
+            crate::db::ServicePolicy::RemoteHosts => true,
+            crate::db::ServicePolicy::AnyHost => false,
+        };
 
         // Only constant-IRI endpoints are supported; a variable endpoint can't
         // be resolved without per-solution evaluation (uncommon — see backlog).
         let url = match endpoint {
             ServiceRef::Iri(iri) => iri.as_str(),
-            ServiceRef::Var(_) => return fail(silent),
+            ServiceRef::Var(v) => {
+                return fail(
+                    silent,
+                    format!(
+                        "SERVICE ?{v}: a variable endpoint is not supported (name the endpoint's \
+                         IRI, or use SERVICE SILENT to skip it)"
+                    ),
+                )
+            }
         };
 
         // Serialize the inner pattern to a remote SELECT query.
         let Some(query) = serialize_service_query(inner) else {
-            return fail(silent);
+            return fail(
+                silent,
+                format!(
+                    "SERVICE <{url}>: the pattern cannot be sent to the endpoint (only triple \
+                     patterns, groups and UNION can; use SERVICE SILENT to skip it)"
+                ),
+            );
         };
 
-        // Fetch + parse the remote SPARQL-results JSON.
-        let solutions = match crate::http_client::sparql_post(url, &query)
+        // Fetch + parse the remote SPARQL-results JSON (depth-limited: a
+        // hostile reply is an error, not a stack overflow).
+        let opts = crate::http_client::PostOptions {
+            refuse_local,
+            ..crate::http_client::PostOptions::default()
+        };
+        let solutions = match crate::http_client::sparql_post_opts(url, &query, &opts)
             .and_then(|body| crate::http_client::parse_sparql_json(&body))
         {
             Ok(sols) => sols,
-            Err(_) => return fail(silent),
+            Err(e) if crate::http_client::is_host_local_refusal(&e) => {
+                // A policy refusal, reported as the query's error (see
+                // `failed`) like a denied `SERVICE`, not as "no solution".
+                let mut failed = self.failed.borrow_mut();
+                if failed.is_none() {
+                    *failed = Some(GStoreError::Query(format!(
+                        "SERVICE <{url}>: {e} (this server does not contact loopback, \
+                         link-local or other host-local addresses on a client's behalf: its \
+                         load policy does not allow host-local hosts)"
+                    )));
+                }
+                return Vec::new();
+            }
+            Err(e) => return fail(silent, format!("SERVICE <{url}>: {e}")),
         };
 
         // Map each returned solution into this query's layout. Variables the
@@ -2424,7 +3713,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             string_index_tried: std::cell::Cell::new(self.string_index_tried.get()),
             string_index_provider: self.string_index_provider,
             memo: Rc::clone(&self.memo),
-            allow_service: self.allow_service,
+            service_policy: self.service_policy,
             service_denied: Rc::clone(&self.service_denied),
             failed: Rc::clone(&self.failed),
             // Graph functions inside a GRAPH block run over that named graph:
@@ -2435,7 +3724,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             topk: self.topk,
             stats: Rc::clone(&self.stats),
             gfun_max_output: self.gfun_max_output,
+            gfun_spent: Rc::clone(&self.gfun_spent),
             pfn: self.pfn.clone(),
+            // Same NOW(), BNODE(str) nodes and pattern cache as the outer query.
+            ctx: Rc::clone(&self.ctx),
+            path_max_duplicates: self.path_max_duplicates,
+            path_duplicates: Rc::clone(&self.path_duplicates),
+            path_sets: Rc::clone(&self.path_sets),
         }
     }
 
@@ -2465,8 +3760,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 for (&gid, gstore) in named {
                     let sub = self.graph_sub_evaluator(gstore, named);
                     for mut b in sub.eval_pattern(inner, layout) {
-                        b[vi] = Some(gid);
-                        out.push(b);
+                        if self.graph_name_agrees(b[vi], gid, layout.is_pred[vi]) {
+                            b[vi] = Some(gid);
+                            out.push(b);
+                        }
                     }
                 }
                 out
@@ -2474,9 +3771,37 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
+    /// `Graph(?g, P)` joins the graph name with P's solutions (SPARQL 1.1
+    /// §18.5): a solution of P that binds `?g` itself — `?g` used inside the
+    /// graph pattern — is kept only when it binds it to this graph, `gid`
+    /// (review query#3 / sparqlconf#1: the binding was overwritten, so
+    /// `GRAPH ?g { ?g :created ?t }` returned every subject's row and an
+    /// `INSERT … WHERE` wrote them). Compared in the entity space: equal
+    /// dictionary ids are the same term; a computed (synthetic) id or a
+    /// predicate-space slot is compared by its term.
+    fn graph_name_agrees(&self, bound: Option<u32>, gid: u32, is_pred: bool) -> bool {
+        match bound {
+            None => true,
+            Some(id) if id == gid && !is_pred => true,
+            Some(id) if is_pred || is_synth(id) => match self.id_to_term(id, is_pred) {
+                Some(t) => self.id_to_term(gid, false).as_ref() == Some(&t),
+                None => false,
+            },
+            Some(_) => false,
+        }
+    }
+
     /// OPTIONAL (left outer join). For each left solution, keep all compatible
     /// right solutions (after applying the OPTIONAL's inner FILTERs to the
     /// merged binding); if none, keep the left solution unextended.
+    ///
+    /// A hash join: the right solutions are indexed on the variables the
+    /// right pattern shares with what the left solutions bind ([`RowIndex`],
+    /// also when some solutions leave them unbound), so each left solution
+    /// meets only its compatible right solutions — not every one of them
+    /// (review sparqlconf#2: quadratic, 12-16 s for 20,000 x 10,000 rows).
+    /// Cancellation is polled between left solutions. The output order is
+    /// unchanged: left-major, right-minor.
     fn eval_left_join(
         &self,
         left: Vec<Binding>,
@@ -2485,14 +3810,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         filters: &[Expr],
         layout: &VarLayout,
     ) -> Vec<Binding> {
-        let lvars: Vec<usize> = (0..layout.len()).collect();
-        let rvars = pattern_vars(b_pat, layout);
-        let _ = &lvars; // left may bind anything; merge handles compatibility
+        // The right pattern's variables some left solution binds (any other
+        // one is compatible with every left solution).
+        let shared: Vec<usize> = pattern_vars(b_pat, layout)
+            .into_iter()
+            .filter(|&v| left.iter().any(|l| l[v].is_some()))
+            .collect();
+        let index = RowIndex::new(&right, &shared);
         let mut out = Vec::new();
         for l in &left {
+            if self.cancelled() {
+                // Reported by the caller's `check_cancel`.
+                return Vec::new();
+            }
             let mut matched = false;
-            for r in &right {
-                if let Some(m) = merge_bindings(l, r) {
+            let _ = index.for_each_candidate(&right, l, |ri| {
+                if let Some(m) = merge_bindings(l, &right[ri]) {
                     if filters
                         .iter()
                         .all(|f| self.eval_ebv(f, &m, layout) == Some(true))
@@ -2501,12 +3834,69 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         matched = true;
                     }
                 }
-            }
+                ControlFlow::<()>::Continue(())
+            });
             if !matched {
                 out.push(l.clone());
             }
         }
-        let _ = rvars;
+        out
+    }
+
+    /// The right side `b` of an OPTIONAL as a [`PathJoin`] seeded by the
+    /// left side's variables `seed`, when one of its property paths has an
+    /// end point among them; `None` otherwise (it is then evaluated on its
+    /// own, as before).
+    fn bound_right<'g>(
+        &self,
+        b: &'g GraphPattern,
+        seed: &[usize],
+        layout: &VarLayout,
+    ) -> Option<PathJoin<'g>> {
+        let mut conjuncts = Vec::new();
+        flatten_join(b, &mut conjuncts);
+        PathJoin::new_seeded(&conjuncts, layout, seed)
+    }
+
+    /// [`eval_left_join`](Self::eval_left_join) with a right side whose
+    /// path is walked from each left solution ([`bound_right`](Self::bound_right),
+    /// `probes` from [`path_join_probes`](Self::path_join_probes)): each
+    /// left solution is joined with the right side's parts depth first —
+    /// the solutions of `{ l } ⋈ right`, left-major, as the streaming
+    /// executor produces them — and kept as it is when none passes the
+    /// filters.
+    fn eval_left_join_bound(
+        &self,
+        left: Vec<Binding>,
+        probes: &[topk::JoinProbe<'_>],
+        filters: &[Expr],
+        layout: &VarLayout,
+    ) -> Vec<Binding> {
+        let mut out = Vec::new();
+        for l in left {
+            if self.cancelled() {
+                // Reported by the caller's `check_cancel`.
+                return Vec::new();
+            }
+            let mut matched = false;
+            let flow = self.path_join_dfs(probes, layout, l.clone(), &mut |m| {
+                if filters
+                    .iter()
+                    .all(|f| self.eval_ebv(f, &m, layout) == Some(true))
+                {
+                    out.push(m);
+                    matched = true;
+                }
+                ControlFlow::Continue(())
+            });
+            if flow.is_break() {
+                // Cancelled, or the path budget is spent (reported).
+                return Vec::new();
+            }
+            if !matched {
+                out.push(l);
+            }
+        }
         out
     }
 
@@ -2574,6 +3964,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Evaluate a conjunction of patterns, joining smallest/connected first.
     fn eval_join(&self, conjuncts: &[&GraphPattern], layout: &VarLayout) -> Vec<Binding> {
+        // A property path whose end point another conjunct binds runs from
+        // the bound values instead of from every node (review sparqlconf#9).
+        if let Some(group) = PathJoin::new(conjuncts, layout) {
+            return self.eval_path_join(&group, layout);
+        }
         // Evaluate each conjunct independently, recording its variable set.
         let mut parts: Vec<Option<(Vec<Binding>, Vec<usize>)>> = conjuncts
             .iter()
@@ -2597,6 +3992,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .and_then(|i| parts[i].take())
             .unwrap_or_default();
         for pick in order {
+            // Cooperative cancellation between the joins (review robust#5).
+            if self.cancelled() {
+                return Vec::new();
+            }
             let (rb, rv) = parts[pick].take().unwrap_or_default();
             acc = join_sets(&acc, &acc_vars, &rb, &rv);
             for v in rv {
@@ -2609,6 +4008,152 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         acc
+    }
+
+    /// [`eval_join`](Self::eval_join) for a group with a property path
+    /// whose end point another conjunct binds (see [`PathJoin`]): the parts
+    /// are joined in [`PathJoin::order_from`]; a [`PathJoinStep::Bound`] path
+    /// extends each solution so far from the value it gives the end point.
+    fn eval_path_join(&self, group: &PathJoin<'_>, layout: &VarLayout) -> Vec<Binding> {
+        let (mut rows, steps) = self.path_join_plan(group, layout);
+        let mut acc: Vec<Binding> = Vec::new();
+        let mut acc_vars: Vec<usize> = Vec::new();
+        for (k, step) in steps.into_iter().enumerate() {
+            // Cooperative cancellation between the joins (review robust#5).
+            if self.cancelled() {
+                return Vec::new();
+            }
+            match step {
+                PathJoinStep::Rows(i) => {
+                    let rb = rows[i]
+                        .take()
+                        .unwrap_or_else(|| self.eval_pattern(&group.parts[i], layout));
+                    acc = if k == 0 {
+                        rb
+                    } else {
+                        join_sets(&acc, &acc_vars, &rb, &group.vars[i])
+                    };
+                }
+                PathJoinStep::Bound(i) => {
+                    let GraphPattern::Path(p) = group.parts[i].as_ref() else {
+                        unreachable!("only a path is joined from its bound end point");
+                    };
+                    let mut cache = BoundPathCache::default();
+                    let mut next = Vec::new();
+                    for (n, l) in acc.iter().enumerate() {
+                        if n % 64 == 63 && self.cancelled() {
+                            return Vec::new();
+                        }
+                        for &(pair, k) in self.bound_path_pairs(p, l, layout, &mut cache).iter() {
+                            if let Some(m) = extend_by_path(l, p, pair, layout) {
+                                let copies = self.path_copies(k);
+                                if !self.charge_path_duplicates(copies - 1) {
+                                    return Vec::new();
+                                }
+                                for _ in 1..copies {
+                                    next.push(m.clone());
+                                }
+                                next.push(m);
+                            }
+                        }
+                    }
+                    acc = next;
+                }
+            }
+            for &v in &group.vars[step.part()] {
+                if !acc_vars.contains(&v) {
+                    acc_vars.push(v);
+                }
+            }
+            if acc.is_empty() {
+                break;
+            }
+        }
+        acc
+    }
+
+    /// The solutions of every part of `group` that is evaluated on its own
+    /// (`None` for the paths joined from a bound end point, see
+    /// [`PathJoin`]) and the order the parts are joined in — shared by both
+    /// executors, so they produce the same solutions in the same order.
+    fn path_join_plan(
+        &self,
+        group: &PathJoin<'_>,
+        layout: &VarLayout,
+    ) -> (Vec<Option<Vec<Binding>>>, Vec<PathJoinStep>) {
+        self.path_join_plan_from(group, &[], layout)
+    }
+
+    /// [`path_join_plan`](Self::path_join_plan) for joining solutions that
+    /// already bind `seed` ([`PathJoin::order_from`]).
+    fn path_join_plan_from(
+        &self,
+        group: &PathJoin<'_>,
+        seed: &[usize],
+        layout: &VarLayout,
+    ) -> (Vec<Option<Vec<Binding>>>, Vec<PathJoinStep>) {
+        let rows: Vec<Option<Vec<Binding>>> = group
+            .parts
+            .iter()
+            .zip(&group.ends)
+            .map(|(part, ends)| ends.is_empty().then(|| self.eval_pattern(part, layout)))
+            .collect();
+        let sizes: Vec<Option<usize>> = rows.iter().map(|r| r.as_ref().map(Vec::len)).collect();
+        let steps = group.order_from(&sizes, seed);
+        (rows, steps)
+    }
+
+    /// The `(start, end)` pairs of path pattern `p` that may extend the
+    /// solution `l` of a bind join: walked from the subject when `l` binds
+    /// it, else backwards from the object when `l` binds that, else (an
+    /// end point left unbound, e.g. by OPTIONAL) with both ends free —
+    /// each computed once per value in `cache`. Together with
+    /// [`extend_by_path`] this is exactly the join of `l` with the path's
+    /// own solutions.
+    fn bound_path_pairs(
+        &self,
+        p: &PathPattern,
+        l: &Binding,
+        layout: &VarLayout,
+        cache: &mut BoundPathCache,
+    ) -> PathPairs {
+        let bound = |t: &PatternTerm| match t {
+            PatternTerm::Var(v) => l[layout.index[v]],
+            PatternTerm::Term(_) => None,
+        };
+        let from = match (bound(&p.subject), bound(&p.object)) {
+            (Some(s), _) => (false, s),
+            (None, Some(o)) => (true, o),
+            (None, None) => {
+                return Rc::clone(
+                    cache
+                        .free
+                        .get_or_insert_with(|| Rc::new(self.path_pattern_pairs(p))),
+                )
+            }
+        };
+        Rc::clone(cache.from.entry(from).or_insert_with(|| {
+            let (backwards, v) = from;
+            // The path's own solutions over a variable end point start at
+            // the graph's nodes (§18.4: the zero-length matches are
+            // `nodes(G)`), so a value bound elsewhere that is no node of
+            // the graph — a VALUES or BIND term, a node of another graph —
+            // matches nothing, not even itself.
+            if !self.is_graph_node(v) {
+                return Rc::new(Vec::new());
+            }
+            Rc::new(if backwards {
+                self.path_pairs(&p.path, None, Some(v))
+            } else {
+                self.path_pairs(&p.path, Some(v), None)
+            })
+        }))
+    }
+
+    /// Whether `id` is a node of the active graph: the subject or object of
+    /// one of its triples.
+    fn is_graph_node(&self, id: u32) -> bool {
+        !is_synth(id) && (self.store.has_subject(id) || self.store.has_object(id))
     }
 
     /// Evaluate a basic graph pattern from scratch (index-pushed, ordered).
@@ -2657,7 +4202,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             let plan = &plans[pi];
             let mut next = Vec::new();
-            for binding in &solutions {
+            for (i, binding) in solutions.iter().enumerate() {
+                // ... and once per batch of bindings within one pattern, so
+                // one huge step (a cross product) stops too (review robust#5).
+                if i % 64 == 63 && self.cancelled() {
+                    return Vec::new();
+                }
                 self.extend(binding, plan, &candidates, &mut next);
             }
             solutions = next;
@@ -2720,11 +4270,26 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         } else {
             let key = plans_key(&plans);
-            self.plan_cache
-                .borrow_mut()
-                .entry(key)
-                .or_insert_with(|| optimizer::optimize(&plans, &counts, &candidates, layout.len()))
-                .clone()
+            let cached = self.plan_cache.borrow().get(&key).cloned();
+            match cached {
+                Some(plan) => plan,
+                None => {
+                    // The search of a large BGP is bounded and polls the
+                    // cancel check (review query#13); a plan it cut short
+                    // is not cached — the caller reports the cancel.
+                    let plan = optimizer::optimize_until(
+                        &plans,
+                        &counts,
+                        &candidates,
+                        layout.len(),
+                        &|| self.cancelled(),
+                    );
+                    if !self.cancelled() {
+                        self.plan_cache.borrow_mut().insert(key, plan.clone());
+                    }
+                    plan
+                }
+            }
         };
         PreparedBgp::Plan(topk::BgpPlan {
             plans,
@@ -2899,7 +4464,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             self.string_index_tried.set(true);
             let idx = match self.string_index_provider {
                 Some(provider) => provider(),
-                None => dictionary_string_index(self.dict),
+                // A cancelled build gives none: the query's own next check
+                // stops it (review conc#5).
+                None => dictionary_string_index_cancellable(self.dict, self.cancel.as_deref())
+                    .ok()
+                    .flatten(),
             };
             *self.string_index.borrow_mut() = idx;
         }
@@ -3072,6 +4641,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The bit classes of the predicate bits in `bits` (see
     /// [`BitClass`]), with the store's predicates behind each; `None` when
     /// some bit has no predicate with a triple, so no entity has it.
+    ///
+    /// A per-predicate count is a statistic: the disk layout keeps it in a
+    /// `u32` that saturates at `u32::MAX` (review gap-accel-soundness#4,
+    /// bulkcli#14; it used to wrap, and a count wrapped to 0 dropped the
+    /// predicate here, so `Auto` answered no rows). Only a count of 0 decides
+    /// absence; a saturated count is an unknown, at least that large one,
+    /// and orders its class last.
     fn predicate_bit_classes(&self, bits: &Signature) -> Option<Vec<BitClass>> {
         let limit = self.dict.id_limit(Space::Predicate);
         let mut classes = Vec::new();
@@ -3080,10 +4656,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut preds = Vec::new();
                 let mut card = 0u64;
                 for p in Signature::predicates_with_bit(bit, dir, limit) {
-                    let c = self.store.pred_card(p) as u64;
+                    let c = self.store.pred_card(p);
                     if c > 0 {
                         preds.push(p);
-                        card += c;
+                        let c = if c >= u32::MAX as usize {
+                            u64::MAX
+                        } else {
+                            c as u64
+                        };
+                        card = card.saturating_add(c);
                     }
                 }
                 if preds.is_empty() {
@@ -3269,7 +4850,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // The subject's / object's candidate sets, looked up once per call.
         let s_cands = slot_candidates(&plan.s, cands);
         let o_cands = slot_candidates(&plan.o, cands);
-        for (s, p, o) in self.candidate_triples_in(binding, plan, s_cands, o_cands) {
+        for (i, (s, p, o)) in self
+            .candidate_triples_in(binding, plan, s_cands, o_cands)
+            .into_iter()
+            .enumerate()
+        {
+            // Cooperative cancellation once per batch of candidates (review
+            // robust#5): the caller turns the cut-short output into Cancelled.
+            if i % 1024 == 1023 && self.cancelled() {
+                break;
+            }
             // VS-tree filter: an entity variable's value must be a candidate.
             if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
                 continue;
@@ -3618,7 +5208,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.dict.term_id(&value_to_term(&av)),
                 self.dict.term_id(&value_to_term(&cv)),
             ) {
-                if let Some(sim) = self.graph_view().neighbor_cosine_similarity(a, c) {
+                if let Some(sim) = self
+                    .legacy_ok(self.graph_view())?
+                    .neighbor_cosine_similarity(a, c)
+                {
                     return Some(Value::Double(sim));
                 }
             }
@@ -3627,9 +5220,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// `EXISTS { pat }` / `NOT EXISTS { pat }`: true iff `pat` has at least one
-    /// solution compatible with the current binding `b`. We substitute `b`'s
-    /// bound variables into `pat` as constants (so inner FILTER/BIND that
-    /// reference outer variables see their values), then test non-emptiness.
+    /// solution compatible with the current binding `b` (SPARQL 1.1 §18.6).
+    /// `b`'s bound variables are substituted into `pat` as constants, so
+    /// inner triple patterns, paths, FILTERs and BINDs see their values. A
+    /// variable the substituted pattern still binds — a `VALUES` block's, a
+    /// sub-SELECT's projected one, a BIND target, a graph name bound to a
+    /// blank node — is joined with `b` instead: only a solution that binds it
+    /// to `b`'s value (or leaves it unbound) counts (review query#4: such
+    /// solutions counted whatever they bound, so `FILTER EXISTS { VALUES ?s
+    /// { :a } }` held for every ?s). A sub-SELECT's own variables stay its
+    /// own; only its projection meets `b`.
     fn eval_exists(
         &self,
         negated: bool,
@@ -3639,8 +5239,51 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> bool {
         let bound = self.subst_pattern(pat, b, outer);
         let layout = VarLayout::build(&bound);
-        let found = self.pattern_has_solution(&bound, &layout);
+        // (inner slot, outer slot) of each variable `b` binds that the
+        // substituted pattern can still bind.
+        let shared: Vec<(usize, usize)> = layout
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| !name.starts_with(PRED_ALIAS_PREFIX))
+            .filter_map(|(i, name)| {
+                let &o = outer.index.get(name)?;
+                b[o].map(|_| (i, o))
+            })
+            .collect();
+        let found = if shared.is_empty() {
+            self.pattern_has_solution(&bound, &layout)
+        } else {
+            self.pattern_has_solution_where(&bound, &layout, &|sol: &Binding| {
+                shared.iter().all(|&(i, o)| {
+                    self.same_term_or_unbound(sol[i], layout.is_pred[i], b[o], outer.is_pred[o])
+                })
+            })
+        };
         found ^ negated
+    }
+
+    /// Whether two slots are compatible: either unbound, or the same RDF
+    /// term — equal ids in one id space are (the dictionary is a bijection,
+    /// a computed term has one synthetic id per query); otherwise the terms
+    /// are compared.
+    fn same_term_or_unbound(
+        &self,
+        a: Option<u32>,
+        a_pred: bool,
+        b: Option<u32>,
+        b_pred: bool,
+    ) -> bool {
+        let (Some(x), Some(y)) = (a, b) else {
+            return true;
+        };
+        if a_pred == b_pred && (x == y || (!is_synth(x) && !is_synth(y))) {
+            return x == y;
+        }
+        match self.id_to_term(x, a_pred) {
+            Some(t) => self.id_to_term(y, b_pred).as_ref() == Some(&t),
+            None => false,
+        }
     }
 
     /// An id resolved back to its RDF term (synthetic, predicate, or
@@ -3737,6 +5380,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         .and_then(|(id, p)| self.id_to_term(id, p))
                     {
                         Some(Term::Iri(s)) => GraphTerm::Iri(s),
+                        // A literal names no graph: no solution (review
+                        // sparqlconf#1 — the variable was left free, so the
+                        // pattern ranged over every named graph).
+                        Some(Term::Literal { .. }) => {
+                            return GraphPattern::Values(Vec::new(), Vec::new())
+                        }
+                        // A blank node stays a variable; `eval_exists`
+                        // requires the solutions to agree with its value.
                         _ => g.clone(),
                     },
                     GraphTerm::Iri(_) => g.clone(),
@@ -3869,12 +5520,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         // BOUND inspects binding state directly (its arg may be unbound).
+        // §17.4.1.1: a variable the pattern never binds has no value, so
+        // BOUND is false, not an error; inside EXISTS a variable the outer
+        // solution binds was substituted by its term, which is bound
+        // (review query#14).
         if name == "BOUND" {
-            if let [Expr::Var(v)] = args {
-                let idx = *l.index.get(v)?;
-                return Some(Value::Bool(b[idx].is_some()));
-            }
-            return None;
+            return match args {
+                [Expr::Var(v)] => Some(Value::Bool(
+                    l.index
+                        .get(v)
+                        .is_some_and(|&idx| b.get(idx).is_some_and(Option::is_some)),
+                )),
+                [Expr::Const(_)] => Some(Value::Bool(true)),
+                _ => None,
+            };
         }
         match name {
             // The term's own lexical form ("05"^^xsd:unsignedByte is "05").
@@ -3885,9 +5544,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 },
                 lang: None,
             }),
+            // The string functions take string literals (simple,
+            // xsd:string or language-tagged) where §17.4.3 says so — an IRI,
+            // a number or another typed literal is an error (review
+            // sparqlconf#17; see `string_literal`).
             "STRLEN" => {
-                let v = self.eval_value(args.first()?, b, l)?;
-                Some(Value::Int(v.lexical().chars().count() as i64))
+                let (s, _) = string_literal(self.eval_value(args.first()?, b, l)?)?;
+                Some(Value::Int(s.chars().count() as i64))
             }
             "UCASE" => self.str1(args, b, l, |s| s.to_uppercase()),
             "LCASE" => self.str1(args, b, l, |s| s.to_lowercase()),
@@ -3958,7 +5621,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut out = String::new();
                 let mut common: Option<Option<String>> = None;
                 for a in args {
-                    let (s, lang) = str_and_lang(&self.eval_value(a, b, l)?);
+                    let (s, lang) = string_literal(self.eval_value(a, b, l)?)?;
                     out.push_str(&s);
                     common = match common {
                         None => Some(lang),
@@ -3977,26 +5640,25 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 Some(Value::Bool(same_term(&a, &c)))
             }
             "COALESCE" => args.iter().find_map(|a| self.eval_value(a, b, l)),
+            // XPath fn:matches: the s / m / i / x / q flags, any other flag
+            // an error; the pattern compiled once per query (review
+            // query#11, sparqlconf#8; see `xpath_regex`).
+            // §17.4.3.14: the text a string literal, the pattern and the
+            // flags simple literals (review sparqlconf#17).
             "REGEX" => {
-                let text = self.eval_value(args.first()?, b, l)?.lexical();
-                let pat = self.eval_value(args.get(1)?, b, l)?.lexical();
+                let (text, _) = string_literal(self.eval_value(args.first()?, b, l)?)?;
+                let pat = simple_literal(self.eval_value(args.get(1)?, b, l)?)?;
                 let flags = match args.get(2) {
-                    Some(a) => self.eval_value(a, b, l)?.lexical(),
+                    Some(a) => simple_literal(self.eval_value(a, b, l)?)?,
                     None => String::new(),
                 };
-                let pat = if flags.contains('i') {
-                    format!("(?i){pat}")
-                } else {
-                    pat
-                };
-                let re = Regex::new(&pat).ok()?;
-                Some(Value::Bool(re.is_match(&text)))
+                let re = self.ctx.regex(&pat, &flags)?;
+                Some(Value::Bool(re.re.is_match(&text)))
             }
 
             // ---- strings (SPARQL 1.1) ------------------------------------
             "SUBSTR" => {
-                let src = self.eval_value(args.first()?, b, l)?;
-                let (s, lang) = str_and_lang(&src);
+                let (s, lang) = string_literal(self.eval_value(args.first()?, b, l)?)?;
                 let chars: Vec<char> = s.chars().collect();
                 let total = chars.len() as i64;
                 let start = self.eval_value(args.get(1)?, b, l)?.as_f64()?.round() as i64;
@@ -4019,23 +5681,32 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 };
                 Some(Value::Str { value, lang })
             }
+            // XPath fn:replace: the REGEX flags, the replacement string's
+            // `$N` / `\$` / `\\` syntax (`$1x` is group 1 then "x"), and a
+            // pattern matching the empty string is an error (review
+            // query#11, sparqlconf#8; see `xpath_regex`).
+            // §17.4.3.15: the input a string literal, the pattern, the
+            // replacement and the flags simple literals (review
+            // sparqlconf#17).
             "REPLACE" => {
-                let src = self.eval_value(args.first()?, b, l)?;
-                let (text, lang) = str_and_lang(&src);
-                let pat = self.eval_value(args.get(1)?, b, l)?.lexical();
-                let rep = self.eval_value(args.get(2)?, b, l)?.lexical();
+                let (text, lang) = string_literal(self.eval_value(args.first()?, b, l)?)?;
+                let pat = simple_literal(self.eval_value(args.get(1)?, b, l)?)?;
+                let rep = simple_literal(self.eval_value(args.get(2)?, b, l)?)?;
                 let flags = match args.get(3) {
-                    Some(a) => self.eval_value(a, b, l)?.lexical(),
+                    Some(a) => simple_literal(self.eval_value(a, b, l)?)?,
                     None => String::new(),
                 };
-                let pat = if flags.contains('i') {
-                    format!("(?i){pat}")
-                } else {
-                    pat
-                };
-                let re = Regex::new(&pat).ok()?;
+                let re = self.ctx.regex(&pat, &flags)?;
+                if re.matches_empty {
+                    return None; // FORX0003
+                }
+                let rep = super::xpath_regex::Replacement::parse(
+                    &rep,
+                    re.re.captures_len() - 1,
+                    re.literal,
+                )?;
                 Some(Value::Str {
-                    value: re.replace_all(&text, rep.as_str()).into_owned(),
+                    value: rep.replace_all(&re.re, &text),
                     lang,
                 })
             }
@@ -4046,9 +5717,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     lang: None,
                 })
             }
+            // §17.4.2.11: both arguments simple literals — `STRLANG("a"@fr,
+            // "en")` is an error, not a retagging (review sparqlconf#17).
             "STRLANG" => {
-                let s = self.eval_value(args.first()?, b, l)?.lexical();
-                let lang = self.eval_value(args.get(1)?, b, l)?.lexical();
+                let s = simple_literal(self.eval_value(args.first()?, b, l)?)?;
+                let lang = simple_literal(self.eval_value(args.get(1)?, b, l)?)?;
+                // A language tag by the shared LANGTAG rule, else an error:
+                // `STRLANG("x", "en> bad")` or `STRLANG("x", "")` would
+                // store a literal no reader reads back (review sparqlconf#11).
+                if !crate::model::term::is_valid_lang_tag(&lang) {
+                    return None;
+                }
                 Some(Value::Str {
                     value: s,
                     lang: Some(lang),
@@ -4058,7 +5737,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let s = self.eval_value(args.first()?, b, l)?.lexical();
                 let dt = match self.eval_value(args.get(1)?, b, l)? {
                     Value::Iri(iri) => iri,
-                    other => other.lexical(),
+                    // A datatype written as a string must be IRIREF text
+                    // (review sparqlconf#11).
+                    other => {
+                        Some(other.lexical()).filter(|t| crate::model::term::is_valid_iriref(t))?
+                    }
                 };
                 Some(Value::from_term(&Term::Literal {
                     value: s,
@@ -4081,20 +5764,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // legacy gstore-rust node/string similarity is `rs:SIMILARITY`.
                 let av = self.eval_value(args.first()?, b, l)?;
                 let cv = self.eval_value(args.get(1)?, b, l)?;
-                Some(Value::Double(
-                    crate::analytics::gfun::metrics::jaro_similarity(
+                // Two long literals cost O(|a|·|b|) per row: cancellable
+                // (review analytics#5).
+                Some(Value::Double(self.legacy_ok(
+                    crate::analytics::gfun::metrics::jaro_similarity_cancellable(
                         &value_to_term(&av).dict_key(),
                         &value_to_term(&cv).dict_key(),
+                        self.cancel.as_deref(),
                     ),
-                ))
+                )?))
             }
 
             // ---- numeric -------------------------------------------------
-            "RAND" => Some(Value::Double(next_rand())),
+            "RAND" => Some(Value::Double(unit_interval(self.ctx.next_u64()))),
 
             // ---- date / time ---------------------------------------------
+            // One instant per query (§17.4.5.1), GRAPH blocks included.
             "NOW" => Some(Value::Typed {
-                value: format_xsd_datetime_utc(now_unix_secs()),
+                value: format_xsd_datetime_utc(self.ctx.now()),
                 datatype: XSD_DATETIME.to_string(),
             }),
             "YEAR" => self.datetime_field(args, b, l, |p| p.year),
@@ -4102,13 +5789,26 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "DAY" => self.datetime_field(args, b, l, |p| p.day),
             "HOURS" => self.datetime_field(args, b, l, |p| p.hour),
             "MINUTES" => self.datetime_field(args, b, l, |p| p.minute),
+            // `xsd:decimal SECONDS(xsd:dateTime)` (§17.4.5.7): exactly the
+            // seconds of the lexical form (`13.815` stays `13.815`, never a
+            // binary double; `07` is `7`) — review sparqlconf#16. A value
+            // without a time (an `xsd:date`) has no seconds: an error.
             "SECONDS" => {
-                let p = parse_datetime_parts(&self.eval_value(args.first()?, b, l)?.lexical())?;
-                if p.frac == 0.0 {
-                    Some(Value::Int(p.second))
+                let lexical = self.eval_value(args.first()?, b, l)?.lexical();
+                parse_datetime_parts(&lexical)?;
+                // Validated: `…Thh:mm:` is followed by `ss(.s+)?`.
+                let (_, time) = lexical.trim().split_once('T')?;
+                let secs = time.get(6..)?;
+                let end = secs
+                    .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                    .unwrap_or(secs.len());
+                let secs = secs[..end].trim_start_matches('0');
+                let secs = if secs.is_empty() || secs.starts_with('.') {
+                    format!("0{secs}")
                 } else {
-                    Some(Value::Double(p.second as f64 + p.frac))
-                }
+                    secs.to_string()
+                };
+                Some(Value::from_term(&Term::typed_literal(secs, xsd::DECIMAL)))
             }
             "TIMEZONE" => {
                 let p = parse_datetime_parts(&self.eval_value(args.first()?, b, l)?.lexical())?;
@@ -4130,20 +5830,51 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
 
             // ---- constructors / terms ------------------------------------
+            // An IRI unchanged; a string only when it is IRIREF text (no
+            // space, control character or `<>"{}|^`\`), else an error — an
+            // IRI holding `>` and a newline would forge statements in
+            // N-Triples output, and no reader reads it back (review
+            // sparqlconf#11).
             "IRI" | "URI" => match self.eval_value(args.first()?, b, l)? {
                 Value::Iri(s) => Some(Value::Iri(s)),
-                other => Some(Value::Iri(other.lexical())),
+                other => Some(other.lexical())
+                    .filter(|t| crate::model::term::is_valid_iriref(t))
+                    .map(Value::Iri),
             },
+            // A blank node distinct from every node of the store and of
+            // other queries (§17.4.2.9): `BNODE()` a fresh one per call;
+            // `BNODE(str)` one per string within a solution mapping, the
+            // same for every call there and a different one in the next
+            // solution (review query#5).
             "BNODE" => {
+                let solution = self.ctx.solution_key(b);
                 let label = match args.first() {
-                    Some(a) => format!("b{:016x}", fnv1a(&self.eval_value(a, b, l)?.lexical())),
-                    None => format!("b{}", next_bnode_id()),
+                    None => fresh_bnode_label(),
+                    Some(a) => {
+                        let s = self.eval_value(a, b, l)?.lexical();
+                        self.ctx
+                            .bnode_by_str
+                            .borrow_mut()
+                            .entry((solution.clone(), s))
+                            .or_insert_with(fresh_bnode_label)
+                            .clone()
+                    }
                 };
+                // Interned now, so a later call of this query can tell the
+                // node is BNODE's own, minted for this solution (see
+                // `QueryCtx::minted`).
+                let id = self.term_to_id(&Term::Blank(label.clone()));
+                self.ctx.note_minted(id, &solution);
                 Some(Value::Blank(label))
             }
-            "UUID" => Some(Value::Iri(format!("urn:uuid:{}", gen_uuid()))),
+            // Version-4 UUIDs from OS randomness: unique across threads,
+            // queries and processes (review conc#1).
+            "UUID" => Some(Value::Iri(format!(
+                "urn:uuid:{}",
+                format_uuid(self.ctx.uuid_bytes())
+            ))),
             "STRUUID" => Some(Value::Str {
-                value: gen_uuid(),
+                value: format_uuid(self.ctx.uuid_bytes()),
                 lang: None,
             }),
             "CONTAINALL" | "CONTAINANY" => self.eval_contain(name == "CONTAINANY", args, b, l),
@@ -4163,15 +5894,26 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "SHA512" => self.hash1(args, b, l, hash::sha512_hex),
 
             // ---- gStore graph built-ins ----------------------------------
+            // The legacy gstore-rust analytics (`rs:` namespace, review
+            // analytics#4). Those whose answer cannot involve a literal —
+            // cycles, and paths between two entities — run on the entity
+            // view built from the query's CSR (`entity_view`, shared with
+            // the advanced graph functions: no store scan with a CSR
+            // provider); the others count literal objects as nodes and run
+            // on the full view built from the store once per query
+            // (`graph_view`). Both builds and every algorithm poll the
+            // cancel flag: a cancel leaves the built-in unbound and fails
+            // the query (`legacy_ok`).
             "CYCLEBOOLEAN" | "SIMPLECYCLEBOOLEAN" => {
-                Some(Value::Bool(self.graph_view().has_cycle()))
+                Some(Value::Bool(self.legacy_ok(self.has_cycle_cached())?))
             }
-            "SHORTESTPATHLEN" => {
+            // SHORTESTPATHLEN(a, b) / SSSPLEN(a, b): #edges of a shortest
+            // directed path a⇝b, -1 when unreachable (documented sentinel).
+            "SHORTESTPATHLEN" | "SSSPLEN" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let c = self.node_id(args.get(1)?, b, l)?;
-                let len = self.graph_view().shortest_path_len(a, c);
-                // Unreachable ⇒ -1 sentinel (documented), reachable ⇒ #edges.
-                Some(Value::Int(len.map(|x| x as i64).unwrap_or(-1)))
+                let path = self.legacy_ok(self.legacy_shortest_path(a, c))?;
+                Some(Value::Int(path.map_or(-1, |p| p.len() as i64 - 1)))
             }
             "KHOPREACHABLE" => {
                 let a = self.node_id(args.first()?, b, l)?;
@@ -4179,7 +5921,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let kf = self.eval_value(args.get(2)?, b, l)?.as_f64()?;
                 let k = if kf < 0.0 { u32::MAX } else { kf as u32 };
                 Some(Value::Bool(
-                    self.graph_view().khop_reachable(a, c, k).unwrap_or(false),
+                    self.legacy_ok(self.legacy_khop_reachable(a, c, k))?,
                 ))
             }
 
@@ -4194,24 +5936,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "SSSP" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let c = self.node_id(args.get(1)?, b, l)?;
-                let path = self.graph_view().shortest_path(a, c).unwrap_or_default();
+                let path = self.legacy_ok(self.legacy_shortest_path(a, c))?;
                 Some(Value::Str {
-                    value: self.serialize_nodes(&path),
+                    value: self.serialize_nodes(&path.unwrap_or_default()),
                     lang: None,
                 })
-            }
-            // SSSPLEN(a, b): alias of SHORTESTPATHLEN — #edges, -1 if unreachable.
-            "SSSPLEN" => {
-                let a = self.node_id(args.first()?, b, l)?;
-                let c = self.node_id(args.get(1)?, b, l)?;
-                let len = self.graph_view().shortest_path_len(a, c);
-                Some(Value::Int(len.map(|x| x as i64).unwrap_or(-1)))
             }
             // SHORTESTPATHS(a, b): number of distinct shortest paths a⇝b.
             "SHORTESTPATHS" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let c = self.node_id(args.get(1)?, b, l)?;
-                let n = self.graph_view().count_shortest_paths(a, c)?;
+                let n = self.legacy_ok(self.legacy_count_shortest_paths(a, c))??;
                 // The number of distinct shortest paths grows combinatorially and
                 // can exceed i64::MAX; saturate rather than wrap to a negative.
                 Some(Value::Int(n.min(i64::MAX as u64) as i64))
@@ -4220,13 +5955,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "KHOPCOUNT" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let k = self.hop_arg(args.get(1)?, b, l)?;
-                Some(Value::Int(self.graph_view().khop_count(a, k) as i64))
+                let ids = self.with_full_view(|g, it| g.khop_neighbors_cancellable(a, k, it))?;
+                Some(Value::Int(ids.len() as i64))
             }
             // KHOPNEIGHBOR(a, k): nodes at exactly k out-hops, serialised.
             "KHOPNEIGHBOR" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let k = self.hop_arg(args.get(1)?, b, l)?;
-                let ids = self.graph_view().khop_neighbors(a, k);
+                let ids = self.with_full_view(|g, it| g.khop_neighbors_cancellable(a, k, it))?;
                 Some(Value::Str {
                     value: self.serialize_nodes(&ids),
                     lang: None,
@@ -4236,7 +5972,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "KHOPALLNEIGHBORS" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let k = self.hop_arg(args.get(1)?, b, l)?;
-                let ids = self.graph_view().khop_all_neighbors(a, k);
+                let ids =
+                    self.with_full_view(|g, it| g.khop_all_neighbors_cancellable(a, k, it))?;
                 Some(Value::Str {
                     value: self.serialize_nodes(&ids),
                     lang: None,
@@ -4247,7 +5984,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "KHOPENUMERATEPATH" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let k = self.hop_arg(args.get(1)?, b, l)?;
-                let paths = self.graph_view().khop_enumerate_paths(a, k, 1024);
+                let paths = self
+                    .with_full_view(|g, it| g.khop_enumerate_paths_cancellable(a, k, 1024, it))?;
                 let s = paths
                     .iter()
                     .map(|p| self.serialize_nodes(p))
@@ -4266,13 +6004,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     Some(e) => self.hop_arg(e, b, l)?,
                     None => u32::MAX,
                 };
-                Some(Value::Int(self.graph_view().bfs_count(a, k) as i64))
+                let n = self.with_full_view(|g, it| g.bfs_count_cancellable(a, k, it))?;
+                Some(Value::Int(n as i64))
             }
             // WCC(a, b) ⇒ same weakly-connected component (bool);
             // WCC(a) ⇒ size of a's weakly-connected component (int).
             "WCC" => {
                 let a = self.node_id(args.first()?, b, l)?;
-                let comp = self.wcc_cached();
+                let comp = self.legacy_ok(self.wcc_cached())?;
                 match args.get(1) {
                     Some(e) => {
                         let c = self.node_id(e, b, l)?;
@@ -4293,7 +6032,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // LOUVAIN(a) ⇒ size of a's community (int).
             "LOUVAIN" => {
                 let a = self.node_id(args.first()?, b, l)?;
-                let comm = self.louvain_cached();
+                let comm = self.legacy_ok(self.louvain_cached())?;
                 match args.get(1) {
                     Some(e) => {
                         let c = self.node_id(e, b, l)?;
@@ -4314,7 +6053,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // LABELPROP(a) ⇒ size of a's community (int).
             "LABELPROP" => {
                 let a = self.node_id(args.first()?, b, l)?;
-                let comm = self.labelprop_cached();
+                let comm = self.legacy_ok(self.labelprop_cached())?;
                 match args.get(1) {
                     Some(e) => {
                         let c = self.node_id(e, b, l)?;
@@ -4331,40 +6070,46 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     }
                 }
             }
-            // BETWEENNESSCENTRALITY(a): Brandes betweenness of node a.
+            // BETWEENNESSCENTRALITY(a): Brandes betweenness of node a
+            // (inherently O(V·(V+E)) for the first call of a query, then
+            // memoized for every node).
             "BETWEENNESSCENTRALITY" => {
                 let a = self.node_id(args.first()?, b, l)?;
-                let bc = self.betweenness_cached();
+                let bc = self.legacy_ok(self.betweenness_cached())?;
                 Some(Value::Double(bc.get(&a).copied().unwrap_or(0.0)))
             }
-            // CLOSENESSCENTRALITY(a): Wasserman–Faust closeness of node a.
+            // CLOSENESSCENTRALITY(a): Wasserman–Faust closeness of node a (one
+            // BFS from a, memoized per node).
             "CLOSENESSCENTRALITY" => {
                 let a = self.node_id(args.first()?, b, l)?;
-                let cc = self.closeness_cached();
-                Some(Value::Double(cc.get(&a).copied().unwrap_or(0.0)))
+                let cc = self.legacy_ok(self.closeness_cached(a))?;
+                Some(Value::Double(cc.unwrap_or(0.0)))
             }
             // TRIANGLECOUNTING(): global triangle count;
             // TRIANGLECOUNTING(a): triangles through node a.
             "TRIANGLECOUNTING" => match args.first() {
-                None => Some(Value::Int(self.triangle_count_cached() as i64)),
+                None => Some(Value::Int(
+                    self.legacy_ok(self.triangle_count_cached())? as i64
+                )),
                 Some(e) => {
                     let a = self.node_id(e, b, l)?;
-                    Some(Value::Int(
-                        self.graph_view().node_triangle_count(a).unwrap_or(0) as i64,
-                    ))
+                    let t =
+                        self.with_full_view(|g, it| g.node_triangle_count_cancellable(a, it))?;
+                    Some(Value::Int(t.unwrap_or(0) as i64))
                 }
             },
             // CLUSTERINGCOEFF(): global transitivity;
             // CLUSTERINGCOEFF(a): local clustering coefficient of node a.
             "CLUSTERINGCOEFF" => match args.first() {
-                None => Some(Value::Double(self.global_clustering_cached())),
+                None => Some(Value::Double(
+                    self.legacy_ok(self.global_clustering_cached())?,
+                )),
                 Some(e) => {
                     let a = self.node_id(e, b, l)?;
-                    Some(Value::Double(
-                        self.graph_view()
-                            .local_clustering_coefficient(a)
-                            .unwrap_or(0.0),
-                    ))
+                    let x = self.with_full_view(|g, it| {
+                        g.local_clustering_coefficient_cancellable(a, it)
+                    })?;
+                    Some(Value::Double(x.unwrap_or(0.0)))
                 }
             },
             // PPR(src, target): personalized-PageRank score of `target` when the
@@ -4372,21 +6117,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             "PPR" => {
                 let src = self.node_id(args.first()?, b, l)?;
                 let target = self.node_id(args.get(1)?, b, l)?;
-                let ppr = self.ppr_cached(src);
+                let ppr = self.legacy_ok(self.ppr_cached(src))?;
                 Some(Value::Double(ppr.get(&target).copied().unwrap_or(0.0)))
             }
             // JACCARDSIMILARITY(a, b): Jaccard index of the two neighbour sets.
             "JACCARDSIMILARITY" => {
                 let a = self.node_id(args.first()?, b, l)?;
                 let c = self.node_id(args.get(1)?, b, l)?;
-                Some(Value::Double(
-                    self.graph_view().jaccard_similarity(a, c).unwrap_or(0.0),
-                ))
+                let g = self.legacy_ok(self.graph_view())?;
+                Some(Value::Double(g.jaccard_similarity(a, c).unwrap_or(0.0)))
             }
             // DEGREECORRELATION(): Newman degree assortativity of the graph.
-            "DEGREECORRELATION" => Some(Value::Double(self.degree_assortativity_cached())),
+            "DEGREECORRELATION" => Some(Value::Double(
+                self.legacy_ok(self.degree_assortativity_cached())?,
+            )),
             // DIAMETERESTIMATION(): double-sweep BFS diameter estimate.
-            "DIAMETERESTIMATION" => Some(Value::Int(self.diameter_cached() as i64)),
+            "DIAMETERESTIMATION" => {
+                Some(Value::Int(self.legacy_ok(self.diameter_cached())? as i64))
+            }
 
             // Every name in `builtins::BUILTINS` has an arm above (pinned by
             // the `every_table_builtin_has_an_engine_arm` test); this arm only
@@ -4471,7 +6219,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for a in args {
             argv.push(self.eval_value(a, b, l)?);
         }
-        f(&argv)
+        // A user function's term obeys the term rules of the built-ins:
+        // an IRI with a character IRIREF excludes, or a language tag that
+        // is no LANGTAG, is an error (review sparqlconf#11).
+        f(&argv).filter(|v| match v {
+            Value::Iri(s) => crate::model::term::is_valid_iriref(s),
+            Value::Str { lang: Some(t), .. } => crate::model::term::is_valid_lang_tag(t),
+            _ => true,
+        })
     }
 
     /// Resolve a graph built-in node argument to its dictionary entity id.
@@ -4481,102 +6236,263 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.dict.term_id(&value_to_term(&v))
     }
 
-    /// The lazily-built, query-scoped CSR adjacency view backing graph built-ins.
-    fn graph_view(&self) -> Rc<GraphView> {
-        if let Some(g) = self.graph_cache.borrow().as_ref() {
-            return Rc::clone(g);
+    /// The legacy GraphView algorithms' cancellation: this evaluator's flag.
+    fn legacy_interrupt(&self) -> Interrupt<'_> {
+        Interrupt::new(self.cancel.as_deref())
+    }
+
+    /// A legacy graph built-in's outcome: on an error (a cancel during the
+    /// computation) the built-in is unbound and the error becomes the
+    /// query's ([`check_cancel`](Self::check_cancel) reports it).
+    fn legacy_ok<T>(&self, r: Result<T>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let mut failed = self.failed.borrow_mut();
+                if failed.is_none() {
+                    *failed = Some(e);
+                }
+                None
+            }
         }
-        let g = Rc::new(GraphView::from_source(self.store));
+    }
+
+    /// Run `f` on the full view ([`graph_view`](Self::graph_view)) under
+    /// this evaluator's cancellation (see [`legacy_ok`](Self::legacy_ok)).
+    fn with_full_view<T>(
+        &self,
+        f: impl FnOnce(&GraphView, &mut Interrupt<'_>) -> Result<T>,
+    ) -> Option<T> {
+        let r = self
+            .graph_view()
+            .and_then(|g| f(&g, &mut self.legacy_interrupt()));
+        self.legacy_ok(r)
+    }
+
+    /// The lazily-built, query-scoped *full* view backing the legacy graph
+    /// built-ins that count literal objects as nodes: every triple of this
+    /// evaluator's store, read one predicate at a time under the cancel
+    /// flag. The CSR has no literal objects, so these keep their own
+    /// per-query build (review analytics#4).
+    fn graph_view(&self) -> Result<Rc<GraphView>> {
+        if let Some(g) = self.graph_cache.borrow().as_ref() {
+            return Ok(Rc::clone(g));
+        }
+        let preds = crate::dict::Space::Predicate.first_id()
+            ..self.dict.id_limit(crate::dict::Space::Predicate);
+        let g = Rc::new(GraphView::from_source_cancellable(
+            self.store,
+            preds,
+            &mut self.legacy_interrupt(),
+        )?);
         *self.graph_cache.borrow_mut() = Some(Rc::clone(&g));
-        g
+        Ok(g)
+    }
+
+    /// The query-scoped *entity* view: [`GraphView::from_csr`] of the CSR the
+    /// advanced graph functions use ([`gfun_csr`](Self::gfun_csr) — with a
+    /// CSR provider the database's, cached per data version), so the
+    /// literal-independent legacy built-ins never rescan the store.
+    fn entity_view(&self) -> Result<Rc<GraphView>> {
+        if let Some(g) = self.algo_cache.borrow().entity_view.clone() {
+            return Ok(g);
+        }
+        let csr = self.gfun_csr()?;
+        let g = Rc::new(GraphView::from_csr_cancellable(
+            &csr,
+            &mut self.legacy_interrupt(),
+        )?);
+        self.algo_cache.borrow_mut().entity_view = Some(Rc::clone(&g));
+        Ok(g)
+    }
+
+    /// Whether `id` is a node of the full view — it is the subject or object
+    /// of some triple — told from the entity view `ev` and two index probes,
+    /// without building the full view.
+    fn legacy_node_exists(&self, ev: &GraphView, id: u32) -> bool {
+        ev.contains(id) || self.store.has_subject(id) || self.store.has_object(id)
+    }
+
+    /// The legacy shortest directed path `a ⇝ c` (`GraphView::shortest_path`
+    /// of the full view). Between two entities on the entity view: a literal
+    /// object has no out-edges, so it is never inside a path, and an entity
+    /// without entity edges reaches nothing but itself — a node of the full
+    /// view iff some triple names it.
+    fn legacy_shortest_path(&self, a: u32, c: u32) -> Result<Option<Vec<u32>>> {
+        let mut it = self.legacy_interrupt();
+        if !(is_entity_id(a) && is_entity_id(c)) {
+            return self.graph_view()?.shortest_path_cancellable(a, c, &mut it);
+        }
+        let ev = self.entity_view()?;
+        if a == c {
+            return Ok(self.legacy_node_exists(&ev, a).then(|| vec![a]));
+        }
+        ev.shortest_path_cancellable(a, c, &mut it)
+    }
+
+    /// The legacy `GraphView::khop_reachable(a, c, k)` (absent nodes →
+    /// `false`), on the entity view between two entities (see
+    /// [`legacy_shortest_path`](Self::legacy_shortest_path)).
+    fn legacy_khop_reachable(&self, a: u32, c: u32, k: u32) -> Result<bool> {
+        let mut it = self.legacy_interrupt();
+        if !(is_entity_id(a) && is_entity_id(c)) {
+            let g = self.graph_view()?;
+            return Ok(g
+                .khop_reachable_cancellable(a, c, k, &mut it)?
+                .unwrap_or(false));
+        }
+        let ev = self.entity_view()?;
+        if a == c {
+            return Ok(self.legacy_node_exists(&ev, a));
+        }
+        Ok(ev
+            .khop_reachable_cancellable(a, c, k, &mut it)?
+            .unwrap_or(false))
+    }
+
+    /// The legacy `GraphView::count_shortest_paths(a, c)` (`None` when either
+    /// is not a node of the full view), on the entity view between two
+    /// entities (see [`legacy_shortest_path`](Self::legacy_shortest_path)).
+    fn legacy_count_shortest_paths(&self, a: u32, c: u32) -> Result<Option<u64>> {
+        let mut it = self.legacy_interrupt();
+        if !(is_entity_id(a) && is_entity_id(c)) {
+            return self
+                .graph_view()?
+                .count_shortest_paths_cancellable(a, c, &mut it);
+        }
+        let ev = self.entity_view()?;
+        Ok(match ev.count_shortest_paths_cancellable(a, c, &mut it)? {
+            Some(n) => Some(n),
+            None => (self.legacy_node_exists(&ev, a) && self.legacy_node_exists(&ev, c))
+                .then_some(u64::from(a == c)),
+        })
     }
 
     // ---- memoized whole-graph analytics (computed once per query) ------------
     // Each computes its full-graph pass on first use and caches the result, so a
     // graph built-in inside a per-row FILTER/projection doesn't rerun it per row.
 
-    fn wcc_cached(&self) -> Rc<HashMap<u32, u32>> {
+    /// Whether the graph has a cycle, once per query (literal objects are
+    /// sinks, so the entity view decides it).
+    fn has_cycle_cached(&self) -> Result<bool> {
+        if let Some(v) = self.algo_cache.borrow().has_cycle {
+            return Ok(v);
+        }
+        let v = self
+            .entity_view()?
+            .has_cycle_cancellable(&mut self.legacy_interrupt())?;
+        self.algo_cache.borrow_mut().has_cycle = Some(v);
+        Ok(v)
+    }
+    fn wcc_cached(&self) -> Result<Rc<HashMap<u32, u32>>> {
         if let Some(r) = self.algo_cache.borrow().wcc.clone() {
-            return r;
-        }
-        let r = Rc::new(self.graph_view().weakly_connected_components().0);
-        self.algo_cache.borrow_mut().wcc = Some(Rc::clone(&r));
-        r
-    }
-    fn louvain_cached(&self) -> Rc<HashMap<u32, usize>> {
-        if let Some(r) = self.algo_cache.borrow().louvain.clone() {
-            return r;
-        }
-        let r = Rc::new(self.graph_view().louvain());
-        self.algo_cache.borrow_mut().louvain = Some(Rc::clone(&r));
-        r
-    }
-    fn labelprop_cached(&self) -> Rc<HashMap<u32, usize>> {
-        if let Some(r) = self.algo_cache.borrow().labelprop.clone() {
-            return r;
-        }
-        let r = Rc::new(self.graph_view().label_propagation());
-        self.algo_cache.borrow_mut().labelprop = Some(Rc::clone(&r));
-        r
-    }
-    fn betweenness_cached(&self) -> Rc<HashMap<u32, f64>> {
-        if let Some(r) = self.algo_cache.borrow().betweenness.clone() {
-            return r;
-        }
-        let r = Rc::new(self.graph_view().betweenness_centrality());
-        self.algo_cache.borrow_mut().betweenness = Some(Rc::clone(&r));
-        r
-    }
-    fn closeness_cached(&self) -> Rc<HashMap<u32, f64>> {
-        if let Some(r) = self.algo_cache.borrow().closeness.clone() {
-            return r;
-        }
-        let r = Rc::new(self.graph_view().closeness_centrality());
-        self.algo_cache.borrow_mut().closeness = Some(Rc::clone(&r));
-        r
-    }
-    fn ppr_cached(&self, src: u32) -> Rc<HashMap<u32, f64>> {
-        if let Some(r) = self.algo_cache.borrow().ppr.get(&src).cloned() {
-            return r;
+            return Ok(r);
         }
         let r = Rc::new(
-            self.graph_view()
-                .personalized_pagerank(&[src], 0.85, 100, 1e-9),
+            self.graph_view()?
+                .weakly_connected_components_cancellable(&mut self.legacy_interrupt())?
+                .0,
         );
+        self.algo_cache.borrow_mut().wcc = Some(Rc::clone(&r));
+        Ok(r)
+    }
+    fn louvain_cached(&self) -> Result<Rc<HashMap<u32, usize>>> {
+        if let Some(r) = self.algo_cache.borrow().louvain.clone() {
+            return Ok(r);
+        }
+        let r = Rc::new(
+            self.graph_view()?
+                .louvain_cancellable(&mut self.legacy_interrupt())?,
+        );
+        self.algo_cache.borrow_mut().louvain = Some(Rc::clone(&r));
+        Ok(r)
+    }
+    fn labelprop_cached(&self) -> Result<Rc<HashMap<u32, usize>>> {
+        if let Some(r) = self.algo_cache.borrow().labelprop.clone() {
+            return Ok(r);
+        }
+        let r = Rc::new(
+            self.graph_view()?
+                .label_propagation_cancellable(&mut self.legacy_interrupt())?,
+        );
+        self.algo_cache.borrow_mut().labelprop = Some(Rc::clone(&r));
+        Ok(r)
+    }
+    fn betweenness_cached(&self) -> Result<Rc<HashMap<u32, f64>>> {
+        if let Some(r) = self.algo_cache.borrow().betweenness.clone() {
+            return Ok(r);
+        }
+        let r = Rc::new(
+            self.graph_view()?
+                .betweenness_centrality_cancellable(&mut self.legacy_interrupt())?,
+        );
+        self.algo_cache.borrow_mut().betweenness = Some(Rc::clone(&r));
+        Ok(r)
+    }
+    /// One node's closeness (one BFS), memoized per node.
+    fn closeness_cached(&self, id: u32) -> Result<Option<f64>> {
+        if let Some(v) = self.algo_cache.borrow().closeness.get(&id) {
+            return Ok(*v);
+        }
+        let v = self
+            .graph_view()?
+            .closeness_of_cancellable(id, &mut self.legacy_interrupt())?;
+        self.algo_cache.borrow_mut().closeness.insert(id, v);
+        Ok(v)
+    }
+    fn ppr_cached(&self, src: u32) -> Result<Rc<HashMap<u32, f64>>> {
+        if let Some(r) = self.algo_cache.borrow().ppr.get(&src).cloned() {
+            return Ok(r);
+        }
+        let r = Rc::new(self.graph_view()?.personalized_pagerank_cancellable(
+            &[src],
+            0.85,
+            100,
+            1e-9,
+            &mut self.legacy_interrupt(),
+        )?);
         self.algo_cache.borrow_mut().ppr.insert(src, Rc::clone(&r));
-        r
+        Ok(r)
     }
-    fn degree_assortativity_cached(&self) -> f64 {
+    fn degree_assortativity_cached(&self) -> Result<f64> {
         if let Some(v) = self.algo_cache.borrow().degree_assortativity {
-            return v;
+            return Ok(v);
         }
-        let v = self.graph_view().degree_assortativity();
+        let v = self
+            .graph_view()?
+            .degree_assortativity_cancellable(&mut self.legacy_interrupt())?;
         self.algo_cache.borrow_mut().degree_assortativity = Some(v);
-        v
+        Ok(v)
     }
-    fn diameter_cached(&self) -> u32 {
+    fn diameter_cached(&self) -> Result<u32> {
         if let Some(v) = self.algo_cache.borrow().diameter {
-            return v;
+            return Ok(v);
         }
-        let v = self.graph_view().diameter_estimate();
+        let v = self
+            .graph_view()?
+            .diameter_estimate_cancellable(&mut self.legacy_interrupt())?;
         self.algo_cache.borrow_mut().diameter = Some(v);
-        v
+        Ok(v)
     }
-    fn global_clustering_cached(&self) -> f64 {
+    fn global_clustering_cached(&self) -> Result<f64> {
         if let Some(v) = self.algo_cache.borrow().global_clustering {
-            return v;
+            return Ok(v);
         }
-        let v = self.graph_view().global_clustering_coefficient();
+        let v = self
+            .graph_view()?
+            .global_clustering_coefficient_cancellable(&mut self.legacy_interrupt())?;
         self.algo_cache.borrow_mut().global_clustering = Some(v);
-        v
+        Ok(v)
     }
-    fn triangle_count_cached(&self) -> u64 {
+    fn triangle_count_cached(&self) -> Result<u64> {
         if let Some(v) = self.algo_cache.borrow().triangle_count {
-            return v;
+            return Ok(v);
         }
-        let v = self.graph_view().triangle_count();
+        let v = self
+            .graph_view()?
+            .triangle_count_cancellable(&mut self.legacy_interrupt())?;
         self.algo_cache.borrow_mut().triangle_count = Some(v);
-        v
+        Ok(v)
     }
 
     /// Render a graph node's entity id back to its dictionary term string
@@ -4612,7 +6528,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         Some(Value::Int(f(&p)))
     }
 
-    /// Hash an argument's lexical form to a lowercase-hex string literal.
+    /// Hash a simple literal (or xsd:string) to a lowercase-hex string
+    /// literal; anything else — a language-tagged literal, a number, an IRI
+    /// — is an error (§17.4.6, review sparqlconf#17).
     fn hash1(
         &self,
         args: &[Expr],
@@ -4620,7 +6538,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         l: &VarLayout,
         f: impl Fn(&str) -> String,
     ) -> Option<Value> {
-        let s = self.eval_value(args.first()?, b, l)?.lexical();
+        let s = simple_literal(self.eval_value(args.first()?, b, l)?)?;
         Some(Value::Str {
             value: f(&s),
             lang: None,
@@ -4628,7 +6546,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// `UCASE` / `LCASE`: map the lexical form, keeping a language tag
-    /// (§17.4.3.5-6: `UCASE("foo"@en)` is `"FOO"@en`).
+    /// (§17.4.3.5-6: `UCASE("foo"@en)` is `"FOO"@en`); the argument must
+    /// be a string literal (review sparqlconf#17).
     fn str1(
         &self,
         args: &[Expr],
@@ -4636,17 +6555,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         l: &VarLayout,
         f: impl Fn(&str) -> String,
     ) -> Option<Value> {
-        let (s, lang) = str_and_lang(&self.eval_value(args.first()?, b, l)?);
+        let (s, lang) = string_literal(self.eval_value(args.first()?, b, l)?)?;
         Some(Value::Str { value: f(&s), lang })
     }
 
     /// `STRBEFORE` / `STRAFTER` (§17.4.3.7-8): the part of the first
     /// argument before / after the first occurrence of the second, with the
     /// first argument's language tag; no occurrence gives the empty simple
-    /// literal.
+    /// literal. Both must be string literals, argument-compatible
+    /// (§17.4.3.1.2, review sparqlconf#17).
     fn str_split(&self, args: &[Expr], b: &Binding, l: &VarLayout, before: bool) -> Option<Value> {
-        let (a, lang) = str_and_lang(&self.eval_value(args.first()?, b, l)?);
-        let c = self.eval_value(args.get(1)?, b, l)?.lexical();
+        let (a, lang) = string_literal(self.eval_value(args.first()?, b, l)?)?;
+        let (c, c_lang) = string_literal(self.eval_value(args.get(1)?, b, l)?)?;
+        if !argument_compatible(lang.as_deref(), c_lang.as_deref()) {
+            return None;
+        }
         Some(match a.split_once(&c) {
             Some((head, tail)) => Value::Str {
                 value: if before { head } else { tail }.to_string(),
@@ -4659,6 +6582,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         })
     }
 
+    /// `CONTAINS` / `STRSTARTS` / `STRENDS` (§17.4.3.9-11): two
+    /// argument-compatible string literals (§17.4.3.1.2), else an error
+    /// (review sparqlconf#17).
     fn str2_bool(
         &self,
         args: &[Expr],
@@ -4666,8 +6592,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         l: &VarLayout,
         f: impl Fn(String, String) -> bool,
     ) -> Option<Value> {
-        let a = self.eval_value(args.first()?, b, l)?.lexical();
-        let c = self.eval_value(args.get(1)?, b, l)?.lexical();
+        let (a, a_lang) = string_literal(self.eval_value(args.first()?, b, l)?)?;
+        let (c, c_lang) = string_literal(self.eval_value(args.get(1)?, b, l)?)?;
+        if !argument_compatible(a_lang.as_deref(), c_lang.as_deref()) {
+            return None;
+        }
         Some(Value::Bool(f(a, c)))
     }
 
@@ -4963,12 +6892,50 @@ fn split_date_tz(s: &str) -> (&str, &str) {
     (s, "")
 }
 
-/// A value's lexical form plus its language tag (preserved by `SUBSTR`/`REPLACE`
-/// when the input is a language-tagged string literal).
-fn str_and_lang(v: &Value) -> (String, Option<String>) {
+/// A string-literal argument of a string function — SPARQL 1.1 §17.4.3.1.1:
+/// a simple literal, an `xsd:string` (the same term under RDF 1.1) or a
+/// language-tagged literal — as its lexical form and language tag. Any
+/// other term (an IRI, a blank node, a number, another typed literal) is
+/// `None`: an error, which leaves a SELECT expression unbound and fails a
+/// FILTER (review sparqlconf#17: `STRLEN(1)`, `CONCAT("a", 1)` and
+/// `REGEX(<iri>, "x")` used to read the term's lexical form).
+///
+/// The one check `STRLEN`, `SUBSTR`, `UCASE`, `LCASE`, `STRSTARTS`,
+/// `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `CONCAT`, `REGEX` and
+/// `REPLACE` apply to their string arguments ([`simple_literal`] for the
+/// ones the spec types as simple literals). Still lenient, documented:
+/// `ENCODE_FOR_URI`, `LANGMATCHES`, `STRDT` and the gStore extensions
+/// (`CONTAINALL`, `CONTAINANY`, `SIMILARITY`) read any term's lexical
+/// form, and `SUBSTR`'s positions take any numeric, not only `xsd:integer`.
+fn string_literal(v: Value) -> Option<(String, Option<String>)> {
     match v {
-        Value::Str { value, lang } => (value.clone(), lang.clone()),
-        other => (other.lexical(), None),
+        Value::Str { value, lang } => Some((value, lang)),
+        _ => None,
+    }
+}
+
+/// A simple-literal argument (or `xsd:string`, the same term): the regular
+/// expression, flags and replacement of `REGEX` / `REPLACE`, both arguments
+/// of `STRLANG` and the input of the hash functions (SPARQL 1.1 §17.4.2.11,
+/// §17.4.3.14-15, §17.4.6). A language-tagged literal or any other term is
+/// `None`, an error (review sparqlconf#17).
+fn simple_literal(v: Value) -> Option<String> {
+    match v {
+        Value::Str { value, lang: None } => Some(value),
+        _ => None,
+    }
+}
+
+/// SPARQL 1.1 §17.4.3.1.2 Argument Compatibility Rules, on the language
+/// tags of two string literals: both untagged, both tagged with the same
+/// tag (compared case-insensitively, as RDF 1.1 does), or the first tagged
+/// and the second untagged — `CONTAINS("abc"@en, "b"@cy)` and
+/// `STRBEFORE("abc", "b"@en)` are errors.
+fn argument_compatible(first: Option<&str>, second: Option<&str>) -> bool {
+    match (first, second) {
+        (_, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, Some(_)) => false,
     }
 }
 
@@ -5038,78 +7005,25 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 64-bit FNV-1a hash — a stable label source for `BNODE("x")`.
-fn fnv1a(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &byte in s.as_bytes() {
-        h ^= byte as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+/// A double in `[0, 1)` from 64 random bits, for `RAND()`: the top 53 bits
+/// as the significand, so every value is equally likely.
+fn unit_interval(bits: u64) -> f64 {
+    (bits >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
-/// Monotonic counter for argument-less `BNODE()` labels.
-static BNODE_COUNTER: AtomicU64 = AtomicU64::new(0);
-fn next_bnode_id() -> u64 {
-    BNODE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-}
-
-/// State for a tiny non-cryptographic PRNG (xorshift64*) backing `RAND`, `UUID`,
-/// and `STRUUID`. Seeded lazily from the system clock. NOT suitable for any
-/// security purpose — it exists only so these built-ins return varied values.
-static RNG_STATE: AtomicU64 = AtomicU64::new(0);
-
-fn rng_next_u64() -> u64 {
-    let mut s = RNG_STATE.load(AtomicOrdering::Relaxed);
-    if s == 0 {
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9E3779B97F4A7C15);
-        s = seed | 1; // never zero
-    }
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    RNG_STATE.store(s, AtomicOrdering::Relaxed);
-    s.wrapping_mul(0x2545F4914F6CDD1D)
-}
-
-/// A pseudo-random double in `[0, 1)` for `RAND` (non-cryptographic).
-fn next_rand() -> f64 {
-    // 53 significant bits → uniform in [0, 1).
-    (rng_next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
-}
-
-/// Generate a random (version-4-shaped) UUID string for `UUID`/`STRUUID`. The
-/// randomness is the non-cryptographic PRNG above, so this is a convenience
-/// identifier, not a guaranteed-unique or secure UUID.
-fn gen_uuid() -> String {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&rng_next_u64().to_le_bytes());
-    bytes[8..].copy_from_slice(&rng_next_u64().to_le_bytes());
+/// A version-4 UUID (RFC 9562 §5.4) from 16 random bytes, in its canonical
+/// lower-case text form, for `UUID()` / `STRUUID()`.
+fn format_uuid(mut bytes: [u8; 16]) -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
     bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
-    let h = |b: u8| format!("{b:02x}");
-    format!(
-        "{}{}{}{}-{}{}-{}{}-{}{}-{}{}{}{}{}{}",
-        h(bytes[0]),
-        h(bytes[1]),
-        h(bytes[2]),
-        h(bytes[3]),
-        h(bytes[4]),
-        h(bytes[5]),
-        h(bytes[6]),
-        h(bytes[7]),
-        h(bytes[8]),
-        h(bytes[9]),
-        h(bytes[10]),
-        h(bytes[11]),
-        h(bytes[12]),
-        h(bytes[13]),
-        h(bytes[14]),
-        h(bytes[15]),
-    )
+    let mut out = String::with_capacity(36);
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// Jaro string similarity in `[0, 1]` over Unicode scalar values, with
@@ -5251,18 +7165,37 @@ fn eval_in(
 
 /// Sum numeric values (integer-preserving until a double appears).
 fn sum_values(vals: &[Value]) -> Value {
-    // Accumulate through the numeric tower so decimals and big integers are
-    // summed exactly (not silently skipped) and any double promotes the result.
-    // Non-numeric values are not summable and are skipped (as before).
+    sum_numeric(vals).0
+}
+
+/// The sum of the numeric values of `vals` and how many were added.
+/// Accumulates through the numeric tower so decimals and big integers are
+/// summed exactly (not silently skipped) and any double promotes the result.
+/// Non-numeric values are not summable and are skipped (an extension:
+/// SPARQL makes `SUM` / `AVG` an error there), and so is a value whose
+/// addition fails; `AVG` divides by the count (review query#7: it divided
+/// by the number of all values, skipped ones included).
+fn sum_numeric(vals: &[Value]) -> (Value, usize) {
     let mut acc = Value::Int(0);
+    let mut n = 0;
     for v in vals {
         if v.is_numeric() {
             if let Some(next) = acc.arith(ArithOp::Add, v) {
                 acc = next;
+                n += 1;
             }
         }
     }
-    acc
+    (acc, n)
+}
+
+/// One value an aggregate collects (see [`Evaluator::eval_aggregate`]): the
+/// id a variable is bound to, or the term an expression evaluates to. Two
+/// are equal when they are the same RDF term (`DISTINCT`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum AggTerm {
+    Id(u32),
+    Term(Term),
 }
 
 /// How a variable of a trailing `VALUES` block meets an aggregate query's
@@ -5761,6 +7694,53 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 }
 
+/// The nodes a property-path walk has met: membership only, never iterated
+/// (results keep their discovery order, review gap-accel-soundness#1).
+type PathSeen = HashSet<u32, FxBuildHasher>;
+
+/// The nodes a property-path walk reaches from one node, as a multiset:
+/// each distinct node once, in the order it was first reached, with its
+/// multiplicity — the number of routes to it, saturating (see the property
+/// path section of [`Evaluator`]).
+#[derive(Default)]
+struct Reached {
+    nodes: Vec<(u32, u64)>,
+    /// The position of each node in `nodes`, built when a second batch
+    /// arrives (a single batch of distinct nodes needs none).
+    index: Option<HashMap<u32, usize, FxBuildHasher>>,
+}
+
+impl Reached {
+    /// Add every node of `batch` — distinct nodes — `k` times.
+    fn add_distinct(&mut self, batch: impl IntoIterator<Item = u32>, k: u64) {
+        let Reached { nodes, index } = self;
+        if nodes.is_empty() {
+            nodes.extend(batch.into_iter().map(|n| (n, k)));
+            *index = None;
+            return;
+        }
+        let index = index.get_or_insert_with(|| {
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(i, &(n, _))| (n, i))
+                .collect()
+        });
+        for n in batch {
+            match index.entry(n) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let count = &mut nodes[*e.get()].1;
+                    *count = count.saturating_add(k);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(nodes.len());
+                    nodes.push((n, k));
+                }
+            }
+        }
+    }
+}
+
 /// Bind a path endpoint (variable or constant) into a binding; false on conflict.
 fn bind_node(b: &mut Binding, pt: &PatternTerm, id: u32, layout: &VarLayout) -> bool {
     match pt {
@@ -5781,6 +7761,10 @@ fn bind_node(b: &mut Binding, pt: &PatternTerm, id: u32, layout: &VarLayout) -> 
 
 /// MINUS: drop left solutions that have a compatible right solution sharing at
 /// least one bound variable (SPARQL `MINUS` semantics).
+///
+/// The right solutions are indexed on the shared variables ([`RowIndex`]), so
+/// each left solution costs a few hash lookups, not a scan of the right side
+/// (review sparqlconf#2: MINUS was a nested loop in both executors).
 fn eval_minus(
     left: Vec<Binding>,
     lvars: &[usize],
@@ -5795,28 +7779,10 @@ fn eval_minus(
     if shared.is_empty() {
         return left; // no shared variables ⇒ MINUS removes nothing
     }
+    let index = RowIndex::new(&right, &shared);
     left.into_iter()
-        .filter(|l| !minus_removes(l, &right, &shared))
+        .filter(|l| !index.removes(&right, l))
         .collect()
-}
-
-/// Whether MINUS drops `l`: some right solution is compatible with it on the
-/// `shared` variables and they share at least one bound one.
-fn minus_removes(l: &Binding, right: &[Binding], shared: &[usize]) -> bool {
-    right.iter().any(|r| {
-        let mut compatible = true;
-        let mut any_shared = false;
-        for &v in shared {
-            if let (Some(a), Some(b)) = (l[v], r[v]) {
-                any_shared = true;
-                if a != b {
-                    compatible = false;
-                    break;
-                }
-            }
-        }
-        compatible && any_shared
-    })
 }
 
 /// DISTINCT, OFFSET and LIMIT over a SELECT's projected rows, in that order.
@@ -5878,6 +7844,270 @@ fn flatten_join<'a>(gp: &'a GraphPattern, out: &mut Vec<&'a GraphPattern>) {
         }
         other => out.push(other),
     }
+}
+
+/// A group of conjuncts in which a property path with two variable end
+/// points shares an end point with another conjunct (review sparqlconf#9).
+///
+/// Evaluated on its own, such a path runs from every node of the graph
+/// (both ends free) and is joined afterwards: `O(nodes × reach)` work for a
+/// group like `?s :id 2990 . ?s :next* ?x`. Here the path is a *bind join*:
+/// the conjuncts that bind its end point come first, and each of their
+/// solutions is extended by the path walked from the value it binds
+/// ([`Evaluator::bound_path_pairs`], once per distinct value) — the same
+/// solutions as the join of the path's own ones (§18.5), at the cost of the
+/// bound side. Both executors run the parts in [`order_from`](Self::order_from): the
+/// materializing one level by level ([`Evaluator::eval_path_join`]), the
+/// streaming one depth first (`topk`), so they agree on the solution order.
+struct PathJoin<'g> {
+    /// The conjuncts, each BGP split into its connected components: the
+    /// path, not a cross product inside the BGP, is what links them.
+    parts: Vec<Cow<'g, GraphPattern>>,
+    /// The variables each part binds.
+    vars: Vec<Vec<usize>>,
+    /// The end-point variables of each path joined from a bound end point;
+    /// empty for every other part (those are evaluated on their own).
+    ends: Vec<Vec<usize>>,
+}
+
+/// One step of a [`PathJoin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathJoinStep {
+    /// Join part `i`'s own solutions (a path among them evaluated with both
+    /// ends free, when nothing before it binds an end point).
+    Rows(usize),
+    /// Extend every solution so far by path part `i`, walked from the end
+    /// point the solution binds.
+    Bound(usize),
+}
+
+impl PathJoinStep {
+    /// The part this step joins.
+    fn part(self) -> usize {
+        match self {
+            PathJoinStep::Rows(i) | PathJoinStep::Bound(i) => i,
+        }
+    }
+}
+
+impl<'g> PathJoin<'g> {
+    /// The group's parts, or `None` when no path qualifies (then the group
+    /// joins as before, by [`greedy_join_order`]).
+    fn new(conjuncts: &[&'g GraphPattern], layout: &VarLayout) -> Option<PathJoin<'g>> {
+        PathJoin::new_seeded(conjuncts, layout, &[])
+    }
+
+    /// [`new`](Self::new) for conjuncts joined to solutions that already
+    /// bind (some of) `seed` — the right side of an OPTIONAL, `seed` the
+    /// left side's variables: `None` unless a path's end point is among
+    /// them.
+    fn new_seeded(
+        conjuncts: &[&'g GraphPattern],
+        layout: &VarLayout,
+        seed: &[usize],
+    ) -> Option<PathJoin<'g>> {
+        let vars: Vec<Vec<usize>> = conjuncts.iter().map(|c| pattern_vars(c, layout)).collect();
+        let bound_elsewhere = |i: usize, v: usize| {
+            seed.contains(&v)
+                || vars
+                    .iter()
+                    .enumerate()
+                    .any(|(j, vs)| j != i && vs.contains(&v))
+        };
+        let ends: Vec<Vec<usize>> = conjuncts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match c {
+                GraphPattern::Path(p) => match (&p.subject, &p.object) {
+                    (PatternTerm::Var(s), PatternTerm::Var(o)) => {
+                        let (s, o) = (layout.index[s], layout.index[o]);
+                        if bound_elsewhere(i, s) || bound_elsewhere(i, o) {
+                            if s == o {
+                                vec![s]
+                            } else {
+                                vec![s, o]
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    // A constant end point already fixes where the walk
+                    // starts.
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            })
+            .collect();
+        if ends.iter().all(Vec::is_empty)
+            || (!seed.is_empty() && !ends.iter().flatten().any(|v| seed.contains(v)))
+        {
+            return None;
+        }
+        let mut group = PathJoin {
+            parts: Vec::new(),
+            vars: Vec::new(),
+            ends: Vec::new(),
+        };
+        for (i, &c) in conjuncts.iter().enumerate() {
+            match c {
+                GraphPattern::Bgp(tps) => {
+                    let components = bgp_components(tps);
+                    if components.len() == 1 {
+                        group.push(Cow::Borrowed(c), vars[i].clone(), Vec::new());
+                    } else {
+                        for tps in components {
+                            let part = GraphPattern::Bgp(tps);
+                            let part_vars = pattern_vars(&part, layout);
+                            group.push(Cow::Owned(part), part_vars, Vec::new());
+                        }
+                    }
+                }
+                _ => group.push(Cow::Borrowed(c), vars[i].clone(), ends[i].clone()),
+            }
+        }
+        Some(group)
+    }
+
+    fn push(&mut self, part: Cow<'g, GraphPattern>, vars: Vec<usize>, ends: Vec<usize>) {
+        self.parts.push(part);
+        self.vars.push(vars);
+        self.ends.push(ends);
+    }
+
+    /// The join order, given the solution count of every part evaluated on
+    /// its own (`None` for the bind-joined paths): the smallest part first;
+    /// then repeatedly the smallest part connected to what is joined so far,
+    /// else a bind-joined path one of whose end points is bound by now (the
+    /// first in the group), else the smallest unconnected part, else the
+    /// first remaining path, evaluated with both ends free. Ties go to the
+    /// earlier part.
+    ///
+    /// For joining solutions that already bind `seed` (an OPTIONAL's left
+    /// side), those variables count as joined before the first part, so the
+    /// first step is already a connected part or a bind-joined path.
+    fn order_from(&self, sizes: &[Option<usize>], seed: &[usize]) -> Vec<PathJoinStep> {
+        let mut left: Vec<usize> = (0..self.parts.len()).collect();
+        let mut acc_vars: Vec<usize> = seed.to_vec();
+        let mut steps = Vec::with_capacity(left.len());
+        while !left.is_empty() {
+            let connected = |i: usize| self.vars[i].iter().any(|v| acc_vars.contains(v));
+            let smallest = |want_connected: bool| {
+                left.iter()
+                    .copied()
+                    .filter(|&i| sizes[i].is_some() && (!want_connected || connected(i)))
+                    .min_by_key(|&i| sizes[i])
+            };
+            let step = if steps.is_empty() && seed.is_empty() {
+                smallest(false).map(PathJoinStep::Rows)
+            } else {
+                smallest(true).map(PathJoinStep::Rows).or_else(|| {
+                    left.iter()
+                        .copied()
+                        .find(|&i| {
+                            sizes[i].is_none() && self.ends[i].iter().any(|v| acc_vars.contains(v))
+                        })
+                        .map(PathJoinStep::Bound)
+                })
+            };
+            let step = step
+                .or_else(|| smallest(false).map(PathJoinStep::Rows))
+                .unwrap_or(PathJoinStep::Rows(left[0]));
+            let i = step.part();
+            left.retain(|&j| j != i);
+            for &v in &self.vars[i] {
+                if !acc_vars.contains(&v) {
+                    acc_vars.push(v);
+                }
+            }
+            steps.push(step);
+        }
+        steps
+    }
+}
+
+/// The `(start, end)` pairs of a path pattern, each once with its number
+/// of routes (see the property path section of [`Evaluator`]).
+type CountedPairs = Vec<((u32, u32), u64)>;
+
+/// [`CountedPairs`] shared by a memo's users.
+type PathPairs = Rc<CountedPairs>;
+
+/// While it lives, the solutions an evaluator computes hand each property
+/// path pair out once ([`Evaluator::path_set_mode`]); dropping it restores
+/// the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
+struct PathSetMode {
+    cell: Rc<std::cell::Cell<bool>>,
+    prev: bool,
+}
+
+impl Drop for PathSetMode {
+    fn drop(&mut self) {
+        self.cell.set(self.prev);
+    }
+}
+
+/// The memo of one bind-joined path ([`Evaluator::bound_path_pairs`]): its
+/// `(start, end)` pairs per bound value and side (walked backwards from the
+/// object?, value), and with both ends free.
+#[derive(Default)]
+struct BoundPathCache {
+    from: HashMap<(bool, u32), PathPairs, FxBuildHasher>,
+    free: Option<PathPairs>,
+}
+
+/// The solution `l` extended by the path solution `(s, o)`; `None` when
+/// they disagree on an end point.
+fn extend_by_path(
+    l: &Binding,
+    p: &PathPattern,
+    (s, o): (u32, u32),
+    layout: &VarLayout,
+) -> Option<Binding> {
+    let mut b = l.clone();
+    (bind_node(&mut b, &p.subject, s, layout) && bind_node(&mut b, &p.object, o, layout))
+        .then_some(b)
+}
+
+/// The connected components of a BGP — triple patterns linked through a
+/// shared variable, in any position — each in the BGP's order, ordered by
+/// their first pattern.
+fn bgp_components(tps: &[TriplePattern]) -> Vec<Vec<TriplePattern>> {
+    fn vars_of(tp: &TriplePattern) -> Vec<&str> {
+        [&tp.subject, &tp.predicate, &tp.object]
+            .into_iter()
+            .filter_map(|t| match t {
+                PatternTerm::Var(v) => Some(v.as_str()),
+                PatternTerm::Term(_) => None,
+            })
+            .collect()
+    }
+    let vars: Vec<Vec<&str>> = tps.iter().map(vars_of).collect();
+    // Union-find over the patterns (the root is the smallest index).
+    let mut parent: Vec<usize> = (0..tps.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..tps.len() {
+        for j in 0..i {
+            if vars[i].iter().any(|v| vars[j].contains(v)) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut components: Vec<(usize, Vec<TriplePattern>)> = Vec::new();
+    for (i, tp) in tps.iter().enumerate() {
+        let r = root(&mut parent, i);
+        match components.iter_mut().find(|(cr, _)| *cr == r) {
+            Some((_, c)) => c.push(tp.clone()),
+            None => components.push((r, vec![tp.clone()])),
+        }
+    }
+    components.into_iter().map(|(_, c)| c).collect()
 }
 
 /// Per-BGP translation caches of a mixed pipeline (both directions):
@@ -6018,17 +8248,8 @@ fn join_sets(
         .filter(|v| right_vars.contains(v))
         .collect();
 
-    // Cross product when there is no shared variable, OR when a shared variable
-    // is left *unbound* (None) on some row: SPARQL compatibility treats an
-    // unbound value as a wildcard that matches anything, which the hash key
-    // (keyed on `Option<u32>`, where `None` is a distinct key) cannot express.
-    // This arises with OPTIONAL results re-joined later and with a SILENT
-    // SERVICE's identity solution. `merge_bindings` does the correct per-pair
-    // compatible-merge (None acts as a wildcard).
-    let unbound_shared = shared
-        .iter()
-        .any(|&i| left.iter().chain(right.iter()).any(|b| b[i].is_none()));
-    if shared.is_empty() || unbound_shared {
+    // Cross product when there is no shared variable.
+    if shared.is_empty() {
         let mut out = Vec::new();
         for l in left {
             for r in right {
@@ -6036,6 +8257,31 @@ fn join_sets(
                     out.push(m);
                 }
             }
+        }
+        return out;
+    }
+    // A shared variable *unbound* (None) on some row: SPARQL compatibility
+    // treats an unbound value as a wildcard that matches anything, which the
+    // hash key below (keyed on `Option<u32>`, where `None` is a distinct key)
+    // cannot express. This arises with OPTIONAL results re-joined later and
+    // with a SILENT SERVICE's identity solution. The [`RowIndex`] hashes the
+    // right rows on the shared variables each one binds, so a left row meets
+    // only the rows compatible with it — in the same left-major, right-minor
+    // order the cross product had (review query#10: this used to be the
+    // whole cross product, quadratic).
+    let unbound_shared = shared
+        .iter()
+        .any(|&i| left.iter().chain(right.iter()).any(|b| b[i].is_none()));
+    if unbound_shared {
+        let index = RowIndex::new(right, &shared);
+        let mut out = Vec::new();
+        for l in left {
+            let _ = index.for_each_candidate(right, l, |ri| {
+                if let Some(m) = merge_bindings(l, &right[ri]) {
+                    out.push(m);
+                }
+                ControlFlow::<()>::Continue(())
+            });
         }
         return out;
     }
@@ -6347,31 +8593,173 @@ const STRING_INDEX_MIN_ENTRIES: usize = 64;
 /// run without the prefilter, which is still exact) or one too small for
 /// indexing to beat a linear scan.
 ///
-/// The index is keyed by each term's **`STR()`/lexical value** — the exact
-/// string a substring `FILTER` compares against — NOT the raw N-Triples dict
-/// key. This keeps candidate pruning sound: indexing the escaped/quoted dict
-/// form would miss a needle containing an escaped character (`"`, `\`, a
-/// newline) or a numeric whose canonical lexical differs from its stored form,
-/// silently dropping true matches. A term whose dict string somehow fails to
-/// re-parse falls back to its raw form (a term the dictionary stored always
-/// re-parses, so this is only a safety net).
+/// The index is keyed by the strings a substring `FILTER` compares — NOT the
+/// raw N-Triples dict key, whose escaped/quoted form would miss a needle
+/// holding an escaped character (`"`, `\`, a newline). A filter compares one
+/// of two strings: through `STR(?v)` the term's
+/// own lexical form (`"0012"^^xsd:integer` is `"0012"`, an IRI its text), and
+/// through a bare `?v` its value's canonical form (`12`). The two differ for
+/// numbers and booleans with a non-canonical lexical form (leading zeros, a
+/// sign, an exponent, padding, a derived integer type, `"1"` for `true`), so
+/// such a term is indexed under both — the candidates of either target stay
+/// a sound superset (review query#1, gap-accel-soundness#2). A term whose dict
+/// string somehow fails to re-parse falls back to its raw form (a term the
+/// dictionary stored always re-parses, so this is only a safety net).
 pub fn dictionary_string_index(dict: &Dictionary) -> Option<Arc<StringIndex>> {
+    dictionary_string_index_cancellable(dict, None)
+        .ok()
+        .flatten()
+}
+
+/// How many dictionary terms a substring-index build or refresh walks
+/// between two cancellation checks.
+const STRING_INDEX_POLL: usize = 1024;
+
+std::thread_local! {
+    /// See [`string_index_builds`].
+    static STRING_INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many dictionary substring indexes
+/// [`dictionary_string_index_cancellable`] started to build on this thread
+/// so far (a dictionary too small or out of core for one does not count). A
+/// work counter for tests (round-4 review of design#9's fix: a
+/// [`ConcurrentDb`](crate::ConcurrentDb) base snapshot's cached index), not
+/// an API.
+#[doc(hidden)]
+pub fn string_index_builds() -> u64 {
+    STRING_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
+/// [`dictionary_string_index`] for a request with a cancel flag: a raised
+/// `cancel` stops the build — checked every 1,024 terms —
+/// with [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index
+/// would help (see there).
+pub fn dictionary_string_index_cancellable(
+    dict: &Dictionary,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Arc<StringIndex>>> {
     if dict.is_disk_backed() || dict.entity_num() + dict.literal_num() < STRING_INDEX_MIN_ENTRIES {
-        return None;
+        return Ok(None);
     }
-    let mut lexical: Vec<(u32, String)> =
-        Vec::with_capacity(dict.entity_num() + dict.literal_num());
+    STRING_INDEX_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+    string_index::poll(cancel)?;
+    // A candidates-only index (the FILTER checks every candidate): each form
+    // is posted as it is computed, and no copy of it is kept.
+    let mut idx = StringIndex::candidates_only();
+    let mut ids: Vec<u32> = Vec::with_capacity(dict.entity_num() + dict.literal_num());
+    let mut walked = 0usize;
+    let mut stopped = None;
     for space in [Space::Entity, Space::Literal] {
         // In memory: cannot fail.
         let _ = dict.for_each_term(space, space.first_id(), |id, s| {
-            let key = key_term(s)
-                .map(|t| Value::from_term(&t).lexical())
-                .unwrap_or_else(|| s.to_string());
-            lexical.push((id, key));
+            walked += 1;
+            if walked.is_multiple_of(STRING_INDEX_POLL) {
+                if let Err(e) = string_index::poll(cancel) {
+                    stopped = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+            index_substring_forms(&mut idx, id, s);
+            ids.push(id);
             ControlFlow::Continue(())
         });
+        if let Some(e) = stopped {
+            return Err(e);
+        }
     }
-    Some(Arc::new(StringIndex::build(lexical)))
+    string_index::poll(cancel)?;
+    idx.add_ids(ids);
+    idx.shrink();
+    Ok(Some(Arc::new(idx)))
+}
+
+/// Bring `idx` — the substring index of `base`, an earlier state of the
+/// in-memory dictionary `dict` (an O(1) copy-on-write clone of it) — up to
+/// date with `dict`: post every term whose string is new or changed since
+/// `base` (a new id, or a freed id reused for another term), counting them
+/// in `posted`. An unchanged term shares its string with `base`, so the
+/// comparison is by identity (`base` keeps every string it had alive: an
+/// address cannot be reused for another term meanwhile), one look-up per
+/// term — no trigram work for what did not change. The postings of a
+/// term freed since `base` stay: a superset (the FILTER checks every
+/// candidate). Review db#5.
+///
+/// `Ok(false)` as soon as `posted` passes `limit` (a full build is cheaper
+/// then: `idx` holds part of the change, still a superset for `base`);
+/// [`GStoreError::Cancelled`] when `cancel` is raised (checked every
+/// [`STRING_INDEX_POLL`] terms; the same holds for `idx`).
+pub(crate) fn refresh_string_index(
+    idx: &mut StringIndex,
+    base: &Dictionary,
+    dict: &Dictionary,
+    posted: &mut usize,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
+    string_index::poll(cancel)?;
+    let mut walked = 0usize;
+    let mut stopped = None;
+    let mut over = false;
+    let mut ids: Vec<u32> = Vec::new();
+    for space in [Space::Entity, Space::Literal] {
+        let _ = dict.for_each_term(space, space.first_id(), |id, s| {
+            walked += 1;
+            if walked.is_multiple_of(STRING_INDEX_POLL) {
+                if let Err(e) = string_index::poll(cancel) {
+                    stopped = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+            let same = base
+                .resolve(space, id)
+                .is_some_and(|old| old.as_ptr() == s.as_ptr() && old.len() == s.len());
+            if !same {
+                index_substring_forms(idx, id, s);
+                ids.push(id);
+                *posted += 1;
+                if *posted > limit {
+                    over = true;
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if stopped.is_some() || over {
+            break;
+        }
+    }
+    idx.add_ids(ids);
+    match stopped {
+        Some(e) => Err(e),
+        None => Ok(!over),
+    }
+}
+
+/// Post `id` (dict key `s`) under the strings a substring filter may compare
+/// for it (see [`substring_forms`]).
+fn index_substring_forms(idx: &mut StringIndex, id: u32, s: &str) {
+    let (canonical, raw) = substring_forms(s);
+    idx.post(id, &canonical);
+    if let Some(raw) = raw {
+        idx.post(id, &raw);
+    }
+}
+
+/// The strings a substring filter may compare for the term of dict key `s`:
+/// its value's canonical form (a bare `?v`), and — only when it differs —
+/// its own lexical form (`STR(?v)`; see [`dictionary_string_index`]).
+fn substring_forms(s: &str) -> (String, Option<String>) {
+    let Some(t) = key_term(s) else {
+        return (s.to_string(), None);
+    };
+    let canonical = Value::from_term(&t).lexical();
+    let raw = match t {
+        Term::Literal { value, .. } => value,
+        Term::Iri(v) | Term::Blank(v) => v,
+    };
+    let raw = (raw != canonical).then_some(raw);
+    (canonical, raw)
 }
 
 /// Walk a `FILTER` expression collecting mandatory-substring constraints for
@@ -6411,9 +8799,11 @@ fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut HashMap<us
 }
 
 /// The variable index a substring builtin's first argument denotes, if it is a
-/// bare variable or `STR(?v)` (both preserve the value's bytes). Case-folding
-/// wrappers (`LCASE`/`UCASE`) yield `None`: their substring is not the variable's
-/// own bytes, so index pruning would be unsound.
+/// bare variable or `STR(?v)`. The two compare different strings (a bare
+/// variable its value's canonical form, `STR` the term's lexical form); the
+/// index holds both wherever they differ (see [`dictionary_string_index`]).
+/// Case-folding wrappers (`LCASE`/`UCASE`) yield `None`: their substring is
+/// not either form's bytes, so index pruning would be unsound.
 fn substr_target_var(e: &Expr, layout: &VarLayout) -> Option<usize> {
     match e {
         Expr::Var(v) => layout.index.get(v).copied(),
@@ -6457,29 +8847,15 @@ fn unify(binding: &mut Binding, slot: &Slot, value: u32) -> bool {
 /// `rdf:langString`, the datatype of a language-tagged literal.
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
-/// RDF term equality, for `sameTerm`: a simple literal and the
-/// `xsd:string` literal of the same text are one term (RDF 1.1).
+/// RDF term equality, for `sameTerm`: the store's own term identity — the
+/// one BGP matching, joins, `DISTINCT` and `GROUP BY` use — so `sameTerm`
+/// never contradicts them. The store keeps a term as written: `"v"` and
+/// `"v"^^xsd:string` are two terms, and so are `"x"@en` and `"x"@EN`
+/// (language tags compare character by character, as RDF 1.1's term
+/// equality does; review sparqlconf#14). Folding them into one term would
+/// take a canonical encoding of stored keys (docs/REFACTOR_BACKLOG.md).
 fn same_term(a: &Term, b: &Term) -> bool {
-    match (a, b) {
-        (
-            Term::Literal {
-                value: va,
-                datatype: da,
-                lang: la,
-            },
-            Term::Literal {
-                value: vb,
-                datatype: db,
-                lang: lb,
-            },
-        ) => {
-            fn dt(d: &Option<String>) -> Option<&str> {
-                d.as_deref().filter(|d| *d != xsd::STRING)
-            }
-            va == vb && la == lb && dt(da) == dt(db)
-        }
-        _ => a == b,
-    }
+    a == b
 }
 
 /// Render a `SERVICE` inner pattern as a remote `SELECT * WHERE { … }` query
@@ -6676,7 +9052,8 @@ mod builtin_tests {
             .expect("eval_custom_function follows eval_builtin");
         let body = &src[start..end];
         let re =
-            Regex::new(r#""([A-Z][A-Z0-9_]*)"\s*(?:=>|\|)|name == "([A-Z][A-Z0-9_]*)""#).unwrap();
+            regex::Regex::new(r#""([A-Z][A-Z0-9_]*)"\s*(?:=>|\|)|name == "([A-Z][A-Z0-9_]*)""#)
+                .unwrap();
         let handled: HashSet<&str> = re
             .captures_iter(body)
             .filter_map(|c| c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()))
@@ -7033,7 +9410,9 @@ mod builtin_tests {
     #[test]
     fn bnode_uuid_struuid_shapes() {
         assert!(scalar("BNODE()").starts_with("_:"));
-        assert!(scalar(r#"BNODE("seed")"#).starts_with("_:b"));
+        // review query#5: BNODE(str) is a fresh node per solution now, not
+        // "b" followed by a hash of the string, so only the kind is fixed.
+        assert!(scalar(r#"BNODE("seed")"#).starts_with("_:"));
         let uuid = scalar("UUID()");
         assert!(
             uuid.starts_with("<urn:uuid:") && uuid.ends_with('>'),

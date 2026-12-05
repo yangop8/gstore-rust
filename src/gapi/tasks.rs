@@ -57,7 +57,11 @@
 //! `<root>/tasks/<opt_id>.json` instead of being held in memory; the file is
 //! removed when the task is dropped from retention. (Upstream writes it to
 //! its export directory, which anyone may download from; here only
-//! `checkOperationState`, with its owner check, reads it.)
+//! `checkOperationState`, with its owner check, reads it.) Tasks live in
+//! memory only, so the results an earlier run of the server spilled belong
+//! to no task once it restarts: [`TaskManager::remove_orphan_results`]
+//! removes them (the `/api` layer's lazy file sweep calls it; review
+//! gapi#13).
 //!
 //! # Callbacks
 //!
@@ -65,10 +69,16 @@
 //! synchronous request would have answered, plus its `opt_id` — is POSTed
 //! there as `application/json` (upstream `HttpUtil::Post`; upstream's
 //! payloads carry the `opt_id` for most operations, here all do). Delivery
-//! happens on the runner thread after the task already reads as finished,
-//! bounded by [`TaskConfig::callback_timeout`], one attempt by default as
-//! upstream ([`TaskConfig::callback_retries`]); its outcome is recorded
-//! ([`TaskInfo::callback_status`]) and never changes the task's state. The
+//! happens after the task already reads as finished, on the manager's own
+//! callback threads (at most [`TaskConfig::callback_workers`], fed by a
+//! queue of at most [`TaskConfig::max_pending`] deliveries) — never on a
+//! runner, so a slow or unresponsive callback host holds a callback thread,
+//! not the runners every user's asynchronous operations need (review
+//! gapi#12). Each delivery is bounded by [`TaskConfig::callback_timeout`]
+//! (name resolution, connect, TLS handshake, send and receive), one attempt
+//! by default as upstream ([`TaskConfig::callback_retries`]); its outcome is
+//! recorded ([`TaskInfo::callback_status`]) and never changes the task's
+//! state. The
 //! URL must be `http://…` (`https://…` with the `tls` feature) and is checked
 //! before the operation is accepted. As upstream, the server POSTs wherever
 //! the (authenticated, privileged) caller says — except to a host-local
@@ -90,7 +100,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -173,9 +183,30 @@ pub struct TaskConfig {
     /// operations after cancelling them.
     pub shutdown_wait: Duration,
     /// A finished asynchronous result larger than this (serialized, bytes)
-    /// is written to the export directory instead of kept in memory
-    /// (`query` results always are, like upstream).
+    /// is written to the server's private task directory, `<root>/tasks`,
+    /// instead of kept in memory (`query` results always are). Upstream
+    /// writes them to its export directory; here they must not go there:
+    /// anyone allowed to download from it could read another user's result,
+    /// while `<root>/tasks` is read only by `checkOperationState`, which
+    /// checks the task's owner (review sec#21).
     pub spill_threshold: usize,
+    /// Threads delivering callbacks (at least 1), separate from the runners
+    /// (review gapi#12); further deliveries wait in a queue of at most
+    /// [`max_pending`](Self::max_pending), beyond which one is recorded as
+    /// failed without being attempted.
+    pub callback_workers: usize,
+    /// The most bytes of result bodies the callbacks waiting for a callback
+    /// thread may hold in memory (default 64 MiB). A result spilled to
+    /// `<root>/tasks` waits as its file's name and is read when it is
+    /// delivered (it counts nothing here). Beyond it a callback is recorded
+    /// as failed without being attempted (round-2 review).
+    pub callback_queue_bytes: usize,
+    /// The most callbacks of one user that may wait for a callback thread
+    /// (default 32): beyond it that user's next callbacks are recorded as
+    /// failed without being attempted, while other users' are still queued
+    /// (round-2 review: one user's results to a host that never answers no
+    /// longer fill the queue for everyone).
+    pub callback_pending_per_user: usize,
 }
 
 impl Default for TaskConfig {
@@ -193,6 +224,9 @@ impl Default for TaskConfig {
             cancel_wait: Duration::from_secs(3),
             shutdown_wait: Duration::from_secs(5),
             spill_threshold: 256 * 1024,
+            callback_workers: 2,
+            callback_queue_bytes: 64 << 20,
+            callback_pending_per_user: 32,
         }
     }
 }
@@ -406,12 +440,46 @@ struct Shared {
     st: Mutex<Inner>,
     /// Signalled whenever a task finishes or a runner exits.
     changed: Condvar,
+    /// The runner and callback threads started, for
+    /// [`TaskManager::join_threads`] (finished ones are dropped as new
+    /// ones start).
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         locked(&self.st)
     }
+}
+
+/// Start a runner (`callbacks`: a callback thread) of `shared`'s pools, its
+/// handle kept for [`TaskManager::join_threads`]. The caller counted it in
+/// its pool already.
+fn spawn_pool_thread(shared: &Arc<Shared>, callbacks: bool) -> std::io::Result<()> {
+    let shared2 = Arc::clone(shared);
+    // The stack of the HTTP workers: an operation parses and evaluates here
+    // what a synchronous request does on a worker (review design#8).
+    let thread = std::thread::Builder::new()
+        .name(
+            if callbacks {
+                "gstore-callback"
+            } else {
+                "gstore-task"
+            }
+            .to_string(),
+        )
+        .stack_size(crate::server::WORKER_STACK_SIZE)
+        .spawn(move || {
+            if callbacks {
+                callback_runner(shared2)
+            } else {
+                runner(shared2)
+            }
+        })?;
+    let mut threads = locked(&shared.threads);
+    threads.retain(|t| !t.is_finished());
+    threads.push(thread);
+    Ok(())
 }
 
 struct Inner {
@@ -423,9 +491,16 @@ struct Inner {
     queue: VecDeque<Job>,
     /// Live runner threads.
     workers: usize,
-    /// Asynchronous operations taken off the queue and not yet done
-    /// (callback delivery included).
+    /// Asynchronous operations taken off the queue and not yet done.
     active: usize,
+    /// Callbacks waiting for a callback thread.
+    callbacks: VecDeque<Delivery>,
+    /// The bytes of the bodies `callbacks` hold in memory.
+    callback_bytes: usize,
+    /// Live callback threads.
+    callback_workers: usize,
+    /// Callbacks being delivered.
+    delivering: usize,
     closed: bool,
     last_ms: u64,
     seq: u64,
@@ -449,6 +524,34 @@ struct Job {
     on_finish: Option<FinishHook>,
 }
 
+/// A finished operation's callback, waiting for a callback thread.
+struct Delivery {
+    id: u64,
+    /// The operation's user (for the per-user bound of the queue).
+    user: String,
+    url: String,
+    body: DeliveryBody,
+}
+
+/// What a callback POSTs: the result envelope, kept in memory, or — a
+/// result spilled to the task directory — its file, read when it is
+/// delivered (round-2 review: a queued callback no longer pins a spilled
+/// result in memory).
+enum DeliveryBody {
+    Inline(Vec<u8>),
+    File(PathBuf),
+}
+
+impl DeliveryBody {
+    /// The bytes it holds in memory while queued.
+    fn queued_bytes(&self) -> usize {
+        match self {
+            DeliveryBody::Inline(b) => b.len(),
+            DeliveryBody::File(_) => 0,
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -463,6 +566,14 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 impl Inner {
+    /// No operation queued or running, no callback waiting or in delivery.
+    fn idle(&self) -> bool {
+        self.queue.is_empty()
+            && self.active == 0
+            && self.callbacks.is_empty()
+            && self.delivering == 0
+    }
+
     /// The next `opt_id` (see the module docs): strictly increasing, also
     /// when the clock steps back or a millisecond's 4096 sequence numbers
     /// run out (the timestamp part then runs ahead of the clock).
@@ -600,6 +711,43 @@ fn remove_files(files: Vec<PathBuf>) {
     }
 }
 
+impl TaskManager {
+    /// Remove the spilled results in `dir` (`<opt_id>.json`, see the module
+    /// docs) that belong to no task of this manager — left behind by an
+    /// earlier run of the server (review gapi#13). The results of this
+    /// manager's tasks, running ones included, stay: a task is registered
+    /// before its result is written, and a result leaves with its task.
+    /// Returns how many files were removed.
+    pub fn remove_orphan_results(&self, dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let spilled: Vec<(u64, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| {
+                let name = e.file_name();
+                let id = name.to_str()?.strip_suffix(".json")?;
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some((id.parse().ok()?, e.path()))
+            })
+            .collect();
+        let orphans: Vec<PathBuf> = {
+            let st = self.shared.lock();
+            spilled
+                .into_iter()
+                .filter(|(id, _)| !st.tasks.contains_key(id))
+                .map(|(_, path)| path)
+                .collect()
+        };
+        let removed = orphans.len();
+        remove_files(orphans);
+        removed
+    }
+}
+
 impl Default for TaskManager {
     fn default() -> TaskManager {
         TaskManager::new(TaskConfig::default())
@@ -619,11 +767,16 @@ impl TaskManager {
                     queue: VecDeque::new(),
                     workers: 0,
                     active: 0,
+                    callbacks: VecDeque::new(),
+                    callback_bytes: 0,
+                    callback_workers: 0,
+                    delivering: 0,
                     closed: false,
                     last_ms: 0,
                     seq: 0,
                 }),
                 changed: Condvar::new(),
+                threads: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -759,11 +912,7 @@ impl TaskManager {
         };
         remove_files(files);
         if spawn {
-            let shared = Arc::clone(&self.shared);
-            let started = std::thread::Builder::new()
-                .name("gstore-task".to_string())
-                .spawn(move || runner(shared));
-            if let Err(e) = started {
+            if let Err(e) = spawn_pool_thread(&self.shared, false) {
                 let mut st = self.shared.lock();
                 st.workers -= 1;
                 if st.workers == 0 {
@@ -888,10 +1037,59 @@ impl TaskManager {
         self.shared.lock().closed
     }
 
-    /// Whether no asynchronous operation is queued or running.
-    pub fn async_idle(&self) -> bool {
+    /// The callbacks waiting for a callback thread, and the bytes of result
+    /// bodies they hold in memory (monitoring and tests).
+    #[doc(hidden)]
+    pub fn queued_callbacks(&self) -> (usize, usize) {
         let st = self.shared.lock();
-        st.queue.is_empty() && st.active == 0
+        (st.callbacks.len(), st.callback_bytes)
+    }
+
+    /// Whether no asynchronous operation is queued or running (callback
+    /// deliveries included).
+    pub fn async_idle(&self) -> bool {
+        self.shared.lock().idle()
+    }
+
+    /// Join the runner and callback threads once they have left their pools
+    /// (they do when no work is left), waiting at most `timeout` for that;
+    /// returns whether every thread was joined. A thread still busy then (an
+    /// operation that ignores its cancel, a delivery to a slow callback
+    /// host) is left to finish on its own. For a shutdown, after
+    /// [`close`](Self::close) and [`wait_async_idle`](Self::wait_async_idle)
+    /// (review conc#14: no thread of a stopped server outlives it).
+    pub fn join_threads(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.shared.lock();
+        let left = loop {
+            if st.workers == 0 && st.callback_workers == 0 {
+                break true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            st = self
+                .shared
+                .changed
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        drop(st);
+        let threads = std::mem::take(&mut *locked(&self.shared.threads));
+        let mut all = true;
+        for thread in threads {
+            // Out of its pool, a thread only returns (or is parked there by
+            // a test, `crate::exit_park`).
+            if left || thread.is_finished() {
+                crate::exit_park::joining(thread.thread());
+                let _ = thread.join();
+            } else {
+                all = false;
+            }
+        }
+        all
     }
 
     /// Wait up to `timeout` until no asynchronous operation is queued or
@@ -900,7 +1098,7 @@ impl TaskManager {
         let deadline = Instant::now() + timeout;
         let mut st = self.shared.lock();
         loop {
-            if st.queue.is_empty() && st.active == 0 {
+            if st.idle() {
                 return true;
             }
             let now = Instant::now();
@@ -917,26 +1115,236 @@ impl TaskManager {
     }
 }
 
+/// The bookkeeping of a runner or callback thread, kept right if the thread
+/// unwinds (review gapi#20): only the operation itself runs under
+/// `catch_unwind`, so a panic in what follows it — the result's
+/// serialization and spill, the finish hook, a callback delivery — would
+/// otherwise leave a runner counted that no longer exists (after `workers`
+/// of them no runner would ever start again) and an operation counted as
+/// running (`wait_async_idle` waiting out its whole timeout).
+struct ThreadSlot {
+    shared: Arc<Shared>,
+    /// Which pool the thread belongs to.
+    callbacks: bool,
+    /// The operation (or delivery) in progress, if any.
+    busy: Option<u64>,
+    /// The thread left its pool normally (its count already taken back).
+    left: bool,
+}
+
+impl ThreadSlot {
+    fn new(shared: Arc<Shared>, callbacks: bool) -> ThreadSlot {
+        ThreadSlot {
+            shared,
+            callbacks,
+            busy: None,
+            left: false,
+        }
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        if self.left && self.busy.is_none() {
+            return;
+        }
+        // Unwinding: give back what the thread held, and end an operation
+        // the panic interrupted before its outcome was recorded.
+        let mut st = self.shared.lock();
+        if let Some(id) = self.busy {
+            if self.callbacks {
+                st.delivering -= 1;
+            } else {
+                st.active -= 1;
+                let running = st
+                    .tasks
+                    .get(&id)
+                    .is_some_and(|r| r.info.state == TaskState::Running);
+                if running {
+                    if let Some(r) = st.tasks.get_mut(&id) {
+                        r.info.status_code = Some(Status::OperationFailed.code());
+                        r.info.status_msg =
+                            "internal server error: the operation's runner panicked".to_string();
+                    }
+                    st.end(id, TaskState::Failed);
+                }
+            }
+        }
+        // A thread that dies is replaced if work is waiting (a submission
+        // made while it was dying counted it as alive and started none).
+        let mut respawn = false;
+        if !self.left {
+            if self.callbacks {
+                st.callback_workers -= 1;
+                respawn = !st.callbacks.is_empty();
+                if respawn {
+                    st.callback_workers += 1;
+                }
+            } else {
+                st.workers -= 1;
+                respawn = !st.queue.is_empty();
+                if respawn {
+                    st.workers += 1;
+                }
+            }
+        }
+        drop(st);
+        if respawn {
+            let callbacks = self.callbacks;
+            if spawn_pool_thread(&self.shared, callbacks).is_err() {
+                let mut st = self.shared.lock();
+                if callbacks {
+                    st.callback_workers -= 1;
+                } else {
+                    st.workers -= 1;
+                }
+            }
+        }
+        self.shared.changed.notify_all();
+    }
+}
+
 /// A runner thread: run queued operations until the queue is empty.
 fn runner(shared: Arc<Shared>) {
+    let mut slot = ThreadSlot::new(shared, false);
     loop {
         let job = {
-            let mut st = shared.lock();
+            let mut st = slot.shared.lock();
             match st.queue.pop_front() {
                 Some(job) => {
                     st.active += 1;
                     job
                 }
                 None => {
+                    // Leaving under the same lock that found the queue
+                    // empty: a submission now sees one runner fewer and
+                    // starts another.
                     st.workers -= 1;
+                    slot.left = true;
                     drop(st);
-                    shared.changed.notify_all();
+                    slot.shared.changed.notify_all();
+                    crate::exit_park::exiting();
                     return;
                 }
             }
         };
-        run_job(&shared, job);
-        shared.lock().active -= 1;
+        slot.busy = Some(job.id);
+        run_job(&slot.shared, job);
+        slot.busy = None;
+        slot.shared.lock().active -= 1;
+        slot.shared.changed.notify_all();
+    }
+}
+
+/// A callback thread: deliver queued callbacks until the queue is empty.
+fn callback_runner(shared: Arc<Shared>) {
+    let mut slot = ThreadSlot::new(shared, true);
+    loop {
+        let (delivery, config) = {
+            let mut st = slot.shared.lock();
+            match st.callbacks.pop_front() {
+                Some(d) => {
+                    st.callback_bytes = st.callback_bytes.saturating_sub(d.body.queued_bytes());
+                    st.delivering += 1;
+                    (d, st.config.clone())
+                }
+                None => {
+                    st.callback_workers -= 1;
+                    slot.left = true;
+                    drop(st);
+                    slot.shared.changed.notify_all();
+                    crate::exit_park::exiting();
+                    return;
+                }
+            }
+        };
+        slot.busy = Some(delivery.id);
+        let outcome = match &delivery.body {
+            DeliveryBody::Inline(body) => deliver_callback(&delivery.url, body, &config),
+            DeliveryBody::File(path) => match fs::read(path) {
+                Ok(body) => deliver_callback(&delivery.url, &body, &config),
+                Err(e) => format!("failed: reading the result file: {e}"),
+            },
+        };
+        slot.busy = None;
+        let mut st = slot.shared.lock();
+        st.delivering -= 1;
+        if let Some(r) = st.tasks.get_mut(&delivery.id) {
+            r.info.callback_status = Some(outcome);
+        }
+        drop(st);
+        slot.shared.changed.notify_all();
+    }
+}
+
+/// Queue `delivery` for a callback thread (starting one if fewer than
+/// [`TaskConfig::callback_workers`] run). A full queue — by count
+/// ([`TaskConfig::max_pending`]), by the bytes it holds
+/// ([`TaskConfig::callback_queue_bytes`]) or by the user's own count
+/// ([`TaskConfig::callback_pending_per_user`]) — records the callback as
+/// failed without attempting it.
+fn queue_callback(shared: &Arc<Shared>, delivery: Delivery) {
+    let spawn = {
+        let mut st = shared.lock();
+        let max = st.config.max_pending.max(1);
+        let max_bytes = st.config.callback_queue_bytes;
+        let per_user = st.config.callback_pending_per_user.max(1);
+        let bytes = delivery.body.queued_bytes();
+        let refusal = if st.callbacks.len() >= max {
+            Some(format!(
+                "failed: too many callbacks are waiting for delivery (at most {max})"
+            ))
+        } else if st
+            .callbacks
+            .iter()
+            .filter(|d| d.user == delivery.user)
+            .count()
+            >= per_user
+        {
+            Some(format!(
+                "failed: too many of this user's callbacks are waiting for delivery (at most \
+                 {per_user})"
+            ))
+        } else if st.callback_bytes.saturating_add(bytes) > max_bytes {
+            Some(format!(
+                "failed: the callbacks waiting for delivery hold too many bytes (at most \
+                 {max_bytes})"
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            if let Some(r) = st.tasks.get_mut(&delivery.id) {
+                r.info.callback_status = Some(why);
+            }
+            return;
+        }
+        st.callback_bytes += bytes;
+        st.callbacks.push_back(delivery);
+        let spawn = st.callback_workers < st.config.callback_workers.max(1);
+        if spawn {
+            st.callback_workers += 1;
+        }
+        spawn
+    };
+    if !spawn {
+        return;
+    }
+    if let Err(e) = spawn_pool_thread(shared, true) {
+        let mut st = shared.lock();
+        st.callback_workers -= 1;
+        if st.callback_workers == 0 {
+            // Nobody would deliver them: record them as failed.
+            let stranded: Vec<Delivery> = st.callbacks.drain(..).collect();
+            st.callback_bytes = 0;
+            for d in stranded {
+                if let Some(r) = st.tasks.get_mut(&d.id) {
+                    r.info.callback_status =
+                        Some(format!("failed: cannot start a callback thread: {e}"));
+                }
+            }
+        }
+        drop(st);
         shared.changed.notify_all();
     }
 }
@@ -1030,10 +1438,18 @@ fn run_job(shared: &Arc<Shared>, job: Job) {
         }
         _ => TaskResult::Json(envelope),
     };
-    let (config, info) = {
+    // What a callback will POST: a spilled result by its file (read when it
+    // is delivered), else the text itself.
+    let callback_body = job.callback.as_ref().map(|_| match &result {
+        TaskResult::File(path) => DeliveryBody::File(path.clone()),
+        TaskResult::Json(_) => DeliveryBody::Inline(text.into_bytes()),
+    });
+    let mut user = String::new();
+    let info = {
         let mut st = shared.lock();
         let cancelled = job.cancel.load(Ordering::Relaxed);
         if let Some(r) = st.tasks.get_mut(&job.id) {
+            user.clone_from(&r.info.user);
             r.info.status_code = Some(code);
             r.info.status_msg = msg;
             r.info.success_num = success_num;
@@ -1055,22 +1471,36 @@ fn run_job(shared: &Arc<Shared>, job: Job) {
         // Taken before the prune, which may already retire it.
         let info = st.tasks.get(&job.id).map(Inner::snapshot);
         let files = st.prune();
-        let config = st.config.clone();
         drop(st);
         remove_files(files);
-        (config, info)
+        info
     };
     if let (Some(hook), Some(info)) = (job.on_finish, info) {
         let _ = catch_unwind(AssertUnwindSafe(|| hook(&info)));
     }
     shared.changed.notify_all();
-    if let Some(url) = job.callback {
-        let outcome = deliver_callback(&url, text.as_bytes(), &config);
-        if let Some(r) = shared.lock().tasks.get_mut(&job.id) {
-            r.info.callback_status = Some(outcome);
-        }
+    #[cfg(test)]
+    if job.operation == PANIC_AFTER_JOB {
+        panic!("test-triggered panic outside the operation's catch_unwind");
+    }
+    // Delivered by a callback thread, not this runner (review gapi#12).
+    if let (Some(url), Some(body)) = (job.callback, callback_body) {
+        queue_callback(
+            shared,
+            Delivery {
+                id: job.id,
+                user,
+                url,
+                body,
+            },
+        );
     }
 }
+
+/// The operation name that makes [`run_job`] panic after the operation ran
+/// (outside its `catch_unwind`), for the unwind-guard test.
+#[cfg(test)]
+const PANIC_AFTER_JOB: &str = "__test_panic_after_job__";
 
 /// POST a finished operation's result to its callback URL (upstream
 /// `HttpUtil::Post` with `Content-Type: application/json`); returns the
@@ -1136,6 +1566,8 @@ pub fn check_callback_url(url: &str, allow_local: bool) -> Result<(), String> {
 /// becomes the task's result. Answers `{"StatusCode":0,"StatusMsg":"Operation
 /// Success.","opt_id":"…"}` at once.
 pub(crate) fn run_async(ctx: &mut Ctx<'_>, spec: &OpSpec, params: &Params) -> GResp {
+    // Results an earlier run left under <root>/tasks (review gapi#13).
+    super::ops_file::sweep_files(ctx);
     let callback = params.non_empty("callback");
     if let Some(url) = &callback {
         let allow_local = ctx.inner.tasks.config().callback_allow_local;
@@ -1160,12 +1592,14 @@ pub(crate) fn run_async(ctx: &mut Ctx<'_>, spec: &OpSpec, params: &Params) -> GR
     let mut params = params.clone();
     params.set("async", false);
     let handler = spec.handler;
-    let (remote_ip, op, user, db_name, inner_request, config) = (
+    let local_trusted = ctx.local_trusted;
+    let (remote_ip, op, user, db_name, inner_request, session_auth, config) = (
         ctx.remote_ip.clone(),
         ctx.op.clone(),
         ctx.user.clone(),
         ctx.db_name.clone(),
         ctx.inner_request,
+        ctx.session_auth,
         ctx.config.clone(),
     );
     let task_spec = TaskSpec {
@@ -1200,10 +1634,12 @@ pub(crate) fn run_async(ctx: &mut Ctx<'_>, spec: &OpSpec, params: &Params) -> GR
             inner: &inner,
             req: &req,
             remote_ip,
+            local_trusted,
             op,
             user,
             db_name,
             inner_request,
+            session_auth,
             config,
             started: Instant::now(),
         };
@@ -1254,6 +1690,36 @@ mod tests {
 
     fn wait_state(m: &TaskManager, id: u64) -> TaskState {
         m.wait_finished(id, Duration::from_secs(10)).unwrap()
+    }
+
+    /// review gapi#20: a panic in a runner outside the operation's
+    /// `catch_unwind` gives its runner slot back, so the next operation
+    /// still gets a runner (with one runner configured, it would otherwise
+    /// never run) and the manager becomes idle again.
+    #[test]
+    fn a_runner_that_panics_outside_the_operation_gives_its_slot_back() {
+        let m = TaskManager::new(TaskConfig {
+            workers: 1,
+            ..TaskConfig::default()
+        });
+        let spec = |op: &str| TaskSpec {
+            operation: op.to_string(),
+            ..TaskSpec::default()
+        };
+        let ok = || -> TaskJob { Box::new(|_| Json::obj().with("StatusCode", 0)) };
+        let doomed = m.submit(spec(PANIC_AFTER_JOB), ok()).unwrap();
+        let guard = Duration::from_secs(60);
+        assert_eq!(m.wait_finished(doomed, guard), Some(TaskState::Succeeded));
+        let next = m.submit(spec("next"), ok()).unwrap();
+        assert_eq!(
+            m.wait_finished(next, guard),
+            Some(TaskState::Succeeded),
+            "a runner was started for the next operation"
+        );
+        assert!(
+            m.wait_async_idle(guard),
+            "nothing is left counted as running"
+        );
     }
 
     #[test]
@@ -1464,11 +1930,19 @@ mod tests {
 
     #[test]
     fn query_and_large_results_spill_to_files_removed_on_prune() {
+        /// Removes the directory, also when the test fails.
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!(
             "gstore_tasks_spill_{}_{}",
             std::process::id(),
             now_ms()
         ));
+        let _cleanup = Cleanup(dir.clone());
         let m = TaskManager::new(TaskConfig {
             max_finished: 1,
             spill_threshold: 64,
@@ -1506,6 +1980,14 @@ mod tests {
             m.get(q).is_none(),
             "max_finished = 1 dropped the older result"
         );
+        // The runner retires `q` under the lock but deletes its file after
+        // releasing it, and `wait_state` can return in between. The runner
+        // counts as active until the deletion is done, so wait for that
+        // rather than sampling the file early.
+        assert!(
+            m.wait_async_idle(Duration::from_secs(10)),
+            "the runner finished small's job"
+        );
         assert!(!file.exists(), "and removed its file");
         let big = m
             .submit(
@@ -1515,7 +1997,6 @@ mod tests {
             .unwrap();
         assert_eq!(wait_state(&m, big), TaskState::Succeeded);
         assert!(matches!(m.result(big), Some(TaskResult::File(_))));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1548,19 +2029,22 @@ mod tests {
             ..TaskConfig::default()
         });
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
         let first = m
             .submit(
                 TaskSpec::default(),
                 Box::new(move |_| {
-                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                    let _ = started_tx.send(());
+                    let _ = rx.recv_timeout(Duration::from_secs(60));
                     Json::obj()
                 }),
             )
             .unwrap();
-        // Wait until the runner took it, then fill the queue.
-        while m.shared.lock().active == 0 {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        // Wait until the runner took it (a latch: the job says so), then
+        // fill the queue.
+        started
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the runner never took the first job");
         let second = m
             .submit(TaskSpec::default(), Box::new(|_| Json::obj()))
             .unwrap();
@@ -1583,45 +2067,123 @@ mod tests {
         assert_eq!(m.get(second).unwrap().state, TaskState::Cancelled);
     }
 
+    /// review gapi#21: this test used to post to a closed loopback port
+    /// with the default `callback_allow_local = false`, so it only ever saw
+    /// the host-local refusal — never a transport error nor the retry. Now
+    /// each path is pinned on its own: the refusal (nothing connects), a
+    /// transport error retried and reported, and a 5xx that a retry
+    /// recovers from.
     #[test]
     fn callbacks_report_delivery_failures() {
-        let m = TaskManager::new(TaskConfig {
-            callback_timeout: Duration::from_secs(2),
-            callback_retries: 1,
-            ..TaskConfig::default()
-        });
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
+        use std::io::{Read as _, Write as _};
+        let deliver = |config: TaskConfig, url: String| {
+            let m = TaskManager::new(config);
+            let id = m
+                .submit(
+                    TaskSpec {
+                        callback: Some(url),
+                        ..TaskSpec::default()
+                    },
+                    Box::new(|_| Json::obj()),
+                )
+                .unwrap();
+            assert_eq!(
+                m.get(id).unwrap().callback_status.as_deref(),
+                Some("pending")
+            );
+            assert!(m.wait_async_idle(Duration::from_secs(60)));
+            let info = m.get(id).unwrap();
+            assert_eq!(
+                info.state,
+                TaskState::Succeeded,
+                "a callback's outcome does not change the task's"
+            );
+            info.callback_status.unwrap()
         };
-        let id = m
-            .submit(
-                TaskSpec {
-                    callback: Some(format!("http://127.0.0.1:{port}/cb")),
-                    ..TaskSpec::default()
-                },
-                Box::new(|_| Json::obj()),
-            )
-            .unwrap();
-        assert_eq!(
-            m.get(id).unwrap().callback_status.as_deref(),
-            Some("pending")
-        );
-        assert!(m.wait_async_idle(Duration::from_secs(10)));
-        let info = m.get(id).unwrap();
-        assert_eq!(
-            info.state,
-            TaskState::Succeeded,
-            "a failed callback does not fail the task"
+        let config = |allow_local: bool| TaskConfig {
+            callback_timeout: Duration::from_secs(10),
+            callback_retries: 1,
+            callback_allow_local: allow_local,
+            ..TaskConfig::default()
+        };
+
+        // The default refuses a host-local callback before connecting.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = deliver(config(false), format!("http://127.0.0.1:{port}/cb"));
+        assert!(
+            status.starts_with("failed:") && status.contains("host-local"),
+            "{status}"
         );
         assert!(
-            info.callback_status
-                .as_deref()
-                .unwrap()
-                .starts_with("failed:"),
-            "{:?}",
-            info.callback_status
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "nothing connected to the refused callback"
         );
+        drop(listener);
+
+        // Allowed, a transport error (nothing listens: port 0, which nothing
+        // can listen on — a port bound and released here could be taken by
+        // a server another test binds meanwhile, round-5 review follow-up of
+        // tests-a#7) is retried, then reported.
+        let status = deliver(config(true), "http://127.0.0.1:0/cb".to_string());
+        assert!(
+            status.starts_with("failed:")
+                && !status.contains("host-local")
+                && !status.contains("invalid"),
+            "{status}"
+        );
+
+        // A 5xx is retried, and a retry that succeeds is a delivery.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for status in ["503 Service Unavailable", "200 OK"] {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Head, then a body of its Content-Length.
+                let body_len = loop {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "the request ended early");
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        break end + 4 + len;
+                    }
+                };
+                while req.len() < body_len {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "the body ended early");
+                    req.extend_from_slice(&buf[..n]);
+                }
+                bodies.push(String::from_utf8_lossy(&req).into_owned());
+                s.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            }
+            bodies
+        });
+        let status = deliver(config(true), format!("http://127.0.0.1:{port}/cb"));
+        assert_eq!(status, "delivered (HTTP 200)");
+        let bodies = receiver.join().unwrap();
+        assert_eq!(bodies.len(), 2, "one failed attempt, one retry");
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b.starts_with("POST /cb HTTP/1.1\r\n")),
+            "{bodies:?}"
+        );
+        assert_eq!(bodies[0], bodies[1], "the retry posts the same result");
+
         assert!(check_callback_url("http://127.0.0.1:1/x", true).is_ok());
         assert!(check_callback_url("http://example.com:1/x", false).is_ok());
         assert!(check_callback_url("http://10.1.2.3/x", false).is_ok());

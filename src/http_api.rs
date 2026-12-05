@@ -30,7 +30,13 @@
 //!   are written only inside the server's backup directory (`<root>/backups`,
 //!   or `conf.ini`'s `backup_path`) and never over another database's files;
 //!   `/restore` reads from there, or from a directory the [`LoadPolicy`]
-//!   allows.
+//!   allows. `/export` shares the `/api` `export`'s serializer (N-Quads when
+//!   a named graph holds a triple) and streams it as a cancellable task.
+//! * **Errors** — one classification for every protocol layer
+//!   (`OpErrorKind::of`, review design#3): a lock another process holds
+//!   is `409` on every endpoint, a storage failure `500`, a cancelled or
+//!   timed-out statement `503`, a syntax error `400`; `/api` keeps HTTP 200
+//!   and its `StatusCode`s.
 //! * **Batch operations** — `/batchInsert`, `/batchRemove`: the payload is
 //!   parsed as RDF (N-Triples, or Turtle) and the ground triples are applied
 //!   directly — no SPARQL text is ever built from user input.
@@ -54,9 +60,17 @@
 //! that changed data — is saved to `<root>/<name>.db` before it is
 //! acknowledged. An UPDATE that fails part-way counts as a write too: its
 //! operations before the failing one stay applied (the error says so), so they
-//! are saved like any other change. With the policy off, changes stay in
-//! memory until `/checkpoint` (which always forces a save), `/unload` (which
-//! saves a dirty database before dropping it) or a graceful shutdown.
+//! are saved like any other change. A write whose save (or, with the policy
+//! off, whose commit point) fails is never acknowledged: it stays applied in
+//! memory but is answered as a failure, `"applied in memory but not durable:
+//! <cause>"` — HTTP 500 on the REST endpoints, HTTP 200 with `StatusCode` 1005
+//! on `/api`. An in-memory snapshot database saves it with its next successful
+//! save; an on-disk database whose commit point failed is broken until it is
+//! reopened (`/unload` + `/load`), which discards those writes
+//! ([`Database::storage_failure`]). With the policy off,
+//! changes stay in memory until `/checkpoint` (which always forces a save),
+//! `/unload` (which saves a dirty database before dropping it) or a graceful
+//! shutdown.
 //!
 //! **Graceful shutdown.** [`ApiServer::shutdown`] (or a
 //! [`ShutdownHandle`] — e.g. wired to `SIGINT`/`SIGTERM` with
@@ -136,8 +150,16 @@
 //! (bounded, [`TaskConfig::shutdown_wait`]).
 //!
 //! **Transactions.** At most one transaction is open per database, owned by
-//! the user who began it: only that user (or `root`) may `/tquery`, `/commit`
-//! or `/rollback` it. While it is open, every non-transactional write to that
+//! the user who began it: only that user (or a superuser — `root`, or a user
+//! with the `admin` privilege) may `/tquery`, `/commit` or `/rollback` it,
+//! and the owner may roll it back whatever their current privileges. One
+//! idle (no statement running) for `txn_idle_timeout` seconds (default 600,
+//! `0` never), or whose owner was deleted, is rolled back and logged as
+//! aborted — by the next `/begin` on its database, the next request, or a
+//! background pass (see `ApiInner::reap_idle_txns`). A commit is answered
+//! as what happened: committed, rolled back when its commit point failed,
+//! or applied but not durable when it could no longer be undone
+//! ([`Database::commit_checked`]). While it is open, every non-transactional write to that
 //! database (`/update`, `/batch*`, `/upload`, …) is rejected with `409` rather
 //! than silently joining the transaction, and every non-transactional read is
 //! answered from a snapshot of the committed state taken at `/begin`, so no
@@ -147,7 +169,8 @@
 //! (an open transaction that wrote holds the begin-time copy until it ends);
 //! a Stream-mode on-disk database's snapshot is a read view of its store,
 //! which the commit expires (reads in flight are cancelled and re-run on the
-//! committed state); a RocksDB database is still copied whole. `/begin`
+//! committed state); a RocksDB database is still copied whole, under the
+//! shared guard (its readers go on meanwhile). `/begin`
 //! accepts gStore's `isolevel`
 //! (`1` SERIALIZABLE — the default, `2` SNAPSHOT, `3` READ_COMMITTED, see
 //! [`TxnIsolation`]); with a single writer every level is honoured. Like
@@ -157,7 +180,9 @@
 //! on several databases (without it the id must be open on exactly one and
 //! not recently ended on another — a retried `/commit` — else `409`).
 //! Unknown transaction ids are `404`; committing or rolling back a finished
-//! one is `409`.
+//! one is `409` (also when it ended in an earlier load of the database). The
+//! transaction log's `<begin>_<tid>` form is accepted too and names only the
+//! transaction that began then.
 //!
 //! **Upstream protocol.** The same server also speaks upstream gStore 1.4's
 //! own protocol — `GET|POST /api` (and `POST /`, `GET /?operation=…`) with an
@@ -181,7 +206,9 @@
 //! **Auth.** Every endpoint except `/login` requires a caller identity, supplied
 //! either as HTTP Basic credentials (validated against the user store) or as a
 //! session token from `/login` (carried via `Authorization: Bearer …`, an
-//! `X-Session-Token` header, or a `session=`/`token=` parameter). Lacking a
+//! `X-Session-Token` header, or a `session=`/`token=` parameter of the URL —
+//! never of the body). Root's default password is accepted from local
+//! clients only (see `server::peer_is_trusted_local`). Lacking a
 //! valid identity is `401`; lacking the required privilege is `403`.
 //! Privileges are those of the system store ([`crate::sysdb`]) and decided
 //! by the same rules as the `/api` layer: each endpoint counts as the
@@ -190,8 +217,13 @@
 //! with `db_name=`, else on every database); `/build` and `/drop` are
 //! reserved to `root` (and `admin` users), as upstream.
 //!
-//! As with [`crate::server`], real TLS is out of scope — terminate HTTPS in a
-//! reverse proxy and do not send credentials over plain `http://` in production.
+//! **HTTPS.** As with [`crate::server`], a build with the optional `tls`
+//! feature terminates TLS in-process: `ApiServer::serve_forever_tls` with
+//! a `rustls::ServerConfig` from `crate::server::load_tls_config`
+//! (`gserver --tls-cert FILE --tls-key FILE`; a `gserver` built without the
+//! feature refuses those options). The default, dependency-free build
+//! speaks plain HTTP only: terminate HTTPS in front of it with a reverse
+//! proxy, and do not send credentials over plain `http://` in production.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -218,24 +250,28 @@ use crate::gapi::ipfilter::IpFilter;
 use crate::gapi::tasks::{TaskConfig, TaskManager};
 use crate::gapi::GapiConfig;
 use crate::http_users::{
-    CheckedCredentials, CredentialCheck, PasswordForm, Privilege, UserStore, ROOT_USER,
+    CheckedCredentials, CredentialCheck, NewPassword, PasswordForm, Privilege, UserStore, ROOT_USER,
 };
 use crate::kvstore::{DiskReadView, DiskSource, ViewError};
 use crate::model::{Term, Triple};
-use crate::query::engine::CsrProvider;
-use crate::query::{Evaluator, FunctionRegistry, IntegerDivision, QueryResult, TopKOptions};
+use crate::query::engine::EvalProviders;
+use crate::query::{Evaluator, QueryResult};
+// The tests below name it through `use super::*`.
+#[cfg(test)]
+use crate::query::IntegerDivision;
 use crate::reason::rules::RULE_DIR;
 use crate::reason::store::RuleStore;
 use crate::server::{
     err_json, locked, ntriples_body, parse_basic_auth, run_accept_loop, serve_connection,
-    unix_millis, write_response_ext, write_response_maybe_gzip, BadRequest, ConnMeta,
-    CounterSnapshot, DbCounters, HttpOptions, Lifecycle, Request, ShutdownHandle, ShutdownReport,
-    DEFAULT_SHUTDOWN_GRACE, PANIC_MSG,
+    unix_millis, write_response_ext, write_response_maybe_gzip, write_response_streamed,
+    BadRequest, ConnMeta, CounterSnapshot, DbCounters, HttpOptions, Lifecycle, Request,
+    ShutdownHandle, ShutdownReport, DEFAULT_SHUTDOWN_GRACE, PANIC_MSG,
 };
 use crate::sparql_results::{self, json_str, ResultFormat};
 use crate::store::read_scope::ReadScope;
 use crate::store::{TripleSource, TripleStore};
 use crate::sysdb::SysDb;
+use crate::zipio::ExportFormat;
 
 const JSON: &str = "application/json";
 const SPARQL_JSON: &str = "application/sparql-results+json";
@@ -339,6 +375,9 @@ struct Resp {
     ctype: String,
     body: Vec<u8>,
     extra: Vec<(String, String)>,
+    /// A body streamed from a file instead of `body` (a download): copied
+    /// to the connection in bounded chunks by [`ApiInner::handle`].
+    stream: Option<crate::gapi::envelope::FileBody>,
 }
 
 impl Resp {
@@ -348,6 +387,7 @@ impl Resp {
             ctype: ctype.to_string(),
             body,
             extra: Vec::new(),
+            stream: None,
         }
     }
 
@@ -356,15 +396,45 @@ impl Resp {
         Resp::new(200, JSON, status_json(0, msg))
     }
 
-    /// [`ok`](Self::ok) plus an optional `"warning"` (e.g. a failed check_point
-    /// save after an applied write).
-    fn ok_warn(msg: &str, warning: &Option<String>) -> Resp {
+    /// A success that carries a `"warning"`: HTTP 200 `{"StatusCode":0,
+    /// "StatusMsg":msg,"warning":…}` — for an operation that succeeded but
+    /// has something to report (an unload or reopen of a database whose
+    /// on-disk store failed discards its uncommitted changes). Never for a
+    /// write whose save failed: that is [`ok_warn`](Self::ok_warn)'s failure.
+    fn ok_with_warning(msg: &str, warning: &str) -> Resp {
         let body = format!(
             "{{\"StatusCode\":0,\"StatusMsg\":{}{}}}",
             json_str(msg),
-            warn_field(warning)
+            warn_field(&Some(warning.to_string()))
         );
         Resp::new(200, JSON, body.into_bytes())
+    }
+
+    /// The answer to a write: [`ok`](Self::ok) when it is durable, or — when
+    /// `warning` reports that persisting it failed ([`DbSlot::wrote`]) — the
+    /// failure of [`write_outcome`](Self::write_outcome).
+    fn ok_warn(msg: &str, warning: &Option<String>) -> Resp {
+        Resp::write_outcome(msg, "", warning)
+    }
+
+    /// The answer to a write with extra JSON `fields` (`,"key":value…`, or
+    /// empty). Durable (`warning` is `None`): HTTP 200 `{"StatusCode":0,
+    /// "StatusMsg":msg<fields>}`. Applied in memory but not durable (`warning`
+    /// is the [`DbSlot::wrote`] text): a failure, never an acknowledgement —
+    /// HTTP 500 `{"StatusCode":500,"StatusMsg":"applied in memory but not
+    /// durable: <cause>"<fields>,"warning":…}`, the warning kept as the detail
+    /// field earlier clients looked for (review durability#2).
+    fn write_outcome(msg: &str, fields: &str, warning: &Option<String>) -> Resp {
+        let (status, code, msg) = match warning {
+            None => (200, 0, msg),
+            Some(w) => (500, 500, w.as_str()),
+        };
+        let body = format!(
+            "{{\"StatusCode\":{code},\"StatusMsg\":{}{fields}{}}}",
+            json_str(msg),
+            warn_field(warning)
+        );
+        Resp::new(status, JSON, body.into_bytes())
     }
 
     /// A `{"StatusCode":code,"StatusMsg":…}` error envelope at HTTP `status`.
@@ -375,15 +445,32 @@ impl Resp {
 
 impl From<crate::gapi::GResp> for Resp {
     /// An `/api` response: a JSON envelope is always HTTP 200 (see
-    /// [`crate::gapi::envelope`]).
+    /// [`crate::gapi::envelope`]); a file download stays streamed.
     fn from(g: crate::gapi::GResp) -> Resp {
-        let (status, ctype, body, extra) = g.into_parts();
-        Resp {
-            status,
-            ctype,
-            body,
-            extra,
-        }
+        use crate::gapi::envelope::HttpBody;
+        let (status, ctype, body, extra) = g.into_http();
+        let mut resp = match body {
+            HttpBody::Bytes(body) => Resp {
+                status,
+                ctype,
+                body,
+                extra: Vec::new(),
+                stream: None,
+            },
+            HttpBody::File(file) => Resp::stream(status, &ctype, file),
+        };
+        resp.extra = extra;
+        resp
+    }
+}
+
+impl Resp {
+    /// A response whose body is streamed from `file` (its `stream` field):
+    /// a download, sent in bounded chunks.
+    fn stream(status: u16, ctype: &str, file: crate::gapi::envelope::FileBody) -> Resp {
+        let mut resp = Resp::new(status, ctype, Vec::new());
+        resp.stream = Some(file);
+        resp
     }
 }
 
@@ -391,6 +478,11 @@ impl From<crate::gapi::GResp> for Resp {
 fn status_json(code: i64, msg: &str) -> Vec<u8> {
     format!("{{\"StatusCode\":{code},\"StatusMsg\":{}}}", json_str(msg)).into_bytes()
 }
+
+/// How every write that was applied in memory but whose save or commit point
+/// failed is reported (REST, `/api` and the single-database server): the
+/// message starts with this, followed by `": <cause>"`.
+pub(crate) const NOT_DURABLE: &str = "applied in memory but not durable";
 
 /// `,"warning":"…"` when there is a warning, else empty (spliced into a JSON
 /// object just before its closing brace).
@@ -469,15 +561,514 @@ impl TxnIsolation {
 pub(crate) struct Txn {
     /// The database it operates on.
     pub(crate) db: String,
-    /// The user who began it: only they (or `root`) may `/tquery`, `/commit` or
-    /// `/rollback` it.
+    /// The user who began it: only they (or a superuser — `root`, or a user
+    /// with the `admin` privilege) may `/tquery`, `/commit` or `/rollback`
+    /// it; they may roll it back whatever their current privileges.
     pub(crate) owner: String,
     pub(crate) isolation: TxnIsolation,
+    /// When it began (Unix milliseconds): the `<begin>` of the
+    /// `<begin>_<tid>` form the transaction log shows (and the Workbench
+    /// sends back), checked against it (see [`TidRef`]).
+    pub(crate) begun: u128,
+    /// The load generation of its database ([`DbSlot::load_gen`]): ids
+    /// restart at 1 with every load, so it tells the transactions of two
+    /// loads apart.
+    pub(crate) generation: u64,
+    /// The transaction clock ([`TxnReapState::now_ms`]) when its last
+    /// statement ended (or it began): idle from then on.
+    pub(crate) last_active: u64,
+    /// Its statements in flight (counted from before they take the
+    /// database's guard until they release it): a running statement is
+    /// activity, so the transaction is never idle meanwhile.
+    pub(crate) running: u32,
 }
 
 /// How many finished transaction ids are remembered so that a repeated
 /// `/commit` or `/rollback` gets a precise "already committed" error.
 const ENDED_TXN_MEMORY: usize = 1024;
+
+/// A finished transaction ([`ApiState::ended_txns`]). Kept across reloads of
+/// its database: the load generation and the begin time tell a retried
+/// request for it apart from the transaction of the same number a later
+/// load opened.
+pub(crate) struct EndedTxn {
+    pub(crate) db: String,
+    pub(crate) tid: u64,
+    /// Its database's load generation, when known.
+    pub(crate) generation: Option<u64>,
+    /// Its begin time (Unix milliseconds), when known.
+    pub(crate) begun: Option<u128>,
+    /// How it ended ("committed", "rolled back", …).
+    pub(crate) outcome: &'static str,
+}
+
+/// How a transaction that a failed commit rolled back ended.
+const ENDED_COMMIT_ROLLED_BACK: &str = "rolled back after its commit failed";
+/// How a transaction ended whose commit failed after it could no longer be
+/// undone.
+const ENDED_NOT_DURABLE: &str = "left applied but not durable by a failed commit";
+/// How an idle transaction ended.
+const ENDED_IDLE: &str = "rolled back after txn_idle_timeout";
+/// How the transaction of a deleted user ended.
+const ENDED_ORPHAN: &str = "rolled back because its owner was deleted";
+
+/// A transaction id as clients send it: a positive integer, or the
+/// `<begin>_<tid>` form of the transaction log (upstream's Workbench sends
+/// it back), whose begin time must then match the transaction's. One parser
+/// for the REST endpoints and `/api` ([`parse_tid`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TidRef {
+    pub(crate) tid: u64,
+    /// The `<begin>` part (Unix milliseconds), when given.
+    pub(crate) begun: Option<u128>,
+}
+
+impl TidRef {
+    /// A bare id.
+    pub(crate) fn plain(tid: u64) -> TidRef {
+        TidRef { tid, begun: None }
+    }
+}
+
+/// Parse a transaction id ([`TidRef`]): digits only (surrounding
+/// whitespace aside) — no sign, no other separator — and not 0.
+pub(crate) fn parse_tid(raw: &str) -> Option<TidRef> {
+    let raw = raw.trim();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (begun, tid) = match raw.split_once('_') {
+        Some((b, t)) if digits(b) => (Some(b.parse::<u128>().ok()?), t),
+        Some(_) => return None,
+        None => (None, raw),
+    };
+    if !digits(tid) {
+        return None;
+    }
+    let tid = tid.parse::<u64>().ok().filter(|&t| t != 0)?;
+    Some(TidRef { tid, begun })
+}
+
+/// Whether an open transaction may go on, or why it no longer counts as
+/// running (see [`ApiInner::txn_liveness`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxnLiveness {
+    /// Running (or idle for less than `txn_idle_timeout`).
+    Live,
+    /// Idle for `txn_idle_timeout` or longer, no statement in flight.
+    Idle,
+    /// Its owner no longer exists.
+    Orphaned,
+}
+
+impl TxnLiveness {
+    /// How it ends when it is reaped (`None` while live).
+    fn ended_as(self) -> Option<&'static str> {
+        match self {
+            TxnLiveness::Live => None,
+            TxnLiveness::Idle => Some(ENDED_IDLE),
+            TxnLiveness::Orphaned => Some(ENDED_ORPHAN),
+        }
+    }
+}
+
+/// The idle-transaction reaper's state, one per server
+/// ([`ApiInner::txn_reap`]): the earliest idle deadline (read with no lock
+/// on every request), the server's transaction clock, and the periodic
+/// reaper's wake-ups and passes.
+pub(crate) struct TxnReapState {
+    /// The earliest time ([`now_ms`](Self::now_ms)) at which an open
+    /// transaction may have become reapable — idle past `txn_idle_timeout`,
+    /// or found without an owner — `u64::MAX` when none is known. Lowered
+    /// (never raised, see [`arm`](Self::arm)) under the state lock by
+    /// whoever stamps activity, re-computed by each reap pass; a value in
+    /// the past makes the next request run a pass.
+    pub(crate) at: AtomicU64,
+    /// A test-only shift of the transaction clock
+    /// ([`debug_advance_txn_clock`]).
+    skew_ms: AtomicU64,
+    /// The periodic reaper's (wake-ups asked for, the wake-up count seen
+    /// at the start of its last finished pass).
+    beat: Mutex<(u64, u64)>,
+    beat_changed: std::sync::Condvar,
+    /// Whether this server already marked the transactions a previous
+    /// process left `RUNNING` in the transaction log as `ABORTED`.
+    swept: AtomicBool,
+}
+
+impl Default for TxnReapState {
+    fn default() -> TxnReapState {
+        TxnReapState {
+            at: AtomicU64::new(u64::MAX),
+            skew_ms: AtomicU64::new(0),
+            beat: Mutex::new((0, 0)),
+            beat_changed: std::sync::Condvar::new(),
+            swept: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TxnReapState {
+    /// The transaction clock: monotonic milliseconds since the process
+    /// first read it (plus the test skew).
+    pub(crate) fn now_ms(&self) -> u64 {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        let base = BASE.get_or_init(Instant::now);
+        (base.elapsed().as_millis() as u64).saturating_add(self.skew_ms.load(Ordering::SeqCst))
+    }
+
+    /// Make a pass due no later than `at` (called under the state lock, so
+    /// a pass that re-computes the deadline never loses it).
+    pub(crate) fn arm(&self, at: u64) {
+        self.at.fetch_min(at, Ordering::SeqCst);
+    }
+
+    fn beat(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
+        self.beat.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wake the periodic reaper now; returns the wake-up's number.
+    fn wake(&self) -> u64 {
+        let mut beat = self.beat();
+        beat.0 += 1;
+        self.beat_changed.notify_all();
+        beat.0
+    }
+
+    /// A periodic pass that started after wake-up `seen` finished: tell
+    /// whoever waits for one.
+    fn finished_pass(&self, seen: u64) {
+        let mut beat = self.beat();
+        beat.1 = beat.1.max(seen);
+        self.beat_changed.notify_all();
+    }
+}
+
+/// The servers whose transaction lifecycle the hidden test hooks reach, by
+/// root directory (registered when they start serving).
+static TXN_SERVERS: Mutex<Vec<(PathBuf, Weak<ApiInner>)>> = Mutex::new(Vec::new());
+
+/// The serving [`ApiServer`] whose root is `root` (the path it was bound
+/// with), if any.
+fn txn_server(root: &Path) -> Option<Arc<ApiInner>> {
+    let servers = TXN_SERVERS.lock().unwrap_or_else(PoisonError::into_inner);
+    servers
+        .iter()
+        .rev()
+        .filter(|(r, _)| r == root)
+        .find_map(|(_, w)| w.upgrade())
+}
+
+/// Test hook: move the transaction clock of the server serving `root`
+/// forward by `by` — what `txn_idle_timeout` is measured on. Returns whether
+/// such a server is serving.
+#[doc(hidden)]
+pub fn debug_advance_txn_clock(root: &Path, by: Duration) -> bool {
+    match txn_server(root) {
+        Some(inner) => {
+            let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+            inner.txn_reap.skew_ms.fetch_add(ms, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Test hook: wake the periodic idle-transaction reaper of the server
+/// serving `root` now (its explicit trigger; it also runs every
+/// `min(txn_idle_timeout / 4, 30 s)`). Returns the wake-up's number for
+/// [`debug_wait_txn_reaper_pass`], `None` when no such server serves.
+#[doc(hidden)]
+pub fn debug_wake_txn_reaper(root: &Path) -> Option<u64> {
+    txn_server(root).map(|inner| inner.txn_reap.wake())
+}
+
+/// Test hook: wait until the periodic reaper of the server serving `root`
+/// finished a pass that started after wake-up `wake` (from
+/// [`debug_wake_txn_reaper`]) — so it read the transaction clock after
+/// everything the test did before waking it. `hang_guard` bounds the wait;
+/// `false` when it ran out (or no such server serves).
+#[doc(hidden)]
+pub fn debug_wait_txn_reaper_pass(root: &Path, wake: u64, hang_guard: Duration) -> bool {
+    let Some(inner) = txn_server(root) else {
+        return false;
+    };
+    let state = &inner.txn_reap;
+    let (beat, _) = state
+        .beat_changed
+        .wait_timeout_while(state.beat(), hang_guard, |b| b.1 < wake)
+        .unwrap_or_else(PoisonError::into_inner);
+    beat.1 >= wake
+}
+
+/// Where a test can park a step of a transaction or a statement
+/// ([`debug_park_txn`]; the single-database [`Server`](crate::server::Server)
+/// knows the two statement points too).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnParkPoint {
+    /// A statement (inside a transaction or not) is about to wait for its
+    /// database's guard; its `query_timeout` has not started.
+    StatementQueued,
+    /// A statement (inside a transaction or not) holds its database's guard
+    /// and its `query_timeout` has started; it is about to be evaluated.
+    StatementHolding,
+    /// A `/tquery` statement has ended (its activity is stamped) but still
+    /// holds its database's guard.
+    StatementEnded,
+    /// A RocksDB `/begin` is copying the database for its read snapshot,
+    /// holding the shared guard.
+    BeginCapture,
+    /// A RocksDB `/begin` has its copy and holds no guard yet (a write may
+    /// slip in before it registers the transaction).
+    BeginCaptured,
+    /// A RocksDB `/begin` found another `/begin` of the same database
+    /// copying it, and is about to wait for that one to finish (it then
+    /// sees the transaction that one opened, and copies nothing).
+    BeginQueued,
+    /// A `/commit` or `/rollback` was accepted (its transaction was live,
+    /// and it now counts as activity) and is about to wait for the
+    /// database's guard.
+    EndQueued,
+}
+
+/// A parked step: [`wait_parked`](Self::wait_parked) until a thread reaches
+/// it, [`release`](Self::release) to let it (and later ones) go on.
+/// Released and unregistered when dropped.
+#[doc(hidden)]
+pub struct TxnPark {
+    db: String,
+    point: TxnParkPoint,
+    gate: Arc<ParkGate>,
+}
+
+#[derive(Default)]
+struct ParkGate {
+    /// (threads that reached the point, released)
+    state: Mutex<(u64, bool)>,
+    changed: std::sync::Condvar,
+}
+
+/// The parks armed by tests (normally none: one atomic read per point).
+static TXN_PARKS: Mutex<Vec<(String, TxnParkPoint, Arc<ParkGate>)>> = Mutex::new(Vec::new());
+static TXN_PARKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: park every thread that reaches `point` for database `db`
+/// until the returned handle is released or dropped.
+#[doc(hidden)]
+pub fn debug_park_txn(db: &str, point: TxnParkPoint) -> TxnPark {
+    let gate = Arc::new(ParkGate::default());
+    let mut parks = TXN_PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+    parks.push((db.to_string(), point, Arc::clone(&gate)));
+    TXN_PARKS_ARMED.store(true, Ordering::SeqCst);
+    TxnPark {
+        db: db.to_string(),
+        point,
+        gate,
+    }
+}
+
+impl TxnPark {
+    /// Wait (at most `hang_guard`) until a thread is parked here.
+    pub fn wait_parked(&self, hang_guard: Duration) -> bool {
+        self.wait_parked_n(1, hang_guard)
+    }
+
+    /// Wait (at most `hang_guard`) until `n` threads have reached this
+    /// point (parked, or passed it once released).
+    pub fn wait_parked_n(&self, n: u64, hang_guard: Duration) -> bool {
+        let g = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = self
+            .gate
+            .changed
+            .wait_timeout_while(g, hang_guard, |(reached, _)| *reached < n)
+            .unwrap_or_else(PoisonError::into_inner);
+        g.0 >= n
+    }
+
+    /// How many threads have reached this point so far (parked, or passed
+    /// it once released).
+    pub fn parked(&self) -> u64 {
+        self.gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    /// Let the parked thread (and every later one) go on.
+    pub fn release(&self) {
+        let mut g = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.1 = true;
+        self.gate.changed.notify_all();
+    }
+}
+
+impl Drop for TxnPark {
+    fn drop(&mut self) {
+        self.release();
+        let mut parks = TXN_PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+        parks
+            .retain(|(d, p, g)| !(d == &self.db && *p == self.point && Arc::ptr_eq(g, &self.gate)));
+        if parks.is_empty() {
+            TXN_PARKS_ARMED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Park here if a test armed `point` for `db` ([`debug_park_txn`]).
+pub(crate) fn txn_park(db: &str, point: TxnParkPoint) {
+    if !TXN_PARKS_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    let gate = {
+        let parks = TXN_PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+        parks
+            .iter()
+            .find(|(d, p, _)| d == db && *p == point)
+            .map(|(_, _, g)| Arc::clone(g))
+    };
+    let Some(gate) = gate else {
+        return;
+    };
+    let mut g = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+    g.0 += 1;
+    gate.changed.notify_all();
+    while !g.1 {
+        g = gate.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// The periodic idle-transaction reaper of a serving [`ApiServer`] (see
+/// [`ApiInner::start_txn_reaper`]): stopped and joined (bounded) when
+/// dropped.
+pub(crate) struct TxnReaper {
+    inner: Arc<ApiInner>,
+    stop: Arc<AtomicBool>,
+    done: std::sync::mpsc::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TxnReaper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.inner.txn_reap.wake();
+        // Bounded: a pass never waits for a database (it skips busy ones),
+        // so it ends promptly; a rollback it is in the middle of finishes
+        // on its own if this gives up (the thread holds the server). Once
+        // the loop has ended, the thread is joined, so no reaper outlives
+        // `serve_forever` (as its connection workers do not, review
+        // conc#14).
+        if !matches!(
+            self.done.recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            if let Some(thread) = self.thread.take() {
+                crate::exit_park::joining(thread.thread());
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+/// A statement of an open transaction in flight (see
+/// [`ApiInner::txn_statement`]): it counts as activity until it is
+/// [`end`](Self::end)ed (or dropped), which restarts the transaction's idle
+/// clock.
+pub(crate) struct TxnStatement<'a> {
+    inner: &'a ApiInner,
+    db: String,
+    tid: u64,
+    /// The registry entry's load generation when the statement started
+    /// (`None`: no such transaction, or already ended).
+    generation: Option<u64>,
+}
+
+impl TxnStatement<'_> {
+    /// The statement ended: stamp its transaction's activity.
+    fn end(mut self) {
+        self.stamp_end();
+    }
+
+    fn stamp_end(&mut self) {
+        if let Some(generation) = self.generation.take() {
+            let mut st = locked(&self.inner.state);
+            self.inner
+                .txn_activity(&mut st, &self.db, self.tid, generation, false);
+        }
+    }
+}
+
+impl Drop for TxnStatement<'_> {
+    fn drop(&mut self) {
+        self.stamp_end();
+    }
+}
+
+/// The transaction open on a database, as monitoring shows it (see
+/// [`ApiInner::txn_summary`]).
+pub(crate) struct TxnSummary {
+    pub(crate) tid: u64,
+    /// Its begin time (Unix milliseconds).
+    pub(crate) begun: u128,
+    pub(crate) owner: String,
+    pub(crate) isolation: TxnIsolation,
+    /// Seconds since its last statement ended (or it began); `0` while a
+    /// statement runs.
+    pub(crate) idle_secs: u64,
+    /// Its statements in flight.
+    pub(crate) running: u32,
+}
+
+impl TxnSummary {
+    /// As a JSON object.
+    pub(crate) fn to_json(&self) -> crate::json::Json {
+        crate::json::Json::obj()
+            .with("TID", self.tid.to_string())
+            .with("txnlog_TID", format!("{}_{}", self.begun, self.tid))
+            .with("user", self.owner.as_str())
+            .with("isolation", self.isolation.name())
+            .with("begin_time", self.begun.to_string())
+            .with("idle_seconds", self.idle_secs)
+            .with("running_statements", u64::from(self.running))
+    }
+
+    /// `,"transaction":{…}`, spliced into a REST JSON object.
+    fn json_field(&self) -> String {
+        format!(",\"transaction\":{}", self.to_json())
+    }
+}
+
+/// How [`ApiInner::end_txn`] ended a transaction.
+struct TxnEnd {
+    /// For [`ApiState::ended_txns`] ("committed", "rolled back", …).
+    outcome: &'static str,
+    /// For the transaction log.
+    state: TxnState,
+    /// For `txn.log`.
+    logged: &'static str,
+    /// The answer (see [`ApiInner::end_txn`]).
+    result: Result<Option<String>, OpError>,
+}
+
+/// A RocksDB `/begin`'s copy of the database, taken under the shared guard,
+/// with the state it was taken at (see [`ApiInner::begin_txn`]).
+struct CapturedSnapshot {
+    snapshot: ReadSnapshot,
+    mutations: u64,
+    settings_gen: u64,
+}
+
+/// How many times a RocksDB `/begin` copies the database under the shared
+/// guard before it copies it under the exclusive one (see
+/// [`ApiInner::begin_txn`]).
+const BEGIN_CAPTURE_ATTEMPTS: usize = 3;
 
 /// A database's committed state, taken at `/begin`. While a transaction is
 /// open every *non-transactional* read of that database is answered from
@@ -506,24 +1097,21 @@ pub(crate) struct ReadSnapshot {
     named: BTreeMap<u32, TripleStore>,
     /// The committed triple count at `/begin`.
     triples: u64,
-    functions: FunctionRegistry,
-    /// The database's integer-division mode at `/begin`.
-    integer_division: IntegerDivision,
-    /// The database's Top-K / early-termination options at `/begin`.
-    topk: TopKOptions,
     csr: CsrCache,
-    /// Whether `SERVICE` may contact remote endpoints: the database's load
-    /// policy at `/begin` (a server's restricted policy refuses it), so a
-    /// read inside a transaction cannot bypass the `SERVICE` ban.
-    allow_service: bool,
-    /// The database's graph-function output bound at `/begin`.
-    gfun_max_output_bytes: usize,
-    /// The database's PFN limits at `/begin`.
-    pfn_limits: crate::pfn::PfnLimits,
-    /// The database's own PFN caller ([`Database::set_pfn_caller`]; a served
-    /// database has none — the server passes the user per read, see
-    /// [`read_as`](Self::read_as)).
-    pfn: Option<crate::pfn::PfnCaller>,
+    /// The database's evaluation settings at `/begin`
+    /// ([`Database::eval_settings`]), applied to every read of the snapshot
+    /// in one call ([`configure`](Self::configure); review design#9): the
+    /// `SERVICE` policy (a server's restricted policy refuses it,
+    /// `--allow-service` refuses host-local endpoints — a read inside a
+    /// transaction cannot bypass it), the integer-division mode, the Top-K
+    /// options, the graph-function bound, the user-defined functions and
+    /// the PFN limits and own caller (a served database has none — the
+    /// server passes the user per read, see [`read_as`](Self::read_as)).
+    settings: crate::query::engine::EvalSettings,
+    /// The snapshot's dictionary substring index: the database's cached one
+    /// when there was one at `/begin`, else built on the first substring
+    /// query and kept for the next (review design#9: rebuilt per query).
+    string_index: crate::query::engine::StringIndexCell,
 }
 
 impl ReadSnapshot {
@@ -543,6 +1131,94 @@ impl ReadSnapshot {
             None => Ok(stats),
         }
     }
+}
+
+impl ReadSnapshot {
+    /// Write the snapshot to `out` as `format` (`None`: N-Quads when a named
+    /// graph holds a triple, else N-Triples — what
+    /// [`ExportFormat::for_database`] picks for a database), as
+    /// [`crate::zipio::write_export`] writes a database: the default graph's
+    /// statements, then (N-Quads) each named graph's, every term through
+    /// the escaping serializer. Returns the format written and the
+    /// statement count. The REST `/export` of a database whose transaction
+    /// is open (its committed state; review http#11). Inside a
+    /// [`ReadScope`]: a read error fails it (C2). The caller holds the
+    /// database's shared guard, so the transaction cannot commit (and an
+    /// on-disk view expire) meanwhile.
+    fn write_export(
+        &self,
+        format: Option<ExportFormat>,
+        out: &mut dyn Write,
+    ) -> crate::Result<(ExportFormat, u64)> {
+        let format = format.unwrap_or(if self.named.values().any(|g| g.triple_count() > 0) {
+            ExportFormat::NQuads
+        } else {
+            ExportFormat::NTriples
+        });
+        let scope = ReadScope::enter();
+        let mut write = |default: Vec<crate::model::IdTriple>| -> crate::Result<u64> {
+            let mut count = export_triples(&self.dict, &default, None, out)?;
+            if format == ExportFormat::NQuads {
+                for (&gid, graph) in &self.named {
+                    let Some(g) = self.dict.term(gid) else {
+                        continue;
+                    };
+                    let g = crate::model::term::export_key(&g).into_owned();
+                    let triples: Vec<_> = graph.iter_all().collect();
+                    count += export_triples(&self.dict, &triples, Some(&g), out)?;
+                }
+            }
+            Ok(count)
+        };
+        let count = match &self.store {
+            SnapStore::Mem(store) => write(store.iter_all().collect())?,
+            // The dictionary of an on-disk snapshot is read inside the
+            // view's gate only.
+            SnapStore::Disk(view) => view
+                .with_base(|base, _| write(DiskSource::new(base).iter_all()))
+                .map_err(|e| {
+                    GStoreError::Database(format!(
+                        "the transaction's read snapshot could not be exported: {e}"
+                    ))
+                })??,
+        };
+        if let Some(e) = scope.take_error() {
+            return Err(crate::store::read_scope::read_failure(
+                "exporting the transaction's read snapshot",
+                e,
+            ));
+        }
+        drop(scope);
+        out.flush()?;
+        Ok((format, count))
+    }
+}
+
+/// Write the id triples `triples` as N-Triples lines — or N-Quads lines of
+/// graph `graph` (its N-Triples form) — resolving each term in `dict`
+/// (a statement whose term does not resolve is skipped, as
+/// [`crate::zipio::write_export`] does). Returns the number written.
+fn export_triples(
+    dict: &Dictionary,
+    triples: &[crate::model::IdTriple],
+    graph: Option<&str>,
+    out: &mut dyn Write,
+) -> crate::Result<u64> {
+    use crate::model::term::export_key;
+    let mut count = 0;
+    for t in triples {
+        let (Some(s), Some(p), Some(o)) = (dict.term(t.sub), dict.pred(t.pred), dict.term(t.obj))
+        else {
+            continue;
+        };
+        let (s, p, o) = (export_key(&s), export_key(&p), export_key(&o));
+        match graph {
+            Some(g) => writeln!(out, "{s} {p} {o} {g} .")?,
+            None => writeln!(out, "{s} {p} {o} .")?,
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// The default graph of a [`ReadSnapshot`].
@@ -658,16 +1334,18 @@ impl ReadSnapshot {
                 .map(|(&g, s)| (g, s.clone()))
                 .collect(),
             triples: db.triple_num(),
-            functions: db.functions().clone(),
-            integer_division: db.integer_division(),
-            topk: db.topk_options(),
             csr: db
                 .cached_csr()
                 .map_or_else(CsrCache::new, |g| CsrCache::seeded(generation, g)),
-            allow_service: db.load_policy().allow_remote,
-            gfun_max_output_bytes: db.gfun_max_output_bytes(),
-            pfn_limits: db.pfn_limits(),
-            pfn: db.pfn_caller(),
+            settings: db.eval_settings(),
+            // The database's index serves the snapshot's dictionary (a
+            // clone at the same generation) while it is current.
+            string_index: db.cached_string_index().map_or_else(
+                crate::query::engine::StringIndexCell::new,
+                |index| {
+                    crate::query::engine::StringIndexCell::seeded(db.dict().generation(), index)
+                },
+            ),
         })
     }
 
@@ -707,13 +1385,31 @@ impl ReadSnapshot {
                 "updates cannot run against a transaction's read snapshot".into(),
             )));
         }
+        // The caller's PFN fuel count starts from zero for this read (a
+        // retried read gets a new one); the evaluator keeps it (see
+        // `Evaluator::with_settings`).
+        let request_pfn = pfn.map(crate::pfn::PfnCaller::for_query);
+        let pfn = request_pfn.as_ref();
         let q = stmt.query();
         match &self.store {
             SnapStore::Mem(store) => {
                 // The snapshot never changes, so its CSR is cached under one
                 // generation for the transaction's lifetime.
-                let csr = || self.csr.get_or_build(0, || CsrGraph::build(store));
-                let mut eval = self.configure(Evaluator::new(&self.dict, store), &csr, pfn);
+                let flag = cancel.clone();
+                let csr = || {
+                    self.csr.get_or_build_cancellable(0, flag.as_deref(), || {
+                        CsrGraph::build_from_memory(store, flag.as_deref())
+                    })
+                };
+                let string_index = || self.string_index.get(&self.dict, flag.as_deref());
+                let mut eval = self.configure(
+                    Evaluator::new(&self.dict, store),
+                    EvalProviders {
+                        csr: Some(&csr),
+                        string_index: Some(&string_index),
+                    },
+                    pfn,
+                );
                 if let Some(c) = cancel {
                     eval = eval.with_cancel(c);
                 }
@@ -747,8 +1443,16 @@ impl ReadSnapshot {
                             }
                         })
                     };
+                    let string_index = || self.string_index.get(&self.dict, Some(&**gate_cancel));
                     let eval = self
-                        .configure(Evaluator::new(&self.dict, &src), &csr, pfn)
+                        .configure(
+                            Evaluator::new(&self.dict, &src),
+                            EvalProviders {
+                                csr: Some(&csr),
+                                string_index: Some(&string_index),
+                            },
+                            pfn,
+                        )
                         .with_cancel(Arc::clone(gate_cancel));
                     evaluate_in_scope(eval, q)
                 });
@@ -770,29 +1474,23 @@ impl ReadSnapshot {
         }
     }
 
-    /// The snapshot's evaluation settings, applied to `eval`.
+    /// The snapshot's evaluation settings and named graphs, applied to
+    /// `eval` in one call ([`Evaluator::with_settings`], review design#9),
+    /// with the snapshot's caches (`providers`) and the requesting user's
+    /// PFN caller (`pfn`, under the snapshot's PFN limits; `None` falls
+    /// back to the database's own caller).
     fn configure<'a, S: TripleSource>(
         &'a self,
         eval: Evaluator<'a, S>,
-        csr: &'a CsrProvider<'a>,
+        providers: EvalProviders<'a>,
         pfn: Option<&crate::pfn::PfnCaller>,
     ) -> Evaluator<'a, S> {
-        let mut eval = eval
-            .with_service_allowed(self.allow_service)
-            .with_csr_provider(csr)
-            .with_integer_division(self.integer_division)
-            .with_topk_options(self.topk)
-            .with_gfun_max_output_bytes(self.gfun_max_output_bytes);
-        if !self.named.is_empty() {
-            eval = eval.with_named(&self.named);
+        let eval = eval.with_settings(self.settings.clone(), providers, pfn);
+        if self.named.is_empty() {
+            eval
+        } else {
+            eval.with_named(&self.named)
         }
-        if !self.functions.is_empty() {
-            eval = eval.with_functions(self.functions.clone());
-        }
-        if let Some(caller) = pfn.or(self.pfn.as_ref()) {
-            eval = eval.with_pfn(caller.clone().with_limits(self.pfn_limits));
-        }
-        eval
     }
 
     fn triple_num(&self) -> u64 {
@@ -820,11 +1518,13 @@ fn evaluate_in_scope<S: TripleSource>(
 /// only one: an on-disk snapshot read watches its gate's flag (which a
 /// writer raises), and the request's own flag (`/cancel`, a shutdown past
 /// its grace period) is forwarded to it by one shared, lazily started
-/// thread. It polls the registered pairs every few milliseconds, and sleeps
-/// while none is registered. Its lock is a leaf: nothing is called under it.
+/// thread. It polls the registered pairs every few milliseconds and ends
+/// once none is registered (the next registration starts another), so a
+/// stopped server can join it ([`quiesce`](cancel_bridge::quiesce)). Its
+/// lock is a leaf: nothing is called under it.
 mod cancel_bridge {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Duration;
 
     /// How often the registered flags are polled.
@@ -837,20 +1537,26 @@ mod cancel_bridge {
     struct Links {
         next: u64,
         pairs: Vec<Pair>,
+        /// The thread runs (it ends, under the lock, once no pair is left).
         started: bool,
+        /// The latest thread started (joined by [`quiesce`]).
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    fn bridge() -> &'static (Mutex<Links>, Condvar) {
-        static BRIDGE: OnceLock<(Mutex<Links>, Condvar)> = OnceLock::new();
-        BRIDGE.get_or_init(|| (Mutex::new(Links::default()), Condvar::new()))
+    fn bridge() -> &'static Mutex<Links> {
+        static BRIDGE: OnceLock<Mutex<Links>> = OnceLock::new();
+        BRIDGE.get_or_init(|| Mutex::new(Links::default()))
     }
 
     fn run() {
-        let (links, wake) = bridge();
+        let links = bridge();
         let mut g = links.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            while g.pairs.is_empty() {
-                g = wake.wait(g).unwrap_or_else(PoisonError::into_inner);
+            // Idle: end (the next `forward` starts another), so no thread
+            // outlives the reads that needed it (review conc#14).
+            if g.pairs.is_empty() {
+                g.started = false;
+                return;
             }
             for (_, from, to) in &g.pairs {
                 if from.load(Ordering::SeqCst) {
@@ -869,21 +1575,57 @@ mod cancel_bridge {
         if from.load(Ordering::SeqCst) {
             to.store(true, Ordering::SeqCst);
         }
-        let (links, wake) = bridge();
-        let mut g = links.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = bridge().lock().unwrap_or_else(PoisonError::into_inner);
         if !g.started {
             // Without the thread a cancel is honoured only when the read
             // ends (the caller checks its flag then): later, not wrong.
-            g.started = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("gstore-cancel-bridge".into())
                 .spawn(run)
-                .is_ok();
+            {
+                Ok(t) => {
+                    g.started = true;
+                    // An earlier thread has ended (or is about to: it gave
+                    // up the lock with `started` cleared).
+                    g.thread = Some(t);
+                }
+                Err(_) => g.started = false,
+            }
         }
         let id = g.next;
         g.next += 1;
         g.pairs.push((id, Arc::clone(from), Arc::clone(to)));
-        wake.notify_all();
         Forward { id }
+    }
+
+    /// Join the bridge thread if it has nothing left to forward (it ends at
+    /// its next poll then), waiting at most a few polls. A thread still
+    /// forwarding for someone — another server's reads in this process,
+    /// also ones registered meanwhile — is left running.
+    pub(super) fn quiesce() {
+        let thread = {
+            let mut g = bridge().lock().unwrap_or_else(PoisonError::into_inner);
+            if !g.pairs.is_empty() {
+                return;
+            }
+            g.thread.take()
+        };
+        let Some(t) = thread else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + 20 * POLL;
+        while !t.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(POLL / 5);
+        }
+        if t.is_finished() {
+            let _ = t.join();
+        } else {
+            // Busy again: give the handle back (unless a newer one is there).
+            let mut g = bridge().lock().unwrap_or_else(PoisonError::into_inner);
+            if g.thread.is_none() {
+                g.thread = Some(t);
+            }
+        }
     }
 
     /// A registered forwarding, removed when dropped.
@@ -893,8 +1635,7 @@ mod cancel_bridge {
 
     impl Drop for Forward {
         fn drop(&mut self) {
-            let (links, _) = bridge();
-            let mut g = links.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = bridge().lock().unwrap_or_else(PoisonError::into_inner);
             g.pairs.retain(|(id, _, _)| *id != self.id);
         }
     }
@@ -950,6 +1691,11 @@ pub(crate) struct DbSlot {
     /// upstream test scripts address it so. Ownership checks, not
     /// unguessable ids, keep transactions apart.
     pub(crate) next_tid: u64,
+    /// This load's generation: unique per process for every database
+    /// served (a reload gets a new one). Finished transactions are
+    /// remembered with it ([`EndedTxn`]), so ids reused by a later load are
+    /// told apart from theirs.
+    pub(crate) load_gen: u64,
     /// Set once the database was unloaded, dropped or replaced while a request
     /// still held this handle: the slot then holds an empty placeholder that
     /// must never be queried, written or saved (it would overwrite `dir`).
@@ -999,6 +1745,10 @@ pub(crate) struct DbCell {
     /// How an on-disk database answers queries (`None` for the other
     /// layouts; fixed for the slot's life).
     pub(crate) query_mode: Option<crate::db::DiskQueryMode>,
+    /// Held by a RocksDB `/begin` from before its whole-store copy until it
+    /// registered its transaction (or failed): one copy per database at a
+    /// time ([`ApiInner::begin_txn`]).
+    begin_copy: Mutex<()>,
 }
 
 /// What a [`DbCell`]'s directory size was measured for.
@@ -1013,8 +1763,11 @@ struct DiskMeasure {
 }
 
 /// The total size of the files under `dir`, in bytes (`0` when it cannot
-/// be read).
+/// be read). A walk (a readdir and a stat per file): never called with the
+/// server-wide state lock held (review http#13/conc#7), nor with a
+/// database's guard held while others wait for it.
 pub(crate) fn dir_size(dir: &Path) -> u64 {
+    dir_size_park(dir);
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1028,6 +1781,103 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+/// The directory-size parks armed by tests (normally none: one atomic read
+/// per measurement).
+static DIR_SIZE_PARKS: Mutex<Vec<(PathBuf, Arc<ParkGate>)>> = Mutex::new(Vec::new());
+static DIR_SIZE_PARKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// A parked directory measurement ([`debug_park_dir_size`]): released and
+/// unregistered when dropped.
+#[doc(hidden)]
+pub struct DirSizePark {
+    dir: PathBuf,
+    gate: Arc<ParkGate>,
+}
+
+/// Test hook: park every thread that starts measuring the size of `dir`
+/// (the walk behind a served database's `diskUsed`, taken when its handle
+/// is created and after a write) until the returned handle is released or
+/// dropped — so a test can prove what does not wait for the walk.
+#[doc(hidden)]
+pub fn debug_park_dir_size(dir: &Path) -> DirSizePark {
+    let gate = Arc::new(ParkGate::default());
+    let mut parks = DIR_SIZE_PARKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    parks.push((dir.to_path_buf(), Arc::clone(&gate)));
+    DIR_SIZE_PARKS_ARMED.store(true, Ordering::SeqCst);
+    DirSizePark {
+        dir: dir.to_path_buf(),
+        gate,
+    }
+}
+
+impl DirSizePark {
+    /// Wait (at most `hang_guard`) until a thread is parked here.
+    pub fn wait_parked(&self, hang_guard: Duration) -> bool {
+        let g = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = self
+            .gate
+            .changed
+            .wait_timeout_while(g, hang_guard, |(reached, _)| *reached < 1)
+            .unwrap_or_else(PoisonError::into_inner);
+        g.0 >= 1
+    }
+
+    /// Let the parked thread (and every later one) go on.
+    pub fn release(&self) {
+        let mut g = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.1 = true;
+        self.gate.changed.notify_all();
+    }
+}
+
+impl Drop for DirSizePark {
+    fn drop(&mut self) {
+        self.release();
+        let mut parks = DIR_SIZE_PARKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        parks.retain(|(d, g)| !(d == &self.dir && Arc::ptr_eq(g, &self.gate)));
+        if parks.is_empty() {
+            DIR_SIZE_PARKS_ARMED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Park here if a test armed a measurement of `dir` ([`debug_park_dir_size`]).
+fn dir_size_park(dir: &Path) {
+    if !DIR_SIZE_PARKS_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    let gate = {
+        let parks = DIR_SIZE_PARKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        parks
+            .iter()
+            .find(|(d, _)| d == dir)
+            .map(|(_, g)| Arc::clone(g))
+    };
+    let Some(gate) = gate else {
+        return;
+    };
+    let mut g = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+    g.0 += 1;
+    gate.changed.notify_all();
+    while !g.1 {
+        g = gate.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 thread_local! {
@@ -1136,7 +1986,9 @@ impl Drop for SlotWrite<'_> {
 }
 
 impl DbCell {
-    fn new(slot: DbSlot) -> DbCell {
+    /// The cell of `slot`, whose directory measured `disk_bytes` (by
+    /// [`DbSlot::prepare`], before the state lock was taken).
+    fn new(slot: DbSlot, disk_bytes: u64) -> DbCell {
         let counters = DbCounters::default();
         publish_slot(&counters, &slot);
         DbCell {
@@ -1144,7 +1996,7 @@ impl DbCell {
             csr: slot.db.csr_status(),
             counters,
             unpublished: AtomicBool::new(false),
-            disk_bytes: AtomicU64::new(dir_size(&slot.dir)),
+            disk_bytes: AtomicU64::new(disk_bytes),
             disk_measured: Mutex::new(DiskMeasure {
                 asked: (slot.db.mutation_count(), slot.last_save),
                 seq: 0,
@@ -1152,6 +2004,7 @@ impl DbCell {
             }),
             layout: slot.db.storage(),
             query_mode: slot.db.disk_query_mode(),
+            begin_copy: Mutex::new(()),
             slot: RwLock::new(slot),
         }
     }
@@ -1294,22 +2147,84 @@ fn publish_slot(counters: &DbCounters, slot: &DbSlot) {
 /// A shared handle to one loaded database.
 pub(crate) type DbHandle = Arc<DbCell>;
 
+/// A database made ready to be served ([`DbSlot::prepare`]) — its
+/// directory locked and measured — that [`serve`](Self::serve) registers
+/// under the state lock.
+pub(crate) struct PreparedSlot {
+    db: Database,
+    dir: PathBuf,
+    dirty: bool,
+    disk_bytes: u64,
+}
+
+impl PreparedSlot {
+    /// The handle that serves the prepared database, with the server's
+    /// `LOAD` policy and query-evaluation settings installed. Cheap (no
+    /// I/O): it runs under the state lock the handle is registered under,
+    /// so policy and settings installed meanwhile reach it (see the
+    /// `/upload` path) and a request sees the database only once it is
+    /// fully set up.
+    pub(crate) fn serve(self, policy: &LoadPolicy, query: &QuerySettings) -> DbHandle {
+        let PreparedSlot {
+            mut db,
+            dir,
+            dirty,
+            disk_bytes,
+        } = self;
+        db.set_load_policy(policy.clone());
+        db.apply_query_settings(query);
+        Arc::new(DbCell::new(
+            DbSlot {
+                db,
+                dir,
+                dirty,
+                txn: None,
+                next_tid: 1,
+                load_gen: {
+                    static LOAD_GEN: AtomicU64 = AtomicU64::new(1);
+                    LOAD_GEN.fetch_add(1, Ordering::Relaxed)
+                },
+                retired: false,
+                settings_gen: 0,
+                last_save: 0,
+            },
+            disk_bytes,
+        ))
+    }
+}
+
 impl DbSlot {
-    /// A freshly loaded / built / created / restored database: clean when it
-    /// matches what is on disk at `dir`. The server's `LOAD` policy is
-    /// installed on it (clients must not make the server read arbitrary local
-    /// files), and so are its query-evaluation settings (`conf.ini`'s
-    /// `[query]` section: integer division, query cache, Top-K, graph-function
-    /// output bound). Every database the server serves passes through here.
+    /// The handle of a freshly loaded / built / created / restored database
+    /// in one step: [`prepare`](Self::prepare), then
+    /// [`PreparedSlot::serve`] (for tests; the server calls the two itself,
+    /// `prepare` with the state lock released).
+    #[cfg(test)]
     pub(crate) fn handle(
-        mut db: Database,
+        db: Database,
         dir: PathBuf,
         dirty: bool,
         policy: &LoadPolicy,
         query: &QuerySettings,
     ) -> DbHandle {
-        db.set_load_policy(policy.clone());
-        db.apply_query_settings(query);
+        Self::prepare(db, dir, dirty).serve(policy, query)
+    }
+
+    /// Make a freshly loaded / built / created / restored database ready to
+    /// be served from `dir` (clean when it matches what is on disk there):
+    /// every database the server serves passes through here and then
+    /// [`PreparedSlot::serve`], which installs the server's `LOAD` policy
+    /// (clients must not make the server read arbitrary local files) and
+    /// its query-evaluation settings (`conf.ini`'s `[query]` section:
+    /// integer division, query cache, Top-K, graph-function output bound).
+    ///
+    /// This part does the I/O — locking `dir` against other processes and
+    /// measuring its size (a readdir and a stat per file: thousands of
+    /// files for a RocksDB store) — and needs none of the server's state:
+    /// it runs with the state lock released, so no other request
+    /// (`/status`, `/cancel`, a login) waits for it (review
+    /// http#13/conc#7). `serve` finishes the handle under the lock it is
+    /// registered under.
+    pub(crate) fn prepare(mut db: Database, dir: PathBuf, dirty: bool) -> PreparedSlot {
         // Its reasoning rules (`reasonManage`) are those of the directory it
         // is served from — also for a database built or created in memory,
         // which has no home directory — so that its own backups (REST
@@ -1327,16 +2242,13 @@ impl DbSlot {
         if dir.is_dir() {
             let _ = db.hold_dir_lock(&dir);
         }
-        Arc::new(DbCell::new(DbSlot {
+        let disk_bytes = dir_size(&dir);
+        PreparedSlot {
             db,
             dir,
             dirty,
-            txn: None,
-            next_tid: 1,
-            retired: false,
-            settings_gen: 0,
-            last_save: 0,
-        }))
+            disk_bytes,
+        }
     }
 
     /// Retire this slot (its database is being unloaded, dropped or replaced):
@@ -1381,7 +2293,11 @@ impl DbSlot {
         // a database created in memory (`/upload` into a new name) takes the
         // lock before its first save, and keeps it while it is served.
         if !db.holds_dir_lock() {
-            fs::create_dir_all(dir)?;
+            // Created durably: the save below finds the directory there and
+            // syncs only what is inside it (review tests-b#3: the fsync
+            // audit found that a database `/upload` created could lose its
+            // directory entry to a power cut after the success answer).
+            crate::db::fsutil::create_dir_durable(dir)?;
             db.hold_dir_lock(dir)?;
         }
         db.save(dir)
@@ -1389,8 +2305,13 @@ impl DbSlot {
 
     /// Record that a committed write changed data: mark dirty and, under the
     /// check_point policy, save now. Returns a warning when that save failed
-    /// (the write itself stays applied in memory and is retried on unload /
-    /// shutdown / `/checkpoint`).
+    /// (the write itself stays applied in memory: an in-memory snapshot
+    /// database retries it on unload / shutdown / `/checkpoint`, while an
+    /// on-disk database whose commit point failed is broken until reopened,
+    /// which discards it): `"applied in memory but not durable: <cause>"`
+    /// ([`NOT_DURABLE`]). The caller must answer such a write as a
+    /// failure — REST HTTP 500, `/api` `StatusCode` 1005 — never as a success
+    /// carrying a warning (review durability#2).
     ///
     /// With check_point off an on-disk / RocksDB database still gets a commit
     /// point ([`Database::sync`], a no-op for an in-memory snapshot): its
@@ -1401,14 +2322,14 @@ impl DbSlot {
         let warning = if !check_point {
             self.db.sync().err().map(|e| {
                 format!(
-                    "change to '{}' applied in memory but could not be made durable: {e}",
+                    "{NOT_DURABLE}: the commit point of '{}' failed: {e}",
                     self.dir.display()
                 )
             })
         } else {
             self.save().err().map(|e| {
                 format!(
-                    "change applied in memory but saving to '{}' failed: {e}",
+                    "{NOT_DURABLE}: saving to '{}' failed: {e}",
                     self.dir.display()
                 )
             })
@@ -1419,15 +2340,10 @@ impl DbSlot {
         warning
     }
 
-    /// Run a read on behalf of a *non-transactional* caller: against the
-    /// begin-time snapshot while a transaction is open (never its uncommitted
-    /// writes), else against the live database — on a shared guard (an
-    /// UPDATE is refused).
-    pub(crate) fn read(&self, sparql: &str) -> crate::Result<QueryResult> {
-        self.read_cancellable(sparql, None)
-    }
-
-    /// [`read`](Self::read) under the cancel flag `cancel`.
+    /// Run a read on behalf of a *non-transactional* caller, under the
+    /// cancel flag `cancel`: against the begin-time snapshot while a
+    /// transaction is open (never its uncommitted writes), else against the
+    /// live database — on a shared guard (an UPDATE is refused).
     pub(crate) fn read_cancellable(
         &self,
         sparql: &str,
@@ -1513,7 +2429,10 @@ fn txn_conflict_err(name: &str, tid: u64) -> OpError {
 /// Why a database / transaction operation shared by the REST endpoints and
 /// the upstream `/api` layer ([`crate::gapi`]) was refused or failed. Each
 /// front end renders it its own way: REST as an HTTP status ([`OpError::rest`]),
-/// `/api` as an upstream `StatusCode` (see `crate::gapi::ops_query`).
+/// `/api` as an upstream `StatusCode` (see `crate::gapi::ops_query`). An
+/// operation that failed with a [`GStoreError`] gets its kind from
+/// [`OpErrorKind::of`], the one place the protocol layers classify one
+/// (review design#3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpError {
     pub(crate) kind: OpErrorKind,
@@ -1536,11 +2455,69 @@ pub(crate) enum OpErrorKind {
     Conflict,
     /// The server is shutting down — REST `503`.
     ShuttingDown,
-    /// The SPARQL statement failed (syntax, evaluation, cancellation) — REST
-    /// `400` with a `{"error":…}` body.
+    /// The SPARQL statement failed (syntax, evaluation) — REST `400` with a
+    /// `{"error":…}` body.
     Query,
-    /// An internal failure (I/O, save, begin/commit) — REST `500`.
+    /// An internal failure (I/O, a failed read, corrupt data, save,
+    /// begin/commit) — REST `500`.
     Failed,
+    /// A write was applied in memory but persisting it failed (an UPDATE that
+    /// failed part-way and whose applied part could not be saved) — REST
+    /// `500`, `/api` `1005`; the message starts with [`NOT_DURABLE`].
+    Persist,
+    /// The statement ran past `query_timeout` and was stopped (review
+    /// sec#10) — REST `503` (the SPARQL Protocol's refused query) with a
+    /// `{"error":…}` body, `/api` `1005`.
+    Timeout,
+    /// The serialized answer passed `max_result_bytes` (review sec#10) —
+    /// REST `503` with a `{"error":…}` body, `/api` `1005`.
+    ResultTooLarge,
+    /// The statement or export was stopped by a cancellation request
+    /// (`/cancel`, `operationTaskCancel`, a shutdown) — REST `503` with a
+    /// `{"error":…}` body (it was a `400` query error: review design#3),
+    /// `/api` `1005` as before.
+    Cancelled,
+}
+
+impl OpErrorKind {
+    /// The kind of an operation that failed with `e` — the one place the
+    /// protocol layers classify a [`GStoreError`] (review design#3), by its
+    /// [`kind`](GStoreError::kind): a syntax or evaluation error is
+    /// [`Query`](Self::Query) (REST `400`); a lock another process holds
+    /// (or a transaction conflict) [`Conflict`](Self::Conflict), `409` on
+    /// every endpoint; a cancellation [`Cancelled`](Self::Cancelled) and a
+    /// time limit [`Timeout`](Self::Timeout), `503`; a storage failure — an
+    /// I/O error, a failed read, a broken store, corrupt data —
+    /// [`Failed`](Self::Failed), `500` (as is a write applied but not made
+    /// durable, [`Persist`](Self::Persist), which the callers that save
+    /// report themselves). An untyped error
+    /// ([`ErrorKind::Other`](crate::error::ErrorKind::Other)) is `untyped`:
+    /// what the endpoint answered such an error as before errors were typed.
+    pub(crate) fn of(e: &GStoreError, untyped: OpErrorKind) -> OpErrorKind {
+        use crate::error::ErrorKind;
+        match e.kind() {
+            ErrorKind::Parse | ErrorKind::Query => OpErrorKind::Query,
+            ErrorKind::Locked | ErrorKind::Conflict => OpErrorKind::Conflict,
+            ErrorKind::Cancelled => OpErrorKind::Cancelled,
+            ErrorKind::Timeout => OpErrorKind::Timeout,
+            ErrorKind::Storage | ErrorKind::Corrupt => OpErrorKind::Failed,
+            _ => untyped,
+        }
+    }
+
+    /// The REST endpoints' (and the single-database server's) HTTP status
+    /// for this kind.
+    pub(crate) fn http(self) -> u16 {
+        match self {
+            OpErrorKind::NotLoaded | OpErrorKind::TxnUnknown => 404,
+            OpErrorKind::TxnEnded | OpErrorKind::Conflict => 409,
+            OpErrorKind::NotOwner => 403,
+            OpErrorKind::ShuttingDown => 503,
+            OpErrorKind::Timeout | OpErrorKind::ResultTooLarge | OpErrorKind::Cancelled => 503,
+            OpErrorKind::Query => 400,
+            OpErrorKind::Failed | OpErrorKind::Persist => 500,
+        }
+    }
 }
 
 impl OpError {
@@ -1551,25 +2528,123 @@ impl OpError {
         }
     }
 
+    /// The error `msg` of an operation that failed with `e`, of the kind
+    /// [`OpErrorKind::of`] gives it (`untyped`: the kind of an unclassified
+    /// error).
+    pub(crate) fn of(e: &GStoreError, untyped: OpErrorKind, msg: impl Into<String>) -> OpError {
+        OpError::new(OpErrorKind::of(e, untyped), msg)
+    }
+
+    /// A failed SPARQL statement: `e`, as its message, of the kind
+    /// [`OpErrorKind::of`] gives it — an unclassified error is a
+    /// [`Query`](OpErrorKind::Query) error, as every statement error was
+    /// before errors were typed.
+    pub(crate) fn statement(e: &GStoreError) -> OpError {
+        OpError::of(e, OpErrorKind::Query, e.to_string())
+    }
+
     /// The REST endpoints' HTTP status for this error.
-    fn http(&self) -> u16 {
-        match self.kind {
-            OpErrorKind::NotLoaded | OpErrorKind::TxnUnknown => 404,
-            OpErrorKind::TxnEnded | OpErrorKind::Conflict => 409,
-            OpErrorKind::NotOwner => 403,
-            OpErrorKind::ShuttingDown => 503,
-            OpErrorKind::Query => 400,
-            OpErrorKind::Failed => 500,
-        }
+    pub(crate) fn http(&self) -> u16 {
+        self.kind.http()
     }
 
     /// The REST rendering: `{"StatusCode":<http>,"StatusMsg":…}`, or for a
     /// failed SPARQL statement the SPARQL endpoints' `{"error":…}` body.
     fn rest(&self) -> Resp {
         match self.kind {
-            OpErrorKind::Query => Resp::new(400, SPARQL_JSON, err_json(&self.msg)),
+            OpErrorKind::Query
+            | OpErrorKind::Timeout
+            | OpErrorKind::ResultTooLarge
+            | OpErrorKind::Cancelled => Resp::new(self.http(), SPARQL_JSON, err_json(&self.msg)),
             _ => Resp::fail(self.http(), &self.msg),
         }
+    }
+}
+
+/// The REST failure `msg` of a lifecycle operation that failed with `e`:
+/// `{"StatusCode":<http>,"StatusMsg":msg}` at the status of
+/// [`OpErrorKind::of`] — `409` for a lock another process holds, `500` for
+/// a storage failure, … — or of `untyped` for an unclassified error (the
+/// endpoint's status for it before errors were typed). Review design#3.
+fn fail_with(e: &GStoreError, untyped: OpErrorKind, msg: &str) -> Resp {
+    Resp::fail(OpErrorKind::of(e, untyped).http(), msg)
+}
+
+/// The [`OpErrorKind::Timeout`] error of a job whose `query_timeout` stopped
+/// it (`clock`; `e`: what the stopped job reported — for an UPDATE stopped
+/// part-way, which operations stayed applied).
+fn timed_out_err(e: OpError, clock: &StatementClock) -> OpError {
+    let msg = if e.msg.contains("applied") {
+        format!("{} ({})", clock.message(), e.msg)
+    } else {
+        clock.message()
+    };
+    OpError::new(OpErrorKind::Timeout, msg)
+}
+
+/// The `query_timeout` clock of one statement (review sec#10, robust#5): it
+/// measures the statement's evaluation only. It [`start`](Self::start)s once
+/// the statement holds its database's guard — time spent queued behind
+/// another holder of the guard (a long write, a save, a backup) is not the
+/// statement's, so a trivial statement that waited is never answered as
+/// timed out — and [`stop`](Self::stop)s as soon as the evaluation returned,
+/// before the save of what an UPDATE applied, so a deadline passing during
+/// that save never relabels the statement's real outcome. A job is
+/// [`timed_out`](Self::timed_out) when the deadline had raised its cancel
+/// flag by the time the evaluation returned.
+pub(crate) struct StatementClock {
+    cancel: Arc<AtomicBool>,
+    timeout: Duration,
+    deadline: RefCell<Option<crate::deadline::Deadline>>,
+    started: std::cell::Cell<bool>,
+    timed_out: std::cell::Cell<bool>,
+}
+
+impl StatementClock {
+    /// The clock of a statement whose cancel flag is `cancel` (also raised
+    /// by `/cancel` and a shutdown), allowed `timeout` (zero: no limit).
+    pub(crate) fn new(cancel: &Arc<AtomicBool>, timeout: Duration) -> StatementClock {
+        StatementClock {
+            cancel: Arc::clone(cancel),
+            timeout,
+            deadline: RefCell::new(None),
+            started: std::cell::Cell::new(false),
+            timed_out: std::cell::Cell::new(false),
+        }
+    }
+
+    /// The statement holds its database's guard: its time starts now (only
+    /// the first call counts — a read retried on the live database keeps
+    /// the time it started with).
+    fn start(&self) {
+        if !self.started.replace(true) {
+            *self.deadline.borrow_mut() = crate::deadline::arm(&self.cancel, self.timeout);
+        }
+    }
+
+    /// The evaluation returned: disarm the deadline, remembering whether it
+    /// had fired (and so stopped the evaluation).
+    fn stop(&self) {
+        if let Some(d) = self.deadline.borrow_mut().take() {
+            if d.fired() {
+                self.timed_out.set(true);
+            }
+        }
+    }
+
+    /// Whether the deadline stopped the evaluation.
+    fn timed_out(&self) -> bool {
+        self.timed_out.get()
+    }
+
+    /// The statement's cancel flag.
+    fn cancel(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    /// "query timed out after … (query_timeout)".
+    fn message(&self) -> String {
+        crate::deadline::timeout_message(self.timeout)
     }
 }
 
@@ -1619,16 +2694,17 @@ pub(crate) struct ApiState {
     pub(crate) txns: HashMap<(String, u64), Txn>,
     /// The single open transaction per database (single-writer), if any.
     pub(crate) db_txn: HashMap<String, u64>,
-    /// Recently finished transactions (database, `tid`, outcome), newest last,
-    /// bounded by [`ENDED_TXN_MEMORY`].
-    pub(crate) ended_txns: VecDeque<(String, u64, &'static str)>,
+    /// Recently finished transactions, newest last, bounded by
+    /// [`ENDED_TXN_MEMORY`] — across reloads of their databases (see
+    /// [`EndedTxn`]).
+    pub(crate) ended_txns: VecDeque<EndedTxn>,
     pub(crate) started: Instant,
     pub(crate) requests: u64,
     /// The `LOAD` policy installed on every database this server serves
     /// (default [`LoadPolicy::restricted`]: SPARQL `LOAD` reads nothing).
     pub(crate) load_policy: LoadPolicy,
     /// The query-evaluation settings installed on every database this server
-    /// serves ([`DbSlot::handle`]; `conf.ini`'s `[query]` section, default
+    /// serves ([`PreparedSlot::serve`]; `conf.ini`'s `[query]` section, default
     /// [`GStoreConfig::query_settings`] of the default configuration).
     pub(crate) query_settings: QuerySettings,
     /// Databases with a lifecycle operation (`/build`, `/load`, `/unload`,
@@ -1660,21 +2736,59 @@ impl ApiState {
         }
     }
 
+    /// Remember that transaction `tid` of database `db` ended with
+    /// `outcome` (its load generation and begin time unknown: a retry gives
+    /// the outcome to a bare id only).
     pub(crate) fn remember_ended(&mut self, db: &str, tid: u64, outcome: &'static str) {
+        self.push_ended(EndedTxn {
+            db: db.to_string(),
+            tid,
+            generation: None,
+            begun: None,
+            outcome,
+        });
+    }
+
+    /// Remember how the registry entry `txn` (transaction `tid`) ended.
+    pub(crate) fn remember_ended_txn(&mut self, txn: &Txn, tid: u64, outcome: &'static str) {
+        self.push_ended(EndedTxn {
+            db: txn.db.clone(),
+            tid,
+            generation: Some(txn.generation),
+            begun: Some(txn.begun),
+            outcome,
+        });
+    }
+
+    fn push_ended(&mut self, ended: EndedTxn) {
         if self.ended_txns.len() >= ENDED_TXN_MEMORY {
             self.ended_txns.pop_front();
         }
-        self.ended_txns.push_back((db.to_string(), tid, outcome));
+        self.ended_txns.push_back(ended);
     }
 
     /// How transaction `tid` of database `db` (any database when `None`)
-    /// ended, if it is remembered.
+    /// ended, if it is remembered (the newest, for an id several loads
+    /// used).
     pub(crate) fn ended_outcome(&self, db: Option<&str>, tid: u64) -> Option<&'static str> {
-        self.ended_txns
-            .iter()
-            .rev()
-            .find(|(d, t, _)| *t == tid && db.is_none_or(|db| d == db))
-            .map(|(_, _, o)| *o)
+        self.ended_record(db, TidRef::plain(tid)).map(|e| e.outcome)
+    }
+
+    /// The newest remembered end of transaction `tid` of database `db` (any
+    /// database when `None`); with a begin time, only the transaction that
+    /// began then.
+    fn ended_record(&self, db: Option<&str>, tid: TidRef) -> Option<&EndedTxn> {
+        self.ended_txns.iter().rev().find(|e| {
+            e.tid == tid.tid
+                && db.is_none_or(|db| e.db == db)
+                && tid.begun.is_none_or(|b| e.begun == Some(b))
+        })
+    }
+
+    /// The database of open transaction `tid` (see
+    /// [`open_txn_db_at`](Self::open_txn_db_at)).
+    pub(crate) fn open_txn_db(&self, db: Option<&str>, tid: u64) -> Result<String, OpError> {
+        self.open_txn_db_at(db, TidRef::plain(tid))
     }
 
     /// The database of open transaction `tid`: on `db` when named, else the
@@ -1682,32 +2796,46 @@ impl ApiState {
     /// without a name an id is ambiguous when it is open on several databases
     /// — or open on one and recently ended on another: a client retrying the
     /// `/commit` of a transaction that already ended must not end another
-    /// database's transaction of the same number.
-    pub(crate) fn open_txn_db(&self, db: Option<&str>, tid: u64) -> Result<String, OpError> {
+    /// database's transaction of the same number. A `<begin>_<tid>` id names
+    /// only the transaction that began then (review gap-txn-lifecycle#2): a
+    /// stale one — of an earlier load or an earlier server process — is
+    /// "not running" when its end is remembered, else unknown, and never
+    /// ends the transaction that has the number now.
+    pub(crate) fn open_txn_db_at(&self, db: Option<&str>, tid: TidRef) -> Result<String, OpError> {
+        let begun_ok = |name: &String| {
+            tid.begun.is_none_or(|b| {
+                self.txns
+                    .get(&(name.clone(), tid.tid))
+                    .is_some_and(|t| t.begun == b)
+            })
+        };
+        let id = tid.tid;
         if let Some(db) = db {
-            if self.txns.contains_key(&(db.to_string(), tid)) {
-                return Ok(db.to_string());
+            let name = db.to_string();
+            if self.txns.contains_key(&(name.clone(), id)) && begun_ok(&name) {
+                return Ok(name);
             }
         } else {
             let mut on: Vec<&String> = self
                 .txns
                 .keys()
-                .filter(|(_, t)| *t == tid)
+                .filter(|(_, t)| *t == id)
                 .map(|(d, _)| d)
+                .filter(|d| begun_ok(d))
                 .collect();
             on.sort();
             if let [one] = on.as_slice() {
                 let ended_elsewhere = self
                     .ended_txns
                     .iter()
-                    .find(|(d, t, _)| *t == tid && d != *one);
-                if let Some((other, _, outcome)) = ended_elsewhere {
+                    .find(|e| e.tid == id && e.db != **one && tid.begun.is_none());
+                if let Some(other) = ended_elsewhere {
                     return Err(OpError::new(
                         OpErrorKind::Conflict,
                         format!(
-                            "transaction {tid} is open on database '{one}' but transaction {tid} \
-                             of database '{other}' was {outcome} recently: name the database \
-                             (db_name)"
+                            "transaction {id} is open on database '{one}' but transaction {id} \
+                             of database '{}' was {} recently: name the database (db_name)",
+                            other.db, other.outcome
                         ),
                     ));
                 }
@@ -1720,7 +2848,7 @@ impl ApiState {
                     return Err(OpError::new(
                         OpErrorKind::Conflict,
                         format!(
-                            "transaction {tid} is open on several databases ({}): name the \
+                            "transaction {id} is open on several databases ({}): name the \
                              database (db_name)",
                             names.join(", ")
                         ),
@@ -1728,15 +2856,36 @@ impl ApiState {
                 }
             }
         }
-        Err(match self.ended_outcome(db, tid) {
-            Some(outcome) => OpError::new(
-                OpErrorKind::TxnEnded,
-                format!("transaction {tid} is not running (already {outcome})"),
-            ),
-            None => OpError::new(
+        let outcome = match tid.begun {
+            None => self.ended_outcome(db, id),
+            Some(_) => self.ended_record(db, tid).map(|e| e.outcome),
+        };
+        Err(match outcome {
+            Some(outcome) => {
+                // The same number may be open again in a later load.
+                let earlier = self.ended_record(db, tid).is_some_and(|e| {
+                    self.txns.iter().any(|((d, t), open)| {
+                        *d == e.db && *t == id && Some(open.generation) != e.generation
+                    })
+                });
+                let when = if earlier {
+                    " in an earlier load of the database"
+                } else {
+                    ""
+                };
+                OpError::new(
+                    OpErrorKind::TxnEnded,
+                    format!("transaction {id} is not running (already {outcome}{when})"),
+                )
+            }
+            None if tid.begun.is_some() => OpError::new(
                 OpErrorKind::TxnUnknown,
-                format!("no open transaction {tid}"),
+                format!(
+                    "no open transaction {id} began at that time (a transaction of an earlier \
+                     load or server process)"
+                ),
             ),
+            None => OpError::new(OpErrorKind::TxnUnknown, format!("no open transaction {id}")),
         })
     }
 
@@ -1789,6 +2938,10 @@ pub(crate) struct ApiInner {
     /// transaction may begin — so a write still in flight when the shutdown's
     /// final save runs cannot be acknowledged and then lost.
     pub(crate) closing: AtomicBool,
+    /// The idle-transaction reaper's state: the earliest idle deadline the
+    /// request path checks with no lock, the transaction clock (see
+    /// [`reap_idle_txns`](Self::reap_idle_txns), `txn_idle_timeout`).
+    pub(crate) txn_reap: TxnReapState,
     /// The server's lifecycle (shared with [`ApiServer`]), so the `/shutdown`
     /// and `/restart` routes can stop it.
     life: Arc<Lifecycle>,
@@ -1848,6 +3001,9 @@ pub(crate) struct ApiInner {
     /// is set, else `<root>/pfn`. A query calls the functions of the user it
     /// runs for ([`pfn_caller`](Self::pfn_caller)).
     pub(crate) pfn: Arc<crate::pfn::PfnRegistry>,
+    /// This server's share of `EXPIRED_SNAPSHOT_READS` (see
+    /// [`ApiServer::expired_snapshot_reads`]).
+    expired_snapshot_reads: AtomicU64,
 }
 
 impl ApiInner {
@@ -1873,7 +3029,10 @@ impl ApiInner {
     /// `refreshconf`, `APIUtil::refresh_conf`) and apply what a running
     /// server can change: the settings request handlers read (database and
     /// user limits, upload, backup and log settings, `system_username`, …),
-    /// the IP allow / deny lists, and the `/api` layer's `max_output_size` and
+    /// the IP allow / deny lists, the failed-login lockout
+    /// (`upstream_login_lockout`, `login_lockout_failures`,
+    /// `login_lockout_max_seconds`; the counts are kept), and the `/api`
+    /// layer's `max_output_size` and
     /// `licensetype`, the `[query]` evaluation settings (applied to the
     /// loaded databases too), the log's `log_mode` / `[log]` configuration
     /// for a server that owns the diagnostic log
@@ -1900,6 +3059,15 @@ impl ApiInner {
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
         self.ipfilter
             .reconfigure(fresh.ip_allow_path.clone(), fresh.ip_deny_path.clone());
+        // The lockout keys (`upstream_login_lockout`, `login_lockout_failures`,
+        // `login_lockout_max_seconds`) take effect too, keeping the counts
+        // (round-2 review: they used to read back new values while the
+        // startup policy stayed in force).
+        let (policy, upstream) = crate::gapi::ipfilter::IpFilter::lockout_of(&fresh);
+        if upstream && !self.ipfilter.upstream_lockout() {
+            crate::gs_warn!("upstream-compat: upstream_login_lockout=on (applied by refreshconf)");
+        }
+        self.ipfilter.set_lockout(policy, upstream);
         {
             let mut st = locked(&self.state);
             st.gapi.max_output_size = fresh.max_output_size;
@@ -1979,7 +3147,7 @@ impl ApiInner {
 
     /// Install `settings` as the query-evaluation settings of every database
     /// this server serves: recorded for the databases it opens from now on
-    /// ([`DbSlot::handle`]) and applied to those already loaded. Never waits
+    /// ([`PreparedSlot::serve`]) and applied to those already loaded. Never waits
     /// for a database (nor holds the state lock while locking one): a
     /// database busy with a statement, a CSR build or a batch takes them
     /// the next time it is used ([`sync_query_settings`](Self::sync_query_settings)).
@@ -2094,13 +3262,6 @@ impl ApiInner {
         }
     }
 
-    /// Stop serving `name` (if loaded) *without* saving: take its handle out
-    /// of the registry, then — with the state lock released — wait for any
-    /// request still using it and retire the slot (see [`DbSlot::retire`]), so
-    /// its files are closed before the caller replaces or deletes them and a
-    /// request still holding the handle can neither use nor save it. Returns
-    /// whether it was loaded. Must not be called with the state lock held
-    /// (nor a guard of the database).
     /// Open the database at `dir` with this server's open options (see
     /// [`ApiServer::with_open_options`]).
     pub(crate) fn open_db(&self, dir: &Path) -> crate::Result<Database> {
@@ -2126,6 +3287,13 @@ impl ApiInner {
             .unwrap_or(StorageKind::Snapshot)
     }
 
+    /// Stop serving `name` (if loaded) *without* saving: take its handle out
+    /// of the registry, then — with the state lock released — wait for any
+    /// request still using it and retire the slot (see [`DbSlot::retire`]), so
+    /// its files are closed before the caller replaces or deletes them and a
+    /// request still holding the handle can neither use nor save it. Returns
+    /// whether it was loaded. Must not be called with the state lock held
+    /// (nor a guard of the database).
     pub(crate) fn retire_loaded(&self, name: &str) -> Result<bool, OpError> {
         let handle = locked(&self.state).dbs.remove(name);
         match handle {
@@ -2141,6 +3309,8 @@ impl ApiInner {
     /// when it holds writes not yet saved (check_point off): a rebuild that
     /// then fails serves it again, from its directory, with every write it
     /// acknowledged. A failed save keeps it loaded (and fails the request).
+    /// A copy whose on-disk store failed cannot be saved: it is retired
+    /// without a commit point (logged; review gap-txn-lifecycle#4).
     fn retire_loaded_saved(&self, name: &str) -> Result<bool, Resp> {
         let Some(h) = locked(&self.state).dbs.remove(name) else {
             return Ok(false);
@@ -2149,7 +3319,13 @@ impl ApiInner {
             Ok(slot) => slot,
             Err(e) => return Err(e.rest()),
         };
-        if slot.dirty && !slot.retired {
+        let failure = (!slot.retired).then(|| slot.db.storage_failure()).flatten();
+        if let Some(failure) = failure {
+            crate::gs_warn!(
+                "database '{name}' was retired without a commit point: its on-disk store had \
+                 failed ({failure}); those changes are discarded"
+            );
+        } else if slot.dirty && !slot.retired {
             if let Err(e) = slot.save() {
                 drop(slot);
                 locked(&self.state).dbs.insert(name.to_string(), h);
@@ -2308,7 +3484,12 @@ impl ApiServer {
         addr: A,
     ) -> std::io::Result<ApiServer> {
         let root = root_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&root)?;
+        // Durably (round-5 review follow-up of db#12; `open_system` below
+        // does the same for a root it creates).
+        crate::db::fsutil::create_dir_durable(&root).map_err(|e| match e {
+            crate::GStoreError::Io(e) => e,
+            other => std::io::Error::other(other.to_string()),
+        })?;
         // The system store: `users.db` (users, per-database privileges) and
         // `system.json` (the database registry), migrated on first start.
         let (users, sysdb) = crate::sysdb::open_system(&root, root_password)?;
@@ -2340,6 +3521,7 @@ impl ApiServer {
                 check_point: true,
                 grace: DEFAULT_SHUTDOWN_GRACE,
                 closing: AtomicBool::new(false),
+                txn_reap: TxnReapState::default(),
                 life: Arc::clone(&life),
                 ipfilter: IpFilter::from_config(&GStoreConfig::default()),
                 apilogs: ApiLogs::new(),
@@ -2352,6 +3534,7 @@ impl ApiServer {
                 storage_refresh: AtomicBool::new(false),
                 open_options: RwLock::new(None),
                 pfn,
+                expired_snapshot_reads: AtomicU64::new(0),
             }),
             listener: Mutex::new(Some(listener)),
             addr,
@@ -2411,6 +3594,13 @@ impl ApiServer {
     /// The `conf.ini` settings this server runs with.
     pub fn config(&self) -> Arc<GStoreConfig> {
         self.inner.config()
+    }
+
+    /// The IP access control and failed-login lockout in force (for
+    /// monitoring and tests).
+    #[doc(hidden)]
+    pub fn ip_filter(&self) -> &IpFilter {
+        &self.inner.ipfilter
     }
 
     /// Replace the connection settings (worker-pool size, keep-alive, CORS,
@@ -2635,12 +3825,35 @@ impl ApiServer {
         self
     }
 
+    /// Test hook: the default failed-login lockout's `policy` (after
+    /// [`with_config`](Self::with_config), which sets it from `conf.ini`;
+    /// `refreshconf` sets it from the file again) — e.g. a long first lock,
+    /// so a test's assertion that an account is locked never depends on
+    /// how fast the test runs (round-2 review).
+    #[doc(hidden)]
+    pub fn with_lockout_policy(self, policy: crate::gapi::ipfilter::LockoutPolicy) -> ApiServer {
+        let upstream = self.inner.ipfilter.upstream_lockout();
+        self.inner.ipfilter.set_lockout(policy, upstream);
+        self
+    }
+
     /// The background task manager: running SPARQL statements (`/tasklist`,
     /// `operationTaskList`) and asynchronous operations (`opt_id`,
     /// `checkOperationState`). An embedder may submit its own background
     /// work through it ([`TaskManager::submit`]).
     pub fn task_manager(&self) -> &TaskManager {
         &self.inner.tasks
+    }
+
+    /// How many reads of a transaction's on-disk snapshot this server saw
+    /// expire under them (the transaction committed meanwhile) and re-ran on
+    /// the live database: this server's share of the process-wide
+    /// `expired_snapshot_reads()`. For tests and diagnostics — a test that
+    /// reads the process-wide count also counts the reads of every other
+    /// server the process runs (review tests-b#10).
+    #[doc(hidden)]
+    pub fn expired_snapshot_reads(&self) -> u64 {
+        self.inner.expired_snapshot_reads.load(Ordering::Relaxed)
     }
 
     /// Accept connections until [`shutdown`](Self::shutdown) (or `/shutdown`,
@@ -2650,13 +3863,19 @@ impl ApiServer {
     /// proceed on other workers. Returns what the shutdown did.
     pub fn serve_forever(&self) -> ShutdownReport {
         let _ = self.inner.self_ref.set(Arc::downgrade(&self.inner));
-        let drained = run_accept_loop(
+        let _txn_reaper = self.inner.start_txn_reaper();
+        // The body caps, budget and pre-body hook of this run (see
+        // `crate::preauth`).
+        let ingest = crate::preauth::api_ingest(&self.http, &self.inner, self.addr);
+        let (drained, workers) = run_accept_loop(
             &self.listener,
             &self.life,
             self.inner.grace,
             &self.http,
             |acc| {
                 let inner = Arc::clone(&self.inner);
+                let mut acc = acc;
+                acc.env.ingest = Arc::clone(&ingest);
                 Box::new(move || {
                     let ctl = acc.stream.try_clone().ok();
                     serve_connection(
@@ -2670,7 +3889,9 @@ impl ApiServer {
                 })
             },
         );
-        self.finish_shutdown(drained)
+        let report = self.finish_shutdown(drained);
+        self.join_threads(workers);
+        report
     }
 
     /// Like [`serve_forever`](Self::serve_forever) but terminates TLS in-process
@@ -2679,7 +3900,11 @@ impl ApiServer {
     #[cfg(feature = "tls")]
     pub fn serve_forever_tls(&self, config: Arc<rustls::ServerConfig>) -> ShutdownReport {
         let _ = self.inner.self_ref.set(Arc::downgrade(&self.inner));
-        let drained = run_accept_loop(
+        let _txn_reaper = self.inner.start_txn_reaper();
+        // The body caps, budget and pre-body hook of this run (see
+        // `crate::preauth`).
+        let ingest = crate::preauth::api_ingest(&self.http, &self.inner, self.addr);
+        let (drained, workers) = run_accept_loop(
             &self.listener,
             &self.life,
             self.inner.grace,
@@ -2687,6 +3912,8 @@ impl ApiServer {
             |acc| {
                 let inner = Arc::clone(&self.inner);
                 let config = Arc::clone(&config);
+                let mut acc = acc;
+                acc.env.ingest = Arc::clone(&ingest);
                 Box::new(move || {
                     let Ok(conn) = rustls::ServerConnection::new(config) else {
                         return;
@@ -2704,7 +3931,32 @@ impl ApiServer {
                 })
             },
         );
-        self.finish_shutdown(drained)
+        let report = self.finish_shutdown(drained);
+        self.join_threads(workers);
+        report
+    }
+
+    /// After a shutdown: join the connection workers, the cancel bridge (if
+    /// no other server uses it) and the asynchronous operations' runner and
+    /// callback threads, bounded, so a program that stops this server and
+    /// starts another in the same process is not left with this one's
+    /// threads — nor with the database handles they hold (review conc#14;
+    /// the statistics refreshes were joined by `finish_shutdown`, the
+    /// idle-transaction reaper is joined when `serve_forever` drops it). A
+    /// runner still running an operation that ignored its cancel past
+    /// `TaskConfig::shutdown_wait` (or a callback still being delivered,
+    /// bounded by `callback_timeout`) is not waited for again: it finishes
+    /// on its own.
+    fn join_threads(&self, workers: crate::server::WorkerThreads) {
+        crate::server::join_workers(workers);
+        cancel_bridge::quiesce();
+        let tasks = &self.inner.tasks;
+        let bound = if tasks.async_idle() {
+            tasks.config().shutdown_wait
+        } else {
+            Duration::ZERO
+        };
+        let _ = tasks.join_threads(bound);
     }
 
     /// The tail of a graceful shutdown, after the listener closed and in-flight
@@ -2713,7 +3965,10 @@ impl ApiServer {
     /// every database with unsaved changes, and retire every slot so a request
     /// that is still queued on one can no longer apply a write nobody would
     /// save. From the start, every write still in flight saves itself before it
-    /// is acknowledged (see [`ApiInner::closing`]).
+    /// is acknowledged (see [`ApiInner::closing`]). The databases nobody holds
+    /// are done first; one a cancelled statement still holds is waited for
+    /// afterwards (it stops at its next cancellation check), so it never holds
+    /// up the others' saves.
     fn finish_shutdown(&self, mut drained: bool) -> ShutdownReport {
         let inner = &self.inner;
         inner.closing.store(true, Ordering::SeqCst);
@@ -2742,16 +3997,19 @@ impl ApiServer {
             .map(|(n, h)| (n.clone(), Arc::clone(h)))
             .collect();
         handles.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, h) in handles {
-            let mut slot = match h.write() {
-                Ok(slot) => slot,
-                Err(e) => {
-                    crate::gs_error!("shutdown: {}", e.msg);
-                    continue;
-                }
-            };
+        // A background statistics refresh holds a shared guard for one of
+        // its passes: stop them first (they end at their next pass; review
+        // conc#9) — joined, bounded, once the databases are saved.
+        let refreshes = crate::gapi::stop_stats_refreshes(
+            &handles
+                .iter()
+                .map(|(_, h)| Arc::clone(h))
+                .collect::<Vec<_>>(),
+        );
+        // Roll back, save and retire one database, its guard held.
+        let mut finish = |name: String, mut slot: SlotWrite<'_>| {
             if slot.retired {
-                continue;
+                return;
             }
             if let Some(open) = slot.txn.take() {
                 let _ = slot.db.rollback();
@@ -2786,6 +4044,30 @@ impl ApiServer {
                 }
             }
             slot.retire();
+        };
+        // Every database nobody holds first; then wait for the ones a
+        // statement still reads (it was cancelled above and stops at its
+        // next check — an index build included), so a database kept busy
+        // delays only its own save, never the others' (review conc#5).
+        let mut busy = Vec::new();
+        for (name, h) in &handles {
+            match h.try_write() {
+                Some(slot) => finish(name.clone(), slot),
+                None => busy.push((name, h)),
+            }
+        }
+        for (name, h) in busy {
+            match h.write() {
+                Ok(slot) => finish(name.clone(), slot),
+                Err(e) => crate::gs_error!("shutdown: {}", e.msg),
+            }
+        }
+        let lingering = refreshes.join(crate::server::THREAD_JOIN_WAIT);
+        if lingering > 0 {
+            crate::gs_warn!(
+                "shutdown: {lingering} statistics refresh thread(s) did not stop in time and \
+                 were left to finish on their own"
+            );
         }
         report
     }
@@ -2819,9 +4101,10 @@ impl ApiInner {
         // The TCP peer of this connection, recorded by `serve_connection` for
         // the worker thread (the upstream `/api` layer's remote IP).
         let peer = crate::server::current_peer();
+        self.reap_idle_txns_if_due();
 
         let started = Instant::now();
-        let (resp, user_disp) = catch_unwind(AssertUnwindSafe(|| self.respond(&req, peer)))
+        let (resp, user_disp) = catch_unwind(AssertUnwindSafe(|| self.respond(&req, peer, meta)))
             .unwrap_or_else(|_| {
                 crate::gs_error!("request handler panicked: {} {}", req.method, req.path);
                 // The upstream protocol answers every outcome with HTTP 200.
@@ -2872,23 +4155,66 @@ impl ApiInner {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let headers = meta.headers(&extra);
+        if let Some(file) = &resp.stream {
+            // A download: copied in bounded chunks, never buffered (review
+            // gapi#4). A file that cannot be positioned is answered as
+            // upstream's `FileReadError`; one that ends early cuts the
+            // connection (its `Content-Length` cannot be met).
+            match file.reader() {
+                Ok(reader) => write_response_streamed(
+                    stream,
+                    resp.status,
+                    &resp.ctype,
+                    &headers,
+                    reader,
+                    file.len(),
+                )?,
+                Err(_) => {
+                    let (status, ctype, body, _) =
+                        crate::gapi::GResp::error(crate::gapi::Status::FileReadError, "")
+                            .into_parts();
+                    write_response_ext(stream, status, &ctype, &meta.headers(&[]), &body)?;
+                }
+            }
+            return Ok(true);
+        }
         write_response_maybe_gzip(stream, resp.status, &resp.ctype, &headers, &resp.body, enc)?;
         Ok(true)
     }
 
     /// Route and execute one request, returning the response and the caller's
-    /// display name for the access log.
-    fn respond(&self, req: &Request, peer: Option<SocketAddr>) -> (Resp, String) {
+    /// display name for the access log. `meta` carries the verdict of the
+    /// connection's browser policy ([`HttpOptions`]): a refused `Host` /
+    /// `Origin`, whether the client counts as local, `allow_get_update`.
+    fn respond(&self, req: &Request, peer: Option<SocketAddr>, meta: &ConnMeta) -> (Resp, String) {
+        let upstream = crate::gapi::wants(req);
+        // A foreign Host on a loopback connection (DNS rebinding) or a
+        // foreign Origin on a state-changing request (CSRF), refused before
+        // anything else — `/api` the upstream way (HTTP 200, 1101).
+        if let Some(why) = meta.refusal() {
+            let resp = if upstream {
+                Resp::from(crate::gapi::GResp::error(
+                    crate::gapi::Status::IpBlocked,
+                    why,
+                ))
+            } else {
+                Resp::fail(403, why)
+            };
+            return (resp, "-".to_string());
+        }
         // The upstream-compatible `/api` protocol (`/api`, `POST /`,
         // `GET /?operation=…`, its path routes): per-request credentials and a
         // JSON envelope, served by `crate::gapi` with no lock held.
-        if crate::gapi::wants(req) {
-            let (resp, user_disp) = crate::gapi::serve(self, req, peer);
+        if upstream {
+            let (resp, user_disp) = crate::gapi::serve(self, req, peer, meta.local_trusted());
             return (Resp::from(resp), user_disp);
         }
         // The IP checks of the `/api` layer hold for every endpoint on this
-        // listener: the allow / deny lists, and the failed-login lockout for
-        // everything but `/login` (as `/api` exempts its `login`).
+        // listener: the allow / deny lists, and — under
+        // `upstream_login_lockout` — upstream's per-address lockout for
+        // everything but `/login` (as `/api` exempts its `login`). The
+        // default lockout refuses a locked account's password check instead
+        // (`/login`'s and Basic credentials' below), before the hash runs.
         let ip = peer_ip(peer);
         if !self.ipfilter.permits(&ip) {
             return (
@@ -2902,16 +4228,74 @@ impl ApiInner {
                 "-".to_string(),
             );
         }
+        // Root's default password is a loopback privilege: refused from any
+        // client that is not local (a remote one, or one forwarded by a
+        // reverse proxy on this machine), whether or not root still has it.
+        // Not a failed login for the lockout: the fixed refusal reveals
+        // nothing, and counting it against a proxy's address would lock out
+        // every client behind the proxy.
+        if !meta.local_trusted() && presents_default_root_password(req) {
+            return (Resp::fail(401, DEFAULT_PASSWORD_REFUSED), "-".to_string());
+        }
+        // The SPARQL Protocol's method and body rules (see
+        // `HttpOptions::allow_get_update`): an UPDATE over `GET /sparql` —
+        // classified by a parse of the (request-line sized) statement, before
+        // anything runs — and an `/update` body of another type.
+        if !meta.allow_get_update() {
+            if req.method == "GET" && req.path == "/sparql" {
+                let get_update = req
+                    .param("sparql")
+                    .or_else(|| req.query_string())
+                    .is_some_and(|q| crate::server::is_update_text(&q));
+                if get_update {
+                    return (
+                        Resp::fail(400, crate::server::GET_UPDATE_REFUSED),
+                        "-".to_string(),
+                    );
+                }
+            }
+            // By the body's type alone: the body of a caller who is not
+            // authenticated yet is not copied (`update_text` would copy it).
+            if req.method == "POST"
+                && req.path == "/update"
+                && req.body_kind() == crate::server::BodyKind::Simple
+            {
+                return (
+                    Resp::fail(415, crate::server::UPDATE_BODY_REFUSED),
+                    "-".to_string(),
+                );
+            }
+        }
+        // `/login` is public and reads its credentials from a body nobody has
+        // authenticated yet: its parameter lookups run with no `ApiState` lock
+        // held (http#4), and its own credentials are all it takes (a Basic
+        // header on it is not looked at).
+        if req.path == "/login" {
+            locked(&self.state).requests += 1;
+            let resp = match self.handle_login(req) {
+                Dispatch::Done(r) => r,
+                Dispatch::Deferred(f) => f(self),
+            };
+            return (resp, "-".to_string());
+        }
         // Basic credentials are checked with the state lock held only to look
         // the user up: the deliberately slow password hash runs with no lock
         // held, so a client sending bad credentials (no account needed) cannot
-        // stall every other request — `/cancel` included — behind it.
-        let basic = parse_basic_auth(req).map(|(u, p)| {
-            let attempt = locked(&self.state)
-                .users
-                .begin_check(&u, &p, PasswordForm::Plain);
-            (u, attempt.verify())
-        });
+        // stall every other request — `/cancel` included — behind it. An
+        // account the lockout refuses at this address is answered `429`
+        // before any hash runs (review http#6 / sec#7).
+        let basic = match parse_basic_auth(req) {
+            None => None,
+            Some((u, p)) => {
+                if let Some(refusal) = self.ipfilter.auth_refusal_detail(&u, &ip) {
+                    return (lockout_refused(refusal), "-".to_string());
+                }
+                let attempt = locked(&self.state)
+                    .users
+                    .begin_check(&u, &p, PasswordForm::Plain);
+                Some((u, attempt.verify()))
+            }
+        };
         // Short critical section: count the request, resolve the caller, route.
         // An endpoint with slow work (parsing, a query, I/O) returns
         // `Dispatch::Deferred` so it runs below with the `ApiState` lock
@@ -2941,18 +4325,41 @@ impl ApiInner {
     fn execute_query_job(&self, job: QueryJob, qlog: RestQueryLog) -> Resp {
         let fmt = job.fmt;
         let out = self.run_query_job(job);
+        // An update applied in memory but not saved is logged as the failure
+        // it is answered as (HTTP 500), not as a success (review
+        // durability#2).
+        let not_durable = match &out {
+            Ok(JobOutput::Updated {
+                warning: Some(w), ..
+            }) => Some(OpError::new(OpErrorKind::Persist, w.clone())),
+            _ => None,
+        };
+        // A read is rendered before it is logged: an answer over the result
+        // byte budget is logged as the failure it is answered as.
+        let rendered = match &out {
+            Ok(JobOutput::Read(result)) => Some(render_result_within(
+                fmt,
+                result,
+                self.config().max_result_bytes,
+            )),
+            _ => None,
+        };
         qlog.finish(
             self,
-            match &out {
-                Ok(JobOutput::Read(result)) => Ok(answer_count(result)),
-                Ok(JobOutput::Updated { changed, .. }) => Ok(*changed),
-                Err(e) => Err(e),
+            match (&out, &not_durable, &rendered) {
+                (_, Some(e), _) => Err(e),
+                (_, None, Some(Err(e))) => Err(e),
+                (Ok(JobOutput::Read(result)), None, _) => Ok(answer_count(result)),
+                (Ok(JobOutput::Updated { changed, .. }), None, _) => Ok(*changed),
+                (Err(e), None, _) => Err(e),
             },
         );
-        match out {
-            Ok(JobOutput::Read(result)) => render_result(fmt, &result),
-            Ok(JobOutput::Updated { changed, warning }) => update_resp(changed, &warning),
-            Err(e) => e.rest(),
+        match (out, rendered) {
+            (_, Some(Ok(resp))) => resp,
+            (_, Some(Err(e))) => e.rest(),
+            (Ok(JobOutput::Updated { changed, warning }), None) => update_resp(changed, &warning),
+            (Ok(JobOutput::Read(result)), None) => render_result(fmt, &result),
+            (Err(e), None) => e.rest(),
         }
     }
 
@@ -2966,16 +4373,36 @@ impl ApiInner {
     /// (released from the db lock first, so it does not stall the owner's
     /// `/tquery`s). A write that changed data marks the database dirty and is
     /// saved before the lock is released under the check_point policy.
+    ///
+    /// The statement runs under `query_timeout` (review sec#10, robust#5): a
+    /// deadline raises the job's cancel flag — the one `/cancel` raises —
+    /// once its time is up, the evaluator stops at its next cancellation
+    /// check and releases the database (a writer queued behind a runaway
+    /// read is no longer blocked for good), and the job fails as
+    /// [`OpErrorKind::Timeout`]. Only the evaluation counts towards it
+    /// ([`StatementClock`]): not the wait for the database's guard, nor the
+    /// save after an UPDATE.
     pub(crate) fn run_query_job(&self, job: QueryJob) -> Result<JobOutput, OpError> {
         // Ends the task (also on a panic) once the job — and so its db lock —
         // is done.
         let mut task = TaskGuard::new(self, job.task_id);
-        let out = self.run_query_job_locked(job);
+        let clock = StatementClock::new(&job.cancel, self.config().query_timeout);
+        let out = self.run_query_job_locked(job, &clock);
+        let out = match out {
+            Err(e) if clock.timed_out() && e.kind != OpErrorKind::Persist => {
+                Err(timed_out_err(e, &clock))
+            }
+            out => out,
+        };
         task.set_ok(out.is_ok());
         out
     }
 
-    fn run_query_job_locked(&self, job: QueryJob) -> Result<JobOutput, OpError> {
+    fn run_query_job_locked(
+        &self,
+        job: QueryJob,
+        clock: &StatementClock,
+    ) -> Result<JobOutput, OpError> {
         #[cfg(test)]
         if job.sparql.contains("__gstore_test_panic__") {
             let _slot = job.db.write();
@@ -2990,7 +4417,7 @@ impl ApiInner {
                 ),
             )
         };
-        let query_err = |e: GStoreError| OpError::new(OpErrorKind::Query, e.to_string());
+        let query_err = |e: GStoreError| OpError::statement(&e);
         let caller = self.pfn_caller(&job.user);
         let Some(stmt) = job.stmt else {
             // A syntax error: answered once the database is known to be
@@ -3004,10 +4431,11 @@ impl ApiInner {
             });
         };
         if !stmt.is_update() {
-            return self
-                .read_committed(&job.db, &job.name, &stmt, &job.cancel, &caller)
-                .map(JobOutput::Read);
+            let out = self.read_committed(&job.db, &job.name, &stmt, clock, &caller);
+            clock.stop();
+            return out.map(JobOutput::Read);
         }
+        txn_park(&job.name, TxnParkPoint::StatementQueued);
         let mut slot = job.db.write()?;
         if slot.retired {
             return Err(unloaded());
@@ -3017,7 +4445,12 @@ impl ApiInner {
         }
         self.sync_query_settings(&mut slot);
         let before = slot.db.mutation_count();
-        let result = slot.db.execute_as(stmt, Some(job.cancel), Some(&caller));
+        clock.start();
+        txn_park(&job.name, TxnParkPoint::StatementHolding);
+        let result = slot
+            .db
+            .execute_as(stmt, Some(clock.cancel()), Some(&caller));
+        clock.stop();
         // Whether data changed — also by an UPDATE that failed part-way: the
         // operations before the failing one stay applied, so the database is
         // dirty and (under check_point) saved like after any other write.
@@ -3036,12 +4469,26 @@ impl ApiInner {
                 Ok(JobOutput::Read(result))
             }
             Err(e) => {
+                let warning = if wrote {
+                    slot.wrote(self.save_writes())
+                } else {
+                    None
+                };
+                // A failed save of the applied part is a persistence failure
+                // (REST 500), not a query error (400): review durability#2.
+                // Otherwise the statement's own error decides (design#3): a
+                // read or storage failure is a 500, a cancellation a 503.
+                let kind = if warning.is_some() {
+                    OpErrorKind::Persist
+                } else {
+                    OpErrorKind::of(&e, OpErrorKind::Query)
+                };
                 let msg = if wrote {
-                    partial_update_msg(&e, slot.wrote(self.save_writes()))
+                    partial_update_msg(&e, warning)
                 } else {
                     e.to_string()
                 };
-                Err(OpError::new(OpErrorKind::Query, msg))
+                Err(OpError::new(kind, msg))
             }
         }
     }
@@ -3060,12 +4507,15 @@ impl ApiInner {
     /// of [`SNAPSHOT_READ_ATTEMPTS`] runs keeps the guard while it reads,
     /// which no commit can pass. `Closed` (and a database no longer served)
     /// is answered as `Closed`: the caller reports it as not loaded.
+    ///
+    /// The statement's `query_timeout` `clock` starts once it first holds
+    /// the guard (the caller stops it).
     pub(crate) fn read_committed(
         &self,
         dbh: &DbHandle,
         name: &str,
         stmt: &Statement,
-        cancel: &Arc<AtomicBool>,
+        clock: &StatementClock,
         caller: &crate::pfn::PfnCaller,
     ) -> Result<QueryResult, OpError> {
         let unloaded = || {
@@ -3074,16 +4524,19 @@ impl ApiInner {
                 format!("database '{name}' was unloaded while this request waited"),
             )
         };
-        let query_err = |e: GStoreError| OpError::new(OpErrorKind::Query, e.to_string());
+        let query_err = |e: GStoreError| OpError::statement(&e);
         for attempt in 1..=SNAPSHOT_READ_ATTEMPTS {
+            txn_park(name, TxnParkPoint::StatementQueued);
             let slot = self.read_synced(dbh)?;
             if slot.retired {
                 return Err(unloaded());
             }
+            clock.start();
+            txn_park(name, TxnParkPoint::StatementHolding);
             let Some(open) = &slot.txn else {
                 return slot
                     .db
-                    .read_as(stmt, Some(Arc::clone(cancel)), Some(caller))
+                    .read_as(stmt, Some(clock.cancel()), Some(caller))
                     .map_err(query_err);
             };
             let snapshot = Arc::clone(&open.snapshot);
@@ -3094,9 +4547,10 @@ impl ApiInner {
                 drop(slot);
                 None
             };
-            let read = snapshot.read_as(stmt, Some(Arc::clone(cancel)), Some(caller));
+            let read = snapshot.read_as(stmt, Some(clock.cancel()), Some(caller));
             if matches!(read, Err(SnapshotReadError::Expired)) {
                 EXPIRED_SNAPSHOT_READS.fetch_add(1, Ordering::Relaxed);
+                self.expired_snapshot_reads.fetch_add(1, Ordering::Relaxed);
             }
             match read {
                 Ok(result) => return Ok(result),
@@ -3128,14 +4582,15 @@ impl ApiInner {
         basic: Option<(String, CheckedCredentials)>,
     ) -> Option<String> {
         if let Some((u, checked)) = basic {
+            let ip = peer_ip(crate::server::current_peer());
             // Also migrates a legacy password hash on first successful use,
             // so Basic-auth-only clients get upgraded like `/login` users.
             if st.users.finish_check(checked) == CredentialCheck::Valid {
+                self.ipfilter.note_auth_success(&u, &ip);
                 return Some(u);
             }
-            // Counts towards the address's lockout, as a failed `/api` login.
-            self.ipfilter
-                .note_failure(&peer_ip(crate::server::current_peer()));
+            // Counts towards the lockout, as a failed `/api` login.
+            self.ipfilter.note_auth_failure(&u, &ip);
         }
         if let Some(tok) = req.bearer_or_session_token() {
             if let Some(u) = st.users.session_user(&tok) {
@@ -3292,13 +4747,19 @@ impl ApiInner {
         }
 
         let resp = match (method, path) {
-            ("POST", "/user/create") => self.guarded(st, &user, "usermanage", |s, st| {
-                s.handle_user_create(st, req)
-            }),
+            // The privilege check stays here, under the state lock; the
+            // password hash and the users.db write run deferred, with no
+            // lock held (review http#7).
+            ("POST", "/user/create") => {
+                if !crate::sysdb::allowed(&st.users, &user, "usermanage", None) {
+                    return Dispatch::Done(self.forbidden());
+                }
+                return self.handle_user_create(st, req);
+            }
             ("POST", "/user/drop") => {
                 self.guarded(st, &user, "usermanage", |s, st| s.handle_user_drop(st, req))
             }
-            ("POST", "/user/password") => self.handle_user_password(st, req, &user),
+            ("POST", "/user/password") => return self.handle_user_password(st, req, &user),
             ("POST", "/user/grant") => self.guarded(st, &user, "userprivilegemanage", |s, st| {
                 s.handle_user_grant(st, req, true)
             }),
@@ -3354,20 +4815,25 @@ impl ApiInner {
             return Dispatch::Done(Resp::fail(400, "missing username or password"));
         };
         Dispatch::Deferred(Box::new(move |inner| {
+            let ip = peer_ip(crate::server::current_peer());
+            // A locked account is refused before the slow hash (review
+            // http#6): guessing through `/login` gets no further.
+            if let Some(refusal) = inner.ipfilter.auth_refusal_detail(&username, &ip) {
+                return lockout_refused(refusal);
+            }
             let attempt =
                 locked(&inner.state)
                     .users
                     .begin_check(&username, &password, PasswordForm::Plain);
             let checked = attempt.verify();
-            let ip = peer_ip(crate::server::current_peer());
             let mut st = locked(&inner.state);
             if st.users.finish_check(checked) != CredentialCheck::Valid {
-                inner.ipfilter.note_failure(&ip);
+                inner.ipfilter.note_auth_failure(&username, &ip);
                 return Resp::fail(401, "invalid username or password");
             }
-            // As `/api`'s `login`: a successful login clears the address's
-            // failed-login count.
-            inner.ipfilter.reset(&ip);
+            // As `/api`'s `login`: a successful login clears the account's
+            // failed-login count at this address (upstream: the address's).
+            inner.ipfilter.note_login_success(&username, &ip);
             let token = st.users.start_session(&username);
             let priv_str = st
                 .users
@@ -3392,9 +4858,14 @@ impl ApiInner {
     /// lock released ([`Dispatch::Deferred`]); the lock is then taken briefly
     /// to check the privilege and register the task.
     fn handle_query(&self, req: &Request, user: &str) -> Dispatch {
+        // `sparql=` / `query=` of the URL or a form body, else a raw body
+        // (never parameters read out of one, see `Request`).
         let Some(sparql) = req.param("sparql").or_else(|| req.query_string()) else {
             return Dispatch::Done(Resp::fail(400, "missing sparql/query parameter"));
         };
+        if let Some(p) = req.first_param_of(crate::server::QUERY_DATASET_PARAMS) {
+            return Dispatch::Done(Resp::fail(400, &crate::server::dataset_param_refusal(p)));
+        }
         let db = db_param(req);
         let fmt = ResultFormat::negotiate(req.param("format").as_deref(), req.header("accept"));
         let user = user.to_string();
@@ -3402,6 +4873,8 @@ impl ApiInner {
             // Parsed once, with no lock held: the parse classifies the
             // statement (privilege, shared or exclusive guard) and is what
             // the job runs.
+            #[cfg(test)]
+            parse_test_hook::parsing(&sparql);
             let stmt = Statement::parse(&sparql).ok();
             let is_update = stmt.as_ref().is_some_and(Statement::is_update);
             let op = if is_update { "update" } else { "query" };
@@ -3436,10 +4909,13 @@ impl ApiInner {
         let Some(sparql) = req
             .param("sparql")
             .or_else(|| req.param("update"))
-            .or_else(|| Some(req.body_str()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| req.raw_statement())
         else {
             return Dispatch::Done(Resp::fail(400, "missing update statement"));
         };
+        if let Some(p) = req.first_param_of(crate::server::UPDATE_DATASET_PARAMS) {
+            return Dispatch::Done(Resp::fail(400, &crate::server::dataset_param_refusal(p)));
+        }
         let Some(name) = self.pick_db(st, req) else {
             return Dispatch::Done(Resp::fail(400, "missing or ambiguous db parameter"));
         };
@@ -3449,6 +4925,8 @@ impl ApiInner {
         let fmt = ResultFormat::negotiate(req.param("format").as_deref(), req.header("accept"));
         let user = user.to_string();
         Dispatch::Deferred(Box::new(move |inner| {
+            #[cfg(test)]
+            parse_test_hook::parsing(&sparql);
             let stmt = Statement::parse(&sparql).ok();
             log_query(&inner.config(), &inner.root, &name, &user, &sparql);
             let qlog = RestQueryLog::start(inner, &name, &sparql, fmt);
@@ -3654,13 +5132,15 @@ impl ApiInner {
             };
             let db = match built {
                 Ok(db) => db,
-                Err(e) => return Resp::fail(400, &format!("build failed: {e}")),
+                Err(e) => return fail_with(&e, OpErrorKind::Query, &format!("build failed: {e}")),
             };
             // No other process may have the directory open while it is
             // rewritten (shares the lock a loaded copy holds in this process).
             let _dir_lock = match DirLock::acquire_existing(&dir) {
                 Ok(lock) => lock,
-                Err(e) => return Resp::fail(409, &format!("build failed: {e}")),
+                Err(e) => {
+                    return fail_with(&e, OpErrorKind::Conflict, &format!("build failed: {e}"))
+                }
             };
             // A rebuilt database replaces the loaded one: retire it (closing
             // its files and releasing its handle on the directory) before its
@@ -3671,24 +5151,42 @@ impl ApiInner {
                 Ok(loaded) => loaded,
                 Err(r) => return r,
             };
-            let installed = {
-                // No `reasonManage` file operation is half-way through the
-                // rule directory meanwhile. A rebuild replaces the database,
-                // as a drop and a build do: the old one's rules (executed,
-                // with ledgers naming triples the new data asserts) go.
-                let _rules = RuleStore::dir(&dir).lock();
-                crate::db::fsutil::remove_dir_if_exists(&dir.join(RULE_DIR))
-                    .map_err(|e| format!("build failed: {e}"))
-                    .and_then(|()| db.save(&dir).map_err(|e| format!("save failed: {e}")))
-            };
-            if let Err(msg) = installed {
+            // No `reasonManage` file operation is half-way through the rule
+            // directory meanwhile. A rebuild replaces the database, as a drop
+            // and a build do: the old one's rules (executed, with ledgers
+            // naming triples the new data asserts) go — once the new
+            // database is saved, not before (review http#10: a failed save
+            // served the previous database again without its rules and
+            // ledgers). As the bulk layouts' install: a crash between the
+            // save and the removal leaves them (docs/REFACTOR_BACKLOG.md).
+            let rules = RuleStore::dir(&dir);
+            let rules_lock = rules.lock();
+            if let Err(e) = db.save(&dir) {
+                drop(rules_lock);
                 // The snapshot set is replaced atomically: the directory
-                // holds the previous database (saved above), served again
-                // with every write it acknowledged.
+                // holds the previous database (saved above), with its rules,
+                // served again with every write it acknowledged.
                 if was_loaded {
                     inner.serve_again(&name, &dir);
                 }
-                return Resp::fail(500, &msg);
+                return fail_with(&e, OpErrorKind::Failed, &format!("save failed: {e}"));
+            }
+            let replaced = crate::reason::store::remove_rule_dir_locked(&dir, &rules_lock);
+            drop(rules_lock);
+            if let Err(e) = replaced {
+                // Built, but the replaced rules are still there: not served
+                // (they would reason over the new data), as a bulk build
+                // whose install did not finish.
+                register_built(&mut locked(&inner.state), &name, vanished, &creator);
+                return fail_with(
+                    &e,
+                    OpErrorKind::Failed,
+                    &format!(
+                        "database '{name}' was built, but the rules of the database it replaced \
+                         could not be removed ({e}); it is not loaded: remove its \
+                         {RULE_DIR} directory, then load it"
+                    ),
+                );
             }
             inner.serve_built(&name, db, dir, vanished, &creator)
         }))
@@ -3706,8 +5204,11 @@ impl ApiInner {
         creator: &str,
     ) -> Resp {
         let triples = db.triple_num();
+        // The directory is locked and measured before the state lock is
+        // taken (review http#13/conc#7).
+        let prepared = DbSlot::prepare(db, dir, false);
         let mut st = locked(&self.state);
-        let slot = DbSlot::handle(db, dir, false, &st.load_policy, &st.query_settings);
+        let slot = prepared.serve(&st.load_policy, &st.query_settings);
         st.dbs.insert(name.to_string(), slot);
         register_built(&mut st, name, vanished, creator);
         Resp::ok(&format!("database '{name}' built ({triples} triples)"))
@@ -3719,14 +5220,9 @@ impl ApiInner {
     /// stays unloaded.
     fn serve_again(&self, name: &str, dir: &Path) {
         if let Ok(db) = self.open_db(dir) {
+            let prepared = DbSlot::prepare(db, dir.to_path_buf(), false);
             let mut st = locked(&self.state);
-            let slot = DbSlot::handle(
-                db,
-                dir.to_path_buf(),
-                false,
-                &st.load_policy,
-                &st.query_settings,
-            );
+            let slot = prepared.serve(&st.load_policy, &st.query_settings);
             st.dbs.insert(name.to_string(), slot);
         }
     }
@@ -3766,7 +5262,7 @@ impl ApiInner {
             RestBuildSource::File(file) => match crate::parser::import::sources_from_paths(&[file])
             {
                 Ok(s) => s,
-                Err(e) => return Resp::fail(400, &format!("build failed: {e}")),
+                Err(e) => return fail_with(&e, OpErrorKind::Query, &format!("build failed: {e}")),
             },
             RestBuildSource::Text(_) => Vec::new(),
         };
@@ -3791,7 +5287,7 @@ impl ApiInner {
         };
         match DirLock::acquire_existing(dir) {
             Ok(probe) => drop(probe),
-            Err(e) => return Resp::fail(409, &format!("build failed: {e}")),
+            Err(e) => return fail_with(&e, OpErrorKind::Conflict, &format!("build failed: {e}")),
         }
         let existed = dir.exists();
         let was_loaded = match self.retire_loaded_saved(name) {
@@ -3829,7 +5325,7 @@ impl ApiInner {
                         }
                     }
                 }
-                return Resp::fail(400, &format!("build failed: {e}"));
+                return fail_with(&e, OpErrorKind::Query, &format!("build failed: {e}"));
             }
         };
         if !report.warnings.is_empty() {
@@ -3853,7 +5349,11 @@ impl ApiInner {
             Ok(db) => self.serve_built(name, db, dir.to_path_buf(), vanished, creator),
             Err(e) => {
                 register_built(&mut locked(&self.state), name, vanished, creator);
-                Resp::fail(500, &format!("built, but opening it failed: {e}"))
+                fail_with(
+                    &e,
+                    OpErrorKind::Failed,
+                    &format!("built, but opening it failed: {e}"),
+                )
             }
         }
     }
@@ -3863,9 +5363,84 @@ impl ApiInner {
             return Dispatch::Done(Resp::fail(400, "missing or invalid db_name"));
         };
         // Re-loading an already-loaded database would silently discard its
-        // unsaved in-memory changes; it is a no-op instead (as in gStore).
-        if st.dbs.contains_key(&name) {
-            return Dispatch::Done(Resp::ok(&format!("database '{name}' already loaded")));
+        // unsaved in-memory changes; it is a no-op instead (as in gStore) —
+        // unless its on-disk store failed (review gap-txn-lifecycle#4): such
+        // a database can never reach a commit point, so it is reopened in
+        // place, without one, from its directory (consistent through its
+        // write-ahead log), and the answer's warning names what is discarded.
+        if let Some(h) = st.dbs.get(&name).map(Arc::clone) {
+            let already = Resp::ok(&format!("database '{name}' already loaded"));
+            if st.db_txn.contains_key(&name) || st.busy.contains(&name) {
+                return Dispatch::Done(already);
+            }
+            return Dispatch::Deferred(Box::new(move |inner| {
+                // Whether it failed is checked without waiting and without
+                // reserving its name (and off the state lock: dropping the
+                // guard may measure the directory), so loading a healthy
+                // loaded database stays a no-op: it never waits behind a
+                // running statement and never makes the database busy for a
+                // concurrent begin / unload. A database busy right now is
+                // answered as loaded; a later load reopens it.
+                let failed_now = h.try_write().is_some_and(|slot| {
+                    !slot.retired && slot.txn.is_none() && slot.db.storage_failure().is_some()
+                });
+                if !failed_now {
+                    return already;
+                }
+                {
+                    let mut st = locked(&inner.state);
+                    if st.db_txn.contains_key(&name)
+                        || !st.dbs.get(&name).is_some_and(|x| Arc::ptr_eq(x, &h))
+                        || st.claim(&name).is_err()
+                    {
+                        return already;
+                    }
+                }
+                let _busy = BusyGuard {
+                    inner,
+                    name: name.clone(),
+                };
+                let mut slot = match h.write() {
+                    Ok(slot) => slot,
+                    Err(e) => return e.rest(),
+                };
+                let failure = (!slot.retired && slot.txn.is_none())
+                    .then(|| slot.db.storage_failure())
+                    .flatten();
+                let Some(failure) = failure else {
+                    return already;
+                };
+                // The directory the served copy was opened from.
+                let dir = slot.dir.clone();
+                slot.retire();
+                {
+                    let mut st = locked(&inner.state);
+                    if st.dbs.get(&name).is_some_and(|x| Arc::ptr_eq(x, &h)) {
+                        st.dbs.remove(&name);
+                    }
+                }
+                drop(slot);
+                let warning = format!(
+                    "database '{name}' was reopened without a commit point: its on-disk store \
+                     had failed ({failure}); those changes are discarded (a commit whose \
+                     write-ahead log was complete is replayed by the reopen)"
+                );
+                crate::gs_warn!("{warning}");
+                match inner.open_db(&dir) {
+                    Ok(db) => {
+                        let prepared = DbSlot::prepare(db, dir, false);
+                        let mut st = locked(&inner.state);
+                        let slot = prepared.serve(&st.load_policy, &st.query_settings);
+                        st.dbs.insert(name.clone(), slot);
+                        Resp::ok_with_warning(&format!("database '{name}' reopened"), &warning)
+                    }
+                    Err(e) => fail_with(
+                        &e,
+                        OpErrorKind::Failed,
+                        &format!("load failed: {e} ({warning}; it is unloaded now)"),
+                    ),
+                }
+            }));
         }
         if let Err(r) = st.claim(&name) {
             return Dispatch::Done(r);
@@ -3887,12 +5462,15 @@ impl ApiInner {
             // RocksDB database keeps writing its updates through to `dir`.
             match inner.open_db(&dir) {
                 Ok(db) => {
+                    // Locked and measured before the state lock is taken
+                    // (review http#13/conc#7): no request waits for the walk.
+                    let prepared = DbSlot::prepare(db, dir, false);
                     let mut st = locked(&inner.state);
-                    let slot = DbSlot::handle(db, dir, false, &st.load_policy, &st.query_settings);
+                    let slot = prepared.serve(&st.load_policy, &st.query_settings);
                     st.dbs.insert(name.clone(), slot);
                     Resp::ok(&format!("database '{name}' loaded"))
                 }
-                Err(e) => Resp::fail(500, &format!("load failed: {e}")),
+                Err(e) => fail_with(&e, OpErrorKind::Failed, &format!("load failed: {e}")),
             }
         }))
     }
@@ -3907,7 +5485,12 @@ impl ApiInner {
     /// or — if neither exists yet — a fresh empty database is created (mirrors
     /// gStore's `LoadFile`, which may target a not-yet-built db). The result is
     /// saved under the check_point policy.
-    fn handle_upload(&self, st: &mut ApiState, req: &Request, _user: &str) -> Dispatch {
+    ///
+    /// A database the upload creates is registered for the caller, as
+    /// `/build` registers one — forgetting the grants of a registered name
+    /// whose directory was removed outside the server, so the new data does
+    /// not inherit them (review http#16).
+    fn handle_upload(&self, st: &mut ApiState, req: &Request, user: &str) -> Dispatch {
         let Some(name) = self.req_db_name(req) else {
             return Dispatch::Done(Resp::fail(400, "missing or invalid db_name"));
         };
@@ -3939,6 +5522,11 @@ impl ApiInner {
         let format = upload_format(req);
         let content = req.body_str();
         let dir = st.db_dir(&name);
+        // Still registered, but neither loaded nor on disk: dropped outside
+        // the server (`gdrop`). A database created here must not inherit
+        // its grants (as `/build`).
+        let vanished = loaded.is_none() && st.sysdb.contains(&name) && !dir.exists();
+        let creator = user.to_string();
         Dispatch::Deferred(Box::new(move |inner| {
             let busy = loaded.is_none().then(|| BusyGuard {
                 inner,
@@ -3946,7 +5534,13 @@ impl ApiInner {
             });
             let triples = match parse_rdf(&format, &content) {
                 Ok(ts) => ts,
-                Err(e) => return Resp::fail(400, &format!("upload parse failed ({format}): {e}")),
+                Err(e) => {
+                    return fail_with(
+                        &e,
+                        OpErrorKind::Query,
+                        &format!("upload parse failed ({format}): {e}"),
+                    )
+                }
             };
             let parsed = triples.len();
             let dbh = match loaded {
@@ -3961,18 +5555,27 @@ impl ApiInner {
                         // A fresh database exists only in memory so far: dirty,
                         // so it is persisted even if nothing ends up inserted.
                         Ok(db) => {
-                            // The policy and settings in effect now, read
-                            // under the lock the slot is registered under:
-                            // ones installed while the body was parsed
-                            // reach it (`apply_query_settings`).
+                            // The directory is locked and measured first,
+                            // with the state lock released (review
+                            // http#13/conc#7); the policy and settings in
+                            // effect now are read under the lock the slot
+                            // is registered under: ones installed while the
+                            // body was parsed reach it (`apply_query_settings`).
+                            let prepared = DbSlot::prepare(db, dir, fresh);
                             let mut st = locked(&inner.state);
-                            let h =
-                                DbSlot::handle(db, dir, fresh, &st.load_policy, &st.query_settings);
+                            let h = prepared.serve(&st.load_policy, &st.query_settings);
                             st.dbs.insert(name.clone(), Arc::clone(&h));
+                            if fresh {
+                                register_built(&mut st, &name, vanished, &creator);
+                            }
                             h
                         }
                         Err(e) => {
-                            return Resp::fail(500, &format!("upload failed to open database: {e}"))
+                            return fail_with(
+                                &e,
+                                OpErrorKind::Failed,
+                                &format!("upload failed to open database: {e}"),
+                            )
                         }
                     }
                 }
@@ -4015,19 +5618,22 @@ impl ApiInner {
             // (Lifecycle endpoints like /build and /load don't append to
             // query.log either; the access log — written unconditionally in
             // `handle` — already records that this request happened.)
-            let body = format!(
-                "{{\"StatusCode\":0,\"StatusMsg\":\"upload complete\",\"db_name\":{},\"format\":{},\"triples_parsed\":{parsed},\"triples_inserted\":{inserted}{}}}",
+            // Inserted but not saved: a failure (HTTP 500), review durability#2.
+            let fields = format!(
+                ",\"db_name\":{},\"format\":{},\"triples_parsed\":{parsed},\"triples_inserted\":{inserted}",
                 json_str(&name),
                 json_str(&format),
-                warn_field(&warning),
             );
-            Resp::new(200, JSON, body.into_bytes())
+            Resp::write_outcome("upload complete", &fields, &warning)
         }))
     }
 
     /// `POST /unload?db_name=…` — save the database if it has unsaved changes,
     /// then drop it from memory. If the save fails it stays loaded (nothing is
-    /// lost) and the error is returned.
+    /// lost) and the error is returned — unless its on-disk store failed (no
+    /// commit point can succeed then): it is unloaded without one, and the
+    /// answer (`200`) carries a `warning` naming the discarded changes
+    /// (review gap-txn-lifecycle#4).
     fn handle_unload(&self, st: &mut ApiState, req: &Request, _user: &str) -> Dispatch {
         let Some(name) = self.req_db_name(req) else {
             return Dispatch::Done(Resp::fail(400, "missing or invalid db_name"));
@@ -4055,6 +5661,25 @@ impl ApiInner {
             }
             if let Some(open) = &slot.txn {
                 return unload_busy(&name, open.tid);
+            }
+            if let Some(failure) = slot.db.storage_failure() {
+                // Its file is consistent through its write-ahead log; what
+                // it could not commit was never acknowledged as durable.
+                let warning = format!(
+                    "database '{name}' was unloaded without a commit point: its on-disk store \
+                     had failed ({failure}); those changes are discarded (a commit whose \
+                     write-ahead log was complete is replayed when it is loaded again)"
+                );
+                crate::gs_warn!("{warning}");
+                slot.retire();
+                {
+                    let mut st = locked(&inner.state);
+                    if st.dbs.get(&name).is_some_and(|h| Arc::ptr_eq(h, &dbh)) {
+                        st.dbs.remove(&name);
+                    }
+                }
+                drop(slot);
+                return Resp::ok_with_warning(&format!("database '{name}' unloaded"), &warning);
             }
             let saved = if slot.dirty {
                 if let Err(e) = slot.save() {
@@ -4125,7 +5750,9 @@ impl ApiInner {
             // holds in this process, so it stays locked once that is retired).
             let _dir_lock = match DirLock::acquire_existing(&dir) {
                 Ok(lock) => lock,
-                Err(e) => return Resp::fail(409, &format!("drop failed: {e}")),
+                Err(e) => {
+                    return fail_with(&e, OpErrorKind::Conflict, &format!("drop failed: {e}"))
+                }
             };
             // Retire (closing its store files) before the directory is deleted.
             let was_loaded = match inner.retire_loaded(&name) {
@@ -4138,9 +5765,16 @@ impl ApiInner {
                 // the database) is never half-way through its rule directory
                 // meanwhile, as for the `/api` drop.
                 let _rules = RuleStore::dir(&dir).lock();
-                if let Err(e) = fs::remove_dir_all(&dir) {
-                    return Resp::fail(500, &format!("drop failed: {e}"));
+                // Renamed aside durably, then deleted: a crash or an error
+                // part-way never leaves a half-deleted database under its
+                // name (review durability#10).
+                if let Err(e) = crate::db::fsutil::discard_db_dir(&dir) {
+                    return fail_with(&e, OpErrorKind::Failed, &format!("drop failed: {e}"));
                 }
+            } else {
+                // What an interrupted drop of this name left behind (no
+                // database scan reads it) goes now.
+                let _ = crate::db::fsutil::remove_drop_leftover(&dir);
             }
             if !was_loaded && !existed_on_disk {
                 return Resp::fail(404, &format!("database '{name}' does not exist"));
@@ -4188,10 +5822,14 @@ impl ApiInner {
             }
             names.sort();
             names.dedup();
-            {
+            let txns: HashMap<String, TxnSummary> = {
                 let st = locked(&inner.state);
                 names.retain(|n| crate::sysdb::allowed(&st.users, &user, "query", Some(n)));
-            }
+                names
+                    .iter()
+                    .filter_map(|n| Some((n.clone(), inner.txn_summary(&st, n)?)))
+                    .collect()
+            };
             let mut items = Vec::new();
             for n in &names {
                 // The figures each database published at the end of its last
@@ -4205,8 +5843,9 @@ impl ApiInner {
                     None => (false, "null".to_string(), false, false),
                 };
                 items.push(format!(
-                    "{{\"name\":{},\"loaded\":{is_loaded},\"in_transaction\":{in_transaction},\"dirty\":{dirty},\"triples\":{triples}}}",
-                    json_str(n)
+                    "{{\"name\":{},\"loaded\":{is_loaded},\"in_transaction\":{in_transaction},\"dirty\":{dirty},\"triples\":{triples}{}}}",
+                    json_str(n),
+                    txns.get(n).map_or_else(String::new, TxnSummary::json_field)
                 ));
             }
             let body = format!(
@@ -4242,7 +5881,7 @@ impl ApiInner {
                 }
             },
         };
-        let dbh = match Self::begin_target(st, &name) {
+        let dbh = match self.begin_target(st, &name) {
             Ok(dbh) => dbh,
             Err(e) => return Dispatch::Done(e.rest()),
         };
@@ -4268,8 +5907,11 @@ impl ApiInner {
     }
 
     /// The pre-checks of a `begin` on `name`, under the state lock: the loaded
-    /// database's handle, or why no transaction can begin on it now.
-    pub(crate) fn begin_target(st: &ApiState, name: &str) -> Result<DbHandle, OpError> {
+    /// database's handle, or why no transaction can begin on it now. A
+    /// transaction open on it that is idle past `txn_idle_timeout` or whose
+    /// owner was deleted does not refuse the begin: [`begin_txn`](Self::begin_txn)
+    /// reaps it.
+    pub(crate) fn begin_target(&self, st: &ApiState, name: &str) -> Result<DbHandle, OpError> {
         let Some(dbh) = st.dbs.get(name).map(Arc::clone) else {
             return Err(OpError::new(
                 OpErrorKind::NotLoaded,
@@ -4277,7 +5919,9 @@ impl ApiInner {
             ));
         };
         if let Some(&open) = st.db_txn.get(name) {
-            return Err(txn_already_open_err(name, open));
+            if self.txn_liveness(st, name, open) == TxnLiveness::Live {
+                return Err(txn_already_open_err(name, open));
+            }
         }
         if st.busy.contains(name) {
             return Err(OpError::new(
@@ -4288,11 +5932,90 @@ impl ApiInner {
         Ok(dbh)
     }
 
+    /// Whether open transaction `tid` of `db` may go on (see
+    /// [`TxnLiveness`]); `Live` when it is not open. Under the state lock.
+    pub(crate) fn txn_liveness(&self, st: &ApiState, db: &str, tid: u64) -> TxnLiveness {
+        match st.txns.get(&(db.to_string(), tid)) {
+            Some(txn) => Self::liveness_of(
+                st,
+                txn,
+                self.config().txn_idle_timeout,
+                self.txn_reap.now_ms(),
+            ),
+            None => TxnLiveness::Live,
+        }
+    }
+
+    /// [`txn_liveness`](Self::txn_liveness) of registry entry `txn` at
+    /// transaction-clock time `now`, with `txn_idle_timeout` = `timeout`
+    /// seconds (`0`: never idle). A statement in flight keeps it live.
+    fn liveness_of(st: &ApiState, txn: &Txn, timeout: u64, now: u64) -> TxnLiveness {
+        if txn.running > 0 {
+            return TxnLiveness::Live;
+        }
+        if txn.owner != ROOT_USER && st.users.get(&txn.owner).is_none() {
+            return TxnLiveness::Orphaned;
+        }
+        if timeout > 0 && now >= Self::idle_deadline(txn, timeout) {
+            return TxnLiveness::Idle;
+        }
+        TxnLiveness::Live
+    }
+
+    /// When registry entry `txn` becomes idle past `timeout` seconds.
+    fn idle_deadline(txn: &Txn, timeout: u64) -> u64 {
+        txn.last_active.saturating_add(timeout.saturating_mul(1000))
+    }
+
+    /// What monitoring shows of the transaction open on `db`, if any (REST
+    /// `/show` and `/monitor`, `/api` `show` and `monitor`): its id (also in
+    /// the transaction log's `<begin>_<tid>` form), owner, and how long it
+    /// has been idle. Under the state lock.
+    pub(crate) fn txn_summary(&self, st: &ApiState, db: &str) -> Option<TxnSummary> {
+        let tid = *st.db_txn.get(db)?;
+        let txn = st.txns.get(&(db.to_string(), tid))?;
+        let idle_ms = if txn.running > 0 {
+            0
+        } else {
+            self.txn_reap.now_ms().saturating_sub(txn.last_active)
+        };
+        Some(TxnSummary {
+            tid,
+            begun: txn.begun,
+            owner: txn.owner.clone(),
+            isolation: txn.isolation,
+            idle_secs: idle_ms / 1000,
+            running: txn.running,
+        })
+    }
+
     /// Begin a transaction owned by `user` on loaded database `name` (handle
     /// `dbh`, from [`begin_target`](Self::begin_target)). Must be called with
     /// no lock held: it locks the database, snapshots its committed state,
-    /// and registers the transaction while still holding the db lock (so the
-    /// registry and the slot always agree). Returns the new transaction id.
+    /// and registers the transaction while still holding the exclusive guard
+    /// (so the registry and the slot always agree). Returns the new
+    /// transaction id.
+    ///
+    /// A transaction still open on the database that is idle past
+    /// `txn_idle_timeout`, or whose owner was deleted, is rolled back first,
+    /// under the exclusive guard (the one reaping home that waits for a
+    /// database, see [`reap_idle_txns`](Self::reap_idle_txns)).
+    ///
+    /// A RocksDB database has no copy-on-write store to snapshot, so it is
+    /// copied whole (REFACTOR_BACKLOG D4): under the *shared* guard, so its
+    /// readers go on meanwhile (review gap-rocksdb-exec#3). The exclusive
+    /// guard is taken only to register the transaction, after checking that
+    /// the committed state did not change since the copy (a write that
+    /// slipped in makes it copy again; after [`BEGIN_CAPTURE_ATTEMPTS`] it
+    /// copies under the exclusive guard). The other layouts' snapshots cost
+    /// O(1) and are taken under the exclusive guard.
+    ///
+    /// Concurrent RocksDB begins of one database copy it one at a time: each
+    /// holds the database's begin lock from before its copy until it
+    /// registered its transaction (or failed), so a begin that arrives
+    /// meanwhile waits, then finds that transaction open and is refused
+    /// without copying anything — never several whole-store copies at once
+    /// that all but one throw away.
     pub(crate) fn begin_txn(
         &self,
         dbh: &DbHandle,
@@ -4300,33 +6023,77 @@ impl ApiInner {
         isolation: TxnIsolation,
         user: &str,
     ) -> Result<u64, OpError> {
-        let mut slot = dbh.write()?;
-        if slot.retired {
-            return Err(OpError::new(
-                OpErrorKind::NotLoaded,
-                format!("database '{name}' is not loaded"),
-            ));
-        }
-        if let Some(open) = &slot.txn {
-            return Err(txn_already_open_err(name, open.tid));
-        }
-        // Checked under the db lock, which the shutdown takes after setting
-        // the flag: no transaction can begin after its rollback pass.
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(OpError::new(
-                OpErrorKind::ShuttingDown,
-                "the server is shutting down",
-            ));
-        }
-        self.sync_query_settings(&mut slot);
-        let snapshot = match ReadSnapshot::capture(&slot.db) {
-            Ok(snapshot) => Arc::new(snapshot),
-            Err(e) => {
-                return Err(OpError::new(
-                    OpErrorKind::Failed,
-                    format!("begin failed: {e}"),
-                ))
+        let mut copied: Option<CapturedSnapshot> = None;
+        let mut copies = 0;
+        let rocks = dbh.layout == StorageKind::RocksDb;
+        let _copying = rocks.then(|| match dbh.begin_copy.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                txn_park(name, TxnParkPoint::BeginQueued);
+                dbh.begin_copy
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
             }
+        });
+        let (mut slot, snapshot) = loop {
+            if rocks && copied.is_none() && copies < BEGIN_CAPTURE_ATTEMPTS {
+                copied = self.capture_shared(dbh, name)?;
+                copies += usize::from(copied.is_some());
+            }
+            let mut slot = dbh.write()?;
+            if slot.retired {
+                return Err(OpError::new(
+                    OpErrorKind::NotLoaded,
+                    format!("database '{name}' is not loaded"),
+                ));
+            }
+            if let Some(open) = slot.txn.as_ref().map(|o| o.tid) {
+                if !self.reap_locked(&mut slot, dbh, name, open) {
+                    return Err(txn_already_open_err(name, open));
+                }
+                if copied.is_none() && Self::copies_for_snapshot(&slot.db) {
+                    // Copy it with the shared guard (the reaped
+                    // transaction's rollback is in the committed state).
+                    drop(slot);
+                    continue;
+                }
+            }
+            // Checked under the db lock, which the shutdown takes after setting
+            // the flag: no transaction can begin after its rollback pass.
+            if self.closing.load(Ordering::SeqCst) {
+                return Err(OpError::new(
+                    OpErrorKind::ShuttingDown,
+                    "the server is shutting down",
+                ));
+            }
+            self.sync_query_settings(&mut slot);
+            let snapshot = match copied.take() {
+                Some(c)
+                    if c.mutations == slot.db.mutation_count()
+                        && c.settings_gen == slot.settings_gen =>
+                {
+                    c.snapshot
+                }
+                Some(_) if copies < BEGIN_CAPTURE_ATTEMPTS => {
+                    // A write (or new settings) slipped in after the copy.
+                    drop(slot);
+                    continue;
+                }
+                stale => {
+                    if stale.is_some() {
+                        crate::gs_info!(
+                            "begin on '{name}': the database changed during each of \
+                             {BEGIN_CAPTURE_ATTEMPTS} copies for the transaction's read \
+                             snapshot; copying it under the exclusive guard"
+                        );
+                    }
+                    ReadSnapshot::capture(&slot.db).map_err(|e| {
+                        OpError::new(OpErrorKind::Failed, format!("begin failed: {e}"))
+                    })?
+                }
+            };
+            break (slot, Arc::new(snapshot));
         };
         let begin_stats = slot.db.stats();
         let begin_generation = slot.db.mutation_count();
@@ -4336,6 +6103,7 @@ impl ApiInner {
                 format!("begin failed: {e}"),
             ));
         }
+        let begun = unix_millis() as u128;
         // Register it while the db lock is held, so the registry and the
         // slot always agree (a /commit locks the db before the registry).
         let tid = {
@@ -4356,19 +6124,26 @@ impl ApiInner {
                 return Err(e);
             }
             // Sequential per loaded database, like upstream (see
-            // `DbSlot::next_tid`). An id this database used before it was last
-            // (re)loaded starts a new life: forget how it ended then.
+            // `DbSlot::next_tid`). How the ids of earlier loads ended stays
+            // remembered, with their load generation (review
+            // gap-txn-lifecycle#2).
             let tid = slot.next_tid.max(1);
             slot.next_tid = tid.checked_add(1).unwrap_or(1);
-            st.ended_txns.retain(|(d, t, _)| !(*t == tid && d == name));
-            st.txns.insert(
-                (name.to_string(), tid),
-                Txn {
-                    db: name.to_string(),
-                    owner: user.to_string(),
-                    isolation,
-                },
-            );
+            let now = self.txn_reap.now_ms();
+            let txn = Txn {
+                db: name.to_string(),
+                owner: user.to_string(),
+                isolation,
+                begun,
+                generation: slot.load_gen,
+                last_active: now,
+                running: 0,
+            };
+            let timeout = self.config().txn_idle_timeout;
+            if timeout > 0 {
+                self.txn_reap.arm(Self::idle_deadline(&txn, timeout));
+            }
+            st.txns.insert((name.to_string(), tid), txn);
             st.db_txn.insert(name.to_string(), tid);
             tid
         };
@@ -4392,41 +6167,90 @@ impl ApiInner {
                 isolation.name()
             ),
         );
-        self.apilogs.txn_begin(&self.root, name, tid, user);
+        self.apilogs
+            .txn_begin_at(&self.root, name, tid, user, begun);
         Ok(tid)
     }
 
+    /// Whether `db`'s read snapshot is a copy of the whole store (RocksDB:
+    /// no in-RAM store, no on-disk read view; see [`ReadSnapshot::capture`]).
+    fn copies_for_snapshot(db: &Database) -> bool {
+        db.backend().as_memory().is_none() && db.backend().as_disk().is_none()
+    }
+
+    /// For a `/begin` on a database whose snapshot is a copy (RocksDB): the
+    /// copy, taken under the shared guard, with the state it was taken at.
+    /// `None` for the other layouts, and while a transaction is open or the
+    /// database is retired (the exclusive step deals with those).
+    fn capture_shared(
+        &self,
+        dbh: &DbHandle,
+        name: &str,
+    ) -> Result<Option<CapturedSnapshot>, OpError> {
+        let slot = self.read_synced(dbh)?;
+        if slot.retired || slot.txn.is_some() || !Self::copies_for_snapshot(&slot.db) {
+            return Ok(None);
+        }
+        txn_park(name, TxnParkPoint::BeginCapture);
+        let mutations = slot.db.mutation_count();
+        let settings_gen = slot.settings_gen;
+        let snapshot = ReadSnapshot::capture(&slot.db)
+            .map_err(|e| OpError::new(OpErrorKind::Failed, format!("begin failed: {e}")))?;
+        drop(slot);
+        txn_park(name, TxnParkPoint::BeginCaptured);
+        Ok(Some(CapturedSnapshot {
+            snapshot,
+            mutations,
+            settings_gen,
+        }))
+    }
+
     /// Look up open transaction `tid` of database `db` (when not named: the one
-    /// database where `tid` is open, see [`ApiState::open_txn_db`]) for `user`:
-    /// unknown ids are `404`, already finished ones `409`, an id open on
-    /// several databases `409`, and someone else's transaction `403` (only the
-    /// owner or `root` may touch it). Returns the transaction's database.
+    /// database where `tid` is open, see [`ApiState::open_txn_db_at`]) for
+    /// `user`: unknown ids are `404`, already finished ones `409`, an id open
+    /// on several databases `409`, and someone else's transaction `403` (only
+    /// the owner or a superuser — `root`, or a user with the `admin`
+    /// privilege — may touch it). Returns the transaction's database.
+    ///
+    /// A transaction idle past `txn_idle_timeout` (no statement in flight),
+    /// or whose owner was deleted, is answered as ended ("rolled back after
+    /// txn_idle_timeout"): this runs under the state lock and so cannot roll
+    /// it back, but it makes the next request's reaping pass due.
     pub(crate) fn txn_for(
         &self,
         st: &ApiState,
         db: Option<&str>,
-        tid: u64,
+        tid: TidRef,
         user: &str,
     ) -> Result<String, OpError> {
-        let name = st.open_txn_db(db, tid)?;
-        let txn = &st.txns[&(name, tid)];
-        if txn.owner != user && user != ROOT_USER {
+        let name = st.open_txn_db_at(db, tid)?;
+        let id = tid.tid;
+        let txn = &st.txns[&(name.clone(), id)];
+        if txn.owner != user && user != ROOT_USER && !st.users.is_superuser(user) {
             return Err(OpError::new(
                 OpErrorKind::NotOwner,
-                format!("transaction {tid} belongs to another user"),
+                format!("transaction {id} belongs to another user"),
+            ));
+        }
+        if let Some(outcome) = self.txn_liveness(st, &name, id).ended_as() {
+            self.txn_reap.arm(0);
+            return Err(OpError::new(
+                OpErrorKind::TxnEnded,
+                format!("transaction {id} is not running ({outcome})"),
             ));
         }
         Ok(txn.db.clone())
     }
 
     fn handle_tquery(&self, st: &mut ApiState, req: &Request, user: &str) -> Dispatch {
-        let Some(tid) = self.txn_id(req) else {
+        let Some(tid) = self.txn_ref(req) else {
             return Dispatch::Done(Resp::fail(400, "missing or malformed tid/txn parameter"));
         };
         let name = match self.txn_for(st, self.req_db_name(req).as_deref(), tid, user) {
             Ok(name) => name,
             Err(e) => return Dispatch::Done(e.rest()),
         };
+        let tid = tid.tid;
         // The handle the transaction lives on, taken with the ownership check:
         // ids restart at 1 when a database is loaded again, so the statement
         // must run on this handle (refused once it is retired), never on
@@ -4458,9 +6282,17 @@ impl ApiInner {
             log_query(&inner.config(), &inner.root, &name, &user, &sparql);
             let qlog = RestQueryLog::start(inner, &name, &sparql, fmt);
             let out = inner.run_in_txn_task(&dbh, &name, tid, &sparql, stmt, &user);
-            qlog.finish(inner, out.as_ref().map(answer_count));
-            match out {
-                Ok(r) => render_result(fmt, &r),
+            // Rendered under `max_result_bytes` before it is logged, as
+            // `/sparql` does: an answer over the budget is logged as the
+            // failure it is answered as (review sec#10).
+            let rendered = match out {
+                Ok(r) => render_result_within(fmt, &r, inner.config().max_result_bytes)
+                    .map(|resp| (resp, answer_count(&r))),
+                Err(e) => Err(e),
+            };
+            qlog.finish(inner, rendered.as_ref().map(|(_, n)| *n));
+            match rendered {
+                Ok((resp, _)) => resp,
                 Err(e) => e.rest(),
             }
         }))
@@ -4469,7 +6301,17 @@ impl ApiInner {
     /// [`run_in_txn`](Self::run_in_txn) as a registered task of `user`: listed
     /// by `/tasklist`, and cancellable — by `/cancel`, and by a shutdown past
     /// its grace period — like any other query. `stmt` is `sparql` parsed
-    /// (with no lock held). Must be called with no lock held.
+    /// (with no lock held). Must be called with no lock held. The statement
+    /// counts as the transaction's activity from here until it releases the
+    /// database (see [`TxnStatement`]).
+    ///
+    /// Like every other statement it runs under `query_timeout` (review
+    /// sec#10, robust#5; see [`run_query_job`](Self::run_query_job)): the
+    /// deadline raises the task's cancel flag, and the statement then fails
+    /// as [`OpErrorKind::Timeout`]; only its evaluation counts
+    /// ([`StatementClock`]). The transaction stays open — with the
+    /// operations a multi-operation UPDATE applied before it was stopped,
+    /// which the answer names (see [`run_in_txn`](Self::run_in_txn)).
     pub(crate) fn run_in_txn_task(
         &self,
         dbh: &DbHandle,
@@ -4479,32 +6321,96 @@ impl ApiInner {
         stmt: crate::Result<Statement>,
         user: &str,
     ) -> Result<QueryResult, OpError> {
-        let (task_id, cancel) = {
+        let (task_id, cancel, activity) = {
             let mut st = locked(&self.state);
-            self.register_task(&mut st, name, sparql, user)
+            let (task_id, cancel) = self.register_task(&mut st, name, sparql, user);
+            let activity = self.txn_statement(&mut st, name, tid);
+            (task_id, cancel, activity)
         };
         let mut task = TaskGuard::new(self, task_id);
-        let out = self.run_in_txn(dbh, name, tid, stmt, Some(cancel), user);
+        let clock = StatementClock::new(&cancel, self.config().query_timeout);
+        let out = self.run_in_txn(dbh, name, tid, stmt, &clock, user, activity);
+        let out = match out {
+            Err(e) if clock.timed_out() && e.kind != OpErrorKind::Persist => {
+                Err(timed_out_err(e, &clock))
+            }
+            out => out,
+        };
         task.set_ok(out.is_ok());
         out
     }
 
+    /// A statement of open transaction `tid` of `db` starts: it counts as
+    /// activity until the returned value ends (see [`TxnStatement`]). Under
+    /// the state lock (`st`).
+    pub(crate) fn txn_statement(&self, st: &mut ApiState, db: &str, tid: u64) -> TxnStatement<'_> {
+        let generation = st
+            .txns
+            .get(&(db.to_string(), tid))
+            .map(|txn| txn.generation);
+        if let Some(generation) = generation {
+            self.txn_activity(st, db, tid, generation, true);
+        }
+        TxnStatement {
+            inner: self,
+            db: db.to_string(),
+            tid,
+            generation,
+        }
+    }
+
+    /// Stamp a statement of open transaction `tid` of `db` (load
+    /// `generation`) starting (`start`) or ending: a statement in flight is
+    /// activity, and the idle clock restarts when the last one ends. Under
+    /// the state lock (`st`).
+    fn txn_activity(&self, st: &mut ApiState, db: &str, tid: u64, generation: u64, start: bool) {
+        let now = self.txn_reap.now_ms();
+        let Some(txn) = st
+            .txns
+            .get_mut(&(db.to_string(), tid))
+            .filter(|t| t.generation == generation)
+        else {
+            return;
+        };
+        if start {
+            txn.running += 1;
+        } else {
+            txn.running = txn.running.saturating_sub(1);
+        }
+        txn.last_active = now;
+        let timeout = self.config().txn_idle_timeout;
+        if txn.running == 0 && timeout > 0 {
+            self.txn_reap.arm(Self::idle_deadline(txn, timeout));
+        }
+    }
+
     /// Run `stmt` (a parsed statement, or the error parsing it gave) inside
     /// open transaction `tid` on database `name` (handle `dbh`), cancellable
-    /// through `cancel` when given. Must be called with no lock held. The
+    /// through `clock`'s flag, whose `query_timeout` starts once the
+    /// statement holds the guard. Must be called with no lock held. The
     /// transaction is re-checked under the db guard — `/commit` and
     /// `/rollback` take the exclusive guard before they end it — so the
     /// statement either runs inside transaction `tid` or is refused, never
     /// applied outside it. A read takes a shared guard (it sees the
-    /// transaction's own writes), an UPDATE the exclusive one.
+    /// transaction's own writes), an UPDATE the exclusive one. `activity`
+    /// ends (stamping the transaction's activity) before the guard is
+    /// released.
+    ///
+    /// A multi-operation UPDATE that fails (or is stopped) part-way keeps
+    /// the operations before the failing one applied inside the
+    /// transaction, as it does outside one: the error says so ("operations
+    /// before the failing one were applied"), so the client knows to roll
+    /// the transaction back rather than commit a half-applied statement.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_in_txn(
         &self,
         dbh: &DbHandle,
         name: &str,
         tid: u64,
         stmt: crate::Result<Statement>,
-        cancel: Option<Arc<AtomicBool>>,
+        clock: &StatementClock,
         user: &str,
+        activity: TxnStatement<'_>,
     ) -> Result<QueryResult, OpError> {
         let not_open = || {
             OpError::new(
@@ -4514,7 +6420,7 @@ impl ApiInner {
         };
         let open_here =
             |slot: &DbSlot| !slot.retired && slot.txn.as_ref().map(|t| t.tid) == Some(tid);
-        let query_err = |e: GStoreError| OpError::new(OpErrorKind::Query, e.to_string());
+        let query_err = |e: GStoreError| OpError::statement(&e);
         let caller = self.pfn_caller(user);
         let stmt = match stmt {
             Ok(stmt) => stmt,
@@ -4528,30 +6434,55 @@ impl ApiInner {
             }
         };
         if !stmt.is_update() {
+            txn_park(name, TxnParkPoint::StatementQueued);
             let slot = self.read_synced(dbh)?;
             if !open_here(&slot) {
                 return Err(not_open());
             }
-            return slot
+            clock.start();
+            txn_park(name, TxnParkPoint::StatementHolding);
+            let out = slot
                 .db
-                .read_as(&stmt, cancel, Some(&caller))
+                .read_as(&stmt, Some(clock.cancel()), Some(&caller))
                 .map_err(query_err);
+            clock.stop();
+            activity.end();
+            txn_park(name, TxnParkPoint::StatementEnded);
+            drop(slot);
+            return out;
         }
+        txn_park(name, TxnParkPoint::StatementQueued);
         let mut slot = dbh.write()?;
         if !open_here(&slot) {
             return Err(not_open());
         }
         self.sync_query_settings(&mut slot);
         let before = slot.db.mutation_count();
-        let result = slot.db.execute_as(stmt, cancel, Some(&caller));
-        // Also a failing UPDATE may have applied part of its operations.
-        if slot.db.mutation_count() != before {
+        clock.start();
+        txn_park(name, TxnParkPoint::StatementHolding);
+        let result = slot
+            .db
+            .execute_as(stmt, Some(clock.cancel()), Some(&caller));
+        clock.stop();
+        // Also a failing UPDATE may have applied part of its operations:
+        // they stay in the transaction, and the answer says so (as outside
+        // one, see `run_query_job_locked`).
+        let wrote = slot.db.mutation_count() != before;
+        if wrote {
             if let Some(open) = slot.txn.as_mut() {
                 open.changed = true;
             }
         }
+        activity.end();
+        txn_park(name, TxnParkPoint::StatementEnded);
         drop(slot);
-        result.map_err(query_err)
+        result.map_err(|e| {
+            if wrote {
+                OpError::of(&e, OpErrorKind::Query, partial_update_msg(&e, None))
+            } else {
+                query_err(e)
+            }
+        })
     }
 
     fn handle_commit(&self, st: &mut ApiState, req: &Request, user: &str) -> Dispatch {
@@ -4569,7 +6500,7 @@ impl ApiInner {
         user: &str,
         commit: bool,
     ) -> Dispatch {
-        let Some(tid) = self.txn_id(req) else {
+        let Some(tid) = self.txn_ref(req) else {
             return Dispatch::Done(Resp::fail(400, "missing or malformed tid/txn parameter"));
         };
         let db_name = match self.txn_for(st, self.req_db_name(req).as_deref(), tid, user) {
@@ -4581,7 +6512,9 @@ impl ApiInner {
         Dispatch::Deferred(Box::new(move |inner| {
             let verb = if commit { "commit" } else { "rollback" };
             match inner.end_txn(dbh.as_ref(), &db_name, tid, &user, commit) {
-                Ok(warning) => Resp::ok_warn(&format!("transaction {tid} {verb} done"), &warning),
+                Ok(warning) => {
+                    Resp::ok_warn(&format!("transaction {} {verb} done", tid.tid), &warning)
+                }
                 Err(e) => e.rest(),
             }
         }))
@@ -4591,24 +6524,50 @@ impl ApiInner {
     /// of `user`; `dbh` is the handle of `db` (looked up beforehand, `None`
     /// when it is no longer loaded). Must be called with no lock held. Returns
     /// the warning of a failed check_point save after a commit that changed
-    /// data (the commit itself stands).
+    /// data (the commit stands in memory but is not durable: callers answer
+    /// it as a failure — REST 500, `/api` 1005; review durability#2).
+    ///
+    /// The outcome is recorded — in the registry of ended transactions, the
+    /// transaction logs — only once the commit or rollback returned, and as
+    /// what happened (review http#18). A commit whose commit point failed
+    /// is answered as such (review gap-txn-lifecycle#3, see
+    /// [`Database::commit_checked`]): rolled back (REST 500, `/api` 1005,
+    /// "commit failed and the transaction was rolled back"), or, when it
+    /// could no longer be undone, applied but not durable ([`NOT_DURABLE`],
+    /// [`OpErrorKind::Persist`]; the database needs a reload). Either way
+    /// the transaction log records it as aborted.
+    ///
+    /// A commit or rollback that was accepted while its transaction was live
+    /// counts as the transaction's activity until it has ended it, like a
+    /// statement in flight ([`TxnStatement`]): the wait for the database's
+    /// guard behind another holder (a save, a long read, a CSR build) can
+    /// therefore not turn it into an idle rollback, nor can a reaper roll
+    /// the transaction back meanwhile.
     pub(crate) fn end_txn(
         &self,
         dbh: Option<&DbHandle>,
         db: &str,
-        tid: u64,
+        tid: TidRef,
         user: &str,
         commit: bool,
     ) -> Result<Option<String>, OpError> {
-        let verb = if commit { "commit" } else { "rollback" };
+        let id = tid.tid;
+        let activity = {
+            let mut st = locked(&self.state);
+            self.txn_for(&st, Some(db), tid, user)?;
+            self.txn_statement(&mut st, db, id)
+        };
+        txn_park(db, TxnParkPoint::EndQueued);
         let mut slot = match dbh {
             Some(h) => Some(h.write()?),
             None => None,
         };
-        // End it in the registry while the db lock is held (race-free with
-        // /begin, /tquery and a concurrent /commit of the same tid).
-        let txn = {
-            let mut st = locked(&self.state);
+        // Checked while the db lock is held (race-free with /begin, /tquery,
+        // a concurrent /commit of the same tid and the reapers, which all
+        // take the guard before they touch it). The registry entry is
+        // removed once the outcome is known, still under the guard.
+        {
+            let st = locked(&self.state);
             self.txn_for(&st, Some(db), tid, user)?;
             // `dbh` was looked up before this lock was taken: if the database
             // has been unloaded and loaded again since (which restarts its
@@ -4618,73 +6577,309 @@ impl ApiInner {
                 if !st.dbs.get(db).is_some_and(|cur| Arc::ptr_eq(cur, h)) {
                     return Err(OpError::new(
                         OpErrorKind::TxnEnded,
-                        format!("transaction {tid} is not open on database '{db}'"),
+                        format!("transaction {id} is not open on database '{db}'"),
                     ));
                 }
             }
-            let txn = st
-                .txns
-                .remove(&(db.to_string(), tid))
-                .expect("checked by txn_for");
-            st.db_txn.remove(&txn.db);
-            st.remember_ended(db, tid, if commit { "committed" } else { "rolled back" });
+        }
+        let ended = match slot.as_mut().filter(|s| !s.retired) {
+            Some(slot) => self.finish_txn(slot, id, commit),
+            None => TxnEnd {
+                outcome: "rolled back",
+                state: TxnState::RolledBack,
+                logged: if commit { "commit" } else { "rollback" },
+                result: Err(OpError::new(
+                    OpErrorKind::NotLoaded,
+                    format!("database '{db}' is not loaded"),
+                )),
+            },
+        };
+        let txn = {
+            let mut st = locked(&self.state);
+            let txn = st.txns.remove(&(db.to_string(), id));
+            if let Some(txn) = &txn {
+                st.db_txn.remove(db);
+                st.remember_ended_txn(txn, id, ended.outcome);
+            }
             txn
         };
-        let result = match slot.as_mut().filter(|s| !s.retired) {
-            Some(slot) => {
-                // Let the begin-time snapshot go first: an in-memory one
-                // shares the dictionary's interners, and a commit that frees
-                // a term would copy a shared interner whole just to drop the
-                // copy right after (readers holding the snapshot keep their
-                // own reference).
-                let changed = slot.txn.take().is_some_and(|o| o.changed);
-                Some(if commit {
-                    // `Database::commit` keeps the writes even when flushing
-                    // its redo log fails, so the data changed either way.
-                    let committed = slot.db.commit();
-                    let warning = if changed {
-                        slot.wrote(self.save_writes())
-                    } else {
-                        None
-                    };
-                    committed.map(|()| warning)
-                } else {
-                    slot.db.rollback().map(|()| None)
-                })
-            }
-            None => None,
-        };
+        // The registry entry is gone: nothing left to stamp.
+        activity.end();
         drop(slot);
+        if let Some(txn) = txn {
+            self.log_txn_end(&txn, id, user, ended.logged, ended.state);
+        }
+        ended.result
+    }
+
+    /// End the open transaction `id` of `slot` (exclusive guard held):
+    /// commit or roll it back and say how it ended (see
+    /// [`end_txn`](Self::end_txn)).
+    fn finish_txn(&self, slot: &mut DbSlot, id: u64, commit: bool) -> TxnEnd {
+        // Let the begin-time snapshot go first: an in-memory one shares the
+        // dictionary's interners, and a commit that frees a term would copy
+        // a shared interner whole just to drop the copy right after (readers
+        // holding the snapshot keep their own reference).
+        let changed = slot.txn.take().is_some_and(|o| o.changed);
+        if !commit {
+            return TxnEnd {
+                outcome: "rolled back",
+                state: TxnState::RolledBack,
+                logged: "rollback",
+                result: slot.db.rollback().map(|()| None).map_err(|e| {
+                    OpError::new(OpErrorKind::Failed, format!("rollback failed: {e}"))
+                }),
+            };
+        }
+        let committed = |slot: &mut DbSlot| TxnEnd {
+            outcome: "committed",
+            state: TxnState::Committed,
+            logged: "commit",
+            result: Ok(if changed {
+                slot.wrote(self.save_writes())
+            } else {
+                None
+            }),
+        };
+        let rolled_back = |e: String| TxnEnd {
+            outcome: ENDED_COMMIT_ROLLED_BACK,
+            state: TxnState::Aborted,
+            logged: "commit-failed-rolled-back",
+            result: Err(OpError::new(
+                OpErrorKind::Failed,
+                format!("commit failed and transaction {id} was rolled back: {e}"),
+            )),
+        };
+        match slot.db.commit_checked() {
+            Ok(()) => committed(slot),
+            Err(crate::db::CommitFailure::CommittedWithError(e)) => {
+                crate::gs_warn!("transaction {id} committed, but: {e}");
+                committed(slot)
+            }
+            Err(crate::db::CommitFailure::NotCommitted(e)) => {
+                // Refused before anything was taken: it is still open in the
+                // database, which must agree with the registry it leaves.
+                let _ = slot.db.rollback();
+                rolled_back(e.to_string())
+            }
+            Err(crate::db::CommitFailure::RolledBack(e)) => {
+                let broken = slot.db.storage_failure().map_or_else(String::new, |f| {
+                    format!(
+                        "; the on-disk store failed ({f}): unload and load the database \
+                         before writing to it again"
+                    )
+                });
+                rolled_back(format!("{e}{broken}"))
+            }
+            Err(crate::db::CommitFailure::NotDurable(e)) => {
+                slot.dirty = true;
+                let msg = format!(
+                    "{NOT_DURABLE}: the commit point of transaction {id} failed: {e}; the \
+                     database needs a reload (unload, then load) — it then holds what was made \
+                     durable"
+                );
+                crate::gs_error!("{msg}");
+                TxnEnd {
+                    outcome: ENDED_NOT_DURABLE,
+                    state: TxnState::Aborted,
+                    logged: "commit-failed-not-durable",
+                    result: Err(OpError::new(OpErrorKind::Persist, msg)),
+                }
+            }
+        }
+    }
+
+    /// Append the end of transaction `id` (registry entry `txn`, ended by
+    /// `user`) to `txn.log` (as `logged`) and the transaction log (`state`).
+    fn log_txn_end(&self, txn: &Txn, id: u64, user: &str, logged: &str, state: TxnState) {
         append_log(
             &self.root,
             "txn.log",
             &format!(
                 "{}\t{}\t{}\t{}\t{}\t{}",
                 now_millis(),
-                verb,
+                logged,
                 txn.db,
-                tid,
+                id,
                 user,
                 txn.isolation.name()
             ),
         );
-        let state = if commit {
-            TxnState::Committed
-        } else {
-            TxnState::RolledBack
-        };
         self.apilogs
-            .txn_end(&self.root, &txn.db, tid, &txn.owner, state);
-        match result {
-            Some(Ok(warning)) => Ok(warning),
-            Some(Err(e)) => Err(OpError::new(
-                OpErrorKind::Failed,
-                format!("{verb} failed: {e}"),
-            )),
-            None => Err(OpError::new(
-                OpErrorKind::NotLoaded,
-                format!("database '{}' is not loaded", txn.db),
-            )),
+            .txn_end(&self.root, &txn.db, id, &txn.owner, state);
+    }
+
+    /// One pass of the idle-transaction reaper (review gap-txn-lifecycle#1,
+    /// gap-txn-lifecycle#5): roll back every open transaction idle past
+    /// `txn_idle_timeout` with no statement in flight, or whose owner was
+    /// deleted, recorded as aborted ("rolled back after txn_idle_timeout").
+    ///
+    /// It never waits for a database: under the state lock it only collects
+    /// the candidates (removing nothing); then it takes each candidate's
+    /// exclusive guard with [`DbCell::try_write`] and skips a database that
+    /// is busy (a long read, a save, an export…) — the deadline stays due, so
+    /// the next request or pass tries again. Holding the guard it re-checks
+    /// everything ([`reap_locked`](Self::reap_locked)), so the registry and
+    /// the slot agree at every step. Runs from three homes: lazily inside
+    /// [`begin_txn`](Self::begin_txn) (the one that may wait for the guard
+    /// it takes anyway), on the request path when the earliest deadline has
+    /// passed ([`reap_idle_txns_if_due`](Self::reap_idle_txns_if_due)), and
+    /// periodically ([`start_txn_reaper`](Self::start_txn_reaper)).
+    pub(crate) fn reap_idle_txns(&self) {
+        let now = self.txn_reap.now_ms();
+        let timeout = self.config().txn_idle_timeout;
+        let candidates: Vec<(String, u64, DbHandle)> = {
+            let st = locked(&self.state);
+            // Re-computed from the registry (under the lock that every arm
+            // is made under, so none is lost).
+            self.txn_reap.at.store(u64::MAX, Ordering::SeqCst);
+            let mut out = Vec::new();
+            for ((db, tid), txn) in &st.txns {
+                match Self::liveness_of(&st, txn, timeout, now) {
+                    TxnLiveness::Live => {
+                        if timeout > 0 && txn.running == 0 {
+                            self.txn_reap.arm(Self::idle_deadline(txn, timeout));
+                        }
+                    }
+                    _ => {
+                        if let Some(h) = st.dbs.get(db) {
+                            out.push((db.clone(), *tid, Arc::clone(h)));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for (db, tid, dbh) in candidates {
+            if self.closing.load(Ordering::SeqCst) {
+                break;
+            }
+            match dbh.try_write() {
+                Some(mut slot) => {
+                    self.reap_locked(&mut slot, &dbh, &db, tid);
+                }
+                // Busy: tried again by the next request or pass.
+                None => {
+                    let _st = locked(&self.state);
+                    self.txn_reap.arm(now);
+                }
+            }
+        }
+    }
+
+    /// The request path's reaping (one line at the top of
+    /// [`handle`](Self::handle)): a [`reap_idle_txns`](Self::reap_idle_txns)
+    /// pass once the earliest idle deadline has passed — one atomic read
+    /// otherwise. Never waits for a database guard (so `/cancel` stays
+    /// immediate); a panic in it is contained.
+    pub(crate) fn reap_idle_txns_if_due(&self) {
+        let due = self.txn_reap.at.load(Ordering::SeqCst);
+        if due != u64::MAX && due <= self.txn_reap.now_ms() {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.reap_idle_txns()));
+        }
+    }
+
+    /// The reaping step, under `slot`'s exclusive guard (`slot` is `dbh`'s,
+    /// database `name`): when its open transaction `tid` is still idle past
+    /// `txn_idle_timeout` or orphaned — re-checked under the state lock,
+    /// with the registry entry still on this handle — remove it from the
+    /// registry and remember how it ended, then roll it back as
+    /// [`end_txn`](Self::end_txn) would and log it as aborted. Returns
+    /// whether the slot has no open transaction now.
+    fn reap_locked(&self, slot: &mut DbSlot, dbh: &DbHandle, name: &str, tid: u64) -> bool {
+        if slot.retired || slot.txn.as_ref().map(|o| o.tid) != Some(tid) {
+            return slot.txn.is_none();
+        }
+        let (txn, outcome) = {
+            let mut st = locked(&self.state);
+            if !st.dbs.get(name).is_some_and(|cur| Arc::ptr_eq(cur, dbh)) {
+                return false;
+            }
+            let Some(outcome) = self.txn_liveness(&st, name, tid).ended_as() else {
+                return false;
+            };
+            let Some(txn) = st.txns.remove(&(name.to_string(), tid)) else {
+                return false;
+            };
+            st.db_txn.remove(name);
+            st.remember_ended_txn(&txn, tid, outcome);
+            (txn, outcome)
+        };
+        // As `end_txn`: the begin-time snapshot goes first.
+        slot.txn = None;
+        if let Err(e) = slot.db.rollback() {
+            crate::gs_error!("rolling back transaction {tid} of '{name}' ({outcome}) failed: {e}");
+        }
+        crate::gs_warn!(
+            "transaction {tid} of '{}' on database '{name}' {outcome}",
+            txn.owner
+        );
+        self.log_txn_end(&txn, tid, "-", "aborted", TxnState::Aborted);
+        true
+    }
+
+    /// Start serving's transaction housekeeping — one line at the top of
+    /// [`ApiServer::serve_forever`] / `serve_forever_tls`, whose end drops
+    /// the returned guard: mark the transactions a previous server process
+    /// left `RUNNING` in the transaction log as `ABORTED` (once per server;
+    /// review gap-txn-lifecycle#2), and start the periodic idle-transaction
+    /// reaper — a thread that runs a [`reap_idle_txns`](Self::reap_idle_txns)
+    /// pass every `min(txn_idle_timeout / 4, 30 s)` (none when
+    /// `txn_idle_timeout` is 0), so an idle server too frees abandoned
+    /// transactions (and a RocksDB database's copy for one). It stops once
+    /// the server is closing, and when the guard drops (joined, bounded).
+    pub(crate) fn start_txn_reaper(self: &Arc<Self>) -> Option<TxnReaper> {
+        {
+            let mut servers = TXN_SERVERS.lock().unwrap_or_else(PoisonError::into_inner);
+            servers.retain(|(_, w)| w.strong_count() > 0);
+            servers.push((self.root.clone(), Arc::downgrade(self)));
+        }
+        if !self.txn_reap.swept.swap(true, Ordering::SeqCst) {
+            self.apilogs.abort_stale_running(&self.root);
+        }
+        let timeout = self.config().txn_idle_timeout;
+        if timeout == 0 {
+            return None;
+        }
+        let every = Duration::from_millis(timeout.saturating_mul(250).clamp(1, 30_000));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let inner = Arc::clone(self);
+        let halt = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("gstore-txn-reaper".into())
+            .spawn(move || {
+                let state = &inner.txn_reap;
+                let mut seen = state.beat().0;
+                loop {
+                    let (beat, _) = state
+                        .beat_changed
+                        .wait_timeout_while(state.beat(), every, |b| {
+                            b.0 == seen && !halt.load(Ordering::SeqCst)
+                        })
+                        .unwrap_or_else(PoisonError::into_inner);
+                    seen = beat.0;
+                    drop(beat);
+                    if halt.load(Ordering::SeqCst) || inner.closing.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = catch_unwind(AssertUnwindSafe(|| inner.reap_idle_txns()));
+                    state.finished_pass(seen);
+                }
+                drop(done_tx);
+                crate::exit_park::exiting();
+            });
+        match spawned {
+            Ok(thread) => Some(TxnReaper {
+                inner: Arc::clone(self),
+                stop,
+                done,
+                thread: Some(thread),
+            }),
+            Err(e) => {
+                crate::gs_warn!("the idle-transaction reaper could not start: {e}");
+                None
+            }
         }
     }
 
@@ -4799,16 +6994,34 @@ impl ApiInner {
                 Ok(slot) => slot,
                 Err(r) => return r,
             };
-            // Claim the directory for this database before writing into it.
-            let claimed = fs::create_dir_all(&path)
-                .map_err(GStoreError::from)
+            // Recorded as a backup of this database once complete, as the
+            // `/api` `backup` does (review design#4): while it is written the
+            // directory is marked as a backup of it in progress, so
+            // `/restore` never takes it for a complete backup — also when a
+            // crash or a panic skips the cleanup below — and a later backup
+            // of the database may write there again (round-3 review: it
+            // was refused for good). `backup_target` allows only a new
+            // directory, an empty one or one of this database's (complete
+            // or not) here.
+            let created = !path.exists();
+            let earlier = !created
+                && fs::read_to_string(path.join(BACKUP_OWNER_FILE))
+                    .ok()
+                    .as_deref()
+                    == Some(name.as_str());
+            // The new directory's entry (and the backups directory's)
+            // durably (review tests-b#3: the fsync audit found they were
+            // not).
+            let backed_up = crate::db::fsutil::create_dir_durable(&path)
+                .and_then(|()| mark_backup_started(&path, &name))
                 .and_then(|()| {
-                    crate::db::fsutil::atomic_write(&path.join(BACKUP_OWNER_FILE), name.as_bytes())
-                });
-            if let Err(e) = claimed {
-                return Resp::fail(500, &format!("backup failed: {e}"));
-            }
-            match slot.db.backup(&path) {
+                    #[cfg(test)]
+                    backup_test_hook::reached(&path);
+                    slot.db.backup(&path)
+                })
+                .and_then(|()| mark_backup(&path, &name));
+            drop(slot);
+            match backed_up {
                 Ok(()) => {
                     let body = format!(
                         "{{\"StatusCode\":0,\"StatusMsg\":\"backup success\",\"path\":{}}}",
@@ -4816,7 +7029,32 @@ impl ApiInner {
                     );
                     Resp::new(200, JSON, body.into_bytes())
                 }
-                Err(e) => Resp::fail(500, &format!("backup failed: {e}")),
+                Err(e) => {
+                    // A directory this backup made goes again (as the `/api`
+                    // backup's), and an empty one it wrote into is emptied
+                    // again: neither is left holding data a later backup
+                    // there would refuse as "not a backup" (409). An earlier
+                    // backup it was replacing stays marked as a backup in
+                    // progress: its rules may already be this backup's
+                    // while its store is still the earlier one's, so
+                    // `/restore` refuses it until a backup into it succeeds
+                    // (a retry is allowed).
+                    let note = if created {
+                        let _ = fs::remove_dir_all(&path);
+                        ""
+                    } else if earlier {
+                        "; the earlier backup in that directory may be partly replaced, so it \
+                         is marked incomplete until a backup into it succeeds"
+                    } else {
+                        empty_dir(&path);
+                        ""
+                    };
+                    fail_with(
+                        &e,
+                        OpErrorKind::Failed,
+                        &format!("backup failed: {e}{note}"),
+                    )
+                }
             }
         }))
     }
@@ -4877,6 +7115,26 @@ impl ApiInner {
                 Ok(path) => path,
                 Err(r) => return r,
             };
+            // A backup that did not complete is restored for nobody — and is
+            // reported as such to whoever restores the database it was a
+            // backup of (round-3 review): its owner record no longer counts
+            // while it is incomplete, so the ownership check below would
+            // call it "not a backup of" the database.
+            let incomplete = backup_in_progress(&path);
+            let refuse_incomplete = || {
+                Resp::fail(
+                    409,
+                    &format!(
+                        "restore refused: the backup in '{}' is incomplete (a backup into it \
+                         did not finish); back the database up there again, or restore \
+                         another backup",
+                        path.display()
+                    ),
+                )
+            };
+            if incomplete.as_deref() == Some(name.as_str()) {
+                return refuse_incomplete();
+            }
             if !may_restore_from(&locked(&inner.state).users, &user, &name, &path) {
                 return Resp::fail(
                     403,
@@ -4885,6 +7143,9 @@ impl ApiInner {
                          root and admin users may restore a database from another one's backup)"
                     ),
                 );
+            }
+            if incomplete.is_some() {
+                return refuse_incomplete();
             }
             if Database::storage_kind(&path).is_none() {
                 return Resp::fail(
@@ -4901,14 +7162,18 @@ impl ApiInner {
             // the swap (as the `/api` restore; shares a loaded copy's lock).
             let probe = match Database::lock_restore_target(&dir) {
                 Ok(lock) => lock,
-                Err(e) => return Resp::fail(409, &format!("restore failed: {e}")),
+                Err(e) => {
+                    return fail_with(&e, OpErrorKind::Conflict, &format!("restore failed: {e}"))
+                }
             };
             // Copy the backup beside the database's own directory and validate
             // the copy — never open the backup in place, or later writes would
             // land in the backup. The loaded database is untouched so far.
             let staged = match Database::stage_restore(&path, &dir) {
                 Ok(staged) => staged,
-                Err(e) => return Resp::fail(500, &format!("restore failed: {e}")),
+                Err(e) => {
+                    return fail_with(&e, OpErrorKind::Failed, &format!("restore failed: {e}"))
+                }
             };
             let loaded = locked(&inner.state).dbs.get(&name).map(Arc::clone);
             if let Some(h) = &loaded {
@@ -4953,8 +7218,9 @@ impl ApiInner {
             let reopened = inner.open_db(&dir);
             match (installed, reopened) {
                 (Ok(()), Ok(db)) => {
+                    let prepared = DbSlot::prepare(db, dir, false);
                     let mut st = locked(&inner.state);
-                    let slot = DbSlot::handle(db, dir, false, &st.load_policy, &st.query_settings);
+                    let slot = prepared.serve(&st.load_policy, &st.query_settings);
                     st.dbs.insert(name.clone(), slot);
                     // A database restored under a new name joins the
                     // registry with the restoring user as its creator (best
@@ -4963,65 +7229,102 @@ impl ApiInner {
                     if fresh && st.sysdb.contains(&name) {
                         let _ = st.users.forget_database(&name);
                     }
+                    // Built at the backup's time (its `<db>.db_<timestamp>`
+                    // name), as the `/api` `restore` registers it (review
+                    // design#4), else now.
                     if fresh || !st.sysdb.contains(&name) {
-                        let _ = st.sysdb.register(&name, &user);
+                        let built = backup_time(&path)
+                            .unwrap_or_else(|| crate::sysdb::clock::now().datetime());
+                        let _ = st.sysdb.register_at(&name, &user, &built);
                     }
                     Resp::ok(&format!("database '{name}' restored"))
                 }
-                (Ok(()), Err(e)) => Resp::fail(
-                    500,
+                (Ok(()), Err(e)) => fail_with(
+                    &e,
+                    OpErrorKind::Failed,
                     &format!("restore failed to open the restored copy: {e}"),
                 ),
                 (Err(e), reopened) => {
                     Database::discard_staged_restore(&staged);
                     if let (Ok(db), true) = (reopened, loaded.is_some()) {
+                        let prepared = DbSlot::prepare(db, dir, false);
                         let mut st = locked(&inner.state);
-                        let slot =
-                            DbSlot::handle(db, dir, false, &st.load_policy, &st.query_settings);
+                        let slot = prepared.serve(&st.load_policy, &st.query_settings);
                         st.dbs.insert(name.clone(), slot);
                     }
-                    Resp::fail(500, &format!("restore failed: {e}"))
+                    fail_with(&e, OpErrorKind::Failed, &format!("restore failed: {e}"))
                 }
             }
         }))
     }
 
-    /// `GET /export?db_name=<name>[&download=0]` — the whole database as
-    /// N-Triples (its committed state, while a transaction is open). Sent as a
-    /// file download (`Content-Disposition: attachment`) by default; pass
-    /// `download=0`/`false`/`no`/`off` for an inline (browser-rendered)
-    /// response instead.
-    fn handle_export(&self, st: &mut ApiState, req: &Request, _user: &str) -> Dispatch {
+    /// `GET /export?db_name=<name>[&format=nt|nq][&download=0]` — the whole
+    /// database: N-Triples, or N-Quads (the default graph, then every named
+    /// graph) when it has a non-empty named graph, so nothing is lost —
+    /// `format` (`nt` / `nq`, as the `/api` `export`'s) picks one. Its
+    /// committed state while a transaction is open. Sent as a file download
+    /// (`Content-Disposition: attachment; filename="<name>.nt|nq"`) by
+    /// default; pass `download=0`/`false`/`no`/`off` for an inline
+    /// (browser-rendered) response instead.
+    ///
+    /// The `/api` `export`'s serializer ([`export_slot`], review http#11 /
+    /// design#4: the endpoint wrote only the default graph). It runs as a
+    /// task — listed by `/tasklist`, stopped by `/cancel` at its next
+    /// statement (`503`) — writing to an unnamed scratch file in the export
+    /// directory under the database's shared guard; the guard released, the
+    /// file is streamed in bounded chunks (never held in memory, never
+    /// compressed) and is gone once sent.
+    fn handle_export(&self, st: &mut ApiState, req: &Request, user: &str) -> Dispatch {
         let Some(name) = self.pick_db(st, req) else {
             return Dispatch::Done(Resp::fail(400, "missing or ambiguous db parameter"));
+        };
+        let format = match req.param("format").filter(|f| !f.trim().is_empty()) {
+            None => None,
+            Some(f) => match ExportFormat::parse(&f) {
+                Some(format) => Some(format),
+                None => {
+                    return Dispatch::Done(Resp::fail(
+                        400,
+                        &format!(
+                            "the export format '{f}' is not supported (use nt for N-Triples or \
+                             nq for N-Quads)"
+                        ),
+                    ))
+                }
+            },
         };
         let Some(dbh) = st.dbs.get(&name).map(Arc::clone) else {
             return Dispatch::Done(Resp::fail(404, &format!("database '{name}' is not loaded")));
         };
         let inline = wants_inline(req);
-        Dispatch::Deferred(Box::new(move |_| {
-            let exported = {
-                let slot = match dbh.read() {
-                    Ok(slot) => slot,
-                    Err(e) => return e.rest(),
-                };
-                if slot.retired {
-                    return Resp::fail(404, &format!("database '{name}' is not loaded"));
-                }
-                slot.read("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }")
-            };
-            match exported {
-                Ok(QueryResult::Construct(ts)) => {
-                    let mut resp = Resp::new(200, "application/n-triples", ntriples_body(&ts));
+        let scratch_dir = st
+            .gapi
+            .export_dir
+            .clone()
+            .unwrap_or_else(|| self.root.join("export"));
+        let (task_id, cancel) =
+            self.tasks
+                .register("export", &name, &format!("export {name}"), user);
+        Dispatch::Deferred(Box::new(move |inner| {
+            // Ends the task (also on a panic) once the export is written.
+            let mut task = TaskGuard::new(inner, task_id);
+            let written = rest_export(&dbh, &name, format, &scratch_dir, &cancel);
+            task.set_ok(written.is_ok());
+            match written {
+                Ok((format, body)) => {
+                    let (ctype, ext) = match format {
+                        ExportFormat::NTriples => ("application/n-triples", "nt"),
+                        ExportFormat::NQuads => ("application/n-quads", "nq"),
+                    };
+                    let mut resp = Resp::stream(200, ctype, body);
                     let disposition = if inline { "inline" } else { "attachment" };
                     resp.extra.push((
                         "Content-Disposition".to_string(),
-                        format!("{disposition}; filename=\"{name}.nt\""),
+                        format!("{disposition}; filename=\"{name}.{ext}\""),
                     ));
                     resp
                 }
-                Ok(_) => Resp::fail(500, "export produced an unexpected result"),
-                Err(e) => Resp::fail(500, &format!("export failed: {e}")),
+                Err(e) => e.rest(),
             }
         }))
     }
@@ -5045,7 +7348,9 @@ impl ApiInner {
     /// other update operations: a malformed payload is a `400` parse error and
     /// nothing is applied. Reports `parsed`, `applied` (= `changed`) and
     /// `failed` (parsed but not applied: duplicates on insert, absent triples on
-    /// remove, or a literal/blank in a position RDF does not allow). A triple
+    /// remove, or a literal/blank in a position RDF does not allow), and the
+    /// `/api` operation's `success_num` (= `applied`) and `failed_num` (the
+    /// statements skipped as invalid). A triple
     /// that cannot be applied — an id space exhausted, a read error looking up
     /// its terms (C2), a broken store — stops the batch with a `500` naming
     /// how many were applied before it.
@@ -5098,6 +7403,9 @@ impl ApiInner {
                 return txn_conflict(&name, open.tid);
             }
             let parsed = triples.len();
+            // Statements RDF does not allow (a literal or blank node out of
+            // place), skipped: upstream's `failed_num`.
+            let skipped = triples.iter().filter(|t| !valid_ground_triple(t)).count();
             let mut applied = 0usize;
             let mut failure = None;
             for t in triples.iter().filter(|t| valid_ground_triple(t)) {
@@ -5129,12 +7437,17 @@ impl ApiInner {
             }
             let failed = parsed - applied;
             let verb = if insert { "inserted" } else { "removed" };
-            let body = format!(
-                "{{\"StatusCode\":0,\"StatusMsg\":\"batch {verb}\",\"format\":{},\"parsed\":{parsed},\"applied\":{applied},\"failed\":{failed},\"changed\":{applied},\"success_num\":{applied},\"failed_num\":{failed}{}}}",
+            // Applied but not saved: a failure (HTTP 500), review durability#2.
+            // `success_num` / `failed_num` mean what the `/api` operation's
+            // do (review design#4): statements applied, and statements
+            // skipped as invalid — a duplicate (insert) or absent triple
+            // (remove) is neither, as upstream counts them. `failed` keeps
+            // counting every statement not applied.
+            let fields = format!(
+                ",\"format\":{},\"parsed\":{parsed},\"applied\":{applied},\"failed\":{failed},\"changed\":{applied},\"success_num\":{applied},\"failed_num\":{skipped}",
                 json_str(format),
-                warn_field(&warning),
             );
-            Resp::new(200, JSON, body.into_bytes())
+            Resp::write_outcome(&format!("batch {verb}"), &fields, &warning)
         }))
     }
 
@@ -5179,15 +7492,19 @@ impl ApiInner {
         let nreq = st.requests;
         let nusers = st.users.count();
         let ntxns = st.txns.len();
+        let txns: HashMap<String, TxnSummary> = entries
+            .iter()
+            .filter_map(|(n, _)| Some((n.clone(), self.txn_summary(st, n)?)))
+            .collect();
         Dispatch::Deferred(Box::new(move |_| {
             // The figures each database published at the end of its last
             // write (no database lock: monitoring never waits for a
             // statement).
             let mut dbs = Vec::new();
-            for (_n, d) in &entries {
+            for (n, d) in &entries {
                 let f = d.figures();
                 dbs.push(format!(
-                    "{{\"name\":{},\"triples\":{},\"entities\":{},\"literals\":{},\"predicates\":{},\"index_valid\":{},\"in_transaction\":{},\"dirty\":{}}}",
+                    "{{\"name\":{},\"triples\":{},\"entities\":{},\"literals\":{},\"predicates\":{},\"index_valid\":{},\"in_transaction\":{},\"dirty\":{}{}}}",
                     json_str(&d.name),
                     f.triples,
                     f.entities,
@@ -5196,6 +7513,7 @@ impl ApiInner {
                     f.index_valid,
                     f.in_transaction,
                     f.dirty,
+                    txns.get(n).map_or_else(String::new, TxnSummary::json_field),
                 ));
             }
             let body = format!(
@@ -5214,22 +7532,30 @@ impl ApiInner {
 
     // ---- user management --------------------------------------------------
 
-    fn handle_user_create(&self, st: &mut ApiState, req: &Request) -> Resp {
+    /// `/user/create` (the caller's `usermanage` privilege is checked by
+    /// [`dispatch`](Self::dispatch)). The request is checked here, under the
+    /// state lock; the password hash and the users.db write run deferred
+    /// with no lock held (review http#7), and the user is created only if
+    /// the name is still free then.
+    fn handle_user_create(&self, st: &mut ApiState, req: &Request) -> Dispatch {
         let (Some(name), Some(password)) = (
             req.param("op_username").or_else(|| req.param("username")),
             req.param("op_password").or_else(|| req.param("password")),
         ) else {
-            return Resp::fail(400, "missing op_username or op_password");
+            return Dispatch::Done(Resp::fail(400, "missing op_username or op_password"));
         };
         let privileges = req.param("privileges").unwrap_or_default();
         let Some(privs) = Privilege::parse_list(&privileges) else {
-            return Resp::fail(400, "invalid privileges (use names or codes 1..8)");
+            return Dispatch::Done(Resp::fail(
+                400,
+                "invalid privileges (use names or codes 1..8)",
+            ));
         };
         // With a `db_name` the privileges are granted on that database only;
         // without, on every database.
         let db = match grant_db_param(req) {
             Ok(db) => db,
-            Err(r) => return r,
+            Err(r) => return Dispatch::Done(r),
         };
         let (global, on_db) = match db {
             Some(db) => (BTreeSet::new(), Some((db, privs))),
@@ -5237,21 +7563,30 @@ impl ApiInner {
         };
         // The system user (`/shutdown`, `/restart`) is not a stored user.
         if name == self.config().system_username {
-            return Resp::fail(
+            return Dispatch::Done(Resp::fail(
                 400,
                 &format!("'{name}' is the system user's name (system_username)"),
+            ));
+        }
+        if st.users.exists(&name) {
+            return Dispatch::Done(Resp::fail(400, &format!("user '{name}' already exists")));
+        }
+        Dispatch::Deferred(Box::new(move |inner| {
+            let hashed = match NewPassword::hash(&password) {
+                Ok(h) => h,
+                Err(e) => return Resp::fail(400, &e),
+            };
+            let on_db = on_db.as_ref().map(|(db, p)| (db.as_str(), p));
+            let created = crate::http_users::write_off_lock(
+                &inner.state,
+                |st| &mut st.users,
+                |users| users.prepare_add(&name, &hashed, global.clone(), on_db),
             );
-        }
-        if let Err(e) = st.users.add(&name, &password, global) {
-            return Resp::fail(400, &e);
-        }
-        if let Some((db, privs)) = on_db.filter(|(_, p)| !p.is_empty()) {
-            if let Err(e) = st.users.grant_on(&name, &db, &privs) {
-                let _ = st.users.drop_user(&name);
-                return Resp::fail(400, &e);
+            match created {
+                Ok(()) => Resp::ok(&format!("user '{name}' created")),
+                Err(e) => Resp::fail(400, &e),
             }
-        }
-        Resp::ok(&format!("user '{name}' created"))
+        }))
     }
 
     fn handle_user_drop(&self, st: &mut ApiState, req: &Request) -> Resp {
@@ -5278,26 +7613,44 @@ impl ApiInner {
         }
     }
 
-    fn handle_user_password(&self, st: &mut ApiState, req: &Request, user: &str) -> Resp {
+    /// `/user/password`: whether the caller may change the target's
+    /// password is decided here, under the state lock; the password hash
+    /// and the users.db write run deferred with no lock held (review
+    /// http#7), and the password is set only if the user still exists then.
+    fn handle_user_password(&self, st: &mut ApiState, req: &Request, user: &str) -> Dispatch {
         let Some(target) = req
             .param("username")
             .or_else(|| req.param("op_username"))
             .or_else(|| Some(user.to_string()))
         else {
-            return Resp::fail(400, "missing username");
+            return Dispatch::Done(Resp::fail(400, "missing username"));
         };
         let Some(password) = req.param("op_password").or_else(|| req.param("password")) else {
-            return Resp::fail(400, "missing op_password");
+            return Dispatch::Done(Resp::fail(400, "missing op_password"));
         };
         // A user may change their own password; only admins may change others'.
         let is_admin = st.users.is_superuser(user);
         if target != user && !is_admin {
-            return self.forbidden();
+            return Dispatch::Done(self.forbidden());
         }
-        match st.users.set_password(&target, &password) {
-            Ok(()) => Resp::ok(&format!("password for '{target}' changed")),
-            Err(e) => Resp::fail(400, &e),
+        if !st.users.exists(&target) {
+            return Dispatch::Done(Resp::fail(400, &format!("user '{target}' does not exist")));
         }
+        Dispatch::Deferred(Box::new(move |inner| {
+            let hashed = match NewPassword::hash(&password) {
+                Ok(h) => h,
+                Err(e) => return Resp::fail(400, &e),
+            };
+            let changed = crate::http_users::write_off_lock(
+                &inner.state,
+                |st| &mut st.users,
+                |users| users.prepare_set_password(&target, &hashed),
+            );
+            match changed {
+                Ok(()) => Resp::ok(&format!("password for '{target}' changed")),
+                Err(e) => Resp::fail(400, &e),
+            }
+        }))
     }
 
     fn handle_user_grant(&self, st: &mut ApiState, req: &Request, grant: bool) -> Resp {
@@ -5380,13 +7733,17 @@ impl ApiInner {
         valid_db_name(&n).then_some(n)
     }
 
-    /// The transaction id from `tid`/`txn`. Like gStore, the Workbench's
-    /// `beginTime_tid` form is accepted too (the part after the last `_`).
+    /// The transaction id from `tid`/`txn` (its number: the Workbench's
+    /// `beginTime_tid` form is accepted, see [`txn_ref`](Self::txn_ref), whose
+    /// begin time the transaction handlers check).
     fn txn_id(&self, req: &Request) -> Option<u64> {
-        let raw = req.param("tid").or_else(|| req.param("txn"))?;
-        let raw = raw.trim();
-        let digits = raw.rsplit_once('_').map_or(raw, |(_, t)| t);
-        digits.parse::<u64>().ok().filter(|&t| t != 0)
+        self.txn_ref(req).map(|t| t.tid)
+    }
+
+    /// The `tid` (or `txn`) parameter, parsed as `/api` parses it
+    /// ([`parse_tid`]): a positive integer or `<begin>_<tid>`.
+    fn txn_ref(&self, req: &Request) -> Option<TidRef> {
+        parse_tid(&req.param("tid").or_else(|| req.param("txn"))?)
     }
 }
 
@@ -5400,17 +7757,68 @@ impl ApiInner {
 /// knows whose data it holds ([`may_restore_from`]).
 pub(crate) const BACKUP_OWNER_FILE: &str = "BACKUP_OF";
 
+/// Marker a backup this server is writing carries in its directory until
+/// it is complete (the name of the database backed up there): written
+/// before anything is copied and replaced by [`BACKUP_OWNER_FILE`] once the
+/// backup succeeded (round-3 review). A directory a crashed or panicked
+/// backup left keeps it, so a later backup of the same database may write
+/// there again (it used to be refused for good, `409` "already holds data
+/// that is not a backup of …"), while a restore refuses it as incomplete —
+/// also when it was replacing an earlier, complete backup.
+pub(crate) const BACKUP_PARTIAL_FILE: &str = "BACKUP_OF.partial";
+
 /// The database the backup at `dir` was recorded as a backup of (its
-/// [`BACKUP_OWNER_FILE`]), if any.
+/// [`BACKUP_OWNER_FILE`]), if any — none while the directory is marked as a
+/// backup in progress ([`BACKUP_PARTIAL_FILE`]): it is not complete.
 pub(crate) fn backup_owner(dir: &Path) -> Option<String> {
+    if backup_in_progress(dir).is_some() {
+        return None;
+    }
     fs::read_to_string(dir.join(BACKUP_OWNER_FILE))
         .ok()
         .map(|s| s.trim().to_string())
 }
 
-/// Record the backup at `dir` as one of database `db`.
+/// The database a backup into `dir` was started for and has not completed
+/// ([`BACKUP_PARTIAL_FILE`]), if any.
+pub(crate) fn backup_in_progress(dir: &Path) -> Option<String> {
+    let path = dir.join(BACKUP_PARTIAL_FILE);
+    match fs::read_to_string(&path) {
+        Ok(s) => Some(s.trim().to_string()),
+        // Present but unreadable: still not a complete backup.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// Mark `dir` as a backup of database `db` in progress, before anything is
+/// copied into it ([`BACKUP_PARTIAL_FILE`]).
+pub(crate) fn mark_backup_started(dir: &Path, db: &str) -> crate::Result<()> {
+    crate::db::fsutil::atomic_write(&dir.join(BACKUP_PARTIAL_FILE), db.as_bytes())
+}
+
+/// Record the backup at `dir` as one of database `db`, complete: its owner
+/// record is written, then its in-progress marker removed (durably).
 pub(crate) fn mark_backup(dir: &Path, db: &str) -> crate::Result<()> {
-    crate::db::fsutil::atomic_write(&dir.join(BACKUP_OWNER_FILE), db.as_bytes())
+    crate::db::fsutil::atomic_write(&dir.join(BACKUP_OWNER_FILE), db.as_bytes())?;
+    match fs::remove_file(dir.join(BACKUP_PARTIAL_FILE)) {
+        Ok(()) => crate::db::fsutil::sync_dir(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Best effort: remove everything in directory `dir`, keeping `dir` itself —
+/// a REST `/backup` into a directory that was empty (perhaps a mount point)
+/// leaves it as it found it when the backup fails.
+fn empty_dir(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() => fs::remove_dir_all(&path),
+            _ => fs::remove_file(&path),
+        };
+    }
 }
 
 /// One backup request's claim on its destination directory: backups into
@@ -5487,6 +7895,27 @@ fn resolved_path(path: &Path) -> Option<PathBuf> {
 /// database's data.
 pub(crate) fn may_restore_from(users: &UserStore, user: &str, db: &str, source: &Path) -> bool {
     user == ROOT_USER || users.is_superuser(user) || backup_owner(source).as_deref() == Some(db)
+}
+
+/// The built time a backup's name records (`…_YYYYmmddHHMMSS` →
+/// `YYYY-MM-DD HH:MM:SS`, upstream `Util::get_backup_time`): the registry's
+/// built time of a database a restore from it creates (REST and `/api`).
+pub(crate) fn backup_time(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let ts = name.rsplit_once('_')?.1;
+    let ts = ts.strip_suffix(".zip").unwrap_or(ts);
+    if ts.len() != 14 || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{} {}:{}:{}",
+        &ts[0..4],
+        &ts[4..6],
+        &ts[6..8],
+        &ts[8..10],
+        &ts[10..12],
+        &ts[12..14]
+    ))
 }
 
 /// The database a path component named like upstream's backups
@@ -5610,7 +8039,9 @@ fn backup_target(
     name: &str,
     requested: Option<&str>,
 ) -> Result<(PathBuf, BackupClaim), Resp> {
-    if let Err(e) = fs::create_dir_all(backup_dir) {
+    // Durably (review tests-b#3: the fsync audit found the backup
+    // directory's entry was not).
+    if let Err(e) = crate::db::fsutil::create_dir_durable(backup_dir) {
         return Err(Resp::fail(
             500,
             &format!("backup failed: cannot create the backup directory: {e}"),
@@ -5654,7 +8085,10 @@ fn backup_target(
     }
     let mut ancestor = target.parent();
     while let Some(dir) = ancestor.filter(|d| d.starts_with(&base) && *d != base) {
-        if Database::storage_kind(dir).is_some() || dir.join(BACKUP_OWNER_FILE).exists() {
+        if Database::storage_kind(dir).is_some()
+            || dir.join(BACKUP_OWNER_FILE).exists()
+            || dir.join(BACKUP_PARTIAL_FILE).exists()
+        {
             return Err(conflict("lies inside another backup"));
         }
         ancestor = dir.parent();
@@ -5663,10 +8097,16 @@ fn backup_target(
         Err(_) => Ok((target, claim)),
         Ok(m) if m.is_dir() => {
             let owner = fs::read_to_string(target.join(BACKUP_OWNER_FILE)).ok();
+            // A backup of `name` that did not complete (a crash or a panic
+            // skipped its cleanup) may be written again.
+            let partial = backup_in_progress(&target);
             let empty = fs::read_dir(&target)
                 .map(|mut d| d.next().is_none())
                 .unwrap_or(false);
-            if empty || owner.as_deref() == Some(name) {
+            let ours = |record: &Option<String>| record.as_deref().map(str::trim) == Some(name);
+            let foreign = |record: &Option<String>| record.is_some() && !ours(record);
+            if empty || ((ours(&owner) || ours(&partial)) && !foreign(&owner) && !foreign(&partial))
+            {
                 Ok((target, claim))
             } else {
                 Err(conflict(&format!(
@@ -5861,45 +8301,282 @@ fn pick_db_name(st: &ApiState, param: Option<String>) -> Option<String> {
     None
 }
 
+/// The answer to root's default password from a client that is not local.
+const DEFAULT_PASSWORD_REFUSED: &str = "the default root password is accepted only from a \
+     local client (not from a remote one, nor through a proxy): change root's password";
+
+/// Whether `req` authenticates as root with the default password, in Basic
+/// credentials or as `/login`'s `username` / `password` parameters. A
+/// constant comparison: the stored hash is not consulted, so the check costs
+/// nothing and tells nothing about root's actual password.
+fn presents_default_root_password(req: &Request) -> bool {
+    let default = crate::config::DEFAULT_ROOT_PASSWORD;
+    if parse_basic_auth(req).is_some_and(|(u, p)| u == ROOT_USER && p == default) {
+        return true;
+    }
+    req.path == "/login"
+        && req.param("username").as_deref() == Some(ROOT_USER)
+        && req.param("password").as_deref() == Some(default)
+}
+
+/// The answer to a password check the failed-login lockout refuses
+/// (`crate::gapi::ipfilter`): `429 Too Many Requests` with `Retry-After`.
+fn lockout_refused(refusal: crate::gapi::ipfilter::LockRefusal) -> Resp {
+    let mut r = Resp::fail(429, &refusal.message());
+    r.extra.push((
+        "Retry-After".to_string(),
+        crate::gapi::ipfilter::retry_after_secs(refusal.wait).to_string(),
+    ));
+    r
+}
+
+/// The message of an answer larger than `max_result_bytes` (`limit`).
+pub(crate) fn result_too_large_msg(limit: u64) -> String {
+    format!(
+        "result too large: the answer exceeds max_result_bytes ({limit} bytes); ask for less \
+         (project fewer variables, add a LIMIT and page with OFFSET) or raise max_result_bytes"
+    )
+}
+
+/// A [`Write`] adapter that counts the bytes it passes on and fails the
+/// write that would take them past `limit` (`0`: no limit) — the result
+/// byte budget (`max_result_bytes`, review sec#10). Serialization stops at
+/// that write, so no more than `limit` bytes of an oversized answer are
+/// ever produced; [`exceeded`](Self::exceeded) tells the failure from an
+/// I/O error of `inner`. Used around every result serializer of both
+/// servers (REST answers here, the single-database server's buffered and
+/// streamed ones).
+pub(crate) struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+    exceeded: bool,
+}
+
+impl<W: Write> CountingWriter<W> {
+    /// Count what goes to `inner`, at most `limit` bytes (`0`: no limit).
+    pub(crate) fn new(inner: W, limit: u64) -> CountingWriter<W> {
+        CountingWriter {
+            inner,
+            written: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+
+    /// Whether a write was refused for passing the limit.
+    pub(crate) fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    /// The wrapped writer.
+    pub(crate) fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.limit != 0 && self.written.saturating_add(buf.len() as u64) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other(result_too_large_msg(self.limit)));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Write `triples` as N-Triples ([`ntriples_body`], a slice at a time) to
+/// `out`, stopping at the first failed write (a [`CountingWriter`]'s budget).
+pub(crate) fn write_ntriples<W: Write>(
+    triples: &[crate::model::Triple],
+    out: &mut W,
+) -> std::io::Result<()> {
+    for chunk in triples.chunks(256) {
+        out.write_all(&ntriples_body(chunk))?;
+    }
+    Ok(())
+}
+
 /// Render a [`QueryResult`] into an HTTP response using the negotiated format.
 fn render_result(fmt: ResultFormat, result: &QueryResult) -> Resp {
-    match result {
-        QueryResult::Select(rs) => {
-            let mut buf = Vec::new();
-            let _ = sparql_results::write_select(fmt, rs, &mut buf);
-            Resp::new(200, fmt.content_type(), buf)
-        }
-        QueryResult::Ask(b) => {
-            let mut buf = Vec::new();
-            let _ = sparql_results::write_ask(fmt, *b, &mut buf);
-            Resp::new(200, fmt.content_type(), buf)
-        }
-        QueryResult::Construct(ts) => Resp::new(200, "application/n-triples", ntriples_body(ts)),
-        QueryResult::Update { changed } => update_resp(*changed, &None),
+    render_result_within(fmt, result, 0).unwrap_or_else(|e| e.rest())
+}
+
+/// [`render_result`] within the result byte budget `limit`
+/// (`max_result_bytes`; `0`: none): an answer that would pass it is
+/// [`OpErrorKind::ResultTooLarge`], found as soon as its serialization
+/// passes the budget (a [`CountingWriter`]), never after the whole of it.
+fn render_result_within(
+    fmt: ResultFormat,
+    result: &QueryResult,
+    limit: u64,
+) -> Result<Resp, OpError> {
+    let too_large = || OpError::new(OpErrorKind::ResultTooLarge, result_too_large_msg(limit));
+    let mut out = CountingWriter::new(Vec::new(), limit);
+    let (ctype, written) = match result {
+        QueryResult::Select(rs) => (
+            fmt.content_type(),
+            sparql_results::write_select(fmt, rs, &mut out),
+        ),
+        QueryResult::Ask(b) => (
+            fmt.content_type(),
+            sparql_results::write_ask(fmt, *b, &mut out),
+        ),
+        QueryResult::Construct(ts) => ("application/n-triples", write_ntriples(ts, &mut out)),
+        QueryResult::Update { changed } => return Ok(update_resp(*changed, &None)),
+    };
+    if written.is_err() && out.exceeded() {
+        return Err(too_large());
     }
+    Ok(Resp::new(200, ctype, out.into_inner()))
+}
+
+/// Export served database `slot` (whose shared guard the caller holds) to
+/// `out` as `format` — `None`: the format that loses nothing, N-Quads when it
+/// has a non-empty named graph ([`ExportFormat::for_database`]) — and return
+/// the format written and the statement count. The export of the REST
+/// `/export` and the `/api` `export` alike (review http#11, design#4): its
+/// live state ([`crate::zipio::write_export`]), or — while a transaction is
+/// open — the transaction's begin-time snapshot (the `/api` caller refuses
+/// that case first, as upstream). A raised `cancel` stops it at its next
+/// statement ([`OpErrorKind::Cancelled`]); a read error fails it (contract
+/// C2).
+pub(crate) fn export_slot(
+    slot: &DbSlot,
+    format: Option<ExportFormat>,
+    out: &mut dyn Write,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ExportFormat, u64), OpError> {
+    let mut out = CancellableWriter { out, cancel };
+    let written = match &slot.txn {
+        None => {
+            let format = format.unwrap_or_else(|| ExportFormat::for_database(&slot.db));
+            crate::zipio::write_export(&slot.db, format, &mut out).map(|n| (format, n))
+        }
+        Some(open) => open.snapshot.write_export(format, &mut out),
+    };
+    written.map_err(|e| {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            OpError::new(OpErrorKind::Cancelled, "export cancelled")
+        } else {
+            OpError::of(&e, OpErrorKind::Failed, e.to_string())
+        }
+    })
+}
+
+/// A writer that fails once `cancel` is raised: how an export stops at its
+/// next statement after a `/cancel`.
+struct CancellableWriter<'a> {
+    out: &'a mut dyn Write,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl Write for CancellableWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(std::io::Error::other("export cancelled"));
+        }
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// The REST `/export` of loaded database `name` (`dbh`): [`export_slot`]
+/// under a shared guard into an unnamed scratch file in `scratch_dir` (the
+/// export directory), returned — with the guard released — as a streamed
+/// body positioned at its start. The file is unlinked once open (where
+/// the platform allows; elsewhere when the body is dropped), so neither a
+/// failure nor a crash leaves it behind. `cancel` is the task's flag.
+fn rest_export(
+    dbh: &DbHandle,
+    name: &str,
+    format: Option<ExportFormat>,
+    scratch_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(ExportFormat, crate::gapi::envelope::FileBody), OpError> {
+    use std::io::{Seek, SeekFrom};
+    /// Removes the scratch file once the body that reads it is dropped.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let failed = |e: std::io::Error| {
+        OpError::new(
+            OpErrorKind::Failed,
+            format!("export failed: cannot write its scratch file: {e}"),
+        )
+    };
+    fs::create_dir_all(scratch_dir).map_err(failed)?;
+    static SCRATCH: AtomicU64 = AtomicU64::new(0);
+    let path = scratch_dir.join(format!(
+        ".rest-export-{}-{}-{}.tmp",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed),
+        now_millis()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(failed)?;
+    let scratch = Scratch(path);
+    // Unnamed from now on where the platform allows it.
+    let _ = fs::remove_file(&scratch.0);
+    let written = {
+        let slot = dbh.read()?;
+        if slot.retired {
+            return Err(OpError::new(
+                OpErrorKind::NotLoaded,
+                format!("database '{name}' is not loaded"),
+            ));
+        }
+        txn_park(name, TxnParkPoint::StatementHolding);
+        let mut out = std::io::BufWriter::new(&mut file);
+        let written = export_slot(&slot, format, &mut out, Some(cancel));
+        drop(out);
+        written
+    };
+    let (format, _) = written.map_err(|e| match e.kind {
+        OpErrorKind::Cancelled => e,
+        kind => OpError::new(kind, format!("export failed: {}", e.msg)),
+    })?;
+    let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
+    file.seek(SeekFrom::Start(0)).map_err(failed)?;
+    let body = crate::gapi::envelope::FileBody::new(file, 0, len).with_permit(scratch);
+    Ok((format, body))
 }
 
 /// The error message of an UPDATE that failed after applying part of its
 /// operations (which stay applied — and were saved, unless `warning` says the
-/// save failed).
+/// save failed: the message then starts with that warning, `"applied in
+/// memory but not durable: …"`).
 fn partial_update_msg(e: &GStoreError, warning: Option<String>) -> String {
     match warning {
-        Some(w) => format!("{e} (operations before the failing one were applied; {w})"),
+        Some(w) => format!(
+            "{w} (the update failed part-way: {e}; the operations before the failing one \
+             were applied)"
+        ),
         None => format!("{e} (operations before the failing one were applied)"),
     }
 }
 
-/// The JSON answer to an applied UPDATE, with an optional `"warning"`.
+/// The JSON answer to an applied UPDATE: `{"StatusCode":0,"StatusMsg":
+/// "success","changed":N}`, or — when its save failed (`warning`) — the HTTP
+/// 500 failure of [`Resp::write_outcome`] (review durability#2).
 fn update_resp(changed: usize, warning: &Option<String>) -> Resp {
-    Resp::new(
-        200,
-        JSON,
-        format!(
-            "{{\"StatusCode\":0,\"StatusMsg\":\"success\",\"changed\":{changed}{}}}",
-            warn_field(warning)
-        )
-        .into_bytes(),
-    )
+    Resp::write_outcome("success", &format!(",\"changed\":{changed}"), warning)
 }
 
 /// Parse a `/batchInsert` / `/batchRemove` payload into triples, returning the
@@ -5917,6 +8594,8 @@ fn parse_batch_payload(
     format: Option<&str>,
     payload: &str,
 ) -> Result<(&'static str, Vec<Triple>), String> {
+    #[cfg(test)]
+    parse_test_hook::parsing(payload);
     let explicit = format
         .map(|f| f.trim().to_ascii_lowercase())
         .filter(|f| !f.is_empty() && f != "json");
@@ -6080,15 +8759,11 @@ pub(crate) fn append_daily_log(root: &Path, file: &str, line: &str, days: u32) {
     append_log(root, file, line);
 }
 
-/// Append one line (with a trailing newline) to `root/file`, best effort.
+/// Append one line (with a trailing newline) to `root/file`, best effort:
+/// one `write(2)` per line ([`crate::logging::append_line`]), so concurrent
+/// requests' lines never interleave (review conc#6).
 pub(crate) fn append_log(root: &Path, file: &str, line: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join(file))
-    {
-        let _ = writeln!(f, "{line}");
-    }
+    let _ = crate::logging::append_line(&root.join(file), line);
 }
 
 /// Milliseconds since the Unix epoch (for log timestamps).
@@ -6107,9 +8782,207 @@ fn new_system_password() -> String {
     u64::from_le_bytes(b).to_string()
 }
 
+/// Test hook: lets a test act on a REST `/backup` once it marked its
+/// directory as a backup in progress and before it copies anything — e.g.
+/// panic there, as a crash would stop it.
+#[cfg(test)]
+pub(crate) mod backup_test_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// Call `hook` when a backup into `dir` reaches the point.
+    pub(crate) fn set(dir: &Path, hook: Hook) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((dir.to_path_buf(), hook));
+    }
+
+    /// Remove the hooks of `dir`.
+    pub(crate) fn clear(dir: &Path) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(d, _)| d != dir);
+    }
+
+    pub(super) fn reached(dir: &Path) {
+        let hooks: Vec<Hook> = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(d, _)| d == dir)
+            .map(|(_, h)| Arc::clone(h))
+            .collect();
+        for hook in hooks {
+            hook();
+        }
+    }
+}
+
+/// Test hook (review http#20): parks the parse of a statement or a batch
+/// payload whose text holds a marker, so that a test can look at the state
+/// lock while the parse is under way — deterministically, where it used to
+/// sample the lock while big requests were parsed.
+#[cfg(test)]
+pub(crate) mod parse_test_hook {
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    struct Parks {
+        /// Marker → whether a parse holding it is parked.
+        marked: Vec<(String, bool)>,
+    }
+
+    static PARKS: Mutex<Parks> = Mutex::new(Parks { marked: Vec::new() });
+    static CHANGED: Condvar = Condvar::new();
+
+    /// Parks every parse of a text holding `marker` until dropped.
+    pub(crate) struct Park(String);
+
+    impl Park {
+        /// Park the parses of texts holding `marker` (use a marker no other
+        /// test sends).
+        pub(crate) fn new(marker: &str) -> Park {
+            let mut p = PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+            p.marked.push((marker.to_string(), false));
+            Park(marker.to_string())
+        }
+
+        /// Wait until a parse is parked; `false` after `timeout` (a hang
+        /// guard).
+        pub(crate) fn wait_parked(&self, timeout: std::time::Duration) -> bool {
+            let p = PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+            let (p, _) = CHANGED
+                .wait_timeout_while(p, timeout, |p| {
+                    !p.marked.iter().any(|(m, parked)| *m == self.0 && *parked)
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            p.marked.iter().any(|(m, parked)| *m == self.0 && *parked)
+        }
+    }
+
+    impl Drop for Park {
+        fn drop(&mut self) {
+            let mut p = PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+            p.marked.retain(|(m, _)| *m != self.0);
+            CHANGED.notify_all();
+        }
+    }
+
+    /// Called right before a statement or a batch payload is parsed.
+    pub(super) fn parsing(text: &str) {
+        let mut p = PARKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(i) = p.marked.iter().position(|(m, _)| text.contains(m.as_str())) else {
+            return;
+        };
+        let marker = p.marked[i].0.clone();
+        p.marked[i].1 = true;
+        CHANGED.notify_all();
+        // Released when the park is dropped.
+        let _released = CHANGED
+            .wait_while(p, |p| p.marked.iter().any(|(m, _)| *m == marker))
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// review design#3: the status-mapping table — one classification for
+    /// every protocol layer. A statement error and a lifecycle failure get
+    /// the status of their kind; an unclassified one keeps the endpoint's
+    /// own (`untyped`).
+    #[test]
+    fn errors_map_to_the_status_of_their_kind() {
+        let io = |kind| GStoreError::Io(std::io::Error::new(kind, "x"));
+        let read = crate::store::read_scope::read_failure("evaluating the query", "page 7");
+        let table: Vec<(GStoreError, u16, u16, u16)> = vec![
+            // (error, as a statement, as a lifecycle step whose unclassified
+            // errors were 409, … whose unclassified errors were 500)
+            (GStoreError::SparqlParse("x".into()), 400, 400, 400),
+            (
+                GStoreError::RdfParse {
+                    line: 1,
+                    msg: "x".into(),
+                },
+                400,
+                400,
+                400,
+            ),
+            (GStoreError::Query("x".into()), 400, 400, 400),
+            (GStoreError::Locked("x".into()), 409, 409, 409),
+            (GStoreError::Conflict("x".into()), 409, 409, 409),
+            (io(std::io::ErrorKind::PermissionDenied), 500, 500, 500),
+            (io(std::io::ErrorKind::Other), 500, 500, 500),
+            (read.duplicate(), 500, 500, 500),
+            (GStoreError::StorageFailed("x".into()), 500, 500, 500),
+            (GStoreError::Serialize("x".into()), 500, 500, 500),
+            (GStoreError::Cancelled, 503, 503, 503),
+            (GStoreError::Timeout(Duration::from_secs(1)), 503, 503, 503),
+            (GStoreError::Database("x".into()), 400, 409, 500),
+        ];
+        for (e, statement, conflict, failed) in table {
+            assert_eq!(OpError::statement(&e).http(), statement, "{e}");
+            assert_eq!(
+                fail_with(&e, OpErrorKind::Conflict, "m").status,
+                conflict,
+                "{e}"
+            );
+            assert_eq!(
+                fail_with(&e, OpErrorKind::Failed, "m").status,
+                failed,
+                "{e}"
+            );
+        }
+        // A statement's refusals keep the SPARQL endpoints' body.
+        let cancelled = OpError::statement(&GStoreError::Cancelled).rest();
+        assert_eq!(
+            (cancelled.status, cancelled.ctype.as_str()),
+            (503, SPARQL_JSON)
+        );
+        let failed = OpError::statement(&read).rest();
+        assert_eq!(failed.status, 500);
+    }
+
+    /// review sec#10: the result byte budget stops a serializer at the
+    /// write that passes it — an oversized answer is never produced whole.
+    #[test]
+    fn the_counting_writer_stops_an_oversized_answer_at_the_budget() {
+        let mut rs = crate::query::ResultSet::new(vec!["s".to_string()]);
+        for i in 0..10_000 {
+            rs.rows.push(vec![Some(format!("<http://ex/{i}>"))]);
+        }
+        let mut whole = Vec::new();
+        sparql_results::write_select(ResultFormat::Json, &rs, &mut whole).unwrap();
+        assert!(whole.len() > 200_000);
+        let mut out = CountingWriter::new(Vec::new(), 4096);
+        let r = sparql_results::write_select(ResultFormat::Json, &rs, &mut out);
+        assert!(r.is_err() && out.exceeded());
+        assert!(out.into_inner().len() <= 4096, "no more than the budget");
+        // Within the budget (or with none) the bytes are those of the answer.
+        let mut out = CountingWriter::new(Vec::new(), 0);
+        sparql_results::write_select(ResultFormat::Json, &rs, &mut out).unwrap();
+        assert!(!out.exceeded());
+        assert_eq!(out.into_inner(), whole);
+        let small = QueryResult::Ask(true);
+        assert_eq!(
+            render_result_within(ResultFormat::Json, &small, 4096)
+                .unwrap()
+                .status,
+            200
+        );
+        let big = QueryResult::Select(rs);
+        let Err(e) = render_result_within(ResultFormat::Json, &big, 4096) else {
+            panic!("an oversized answer was rendered");
+        };
+        assert_eq!(e.kind, OpErrorKind::ResultTooLarge);
+        assert_eq!(e.rest().status, 503);
+    }
 
     #[test]
     fn detects_update_statements() {
@@ -6249,11 +9122,21 @@ mod tests {
 
     /// The temp roots the current test thread made, removed when the thread
     /// ends — also when the test fails (a thread-local's destructor runs
-    /// after the unwinding).
-    struct TmpRoots(std::cell::RefCell<Vec<PathBuf>>);
+    /// after the unwinding) — and the servers [`start`] ran in them, stopped
+    /// and waited for first: a server still running (or shutting down)
+    /// writes its access log, endpoint log and databases below its root
+    /// after the test's last response, and recreated a removed root.
+    struct TmpRoots(
+        std::cell::RefCell<Vec<PathBuf>>,
+        std::cell::RefCell<Vec<(Arc<ApiServer>, std::thread::JoinHandle<()>)>>,
+    );
 
     impl Drop for TmpRoots {
         fn drop(&mut self) {
+            for (server, serving) in self.1.borrow_mut().drain(..) {
+                server.shutdown();
+                let _ = serving.join();
+            }
             for p in self.0.borrow().iter() {
                 let _ = fs::remove_dir_all(p);
             }
@@ -6261,7 +9144,12 @@ mod tests {
     }
 
     thread_local! {
-        static TMP_ROOTS: TmpRoots = const { TmpRoots(std::cell::RefCell::new(Vec::new())) };
+        static TMP_ROOTS: TmpRoots = const {
+            TmpRoots(
+                std::cell::RefCell::new(Vec::new()),
+                std::cell::RefCell::new(Vec::new()),
+            )
+        };
     }
 
     /// A unique temp directory for one server's databases + logs + user
@@ -6276,14 +9164,25 @@ mod tests {
         p
     }
 
-    /// Start an `ApiServer` (root password "root") in a background thread.
+    /// Start an `ApiServer` (root password "root") in a background thread,
+    /// stopped and joined when the test thread ends (see [`TmpRoots`]).
     fn start(tag: &str) -> (Arc<ApiServer>, SocketAddr) {
         let root = tmp_root(tag);
         let server = Arc::new(ApiServer::bind(&root, "root", "127.0.0.1:0").expect("bind"));
         let addr = server.local_addr().expect("addr");
-        let s2 = Arc::clone(&server);
-        std::thread::spawn(move || s2.serve_forever());
+        serve_until_the_test_ends(&server);
         (server, addr)
+    }
+
+    /// Serve `server` in a background thread until the test thread ends:
+    /// then it is stopped and joined before the temp roots are removed (see
+    /// [`TmpRoots`]).
+    fn serve_until_the_test_ends(server: &Arc<ApiServer>) {
+        let s2 = Arc::clone(server);
+        let serving = std::thread::spawn(move || {
+            s2.serve_forever();
+        });
+        TMP_ROOTS.with(|r| r.1.borrow_mut().push((Arc::clone(server), serving)));
     }
 
     /// Send one HTTP/1.1 request; return the full raw response (status line +
@@ -6629,89 +9528,92 @@ mod tests {
     /// for an unknown user). That hash must run with the state lock released:
     /// otherwise every client sending bad credentials — no account needed —
     /// holds the server-wide lock for the whole hash, and every other request
-    /// (`/cancel`, `/tasklist`, …) queues behind it. Sampled directly: while
-    /// clients hammer bad credentials through Basic auth, `/login`, `/shutdown`
-    /// and the `/api` protocol, the state lock must be free nearly always.
+    /// (`/cancel`, `/tasklist`, …) queues behind it. Checked on every path
+    /// that takes credentials — Basic auth, `/login`, `/shutdown` and the
+    /// `/api` protocol: the hash is parked (a test hook) while the test
+    /// looks at the lock. review http#20: this used to sample the lock
+    /// while clients hammered it ("held in under a quarter of the samples").
     #[test]
     fn bad_credentials_never_hash_under_the_state_lock() {
+        use crate::http_users::test_hooks::{park_verification_attempt, park_verifications_of};
         let (server, addr) = start("pbkdf2_lock");
-        let stop = Arc::new(AtomicBool::new(false));
-        let bad = basic("nobody", "x");
-        let wrong = basic("root", "wrong");
-        let mut attackers = Vec::new();
-        for i in 0..3 {
-            let stop = Arc::clone(&stop);
-            let (bad, wrong) = (bad.clone(), wrong.clone());
-            attackers.push(std::thread::spawn(move || {
-                let mut n = 0usize;
-                while !stop.load(Ordering::Relaxed) {
-                    let (s, _) = match (i + n) % 5 {
-                        0 => {
-                            split_status_body(&raw_request(&addr, "GET", "/status", Some(&bad), ""))
-                        }
-                        1 => split_status_body(&raw_request(
-                            &addr,
-                            "GET",
-                            "/tasklist",
-                            Some(&wrong),
-                            "",
-                        )),
-                        2 => split_status_body(&raw_request(
-                            &addr,
-                            "POST",
-                            "/login",
-                            None,
-                            "username=root&password=wrong",
-                        )),
-                        3 => split_status_body(&raw_request(
-                            &addr,
-                            "POST",
-                            "/shutdown",
-                            None,
-                            "username=root&password=wrong",
-                        )),
-                        _ => split_status_body(&raw_request(
-                            &addr,
-                            "POST",
-                            "/api",
-                            None,
-                            r#"{"operation":"testConnect","username":"nobody","password":"x"}"#,
-                        )),
-                    };
-                    // 403: the address got locked out (failed logins).
-                    assert!(s == 401 || s == 200 || s == 403, "unexpected status {s}");
-                    n += 1;
-                }
-                n
-            }));
+        type Send = fn(&SocketAddr, &str, &str) -> String;
+        let paths: [(&str, Send); 4] = [
+            ("Basic auth", |addr, name, password| {
+                raw_request(addr, "GET", "/tasklist", Some(&basic(name, password)), "")
+            }),
+            ("/login", |addr, name, password| {
+                raw_request(
+                    addr,
+                    "POST",
+                    "/login",
+                    None,
+                    &format!("username={name}&password={password}"),
+                )
+            }),
+            ("/shutdown", |addr, name, password| {
+                raw_request(
+                    addr,
+                    "POST",
+                    "/shutdown",
+                    None,
+                    &format!("username={name}&password={password}"),
+                )
+            }),
+            ("/api", |addr, name, password| {
+                raw_request(
+                    addr,
+                    "POST",
+                    "/api",
+                    None,
+                    &format!(
+                        r#"{{"operation":"testConnect","username":"{name}","password":"{password}"}}"#
+                    ),
+                )
+            }),
+        ];
+        for (i, (path, send)) in paths.into_iter().enumerate() {
+            // An unknown user each (one failure apiece: no lockout), parked by
+            // name — but `/shutdown` verifies only root's credentials (one
+            // wrong password does not lock root out either), and other tests
+            // of this binary verify root's in parallel: parked by name, their
+            // first (uncached) root login could be the one `wait_parked`
+            // saw, while this request had not reached its hash. So it is
+            // parked by this request's own wrong password (round-5 review
+            // follow-up of http#20).
+            let (name, password, park) = if path == "/shutdown" {
+                let password = "hash_lock_probe_shutdown".to_string();
+                let park = park_verification_attempt("root", &password);
+                ("root".to_string(), password, park)
+            } else {
+                let name = format!("hash_lock_probe_{i}");
+                let park = park_verifications_of(&name);
+                (name, "x".to_string(), park)
+            };
+            let request =
+                std::thread::spawn(move || split_status_body(&send(&addr, &name, &password)));
+            assert!(
+                park.wait_parked(Duration::from_secs(60)),
+                "{path}: the bad credentials were never verified"
+            );
+            assert!(
+                server.inner.state.try_lock().is_ok(),
+                "{path}: the state lock is held while bad credentials are hashed"
+            );
+            park.release();
+            let (s, b) = request.join().unwrap();
+            assert!(
+                [200, 401, 403].contains(&s) && !b.contains("\"StatusCode\":0"),
+                "{path}: refused: {s} {b}"
+            );
         }
-        // Let the attackers get going, then sample the lock for a while.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let (mut samples, mut busy) = (0u32, 0u32);
-        let until = Instant::now() + std::time::Duration::from_millis(1500);
-        while Instant::now() < until {
-            samples += 1;
-            if server.inner.state.try_lock().is_err() {
-                busy += 1;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(500));
-        }
-        // Authenticated requests are still served meanwhile (refused, 403,
-        // once the failed logins from this same address locked it out).
+        // Authenticated requests are still served.
         let root = basic("root", "root");
-        let (s, _) = split_status_body(&raw_request(&addr, "GET", "/tasklist", Some(&root), ""));
-        assert!(s == 200 || s == 403, "{s}");
-        stop.store(true, Ordering::Relaxed);
-        let attempts: usize = attackers.into_iter().map(|h| h.join().unwrap()).sum();
-        assert!(attempts > 0);
-        assert!(
-            busy * 4 < samples,
-            "the state lock was held in {busy} of {samples} samples while bad credentials \
-             were being checked"
-        );
+        let (s, b) = split_status_body(&raw_request(&addr, "GET", "/tasklist", Some(&root), ""));
+        assert_eq!(s, 200, "{b}");
         assert!(
             server.inner.state.try_lock().is_ok(),
-            "the lock is free once the attackers stop"
+            "the lock is free once the requests are done"
         );
         server.shutdown();
     }
@@ -7154,7 +10056,9 @@ mod tests {
         let (s, body) = post(&format!("/cancel?id={task}"), "");
         assert_eq!(s, 200, "{body}");
         let (s, body) = query.join().unwrap();
-        assert_eq!(s, 400, "a cancelled /tquery fails: {body}");
+        // review design#3: a cancelled statement is a refused request (503),
+        // no longer a 400 query error.
+        assert_eq!(s, 503, "a cancelled /tquery fails: {body}");
         assert!(body.to_lowercase().contains("cancel"), "{body}");
         // The task is gone and the transaction is still usable.
         let (_, body) = split_status_body(&raw_request(&addr, "GET", "/tasklist", Some(&root), ""));
@@ -7167,9 +10071,12 @@ mod tests {
     /// Classifying a SPARQL statement (a full parse) and parsing a batch
     /// payload — up to the request body cap — run with the state lock
     /// released, so a big request cannot stall `/cancel` and every other
-    /// client behind it. Sampled directly while such requests are processed.
+    /// client behind it. Each parse is parked (a test hook) while the test
+    /// looks at the lock. review http#20: this used to sample the lock while
+    /// such requests were parsed ("held in under an eighth of the samples").
     #[test]
     fn statements_and_batch_payloads_are_parsed_off_the_state_lock() {
+        use super::parse_test_hook::Park;
         let (server, addr) = start("parse_off_lock");
         let root = basic("root", "root");
         assert_eq!(
@@ -7184,52 +10091,48 @@ mod tests {
             200
         );
         let mut nt = String::new();
-        for i in 0..150_000 {
+        for i in 0..1_000 {
             nt.push_str(&format!(
                 "<http://ex/s{i}> <http://ex/p> \"value number {i}\" .\n"
             ));
         }
         let mut values = String::from("SELECT * WHERE { VALUES ?x { ");
-        for i in 0..150_000 {
+        for i in 0..1_000 {
             values.push_str(&format!("<http://ex/s{i}> "));
         }
         values.push_str("} }");
-        let requests: Vec<(&str, String)> = vec![
-            ("/batchRemove?db_name=b", nt.clone()),
-            ("/batchRemove?db_name=b&format=ttl", nt),
-            ("/sparql?db_name=b", values.clone()),
-            ("/update?db_name=b", values),
+        let requests: [(&str, &String); 4] = [
+            ("/batchRemove?db_name=b", &nt),
+            ("/batchRemove?db_name=b&format=ttl", &nt),
+            ("/sparql?db_name=b", &values),
+            ("/update?db_name=b", &values),
         ];
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
-            let (stop, root) = (Arc::clone(&stop), root.clone());
-            std::thread::spawn(move || {
-                for (target, body) in requests {
-                    let (s, b) =
-                        split_status_body(&raw_request(&addr, "POST", target, Some(&root), &body));
-                    assert!(s == 200 || s == 400, "{target}: {s} {b}");
-                }
-                stop.store(true, Ordering::Relaxed);
-            })
-        };
-        let (mut samples, mut busy) = (0u32, 0u32);
-        while !stop.load(Ordering::Relaxed) {
-            samples += 1;
-            if server.inner.state.try_lock().is_err() {
-                busy += 1;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+        for (i, (target, body)) in requests.into_iter().enumerate() {
+            // A comment only this request carries marks its parse.
+            let marker = format!("parse-off-lock-{i}");
+            let body = format!("{body}\n# {marker}\n");
+            let park = Park::new(&marker);
+            let request = {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    split_status_body(&raw_request(&addr, "POST", target, Some(&root), &body))
+                })
+            };
+            assert!(
+                park.wait_parked(Duration::from_secs(60)),
+                "{target}: the request was never parsed"
+            );
+            assert!(
+                server.inner.state.try_lock().is_ok(),
+                "{target}: the state lock is held while the request is parsed"
+            );
+            drop(park);
+            let (s, b) = request.join().unwrap();
+            assert!(s == 200 || s == 400, "{target}: {s} {b}");
         }
-        worker.join().unwrap();
         assert!(
-            samples > 20,
-            "the requests took too little time to sample: {samples}"
-        );
-        // Parsing under the lock shows up as ~35% here; what remains without
-        // it (copying the body out of the request) is ~5%.
-        assert!(
-            busy * 8 < samples,
-            "the state lock was held in {busy} of {samples} samples while requests were parsed"
+            server.inner.state.try_lock().is_ok(),
+            "the lock is free once the requests are done"
         );
         server.shutdown();
     }
@@ -7299,9 +10202,10 @@ mod tests {
         );
 
         // The query, whose cancel flag was flipped while it ran, returns the
-        // cancellation error (HTTP 400 + "query cancelled").
+        // cancellation error (HTTP 503 + "query cancelled"; review design#3:
+        // it was a 400 query error).
         let (qstatus, qbody) = split_status_body(&query_thread.join().unwrap());
-        assert_eq!(qstatus, 400, "a cancelled query returns 400: {qbody}");
+        assert_eq!(qstatus, 503, "a cancelled query returns 503: {qbody}");
         assert!(
             qbody.to_lowercase().contains("cancel"),
             "expected a cancellation error, got: {qbody}"
@@ -7566,8 +10470,7 @@ mod tests {
         // The PFN registry checks the same [pfn] limits.
         assert_eq!(server.pfn_registry().limits(), custom.pfn);
         let addr = server.local_addr().expect("addr");
-        let s2 = Arc::clone(&server);
-        std::thread::spawn(move || s2.serve_forever());
+        serve_until_the_test_ends(&server);
         let auth = basic("root", "root");
         let rest = |method: &str, target: &str, body: &str| {
             split_status_body(&raw_request(&addr, method, target, Some(&auth), body))
@@ -7686,8 +10589,7 @@ mod tests {
                 .with_config(GStoreConfig::load(&conf).unwrap()),
         );
         let addr = server.local_addr().expect("addr");
-        let s2 = Arc::clone(&server);
-        std::thread::spawn(move || s2.serve_forever());
+        serve_until_the_test_ends(&server);
         let auth = basic("root", "root");
         let rest = |target: &str, body: &str| {
             split_status_body(&raw_request(&addr, "POST", target, Some(&auth), body))
@@ -7869,6 +10771,22 @@ mod tests {
         }
     }
 
+    /// Wait until a writer queues for `h` behind the reader the caller
+    /// holds. The standard library's lock refuses new readers while a
+    /// writer waits (`try_read` fails then, which is also why monitoring
+    /// must not take a read guard), so that is the latch (review http#20:
+    /// it used to be a 100 ms sleep); the deadline is a hang guard.
+    fn wait_writer_queued(h: &DbCell) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while h.slot.try_read().is_ok() {
+            assert!(
+                Instant::now() < until,
+                "the writer never queued for the database"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The served handle of database `name`.
     fn served(server: &ApiServer, name: &str) -> DbHandle {
         Arc::clone(
@@ -8017,8 +10935,12 @@ mod tests {
         ));
         assert!(warm.contains("\"tripleNum\":\"2\""), "{warm}");
         let h = served(&server, "mon");
+        // review http#20: the test holds the database for the whole check,
+        // so a request that waited for it would never be answered — the
+        // 30 s read timeout is a hang guard, not the assertion (this used
+        // to be "within a second").
         let check = |what: &str| {
-            let second = Duration::from_secs(1);
+            let guard = Duration::from_secs(30);
             for (method, target, body, expect) in [
                 ("GET", "/status", String::new(), "\"total_triples\":2"),
                 ("GET", "/monitor", String::new(), "\"triples\":2"),
@@ -8042,17 +10964,11 @@ mod tests {
                     "\"StatusCode\":0",
                 ),
             ] {
-                let t0 = Instant::now();
-                let got = request_within(&addr, method, target, Some(&auth), &body, second);
+                let got = request_within(&addr, method, target, Some(&auth), &body, guard);
                 let (s, b) =
                     got.unwrap_or_else(|| panic!("{method} {target} {body} waited ({what})"));
                 assert_eq!(s, 200, "{target}: {b}");
                 assert!(b.contains(expect), "{target} ({what}): {b}");
-                assert!(
-                    t0.elapsed() < second,
-                    "{target} took {:?} ({what})",
-                    t0.elapsed()
-                );
             }
         };
         {
@@ -8069,7 +10985,7 @@ mod tests {
             let writer = std::thread::spawn(move || {
                 let _w = h2.write().unwrap();
             });
-            std::thread::sleep(Duration::from_millis(100));
+            wait_writer_queued(&h);
             check("a reader holds it and a writer waits");
             drop(shared);
             writer.join().unwrap();
@@ -8096,8 +11012,10 @@ mod tests {
             .db
             .query("INSERT DATA { <http://ex/c> <http://ex/p> <http://ex/d> }")
             .unwrap();
+        // (As above, review http#20: the database is held throughout, the
+        // timeout is a hang guard.)
         let check = |what: &str| {
-            let second = Duration::from_secs(1);
+            let guard = Duration::from_secs(30);
             for (body, expect) in [
                 (monitor.clone(), "\"tripleNum\":\"3\""),
                 (
@@ -8105,12 +11023,10 @@ mod tests {
                     "\"StatusCode\":0",
                 ),
             ] {
-                let t0 = Instant::now();
-                let got = request_within(&addr, "POST", "/api", Some(&auth), &body, second);
+                let got = request_within(&addr, "POST", "/api", Some(&auth), &body, guard);
                 let (s, b) = got.unwrap_or_else(|| panic!("{body} waited ({what})"));
                 assert_eq!(s, 200, "{b}");
                 assert!(b.contains(expect), "{what}: {b}");
-                assert!(t0.elapsed() < second, "{what}: took {:?}", t0.elapsed());
             }
         };
         {
@@ -8123,7 +11039,7 @@ mod tests {
             let writer = std::thread::spawn(move || {
                 let _w = h2.write().unwrap();
             });
-            std::thread::sleep(Duration::from_millis(100));
+            wait_writer_queued(&h);
             check("a reader holds it and a writer waits");
             drop(shared);
             writer.join().unwrap();
@@ -8180,7 +11096,7 @@ mod tests {
         let reader = h.read().unwrap();
         let h2 = Arc::clone(&h);
         let writer = std::thread::spawn(move || drop(h2.write().unwrap()));
-        std::thread::sleep(Duration::from_millis(100));
+        wait_writer_queued(&h);
         for _ in 0..5 {
             let t0 = Instant::now();
             let got = request_within(
@@ -8337,21 +11253,22 @@ mod tests {
         let long_read = std::thread::spawn(move || {
             let _r = h2.read().unwrap();
             held_tx.send(()).unwrap();
-            // Bounded: a read that waits for this one fails the test below
-            // instead of hanging it.
-            rx.recv_timeout(Duration::from_secs(5)).ok();
+            // Held until the read below is done. Bounded: a read that waits
+            // for this one would find the settings synced once it gets the
+            // database, and fail the test below instead of hanging it
+            // (review http#20: that, not a one-second bound, is the
+            // assertion).
+            rx.recv_timeout(Duration::from_secs(60)).ok();
         });
         held_rx.recv().unwrap();
         server.inner.apply_query_settings(new);
-        let t0 = Instant::now();
         {
             let slot = server.inner.read_synced(&h).unwrap();
-            assert!(
-                t0.elapsed() < Duration::from_secs(1),
-                "the read waited {:?} for the other read",
-                t0.elapsed()
+            assert_eq!(
+                slot.db.query_settings(),
+                old,
+                "busy: not synced yet (a read that waited for the other read would have synced)"
             );
-            assert_eq!(slot.db.query_settings(), old, "busy: not synced yet");
         }
         tx.send(()).unwrap();
         long_read.join().unwrap();
@@ -8488,6 +11405,83 @@ mod tests {
             assert_eq!(Database::read_copy(&copy).unwrap().triple_num(), 20000);
         }
         assert!(failures.is_empty(), "{failures:#?}");
+        server.shutdown();
+    }
+
+    /// Round-3 review: a REST `/backup` stopped part-way without its
+    /// cleanup — a crash, or a panic, which the request answers with a
+    /// `500` — left its directory holding data but no owner record, and
+    /// every later default-path backup of the database was refused (`409
+    /// "already holds data that is not a backup of …"`) until someone
+    /// removed it by hand; one stopped while replacing an earlier backup
+    /// left that one's owner record beside new rules, and `/restore` took
+    /// it. The directory is now marked as a backup in progress first: a
+    /// later backup of the database writes there again, and a restore
+    /// refuses it until one completes.
+    #[test]
+    fn a_rest_backup_stopped_part_way_can_be_retried_and_is_never_restored() {
+        let (server, addr) = start("rest_backup_stopped");
+        let auth = basic("root", "root");
+        let post =
+            |target: &str| split_status_body(&raw_request(&addr, "POST", target, Some(&auth), ""));
+        let data = "<http://ex/a> <http://ex/p> <http://ex/b> .\n";
+        let (s, b) = split_status_body(&raw_request(
+            &addr,
+            "POST",
+            "/build?db_name=pbk",
+            Some(&auth),
+            data,
+        ));
+        assert_eq!(s, 200, "build: {b}");
+        let dir = server.inner.backup_dir().join("pbk.backup");
+        // A backup into a new directory, stopped after it started writing
+        // (a stray file stands in for what it copied).
+        let stray = dir.join("LOCK");
+        backup_test_hook::set(&dir, {
+            let stray = stray.clone();
+            Arc::new(move || {
+                fs::write(&stray, b"").unwrap();
+                panic!("stopped part-way (test)");
+            })
+        });
+        let (s, _) = post("/backup?db_name=pbk");
+        assert_eq!(s, 500, "the stopped backup is answered as failed");
+        backup_test_hook::clear(&dir);
+        assert!(stray.exists(), "the stopped backup left its files behind");
+        // Not restorable, also for root.
+        let (s, b) = post("/restore?db_name=pbk&path=pbk.backup");
+        assert_eq!(s, 409, "an incomplete backup was restored: {b}");
+        // The next backup of the database writes there again.
+        let (s, b) = post("/backup?db_name=pbk");
+        assert_eq!(
+            s, 200,
+            "the stopped backup's directory blocks the next one: {b}"
+        );
+        assert_eq!(backup_owner(&dir).as_deref(), Some("pbk"));
+        assert!(!dir.join("BACKUP_OF.partial").exists());
+        // Stopped again while replacing that complete backup: refused by
+        // `/restore` until a backup into it completes.
+        backup_test_hook::set(&dir, Arc::new(|| panic!("stopped part-way (test)")));
+        let (s, _) = post("/backup?db_name=pbk");
+        assert_eq!(s, 500);
+        backup_test_hook::clear(&dir);
+        let (s, b) = post("/restore?db_name=pbk&path=pbk.backup");
+        assert_eq!(s, 409, "a partly replaced backup was restored: {b}");
+        let (s, b) = post("/backup?db_name=pbk");
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = post("/restore?db_name=pbk&path=pbk.backup");
+        assert_eq!(s, 200, "{b}");
+        // Another database's backup into the same directory stays refused.
+        let (s, b) = split_status_body(&raw_request(
+            &addr,
+            "POST",
+            "/build?db_name=other",
+            Some(&auth),
+            data,
+        ));
+        assert_eq!(s, 200, "build: {b}");
+        let (s, _) = post("/backup?db_name=other&path=pbk.backup");
+        assert_eq!(s, 409);
         server.shutdown();
     }
 
@@ -8629,13 +11623,12 @@ mod tests {
             integer_division: IntegerDivision::Truncate,
             ..old
         };
-        let t0 = Instant::now();
+        // The readers are parked in the gate until it opens below: installing
+        // settings that waited for them would only return once the gate's
+        // hang guard let them go, and they would then be applied — so "not
+        // yet" is the assertion (review http#20: it used to be a one-second
+        // bound).
         server.inner.apply_query_settings(new);
-        assert!(
-            t0.elapsed() < Duration::from_secs(1),
-            "installing settings waited for the readers ({:?})",
-            t0.elapsed()
-        );
         assert_eq!(h.read().unwrap().db.query_settings(), old, "not yet: busy");
         gate.open();
         for r in readers {
@@ -8828,7 +11821,21 @@ mod tests {
             "INSERT DATA { <http://ex/c> <http://ex/p> <http://ex/d> }",
         );
         assert_eq!(s, 200, "{b}");
-        // A file where the rule directory belongs cannot be removed as one.
+        // review http#10: the rebuild's save fails (a directory stands where
+        // its staging file goes) — the fault used to be a rule directory
+        // that cannot be removed, which no longer precedes the save: the
+        // replaced rules go only once the new database is saved.
+        let blocker = server.root_dir().join("x.db").join("dict.bin.tmp");
+        fs::create_dir_all(blocker.join("blocker")).unwrap();
+        let (s, b) = post("/build?db_name=x&layout=snapshot", data);
+        assert_eq!(s, 500, "{b}");
+        let (s, b) = post("/sparql?db_name=x", ask);
+        assert_eq!(s, 200, "served again: {b}");
+        assert!(b.contains("true"), "the acknowledged insert survived: {b}");
+        fs::remove_dir_all(&blocker).unwrap();
+        // A rebuild saved over a rule directory it cannot remove (a file
+        // there) is in place, but not served — as a bulk build whose
+        // install did not finish — and the old rules are reported.
         fs::write(
             server.root_dir().join("x.db").join(RULE_DIR),
             "not a directory",
@@ -8836,9 +11843,9 @@ mod tests {
         .unwrap();
         let (s, b) = post("/build?db_name=x&layout=snapshot", data);
         assert_eq!(s, 500, "{b}");
+        assert!(b.contains(RULE_DIR), "{b}");
         let (s, b) = post("/sparql?db_name=x", ask);
-        assert_eq!(s, 200, "served again: {b}");
-        assert!(b.contains("true"), "the acknowledged insert survived: {b}");
+        assert_eq!(s, 404, "not served: {b}");
         stop_cp(&server, serving);
     }
 
@@ -8928,7 +11935,9 @@ mod tests {
             "/build?db_name=race&layout=disk",
             "<http://ex/a> <http://ex/p> <http://ex/b> .",
         );
-        assert_eq!(s, 400, "{b}");
+        // review design#3: a lock another process holds is a conflict (409)
+        // on every endpoint, no longer a 400.
+        assert_eq!(s, 409, "{b}");
         assert!(b.contains("locked by another process"), "{b}");
         assert!(
             dir.join("other-process-work").is_file(),

@@ -40,7 +40,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::envelope::{GResp, Status};
@@ -50,8 +51,8 @@ use super::{check_db_name, required, tasks, Ctx, OpSpec, Registry};
 use crate::db::dirlock::DirLock;
 use crate::db::SchemaGraph;
 use crate::http_api::{
-    build_layout, bulk_target, dir_size, may_restore_from, ApiInner, BackupClaim, BusyGuard,
-    DbCell, DbHandle, DbSlot, OpError, OpErrorKind,
+    backup_time, build_layout, bulk_target, dir_size, may_restore_from, ApiInner, BackupClaim,
+    BusyGuard, DbCell, DbHandle, DbSlot, OpError, OpErrorKind,
 };
 use crate::http_users::ROOT_USER;
 use crate::json::Json;
@@ -249,25 +250,15 @@ fn read_cost(dir: &Path) -> i64 {
         .map_or(0, i64::from_ne_bytes)
 }
 
-/// The databases on disk under `root`: `<name>.db` directories with a valid,
-/// non-system name.
+/// The databases on disk under `root`: the directories the system registry
+/// scans for ([`crate::sysdb::database_dirs`]: `<name>.db` with a valid,
+/// non-system name — one scan and one name rule for both protocol layers,
+/// review gapi#15) that hold a database. A root that cannot be listed has
+/// none.
 fn databases_on_disk(root: &Path) -> BTreeMap<String, PathBuf> {
-    let mut out = BTreeMap::new();
-    let Ok(rd) = fs::read_dir(root) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if let Some(name) = fname.strip_suffix(DB_SUFFIX) {
-            // A directory holding no database (a build cut short) is not one.
-            if check_db_name(name).is_ok()
-                && entry.path().is_dir()
-                && Database::storage_kind(entry.path()).is_some()
-            {
-                out.insert(name.to_string(), entry.path());
-            }
-        }
-    }
+    let mut out = crate::sysdb::database_dirs(root).unwrap_or_default();
+    // A directory holding no database (a build cut short) is not one.
+    out.retain(|_, dir| Database::storage_kind(dir).is_some());
     out
 }
 
@@ -559,6 +550,9 @@ fn source_files(
                 return Err(refusal.answer(param, r, roots.as_deref().unwrap_or_default()))
             }
         };
+        // Another database's export, another user's upload (review sec#4,
+        // gapi#14).
+        ops_file::check_source(ctx, &path, r, param)?;
         if check_suffix(ctx, r, r)? {
             unpack_package(ctx, &path, &mut out)?;
             continue;
@@ -693,7 +687,10 @@ fn dir_files(ctx: &Ctx<'_>, requested: &str) -> Result<Inputs, GResp> {
         // `is_file` followed a symlink: where it leads is confined too.
         let shown = entry.to_string_lossy();
         match ops_file::resolve_existing(&shown, roots.as_deref(), &[]) {
-            Ok(file) => files.push(file),
+            Ok(file) => {
+                ops_file::check_dir_source(ctx, &file, requested)?;
+                files.push(file)
+            }
             Err(refusal) => {
                 return Err(refusal.answer("file", &shown, roots.as_deref().unwrap_or_default()))
             }
@@ -725,7 +722,10 @@ fn show(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
                 .map(|(k, h)| (k.clone(), Arc::clone(h)))
                 .collect::<BTreeMap<String, DbHandle>>(),
             st.busy.clone(),
-            st.db_txn.keys().cloned().collect::<HashSet<String>>(),
+            st.db_txn
+                .keys()
+                .filter_map(|n| Some((n.clone(), ctx.inner.txn_summary(&st, n)?)))
+                .collect::<HashMap<String, crate::http_api::TxnSummary>>(),
             st.root.clone(),
         )
     };
@@ -774,7 +774,7 @@ fn show(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
             DbStatus::AlreadyBuilt
         };
         let lock_count =
-            i64::from(busy_names.contains(&r.database) || txn_dbs.contains(&r.database));
+            i64::from(busy_names.contains(&r.database) || txn_dbs.contains_key(&r.database));
         let mut item = r.to_json(status).with("lockCount", lock_count).with(
             "costTime",
             read_cost(&root.join(crate::db_dir_for(&r.database))),
@@ -788,6 +788,12 @@ fn show(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
             // are always available.
             item.set("csr", h.csr.is_built());
             item.set("txn", true);
+            // Rust extension (review gap-txn-lifecycle#1): the open
+            // transaction — id, owner, idle seconds — so an operator can
+            // find the one that blocks the database.
+            if let Some(t) = txn_dbs.get(&r.database) {
+                item.set("transaction", t.to_json());
+            }
             // Rust extensions: the layout, and an on-disk database's query
             // mode (both fixed while it is loaded).
             item.set("layout", layout_name(h.layout));
@@ -810,6 +816,12 @@ fn show(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
 /// it). `Ok(true)` when it was already built for the current data. The
 /// database is held shared meanwhile (concurrent builds share one, see
 /// [`Database::csr`]; upstream holds its `csr_lock`), the state lock is not.
+///
+/// The build is a registered task (listed by `/tasklist`, kind `loadcsr`)
+/// with a cancel flag: `/cancel` and a shutdown past its grace period stop
+/// it at its next check, nothing is cached, and the shutdown's final pass
+/// never waits for a whole build (round-2 review of conc#5). Run
+/// asynchronously, it is cancelled as its operation.
 fn load_csr(ctx: &Ctx<'_>, db: &str) -> Result<bool, GResp> {
     let handle = ctx.state().dbs.get(db).map(Arc::clone);
     let Some(handle) = handle else {
@@ -818,6 +830,8 @@ fn load_csr(ctx: &Ctx<'_>, db: &str) -> Result<bool, GResp> {
             format!("database[{db}] is not loaded yet"),
         ));
     };
+    let (task_id, cancel) = ctx.inner.tasks.register("loadcsr", db, "", ctx.user());
+    let mut task = crate::http_api::TaskGuard::new(ctx.inner, task_id);
     // Shared: building the CSR is a read (the database caches it), so
     // queries keep running meanwhile.
     let slot = handle.read().map_err(lock_error)?;
@@ -828,10 +842,12 @@ fn load_csr(ctx: &Ctx<'_>, db: &str) -> Result<bool, GResp> {
         ));
     }
     if slot.db.csr_is_cached() {
+        task.set_ok(true);
         return Ok(true);
     }
-    slot.db
-        .preload_csr()
+    let built = slot.db.preload_csr_cancellable(Some(&cancel));
+    task.set_ok(built.is_ok());
+    built
         .map(|()| false)
         .map_err(|e| GResp::error(Status::OperationFailed, format!("load csr fail: {e}")))
 }
@@ -859,17 +875,95 @@ fn load(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
     };
     let dir = {
         let mut st = ctx.state();
-        if st.dbs.contains_key(&db) {
+        if let Some(h) = st.dbs.get(&db).map(Arc::clone) {
+            // A loaded database whose on-disk store failed is reopened in
+            // place (review gap-txn-lifecycle#4): retired without a commit
+            // point — none can succeed — and opened again from its
+            // directory, which its write-ahead log keeps consistent. Any
+            // other loaded database stays as it is (upstream's answer).
+            // Whether it failed is checked without waiting and without
+            // reserving its name, so loading a healthy loaded database stays
+            // the no-op it is upstream: it never waits behind a running
+            // statement and never makes the database busy for a concurrent
+            // begin / unload. A database busy right now is answered as
+            // loaded; a later load reopens it.
             drop(st);
+            let failed_now = h.try_write().is_some_and(|slot| {
+                !slot.retired && slot.txn.is_none() && slot.db.storage_failure().is_some()
+            });
+            let claimed = failed_now && {
+                let mut st = ctx.state();
+                !st.db_txn.contains_key(&db)
+                    && st.dbs.get(&db).is_some_and(|x| Arc::ptr_eq(x, &h))
+                    && st.busy.insert(db.clone())
+            };
+            let mut reopened = None;
+            if claimed {
+                let _busy = BusyGuard {
+                    inner: ctx.inner,
+                    name: db.clone(),
+                };
+                let mut slot = match h.write() {
+                    Ok(slot) => slot,
+                    Err(e) => return lock_error(e),
+                };
+                let failure = (!slot.retired && slot.txn.is_none())
+                    .then(|| slot.db.storage_failure())
+                    .flatten();
+                if let Some(failure) = failure {
+                    let dir = slot.dir.clone();
+                    slot.retire();
+                    {
+                        let mut st = ctx.state();
+                        if st.dbs.get(&db).is_some_and(|x| Arc::ptr_eq(x, &h)) {
+                            st.dbs.remove(&db);
+                        }
+                    }
+                    drop(slot);
+                    let warning = format!(
+                        "database[{db}] was reopened without a commit point: its on-disk \
+                         store had failed ({failure}); those changes are discarded (a commit \
+                         whose write-ahead log was complete is replayed by the reopen)"
+                    );
+                    crate::gs_warn!("{warning}");
+                    match ctx.inner.open_db(&dir) {
+                        Ok(opened) => {
+                            let prepared = DbSlot::prepare(opened, dir, false);
+                            let mut st = ctx.state();
+                            let slot = prepared.serve(&st.load_policy, &st.query_settings);
+                            st.dbs.insert(db.clone(), slot);
+                        }
+                        Err(e) => {
+                            return GResp::error(
+                                Status::OperationFailed,
+                                format!("load failed: {e} ({warning}; it is unloaded now)"),
+                            );
+                        }
+                    }
+                    reopened = Some(warning);
+                }
+            }
             if csr {
                 if let Err(r) = load_csr(ctx, &db) {
                     return r;
                 }
             }
-            return GResp::success("The database already load yet.").with("csr", csr_field(ctx));
+            return match reopened {
+                Some(warning) => GResp::success("Database loaded successfully.")
+                    .with("csr", csr_field(ctx))
+                    .with("warning", warning),
+                None => {
+                    GResp::success("The database already load yet.").with("csr", csr_field(ctx))
+                }
+            };
         }
         let dir = st.db_dir(&db);
-        if !st.busy.contains(&db) && !dir.is_dir() {
+        // A restore interrupted mid-swap leaves the directory moved aside
+        // (`<db>.db.restore-old`): it still exists, and the open below
+        // finishes the swap (review design#4: this answered "does not
+        // exist" where the REST `/load` loaded it).
+        let exists = dir.is_dir() || crate::db::fsutil::RESTORE_SWAP.in_progress(&dir);
+        if !st.busy.contains(&db) && !exists {
             return GResp::error(
                 Status::OperationFailed,
                 format!("database[{db}] does not exist."),
@@ -887,11 +981,24 @@ fn load(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         inner: ctx.inner,
         name: db.clone(),
     };
+    // Finish an interrupted restore of the directory first, as the REST
+    // `/load` does (the open would too, but only once the directory is
+    // back in place).
+    let _ = Database::recover_restore(&dir);
+    if !dir.is_dir() {
+        return GResp::error(
+            Status::OperationFailed,
+            format!("database[{db}] does not exist."),
+        );
+    }
     progress("loading", 0);
     match ctx.inner.open_db(&dir) {
         Ok(opened) => {
+            // The directory is locked and measured with the state lock
+            // released (review http#13/conc#7).
+            let prepared = DbSlot::prepare(opened, dir, false);
             let mut st = ctx.state();
-            let slot = DbSlot::handle(opened, dir, false, &st.load_policy, &st.query_settings);
+            let slot = prepared.serve(&st.load_policy, &st.query_settings);
             st.dbs.insert(db.clone(), slot);
         }
         Err(e) => {
@@ -935,7 +1042,10 @@ fn loadcsr(ctx: &mut Ctx<'_>, _p: &Params) -> GResp {
 }
 
 /// `unload` — save unsaved changes, then stop serving the database (`0
-/// "Database unloaded."`). If the save fails it stays loaded (`1005`).
+/// "Database unloaded."`). If the save fails it stays loaded (`1005`) —
+/// unless its on-disk store failed (no commit point can succeed then): it
+/// is unloaded without one and the answer's `warning` names the changes
+/// that are discarded (review gap-txn-lifecycle#4).
 fn unload(ctx: &mut Ctx<'_>, _p: &Params) -> GResp {
     let db = db_of(ctx);
     let dbh = {
@@ -966,6 +1076,24 @@ fn unload(ctx: &mut Ctx<'_>, _p: &Params) -> GResp {
     if let Some(open) = &slot.txn {
         return in_txn(&db, open.tid);
     }
+    if let Some(failure) = slot.db.storage_failure() {
+        // Its file is consistent through its write-ahead log; what it could
+        // not commit was never acknowledged as durable.
+        let warning = format!(
+            "database[{db}] was unloaded without a commit point: its on-disk store had failed \
+             ({failure}); those changes are discarded (a commit whose write-ahead log was \
+             complete is replayed when it is loaded again)"
+        );
+        crate::gs_warn!("{warning}");
+        slot.retire();
+        {
+            let mut st = ctx.state();
+            if st.dbs.get(&db).is_some_and(|h| Arc::ptr_eq(h, &dbh)) {
+                st.dbs.remove(&db);
+            }
+        }
+        return GResp::success("Database unloaded.").with("warning", warning);
+    }
     let saved = if slot.dirty {
         slot.save()
     } else {
@@ -988,6 +1116,7 @@ fn unload(ctx: &mut Ctx<'_>, _p: &Params) -> GResp {
 }
 
 /// The statistics `monitor` and `schema` report of one database instance.
+#[derive(Clone)]
 struct Inspection {
     triples: u64,
     stats: crate::db::DbStats,
@@ -1001,7 +1130,8 @@ struct Inspection {
     /// An on-disk database's query mode.
     query_mode: Option<crate::db::DiskQueryMode>,
     /// The bytes of its directory: as last measured for a loaded database
-    /// (see `DbCell::disk_bytes`), walked for an unloaded one.
+    /// (see `DbCell::disk_bytes`), walked for an unloaded one (with the
+    /// walk that checks its cached statistics, see `DirPrint`).
     disk_bytes: Option<u64>,
 }
 
@@ -1010,45 +1140,265 @@ struct Inspection {
 /// 100 ms a monitoring request may take).
 const STATS_REFRESH_WAIT: Duration = Duration::from_millis(40);
 
+/// Set (and notified) when a background refresh ended.
+type DoneLatch = Arc<(Mutex<bool>, Condvar)>;
+
+/// A statistics refresh running in the background (see
+/// [`refresh_stats_in_background`]).
+struct Refresh {
+    /// Raised to stop it (between its phases) — at a shutdown.
+    cancel: Arc<AtomicBool>,
+    /// Its thread, once spawned (taken by whoever waits for it).
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Set (and notified) when it ended, also by a panic.
+    done: DoneLatch,
+}
+
 /// Statistics refreshes running in the background (by the slot's address),
-/// so a database gets at most one at a time.
-fn refreshing() -> &'static Mutex<HashSet<usize>> {
-    static REFRESHING: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-    REFRESHING.get_or_init(|| Mutex::new(HashSet::new()))
+/// so a database gets at most one at a time — and a shutdown can stop and
+/// wait for those of its databases ([`stop_stats_refreshes`]).
+fn refreshing() -> &'static Mutex<HashMap<usize, Refresh>> {
+    static REFRESHING: OnceLock<Mutex<HashMap<usize, Refresh>>> = OnceLock::new();
+    REFRESHING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Recompute loaded database `db`'s statistics (handle `h`) for its current
-/// data off the request path: on a thread of its own, under a shared guard
-/// (it waits for a writer, never for other readers), caching the result for
-/// the next `monitor` / `schema`. At most one refresh per database runs at a
-/// time; a request that finds one running starts none.
-fn refresh_stats_in_background(db: &str, h: &DbHandle) {
+/// data off the request path, caching the result for the next `monitor` /
+/// `schema`. At most one refresh per database runs at a time; a request
+/// that finds one running starts none.
+///
+/// It runs on a thread of its own, tracked in [`refreshing`] with a cancel
+/// flag ([`stop_stats_refreshes`] raises it at a shutdown and waits for the
+/// thread), and computes its three passes over the data — the subject
+/// count, the class statistics, the schema graph — each under a shared
+/// guard of its own (it waits for a writer, never for other readers): a
+/// writer queued behind it waits for one pass, not for the whole refresh,
+/// and a refresh whose data changed between two passes is dropped (the
+/// next request starts another). Review conc#9. While a transaction is
+/// open the committed state's statistics come from its snapshot, in one
+/// go as before.
+///
+/// No refresh starts once the server is `closing`: that is checked, the
+/// thread started and its handle registered under the registry's lock,
+/// which [`stop_stats_refreshes`] takes after the shutdown set `closing` —
+/// so every refresh either is registered with its thread before the
+/// shutdown stops (and joins) them, or never starts (review conc#14).
+fn refresh_stats_in_background(db: &str, h: &DbHandle, closing: &AtomicBool) {
     let key = Arc::as_ptr(h) as usize;
-    if !locked(refreshing()).insert(key) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut running = locked(refreshing());
+    if closing.load(Ordering::SeqCst) || running.contains_key(&key) {
         return;
     }
-    let (db, h) = (db.to_string(), Arc::clone(h));
+    let (db, h, flag, ended) = (
+        db.to_string(),
+        Arc::clone(h),
+        Arc::clone(&cancel),
+        Arc::clone(&done),
+    );
     let spawned = std::thread::Builder::new()
         .name("gstore-stats-refresh".into())
         .spawn(move || {
-            /// Ends the refresh, also when computing it panicked.
-            struct Done(usize);
+            /// Ends the refresh, also when computing it panicked (its
+            /// registry entry goes once the spawning request released the
+            /// registry's lock).
+            struct Done(usize, DoneLatch);
             impl Drop for Done {
                 fn drop(&mut self) {
                     locked(refreshing()).remove(&self.0);
+                    *locked(&self.1 .0) = true;
+                    self.1 .1.notify_all();
                 }
             }
-            let _done = Done(key);
-            if let Ok(slot) = h.read() {
-                if !slot.retired {
-                    // A read error is not cached; the next request retries.
-                    let _ = class_stats(&db, &h, &slot);
-                }
+            {
+                let _done = Done(key, ended);
+                // A read error is not cached; the next request retries.
+                let _ = refresh_stats(&db, &h, &flag);
             }
+            crate::exit_park::exiting();
         });
-    if spawned.is_err() {
-        locked(refreshing()).remove(&key);
+    if let Ok(thread) = spawned {
+        running.insert(
+            key,
+            Refresh {
+                cancel,
+                thread: Some(thread),
+                done,
+            },
+        );
     }
+}
+
+/// The work of one background refresh (see
+/// [`refresh_stats_in_background`]): `Ok(false)` when it stopped early (a
+/// cancel, a change of the data, the database unloaded).
+fn refresh_stats(db: &str, h: &DbHandle, cancel: &AtomicBool) -> Result<bool, String> {
+    /// One pass under a shared guard of its own, on the data of generation
+    /// `at` (the first pass fixes it): `None` when the database was
+    /// unloaded or changed meanwhile, or a transaction holds it; a read
+    /// error fails it (contract C2).
+    fn pass<T>(
+        h: &DbHandle,
+        at: Option<u64>,
+        f: impl FnOnce(&Database) -> T,
+    ) -> Option<Result<(u64, T), String>> {
+        let slot = h.read().ok()?;
+        if slot.retired || slot.txn.is_some() {
+            return None;
+        }
+        let generation = slot.committed_generation();
+        if at.is_some_and(|g| g != generation) {
+            return None;
+        }
+        let scope = crate::store::read_scope::ReadScope::enter();
+        let out = f(&slot.db);
+        Some(match scope.take_error() {
+            Some(e) => Err(e),
+            None => Ok((generation, out)),
+        })
+    }
+    let stopped = || {
+        stats_refresh_hook::check(cancel);
+        cancel.load(Ordering::SeqCst)
+    };
+    {
+        let slot = h.read().map_err(|e| e.msg)?;
+        if slot.retired {
+            return Ok(false);
+        }
+        // A transaction is open: the snapshot's statistics, in one go
+        // (unless the refresh was stopped meanwhile).
+        if slot.txn.is_some() {
+            if stopped() {
+                return Ok(false);
+            }
+            class_stats(db, h, &slot)?;
+            return Ok(true);
+        }
+        if cached_stats(db, h, Some(slot.committed_generation())).is_some() {
+            return Ok(true);
+        }
+    }
+    if stopped() {
+        return Ok(false);
+    }
+    let Some(subjects) = pass(h, None, |d| d.subject_num()) else {
+        return Ok(false);
+    };
+    let (generation, subjects) = subjects?;
+    if stopped() {
+        return Ok(false);
+    }
+    let Some(classes) = pass(h, Some(generation), |d| d.type_statistics()) else {
+        return Ok(false);
+    };
+    let (_, classes) = classes?;
+    if stopped() {
+        return Ok(false);
+    }
+    let Some(graph) = pass(h, Some(generation), |d| d.schema_graph()) else {
+        return Ok(false);
+    };
+    let (_, graph) = graph?;
+    locked(stats_cache()).insert(
+        db.to_string(),
+        CachedStats {
+            slot: Arc::downgrade(h),
+            mutations: generation,
+            subjects,
+            classes: Arc::new(classes),
+            graph: Arc::new(graph),
+        },
+    );
+    Ok(true)
+}
+
+/// A process-wide hook that runs at every check of a background statistics
+/// refresh (before each of its passes, no guard held) with its cancel flag
+/// — so a test can park a refresh between passes and prove that a writer
+/// is not blocked meanwhile and that a shutdown's cancel is observed at the
+/// next check. Not for production use.
+#[doc(hidden)]
+pub mod stats_refresh_hook {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    /// What runs at a check: it gets the refresh's cancel flag.
+    pub type Hook = Arc<dyn Fn(&AtomicBool) + Send + Sync>;
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Install (`Some`) or remove (`None`) the hook.
+    pub fn set(hook: Option<Hook>) {
+        let mut slot = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        INSTALLED.store(hook.is_some(), Ordering::SeqCst);
+        *slot = hook;
+    }
+
+    pub(super) fn check(cancel: &AtomicBool) {
+        if !INSTALLED.load(Ordering::Acquire) {
+            return;
+        }
+        let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(cancel);
+        }
+    }
+}
+
+/// The background statistics refreshes of a shutdown's databases, asked to
+/// stop (see [`stop_stats_refreshes`]).
+pub(crate) struct StoppingRefreshes(Vec<(std::thread::JoinHandle<()>, DoneLatch)>);
+
+impl StoppingRefreshes {
+    /// Wait (at most `wait` in all) for the refreshes to end and join their
+    /// threads. Returns how many were still running.
+    pub(crate) fn join(self, wait: Duration) -> usize {
+        let deadline = Instant::now() + wait;
+        let mut lingering = 0;
+        for (thread, done) in self.0 {
+            let (ended, cv) = &*done;
+            let mut g = locked(ended);
+            while !*g {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                g = cv
+                    .wait_timeout(g, deadline - now)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            let finished = *g;
+            drop(g);
+            if finished {
+                crate::exit_park::joining(thread.thread());
+                let _ = thread.join();
+            } else {
+                lingering += 1;
+            }
+        }
+        lingering
+    }
+}
+
+/// Ask the background statistics refreshes of the databases `handles` to
+/// stop (at their next pass); [`StoppingRefreshes::join`] waits for them.
+/// For a shutdown (review conc#9, conc#14).
+pub(crate) fn stop_stats_refreshes(handles: &[DbHandle]) -> StoppingRefreshes {
+    let keys: HashSet<usize> = handles.iter().map(|h| Arc::as_ptr(h) as usize).collect();
+    let mut stopping = Vec::new();
+    for (key, r) in locked(refreshing()).iter_mut() {
+        if keys.contains(key) {
+            r.cancel.store(true, Ordering::SeqCst);
+            if let Some(thread) = r.thread.take() {
+                stopping.push((thread, Arc::clone(&r.done)));
+            }
+        }
+    }
+    StoppingRefreshes(stopping)
 }
 
 /// A cached class statistics + schema graph of one loaded database instance
@@ -1140,8 +1490,10 @@ fn unreadable(db: &str, e: impl std::fmt::Display) -> GResp {
 /// Inspect database `db`: the loaded instance, else — upstream reads an
 /// unloaded database's statistics from its files — a temporary copy (a
 /// snapshot read without the directory lock, another layout opened under
-/// it), the database name reserved meanwhile. `1005` when it does not exist
-/// or cannot be read.
+/// it), the database name reserved meanwhile; the statistics read so are
+/// cached until a walk of the directory shows its files changed (review
+/// gapi#17), so polling an unloaded database neither opens it every time
+/// nor reserves its name. `1005` when it does not exist or cannot be read.
 fn inspect(ctx: &Ctx<'_>, db: &str) -> Result<Inspection, GResp> {
     let (dbh, dir) = {
         let st = ctx.state();
@@ -1185,7 +1537,7 @@ fn inspect(ctx: &Ctx<'_>, db: &str) -> Result<Inspection, GResp> {
                 return Ok(published(hit));
             }
             if let Some(earlier) = cached_stats(db, &h, None) {
-                refresh_stats_in_background(db, &h);
+                refresh_stats_in_background(db, &h, &ctx.inner.closing);
                 // A small database's refresh is done at once: wait for it a
                 // little (polling the cache), then answer with what there is.
                 let deadline = Instant::now() + STATS_REFRESH_WAIT;
@@ -1221,15 +1573,30 @@ fn inspect(ctx: &Ctx<'_>, db: &str) -> Result<Inspection, GResp> {
     if !dir.is_dir() {
         return Err(not_loaded(db, false));
     }
+    // The statistics read from these very files before (review gapi#17):
+    // a walk of the directory (which `diskUsed` needs anyway) instead of
+    // opening the database and a pass over its data on every request.
+    if let Some(hit) = cached_unloaded(&dir, &DirPrint::of(&dir)) {
+        return Ok(hit);
+    }
     let _busy = claim(ctx, db)?;
-    let copy = if Database::storage_kind(&dir) == Some(crate::StorageKind::Snapshot) {
+    *locked(unloaded_reads()).entry(dir.clone()).or_insert(0) += 1;
+    // A snapshot is read without the directory's lock (another process may
+    // have the database open): its files are fingerprinted before the read
+    // too, and the statistics are cached only when the read saw the files
+    // the print below describes (round-4 review of gapi#17: a save between
+    // the read and the print cached the old statistics under the new
+    // files' print).
+    let snapshot = Database::storage_kind(&dir) == Some(crate::StorageKind::Snapshot);
+    let before = snapshot.then(|| DirPrint::of(&dir));
+    let copy = if snapshot {
         Database::read_copy(&dir)
     } else {
         ctx.inner.open_db(&dir)
     };
     let copy = copy.map_err(|e| unreadable(db, e))?;
     let (subjects, classes, graph) = compute_stats(&copy).map_err(|e| unreadable(db, e))?;
-    Ok(Inspection {
+    let ins = Inspection {
         triples: copy.triple_num(),
         stats: copy.stats(),
         subjects,
@@ -1240,7 +1607,173 @@ fn inspect(ctx: &Ctx<'_>, db: &str) -> Result<Inspection, GResp> {
         layout: copy.storage(),
         query_mode: copy.disk_query_mode(),
         disk_bytes: None,
+    };
+    // Keyed by the files as the read left them: opening a database may
+    // write some (RocksDB's LOG, MANIFEST and OPTIONS), so they are walked
+    // once it is closed again — with the directory's lock still held (this
+    // process's share of the lock the open took), so no other process
+    // writes between the close and the walk (round-4 review of gapi#17).
+    let held = (!snapshot).then(|| DirLock::acquire(&dir));
+    drop(copy);
+    unloaded_stats_hook(&dir);
+    let print = DirPrint::of(&dir);
+    let cacheable = match (&before, &held) {
+        (Some(before), _) => *before == print,
+        (None, Some(held)) => held.is_ok(),
+        (None, None) => false,
+    };
+    drop(held);
+    // Neither map keeps a database directory that is gone.
+    locked(unloaded_reads()).retain(|d, _| d.is_dir());
+    let mut cache = locked(unloaded_stats());
+    cache.retain(|d, _| d.is_dir());
+    if cacheable {
+        cache.insert(
+            dir,
+            UnloadedStats {
+                print,
+                ins: ins.clone(),
+            },
+        );
+    } else {
+        cache.remove(&dir);
+    }
+    Ok(Inspection {
+        disk_bytes: Some(print.bytes),
+        ..ins
     })
+}
+
+/// What a walk of a database directory sees of its files (review
+/// gapi#17): how many there are, their total size, the latest
+/// modification of any of them or of a directory (a file created, removed,
+/// renamed or written changes it), and a digest of each file and
+/// directory's path, inode, size and modification time — so a file or
+/// directory replaced by another (a save renamed over it, a directory
+/// swapped in) changes the print even when sizes and timestamps cannot
+/// tell them apart (a copy that kept the timestamps, a file system with
+/// coarse ones). The cached statistics of an unloaded database hold while
+/// its directory shows the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirPrint {
+    files: u64,
+    bytes: u64,
+    latest: Option<std::time::SystemTime>,
+    /// The sum (wrapping) of one hash per file and directory seen: the
+    /// same whatever order the walk lists them in.
+    digest: u64,
+}
+
+impl DirPrint {
+    fn of(dir: &Path) -> DirPrint {
+        let mut print = DirPrint {
+            files: 0,
+            bytes: 0,
+            latest: None,
+            digest: 0,
+        };
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(m) = fs::metadata(&d) {
+                print.saw(&d, &m);
+            }
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(e.path()),
+                    Ok(t) if t.is_file() => {
+                        if let Ok(m) = e.metadata() {
+                            print.files += 1;
+                            print.bytes += m.len();
+                            print.saw(&e.path(), &m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        print
+    }
+
+    fn saw(&mut self, path: &Path, m: &fs::Metadata) {
+        use std::hash::{Hash, Hasher};
+        let modified = m.modified().ok();
+        self.latest = self.latest.max(modified);
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(m);
+        #[cfg(not(unix))]
+        let inode = 0u64;
+        // A fixed-key hasher: the same entry hashes alike for the life of
+        // the process (the cache lives in memory only).
+        let mut h = std::hash::DefaultHasher::new();
+        (path, inode, m.len(), modified).hash(&mut h);
+        self.digest = self.digest.wrapping_add(h.finish());
+    }
+}
+
+/// The statistics of an unloaded database, as read from its files when its
+/// directory showed `print`.
+struct UnloadedStats {
+    print: DirPrint,
+    ins: Inspection,
+}
+
+/// The cached statistics of unloaded databases, by directory (one entry
+/// per database directory that exists).
+fn unloaded_stats() -> &'static Mutex<HashMap<PathBuf, UnloadedStats>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, UnloadedStats>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The statistics read from the unloaded database in `dir` while it showed
+/// `print`, if any, with `print`'s size as its `diskUsed`.
+fn cached_unloaded(dir: &Path, print: &DirPrint) -> Option<Inspection> {
+    let cache = locked(unloaded_stats());
+    let c = cache.get(dir).filter(|c| c.print == *print)?;
+    Some(Inspection {
+        disk_bytes: Some(print.bytes),
+        ..c.ins.clone()
+    })
+}
+
+/// A test hook [`set_unloaded_stats_hook`] installs.
+type UnloadedStatsHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+fn unloaded_hook() -> &'static Mutex<Option<UnloadedStatsHook>> {
+    static HOOK: OnceLock<Mutex<Option<UnloadedStatsHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Run the hook [`set_unloaded_stats_hook`] installed, if any.
+fn unloaded_stats_hook(dir: &Path) {
+    let hook = locked(unloaded_hook()).clone();
+    if let Some(hook) = hook {
+        hook(dir);
+    }
+}
+
+/// Install (or, with `None`, remove) a function that `monitor` / `schema`
+/// run with the directory of an unloaded database right after they read its
+/// statistics and closed it, before they fingerprint its files to cache
+/// them — the window in which another writer could change them. For tests.
+#[doc(hidden)]
+pub fn set_unloaded_stats_hook(hook: Option<UnloadedStatsHook>) {
+    *locked(unloaded_hook()) = hook;
+}
+
+/// How many times the statistics of the unloaded database in each
+/// directory were read from its files.
+fn unloaded_reads() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static READS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    READS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How many times `monitor` / `schema` read the statistics of the unloaded
+/// database in `dir` from its files (opened it, or read its snapshot, and
+/// computed them) in this process — for tests.
+#[doc(hidden)]
+pub fn unloaded_stats_reads(dir: &Path) -> u64 {
+    locked(unloaded_reads()).get(dir).copied().unwrap_or(0)
 }
 
 /// The `layout` field's spelling of a layout (as `/build`'s parameter).
@@ -1267,9 +1800,14 @@ fn monitor(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         Ok(i) => i,
         Err(r) => return r,
     };
-    let (record, connections, dir) = {
+    let (record, connections, dir, txn) = {
         let st = ctx.state();
-        (st.sysdb.get(&db).cloned(), st.requests, st.db_dir(&db))
+        (
+            st.sysdb.get(&db).cloned(),
+            st.requests,
+            st.db_dir(&db),
+            ctx.inner.txn_summary(&st, &db),
+        )
     };
     let disk_used = if p.str("disk").as_deref() == Some("0") {
         0
@@ -1308,6 +1846,10 @@ fn monitor(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
     let mut resp = resp.with("layout", layout_name(ins.layout));
     if let Some(mode) = ins.query_mode {
         resp = resp.with("queryMode", mode.name());
+    }
+    // ... and its open transaction (review gap-txn-lifecycle#1).
+    if let Some(t) = txn {
+        resp = resp.with("transaction", t.to_json());
     }
     resp
 }
@@ -1530,6 +2072,10 @@ fn drop_db(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         let dir = st.db_dir(&db);
         let loaded = st.dbs.get(&db).map(Arc::clone);
         if loaded.is_none() && !dir.is_dir() {
+            drop(st);
+            // What an interrupted drop of this name left behind (no
+            // database scan reads it) goes now.
+            let _ = crate::db::fsutil::remove_drop_leftover(&dir);
             return GResp::error(
                 Status::OperationFailed,
                 format!("database[{db}] does not exist"),
@@ -1580,10 +2126,14 @@ fn drop_db(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         // A `reasonManage` file operation (which does not wait for the
         // database) is never half-way through its rule directory meanwhile.
         let _rules = RuleStore::dir(&dir).lock();
+        // Durably either way (review durability#10): the logical deletion
+        // is a rename made durable; a deletion renames the directory aside
+        // durably before it deletes it, so a crash or an error part-way
+        // never leaves a half-deleted database under its name.
         let moved = if is_backup {
-            fs::rename(&dir, bak_path(&dir))
+            crate::db::fsutil::rename_dir_durably(&dir, &bak_path(&dir))
         } else {
-            fs::remove_dir_all(&dir)
+            crate::db::fsutil::discard_db_dir(&dir).map(drop)
         };
         if let Err(e) = moved {
             return GResp::error(Status::OperationFailed, format!("Drop fail: {e}"));
@@ -1653,24 +2203,79 @@ fn rename(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         Ok(l) => l,
         Err(e) => return failed(format!("Rename fail: {e}")),
     };
+    // Put the directory back under its old name (durably) after a failed
+    // registry or grant update: an error answer means nothing was renamed.
+    let undo = |why: String| -> GResp {
+        let _rules = RuleStore::dir(&to).lock();
+        match crate::db::fsutil::rename_dir_durably(&to, &from) {
+            Ok(()) => failed(format!("Rename fail: {why}; nothing was renamed")),
+            Err(e) => failed(format!(
+                "Rename fail: {why}; the directory stays at {} (moving it back failed: {e}) and \
+                 the registry is reconciled with it at the next start",
+                to.display()
+            )),
+        }
+    };
     {
         // As in drop: no `reasonManage` file operation is half-way through
         // the rule directory moved.
         let _rules = RuleStore::dir(&from).lock();
+        // Durable before the registry and the grants name the new
+        // directory (review durability#14).
         if let Err(e) = fs::rename(&from, &to) {
             return failed(format!("Rename fail: {e}"));
         }
     }
-    drop(lock);
-    let mut st = ctx.state();
-    match st.sysdb.rename(&db, &new_name) {
-        Ok(true) => {}
-        _ => {
-            let _ = st.sysdb.register(&new_name, ROOT_USER);
-        }
+    if let Err(e) = crate::db::fsutil::sync_dir(to.parent().unwrap_or(Path::new("."))) {
+        return undo(format!("the rename could not be made durable ({e})"));
     }
-    let _ = st.users.copy_database_privileges(&db, &new_name);
-    let _ = st.users.forget_database(&db);
+    // Each update below leaves memory and its file as they were when it
+    // fails; the earlier ones are undone and the failure is answered
+    // (review durability#14: it used to be ignored, and the grants on the
+    // renamed database were silently lost).
+    let mut st = ctx.state();
+    let registered = match st.sysdb.rename(&db, &new_name) {
+        Ok(true) => true,
+        // Not registered: registered now, under root.
+        Ok(false) => match st.sysdb.register(&new_name, ROOT_USER) {
+            Ok(()) => false,
+            Err(e) => {
+                drop(st);
+                return undo(format!("cannot update the database registry ({e})"));
+            }
+        },
+        Err(e) => {
+            drop(st);
+            return undo(format!("cannot update the database registry ({e})"));
+        }
+    };
+    if let Err(e) = st.users.copy_database_privileges(&db, &new_name) {
+        let back = if registered {
+            st.sysdb.rename(&new_name, &db).map(drop)
+        } else {
+            st.sysdb.unregister(&new_name).map(drop)
+        };
+        drop(st);
+        if let Err(b) = back {
+            crate::gs_warn!(
+                "rename of database '{db}' to '{new_name}' failed and its registry entry \
+                 could not be restored ({b}); the registry is reconciled with the database \
+                 directories at the next start"
+            );
+        }
+        return undo(format!("cannot copy the grants to the new name ({e})"));
+    }
+    if let Err(e) = st.users.forget_database(&db) {
+        // Renamed, registered and granted under the new name: only the old
+        // name's grants are left behind (they would apply to a later
+        // database of that name until the next start forgets them).
+        return failed(format!(
+            "Rename fail: database {db} was renamed to {new_name}, but the grants on the old \
+             name could not be removed ({e}); they are removed at the next start"
+        ));
+    }
+    drop(st);
+    drop(lock);
     GResp::success("Database rename successfully.")
 }
 
@@ -1711,7 +2316,8 @@ fn zip_backup_owner(zip: &Path) -> Option<String> {
 /// ([`crate::http_api::backup_owner`]), or one without that record that
 /// holds a database (made by upstream or by hand) — never one recorded as
 /// another database's, nor a directory holding no database, whatever its
-/// name says.
+/// name says, nor one marked as a backup in progress
+/// ([`crate::http_api::BACKUP_PARTIAL_FILE`]: it did not complete).
 fn backups_of(dir: &Path, db: &str) -> Vec<String> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
@@ -1722,6 +2328,10 @@ fn backups_of(dir: &Path, db: &str) -> Vec<String> {
         .filter(|n| crate::http_api::backup_name_db(n) == Some(db))
         .filter(|n| {
             let p = dir.join(n);
+            // A backup that did not complete is nobody's (round-3 review).
+            if p.is_dir() && crate::http_api::backup_in_progress(&p).is_some() {
+                return false;
+            }
             let owner = if p.is_file() {
                 zip_backup_owner(&p)
             } else {
@@ -1735,26 +2345,6 @@ fn backups_of(dir: &Path, db: &str) -> Vec<String> {
         .collect();
     out.sort();
     out
-}
-
-/// The built time a backup's name records (`…_YYYYmmddHHMMSS` →
-/// `YYYY-MM-DD HH:MM:SS`, upstream `Util::get_backup_time`).
-fn backup_time(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let ts = name.rsplit_once('_')?.1;
-    let ts = ts.strip_suffix(".zip").unwrap_or(ts);
-    if ts.len() != 14 || !ts.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(format!(
-        "{}-{}-{} {}:{}:{}",
-        &ts[0..4],
-        &ts[4..6],
-        &ts[6..8],
-        &ts[8..10],
-        &ts[10..12],
-        &ts[12..14]
-    ))
 }
 
 /// Remove the oldest backups of `db` in `dir` until at most `max` (at least
@@ -1805,7 +2395,15 @@ fn output_dir(
             format!("cannot create '{}': {e}", root.display()),
         )
     };
-    fs::create_dir_all(root).map_err(io)?;
+    // Durably: a backup's success answer must not outlive its directory
+    // (review tests-b#3: the fsync audit found that a backups directory
+    // created here was never synced into its parent).
+    crate::db::fsutil::create_dir_durable(root).map_err(|e| {
+        GResp::error(
+            Status::OperationFailed,
+            format!("cannot create '{}': {e}", root.display()),
+        )
+    })?;
     let requested = requested.filter(|r| {
         let r = lexical(r);
         !aliases.iter().any(|a| lexical(a) == r) && lexical(&root.to_string_lossy()) != r
@@ -1895,7 +2493,9 @@ fn backup(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         (dbh, dir)
     };
     let fail = |msg: String| GResp::error(Status::OperationFailed, format!("Backup fail: {msg}"));
-    if let Err(e) = fs::create_dir_all(&target) {
+    // Durably (review tests-b#3: the fsync audit found the backup
+    // directory's entry was not).
+    if let Err(e) = crate::db::fsutil::create_dir_durable(&target) {
         return fail(e.to_string());
     }
     let name = format!("{db}{DB_SUFFIX}_{}", ops_file::timestamp_now());
@@ -1919,9 +2519,16 @@ fn backup(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
             // Upstream replaces a backup of the same second.
             let _ = fs::remove_dir_all(&dest);
             // `Database::backup` carries the reasoning rules of the directory
-            // it is served from (`DbSlot::handle`), as upstream's
-            // whole-directory copy does.
-            slot.db.backup(&dest).map_err(|e| e.to_string())
+            // it is served from (`DbSlot::prepare`), as upstream's
+            // whole-directory copy does. Marked as a backup in progress
+            // first: one a crash stops is never restored (round-3 review).
+            // The new directory's entry (and the backups directory's)
+            // durably (review tests-b#3: the fsync audit found they were
+            // not).
+            crate::db::fsutil::create_dir_durable(&dest)
+                .and_then(|()| crate::http_api::mark_backup_started(&dest, &db))
+                .and_then(|()| slot.db.backup(&dest))
+                .map_err(|e| e.to_string())
         }
         None => {
             let _busy = match claim(ctx, &db) {
@@ -1931,14 +2538,17 @@ fn backup(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
             match DirLock::acquire(&dir) {
                 Ok(_lock) => {
                     let _ = fs::remove_dir_all(&dest);
-                    Database::backup_dir(&dir, &dest).map_err(|e| e.to_string())
+                    crate::db::fsutil::create_dir_durable(&dest)
+                        .and_then(|()| crate::http_api::mark_backup_started(&dest, &db))
+                        .and_then(|()| Database::backup_dir(&dir, &dest))
+                        .map_err(|e| e.to_string())
                 }
                 Err(e) => Err(e.to_string()),
             }
         }
     };
-    // Recorded as a backup of `db` once complete (an interrupted backup holds
-    // no record, so `restore` never picks it for anyone but root).
+    // Recorded as a backup of `db` once complete (an interrupted backup
+    // holds only its in-progress marker, so `restore` never picks it).
     let written =
         written.and_then(|()| crate::http_api::mark_backup(&dest, &db).map_err(|e| e.to_string()));
     if let Err(e) = written {
@@ -2044,6 +2654,17 @@ fn restore(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
             }
         }
     };
+    // A backup that did not complete is restored for nobody (round-3
+    // review).
+    if source.is_dir() && crate::http_api::backup_in_progress(&source).is_some() {
+        return GResp::error(
+            Status::OperationConditionsAreNotSatisfied,
+            format!(
+                "The backup '{}' is incomplete (a backup into it did not finish).",
+                p.str("backup_path").unwrap_or_default()
+            ),
+        );
+    }
     // The restore privilege on `db` restores `db`'s own backups: another
     // database's backup would hand the caller that database's data.
     if !may_restore(ctx, &source) {
@@ -2183,9 +2804,9 @@ fn restore(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
         Database::discard_staged_restore(&staged);
         if loaded.is_some() {
             if let Ok(old) = ctx.inner.open_db(&dir) {
+                let prepared = DbSlot::prepare(old, dir.clone(), false);
                 let mut st = ctx.state();
-                let slot =
-                    DbSlot::handle(old, dir.clone(), false, &st.load_policy, &st.query_settings);
+                let slot = prepared.serve(&st.load_policy, &st.query_settings);
                 st.dbs.insert(db.clone(), slot);
             }
         }
@@ -2194,14 +2815,9 @@ fn restore(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
     if loaded.is_some() {
         match ctx.inner.open_db(&dir) {
             Ok(restored) => {
+                let prepared = DbSlot::prepare(restored, dir.clone(), false);
                 let mut st = ctx.state();
-                let slot = DbSlot::handle(
-                    restored,
-                    dir.clone(),
-                    false,
-                    &st.load_policy,
-                    &st.query_settings,
-                );
+                let slot = prepared.serve(&st.load_policy, &st.query_settings);
                 st.dbs.insert(db.clone(), slot);
             }
             Err(e) => return fail(format!("the restored copy could not be opened: {e}")),
@@ -2228,10 +2844,12 @@ fn restore(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
 }
 
 /// `export` — write the loaded database `db_name` to
-/// `<db_path>/<db>_<YYYYmmddHHMMSS>.nt` (upstream's name; a numeric suffix
-/// keeps two exports of one second apart), `db_path` defaulting to the
-/// export directory and confined to it. Answers `0 "Export the database
-/// successfully."` with `filepath`, which `/file/download` serves.
+/// `<db_path>/<db>_<YYYYmmddHHMMSS>_<32 hex digits>.nt` (upstream's name
+/// plus 128 random bits, so nobody can guess it; review sec#4), `db_path`
+/// defaulting to the export directory and confined to it. Answers `0
+/// "Export the database successfully."` with `filepath`, which
+/// `/file/download` serves to the users holding the `export` privilege on
+/// the database (the file's owner record, see `ops_file`).
 ///
 /// The format (a Rust extension; upstream writes N-Triples): `format=nt` (or
 /// `ntriples` / `n-triples`) writes N-Triples — the default graph, as
@@ -2280,23 +2898,33 @@ fn export(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
     if let Err(e) = fs::create_dir_all(&target) {
         return fail(e.to_string());
     }
+    ops_file::sweep_files(ctx);
+    // Refused while a transaction is open (upstream; the REST `/export`
+    // writes the committed state instead).
     let slot = match ApiInner::lock_for_op_read(&dbh, &db, "exporting") {
         Ok(s) => s,
         Err(e) => return op_error(&db, "Export fail: ", e),
     };
     let format = format.unwrap_or_else(|| ExportFormat::for_database(&slot.db));
-    let stem = format!("{db}_{}", ops_file::timestamp_now());
-    let (file, name) = match ops_file::create_unique(&target, &stem, format.extension()) {
+    let stem = format!(
+        "{db}_{}_{}",
+        ops_file::timestamp_now(),
+        ops_file::random_tag()
+    );
+    let owner = ops_file::Owner::of(ctx, ops_file::FileKind::Export, Some(&db));
+    let (file, name) = match ops_file::create_owned(ctx, &target, &stem, format.extension(), &owner)
+    {
         Ok(x) => x,
         Err(e) => return fail(e.to_string()),
     };
     let mut out = BufWriter::new(file);
-    let written = zipio::write_export(&slot.db, format, &mut out);
+    // The serializer REST `/export` shares (review design#4, http#11).
+    let written = crate::http_api::export_slot(&slot, Some(format), &mut out, None);
     drop(slot);
     drop(out);
     if let Err(e) = written {
-        let _ = fs::remove_file(target.join(&name));
-        return fail(e.to_string());
+        ops_file::remove_with_owner(ctx, &target.join(&name));
+        return fail(e.msg);
     }
     let name = if compress {
         // `<stem>.zip` beside the file (a free name: another export of the
@@ -2305,19 +2933,19 @@ fn export(ctx: &mut Ctx<'_>, p: &Params) -> GResp {
             .rsplit_once('.')
             .map_or(name.as_str(), |(s, _)| s)
             .to_string();
-        let packed = match ops_file::create_unique(&target, &file_stem, "zip") {
+        let packed = match ops_file::create_owned(ctx, &target, &file_stem, "zip", &owner) {
             Ok((_, zip)) => {
                 match zipio::pack_file(&target.join(&name), &target.join(&zip), &name) {
                     Ok(()) => Ok(zip),
                     Err(e) => {
-                        let _ = fs::remove_file(target.join(&zip));
+                        ops_file::remove_with_owner(ctx, &target.join(&zip));
                         Err(e.to_string())
                     }
                 }
             }
             Err(e) => Err(e.to_string()),
         };
-        let _ = fs::remove_file(target.join(&name));
+        ops_file::remove_with_owner(ctx, &target.join(&name));
         match packed {
             Ok(zip) => zip,
             Err(e) => {
@@ -2487,6 +3115,41 @@ fn statement_count(db: &Database) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round-2 review (conc#14): no statistics refresh starts once the
+    /// server is closing — one started after the shutdown stopped the
+    /// refreshes would be neither stopped nor joined. The database's guard
+    /// is held, so a refresh that started would still be registered (it
+    /// waits for its first pass) when the registry is looked at.
+    #[test]
+    fn no_stats_refresh_starts_once_the_server_is_closing() {
+        let dir = std::env::temp_dir().join(format!(
+            "gstore_opsdb_closing_refresh_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let h = DbSlot::handle(
+            Database::new("closing_refresh"),
+            dir.join("closing_refresh.db"),
+            false,
+            &crate::db::LoadPolicy::default(),
+            &crate::db::QuerySettings::default(),
+        );
+        let key = Arc::as_ptr(&h) as usize;
+        let held = h.write().unwrap();
+        refresh_stats_in_background("closing_refresh", &h, &AtomicBool::new(true));
+        let started = locked(refreshing()).contains_key(&key);
+        drop(held);
+        assert!(!started, "a refresh started while the server was closing");
+    }
 
     #[test]
     fn paths_compare_as_written() {

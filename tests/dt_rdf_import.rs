@@ -786,11 +786,19 @@ struct Srv {
     server: Arc<ApiServer>,
     addr: SocketAddr,
     root: PathBuf,
+    serving: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Srv {
     fn drop(&mut self) {
         self.server.shutdown();
+        // `shutdown` only asks: the serving thread then rolls back open
+        // transactions and saves the databases, writing below the root.
+        // Wait for it, so the temp directory is removed after its last
+        // write (a server still shutting down could recreate it).
+        if let Some(h) = self.serving.take() {
+            let _ = h.join();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -812,8 +820,15 @@ fn start(tag: &str, policy: Option<LoadPolicy>) -> Srv {
     let server = Arc::new(server);
     let addr = server.local_addr().unwrap();
     let s2 = Arc::clone(&server);
-    thread::spawn(move || s2.serve_forever());
-    Srv { server, addr, root }
+    let serving = Some(thread::spawn(move || {
+        s2.serve_forever();
+    }));
+    Srv {
+        server,
+        addr,
+        root,
+        serving,
+    }
 }
 
 fn api(addr: &SocketAddr, body: Json) -> Json {
@@ -1038,7 +1053,9 @@ fn cli_tools_take_directories_are_tolerant_and_have_strict() {
     );
     let s = src.to_string_lossy().into_owned();
     let out = run(env!("CARGO_BIN_EXE_gbuild"), &["cli", &s], &dir);
-    assert!(out.status.success(), "{out:?}");
+    // review sparqlconf#12: a build that skipped statements exits 3 (built,
+    // statements skipped); it used to exit 0.
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("RDF parse error num 4"), "{stdout}");
     assert!(stdout.contains("named-graph quads=1"), "{stdout}");

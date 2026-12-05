@@ -10,14 +10,16 @@
 //! * the IP allow / deny lists and the failed-login lockout refuse an
 //!   asynchronous submission before any task exists.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::server::Running;
 use gstore::config::GStoreConfig;
 use gstore::gapi::tasks::TaskState;
 use gstore::http_api::ApiServer;
@@ -61,20 +63,20 @@ fn tmp_root(tag: &str) -> PathBuf {
     p
 }
 
-/// A served `ApiServer` (root password `root`) in `root` with `config`.
-fn start_with(root: &Path, config: GStoreConfig) -> (Arc<ApiServer>, SocketAddr) {
-    let server = Arc::new(
+/// A served `ApiServer` (root password `root`) in `root` with `config`;
+/// stopped and joined when the guard is dropped (review tests-a#8: it was
+/// never shut down).
+fn start_with(root: &Path, config: GStoreConfig) -> (Running<ApiServer>, SocketAddr) {
+    let server = Running::start(
         ApiServer::bind(root, "root", "127.0.0.1:0")
             .unwrap()
             .with_config(config),
     );
-    let addr = server.local_addr().unwrap();
-    let s2 = Arc::clone(&server);
-    thread::spawn(move || s2.serve_forever());
+    let addr = server.addr();
     (server, addr)
 }
 
-fn start(tag: &str) -> (Arc<ApiServer>, SocketAddr, PathBuf) {
+fn start(tag: &str) -> (Running<ApiServer>, SocketAddr, PathBuf) {
     let root = tmp_root(tag);
     let (srv, addr) = start_with(&root, GStoreConfig::default());
     (srv, addr, root)
@@ -467,7 +469,13 @@ fn blocked_addresses_cannot_submit_asynchronous_operations() {
 
 #[test]
 fn a_locked_out_address_cannot_submit_asynchronous_operations() {
-    let (srv, addr, _root) = start("lockout");
+    // review gapi#5: upstream's per-address lockout is the
+    // upstream_login_lockout switch now (the default lockout, per account
+    // and address, is tests/login_lockout.rs's).
+    let root = tmp_root("lockout");
+    let mut config = GStoreConfig::default();
+    config.upstream_login_lockout = true;
+    let (srv, addr) = start_with(&root, config);
     build(&addr, "alpha");
     for _ in 0..5 {
         let j = as_user(&addr, "root", "login", &[("password", "wrong")]);

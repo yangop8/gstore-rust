@@ -530,7 +530,15 @@ fn asynchronous_query_results_are_not_publicly_downloadable() {
     ] {
         let (s, _, body) = send(&srv.addr, "GET", &target, &[], "");
         assert!(!body.contains("TOPSECRET"), "{target}: {body}");
-        assert_eq!((s, code(&parse(&body))), (200, 11), "{target}: {body}");
+        // review sec#4: an anonymous download is refused before anything is
+        // resolved (HTTP 401, 1001), no longer answered "file not found" —
+        // which an authenticated download (root's) still is: the task
+        // results are in no directory a download reaches.
+        assert_eq!((s, code(&parse(&body))), (401, 1001), "{target}: {body}");
+        let authed = format!("{target}?username=root&password=root");
+        let (s, _, body) = send(&srv.addr, "GET", &authed, &[], "");
+        assert!(!body.contains("TOPSECRET"), "{authed}: {body}");
+        assert_eq!((s, code(&parse(&body))), (200, 11), "{authed}: {body}");
     }
     let j = as_user(
         &srv.addr,
@@ -736,7 +744,13 @@ fn the_ip_lists_and_the_lockout_hold_on_the_rest_endpoints() {
     assert!(!body.contains("session"), "{body}");
 
     // The lockout: failed Basic logins count, and lock REST out too.
-    let srv = start("lockout");
+    // review gapi#5 / http#6: this is upstream's per-address lockout, the
+    // upstream_login_lockout switch now (the default lockout, per account
+    // and address, is tests/login_lockout.rs's).
+    let srv = start_cfg("lockout", |mut c| {
+        c.upstream_login_lockout = true;
+        c
+    });
     for i in 0..5 {
         let (s, _) = rest(&srv.addr, "root", &format!("bad{i}"), "GET", "/show", "");
         assert_eq!(s, 401);

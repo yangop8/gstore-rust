@@ -30,6 +30,24 @@ pub mod read_scope;
 pub use backend::Backend;
 pub use overlay::{Overlay, OverlayChanges, OverlayView};
 
+std::thread_local! {
+    /// See [`bulk_load_sorted`].
+    static BULK_LOAD_SORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many triples the in-memory stores' bulk loads on this thread have
+/// sorted into their indexes so far: a load into an empty store sorts its
+/// input, one into a non-empty store re-sorts every list, so the whole
+/// store. A work counter for scaling tests (review db#15), not an API.
+#[doc(hidden)]
+pub fn bulk_load_sorted() -> u64 {
+    BULK_LOAD_SORTED.with(std::cell::Cell::get)
+}
+
+fn count_bulk_load_sorted(n: u64) {
+    BULK_LOAD_SORTED.with(|c| c.set(c.get().saturating_add(n)));
+}
+
 /// A sorted, de-duplicated adjacency map `key → Vec<(a, b)>`.
 type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 
@@ -561,6 +579,10 @@ fn merge_sorted_into(vec: &mut Vec<(u32, u32)>, run: &[(u32, u32)]) {
 /// sorted `vec` in one pass: only the values after `run`'s first value
 /// move, each once. A list left using less than a quarter of its allocation
 /// gives the rest back (as [`sorted_remove`]).
+///
+/// A value of `run` that `vec` does not hold is skipped, in every build
+/// (review db#19: the presence check was a `debug_assert`, so a release
+/// build removed the next larger element in its place).
 fn remove_sorted_from(vec: &mut Vec<(u32, u32)>, run: &[(u32, u32)]) {
     let Some(&first) = run.first() else {
         return;
@@ -570,16 +592,41 @@ fn remove_sorted_from(vec: &mut Vec<(u32, u32)>, run: &[(u32, u32)]) {
     let mut write = read;
     for &value in run {
         let pos = read + vec[read..].partition_point(|&e| e < value);
-        debug_assert_eq!(vec.get(pos), Some(&value), "a removed value is present");
         vec.copy_within(read..pos, write);
         write += pos - read;
-        read = pos + 1;
+        // `vec[pos]` is the first element not below `value`: it goes only
+        // when it is `value` itself.
+        read = if vec.get(pos) == Some(&value) {
+            pos + 1
+        } else {
+            pos
+        };
     }
     let len = vec.len();
     vec.copy_within(read..len, write);
     vec.truncate(write + (len - read));
     if vec.len() < vec.capacity() / 4 {
         vec.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+mod remove_sorted_from_tests {
+    use super::remove_sorted_from;
+
+    /// Review db#19: a value the list does not hold removes nothing — not
+    /// its successor — in every build.
+    #[test]
+    fn an_absent_value_removes_nothing() {
+        let mut v = vec![(1, 1), (3, 3), (5, 5), (7, 7)];
+        remove_sorted_from(&mut v, &[(2, 2), (5, 5), (9, 9)]);
+        assert_eq!(v, [(1, 1), (3, 3), (7, 7)]);
+        let mut v = vec![(1, 1), (3, 3)];
+        remove_sorted_from(&mut v, &[(0, 0), (4, 4)]);
+        assert_eq!(v, [(1, 1), (3, 3)]);
+        let mut v = vec![(1, 1), (3, 3), (5, 5)];
+        remove_sorted_from(&mut v, &[(1, 1), (3, 3), (5, 5)]);
+        assert!(v.is_empty());
     }
 }
 
@@ -872,6 +919,7 @@ impl StoreData {
         }
         // `total` counts distinct triples (s2po dedup removes exact repeats).
         self.triple_count = total;
+        count_bulk_load_sorted(total);
         self.recompute_pred_stats();
     }
 
@@ -880,6 +928,7 @@ impl StoreData {
     /// sized lists, maps built from sorted input) instead of a map lookup per
     /// triple and index. The result equals the general path's.
     fn bulk_load_into_empty(&mut self, mut triples: Vec<IdTriple>) {
+        count_bulk_load_sorted(triples.len() as u64);
         triples.sort_unstable_by_key(|t| (t.sub, t.pred, t.obj));
         triples.dedup();
         self.triple_count = triples.len() as u64;
@@ -1350,9 +1399,12 @@ mod tests {
     }
 
     /// One generic function drives a backend's *write* face ([`MutableStore`])
-    /// and *read* face ([`TripleSource`]) without naming a concrete type — the
-    /// pluggability proof. The same `exercise` body would accept a future
-    /// RocksDB / MySQL `StorageBackend` unchanged.
+    /// and *read* face ([`TripleSource`]) without naming a concrete type: a
+    /// compile-time check of the seam, on `TripleStore`. The conformance of
+    /// every backend — the in-memory and on-disk stores, `Backend`, the
+    /// overlay view, `ShardedStore` and `RocksStore` — to the model, the
+    /// ordering contract and contract C1 is checked by one generic suite,
+    /// `tests/storage_backend_conformance.rs` (review design#17).
     #[test]
     fn storage_backend_seam_is_generic() {
         fn exercise<B: StorageBackend>(b: &mut B) {

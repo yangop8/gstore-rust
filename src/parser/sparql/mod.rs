@@ -26,7 +26,17 @@
 //!   in a template as a fresh blank node per solution); in `INSERT DATA`
 //!   they are fresh blank nodes; in `DELETE DATA`, `DELETE WHERE` and DELETE
 //!   templates they are an error, as SPARQL 1.1 Update forbids blank nodes
-//!   there. `[]` and `()` (`rdf:nil`) are plain terms.
+//!   there — labelled ones (`_:b`) too. `[]` and `()` (`rdf:nil`) are plain
+//!   terms.
+//! * The grammar's structure is enforced where a lenient reading would
+//!   change the request (review parser#13): `PREFIX` declares a `PNAME_NS`
+//!   (`PREFIX foaf:knows <…>` is an error, not a declaration of `foaf:`);
+//!   two triple statements are separated by `.` in group patterns,
+//!   templates and DATA blocks (`{ ?s ?p ?o ?a ?b ?c }` is an error; a `.`
+//!   stays optional after the last statement and around `FILTER`,
+//!   `OPTIONAL` and the other group elements, and stray ones are skipped);
+//!   `ORDER BY`, `LIMIT` and `OFFSET` come at most once each, `ORDER BY`
+//!   first, `LIMIT` / `OFFSET` in either order.
 //! * `ORDER BY` keys: `ASC(…)`/`DESC(…)`, `?var`, `( expr )` and bare calls
 //!   (`STRLEN(?x)`, `COUNT(?x)`, `xsd:integer(?z)`). `GROUP BY` conditions:
 //!   `?var`, bare calls, `( expr )` and `( expr AS ?v )`, which binds `?v`.
@@ -48,9 +58,9 @@
 //!
 //! Known deviations: a labelled blank node `_:b` in a WHERE pattern is a
 //! constant (as in upstream gStore, which reads it as the IRI `<_:b>`), not
-//! a variable, and in a template or `INSERT DATA` it names the same node for
-//! every solution / request; `FROM`/`FROM NAMED` are skipped; CONSTRUCT, ASK
-//! and DESCRIBE accept no GROUP BY / HAVING.
+//! a variable, and in an INSERT template or `INSERT DATA` it names the same
+//! node for every solution / request; `FROM`/`FROM NAMED` are skipped;
+//! CONSTRUCT, ASK and DESCRIBE accept no GROUP BY / HAVING.
 //!
 //! ## gStore advanced functions
 //!
@@ -160,10 +170,50 @@ pub const MAX_NESTING_DEPTH: usize = 128;
 /// generously, as generated queries do use long `||` or `UNION` chains.
 pub const MAX_TREE_HEIGHT: usize = 1024;
 
-/// Parse a SPARQL query or update string.
+/// Parse a SPARQL query or update string. A request longer than
+/// [`lexer::max_request_bytes`] is refused before it is tokenized.
 pub fn parse(input: &str) -> Result<Query> {
+    lexer::check_request_size(input)?;
     let (tokens, spans) = tokenize_with_spans(input)?;
     Parser::new(input, tokens, spans).parse_request()
+}
+
+/// Parse an UPDATE request recorded in an `update.log`, for
+/// [`Database::replay_update_log`](crate::Database::replay_update_log).
+///
+/// A record is a request that succeeded when it was logged — possibly by an
+/// earlier gstore-rust version, whose parser and graph-management rules
+/// accepted requests [`parse`] now refuses (round-4 review of parser#13 /
+/// sparqlconf#16: a replay stopped at the first such record and lost every
+/// statement after it). So a record is read as those versions read it
+/// where this version refuses it:
+///
+/// * a labelled blank node `_:b` in `DELETE DATA`, `DELETE WHERE` or a
+///   DELETE template names the stored node `_:b` (as in a WHERE pattern);
+///   `reason_retract`'s own records hold such labels too. `[]` stays an
+///   error there, as it always was;
+/// * `CREATE GRAPH`, `DROP GRAPH` and `CLEAR GRAPH` are `SILENT`: such a
+///   record of a graph that did not (or, for CREATE, did) exist was a
+///   successful no-op when logged, and is one again; one of a graph that
+///   did (did not) exist does what it did;
+/// * `PREFIX p:x <…>` declares `p:`, two triple statements need no `.`
+///   between them, and a repeated `ORDER BY` / `LIMIT` / `OFFSET` (or an
+///   `ORDER BY` after `LIMIT` / `OFFSET`) is accepted, the last one winning.
+///
+/// Each of these accepts a superset of what [`parse`] accepts and reads
+/// every request [`parse`] accepts the same way, so records this version
+/// logged replay as they ran. Anything else is read as [`parse`] reads it.
+pub(crate) fn parse_logged_update(input: &str) -> Result<Query> {
+    lexer::check_request_size(input)?;
+    let (tokens, spans) = tokenize_with_spans(input)?;
+    let mut parser = Parser::new(input, tokens, spans);
+    parser.logged = true;
+    match parser.parse_request()? {
+        q @ Query::Update(_) => Ok(q),
+        _ => Err(GStoreError::Query(
+            "an update.log record holds a request that is not an UPDATE".into(),
+        )),
+    }
 }
 
 /// A parsed predicate position: a plain term, or a property path.
@@ -218,6 +268,10 @@ struct Parser<'s> {
     anon: usize,
     /// How anonymous blank nodes are represented where the parser is now.
     bnode_mode: BnodeMode,
+    /// Reading a request recorded in an `update.log`
+    /// ([`parse_logged_update`]): the readings of earlier gstore-rust
+    /// versions apply where this version refuses what they accepted.
+    logged: bool,
 }
 
 /// A left-deep chain being parsed (see [`Parser::chain_begin`]).
@@ -244,6 +298,7 @@ impl<'s> Parser<'s> {
             peak: 0,
             anon: 0,
             bnode_mode: BnodeMode::Var,
+            logged: false,
         }
     }
 
@@ -397,10 +452,20 @@ impl<'s> Parser<'s> {
             match self.keyword().as_deref() {
                 Some("PREFIX") => {
                     self.bump();
-                    let (pfx, _) = match self.bump() {
-                        Token::PName(p, l) if l.is_empty() => (p, l),
-                        // Lexer emits `foaf:` as PName("foaf","")
-                        Token::PName(p, l) => (p, l),
+                    // `PNAME_NS`: the lexer emits `foaf:` as PName("foaf", "").
+                    // A local part (`PREFIX foaf:knows <…>`) is an error, not
+                    // a declaration of `foaf:` that drops it (review
+                    // parser#13): a typo must not silently rebind a prefix.
+                    let pfx = match self.bump() {
+                        Token::PName(p, l) if l.is_empty() => p,
+                        // An update.log record: as earlier versions read it.
+                        Token::PName(p, _) if self.logged => p,
+                        Token::PName(p, l) => {
+                            return Err(self.err(format!(
+                                "PREFIX declares a prefix name ending in ':' (e.g. PREFIX {p}: \
+                                 <…>), found '{p}:{l}' with a local part"
+                            )))
+                        }
                         other => {
                             return Err(self.err(format!("expected 'prefix:' , found {other:?}")))
                         }
@@ -707,22 +772,35 @@ impl<'s> Parser<'s> {
 
     /// Parse `{ … }`, returning the graph-pattern algebra for its contents.
     ///
-    /// Triple patterns accumulate into BGPs; group-level constructs
-    /// (`OPTIONAL`, `MINUS`, `BIND`, sub-groups, `UNION`, sub-`SELECT`,
-    /// `VALUES`) fold into the running conjunction in textual order. All
-    /// `FILTER`s in the group apply to the whole group (wrapped at the end).
+    /// `GroupGraphPattern ::= '{' ( SubSelect | GroupGraphPatternSub ) '}'`
+    /// (SPARQL 1.1 §19.8, rule 53): a group whose body starts with `SELECT`
+    /// is a sub-query and nothing else — `WHERE { SELECT … }`,
+    /// `OPTIONAL { SELECT … }`, `MINUS { SELECT … }`, `GRAPH ?g { SELECT … }`,
+    /// `FILTER EXISTS { SELECT … }`, a `UNION` operand `{ SELECT … }` and the
+    /// nested `{ { SELECT … } }` all parse through here (review parser#3 /
+    /// sparqlconf#5). Otherwise triple patterns accumulate into BGPs;
+    /// group-level constructs (`OPTIONAL`, `MINUS`, `BIND`, sub-groups,
+    /// `UNION`, `VALUES`) fold into the running conjunction in textual
+    /// order. All `FILTER`s in the group apply to the whole group (wrapped
+    /// at the end).
     fn parse_group_graph_pattern(&mut self) -> Result<GraphPattern> {
         self.nested(Self::parse_group_graph_pattern_inner)
     }
 
     fn parse_group_graph_pattern_inner(&mut self) -> Result<GraphPattern> {
         self.expect(&Token::LBrace, "'{'")?;
+        if self.keyword().as_deref() == Some("SELECT") {
+            return self.parse_subselect_body();
+        }
         // Every construct folded into `current` wraps it in one more node.
         let mut chain = self.chain_begin();
         let mut current = GraphPattern::Empty;
         let mut filters: Vec<Expr> = Vec::new();
         let mut pending: Vec<TriplePattern> = Vec::new();
         let mut pending_paths: Vec<GraphPattern> = Vec::new();
+        // The element just parsed was a triples statement: another one may
+        // only follow after a '.' (see `require_triples_separator`).
+        let mut after_triples = false;
 
         // Flush accumulated triples (as one BGP) and any path patterns into
         // `current`, joined on.
@@ -741,6 +819,7 @@ impl<'s> Parser<'s> {
         }
 
         loop {
+            let follows_triples = std::mem::take(&mut after_triples);
             match self.peek() {
                 Token::RBrace => {
                     self.bump();
@@ -820,18 +899,17 @@ impl<'s> Parser<'s> {
                 }
                 Token::LBrace => {
                     flush!();
-                    // `{ SELECT … }` is a sub-query; otherwise a group/UNION.
-                    let node = if self.brace_starts_subselect() {
-                        self.parse_subselect_group()?
-                    } else {
-                        self.parse_group_or_union()?
-                    };
+                    // A group (a sub-query `{ SELECT … }` among them),
+                    // optionally the first operand of a UNION.
+                    let node = self.parse_group_or_union()?;
                     current = join_opt(current, node);
                     self.chain_link(&mut chain)?;
                 }
                 Token::Eof => return Err(self.err("unexpected end of query inside '{ }'")),
                 _ => {
+                    self.require_triples_separator(follows_triples)?;
                     self.parse_triples_same_subject(&mut pending, &mut pending_paths)?;
+                    after_triples = true;
                 }
             }
         }
@@ -843,6 +921,25 @@ impl<'s> Parser<'s> {
         }
         self.chain_end(chain);
         Ok(current)
+    }
+
+    /// The cursor is at the start of a triples statement (`TriplesSameSubject`):
+    /// when the element before it was one too (`follows_triples`), fail. In
+    /// a `TriplesBlock` (and the `TriplesTemplate` / `ConstructTriples` of
+    /// templates and DATA blocks) statements are separated by `.`, so
+    /// `{ ?s ?p ?o ?a ?b ?c }` is a syntax error, not two patterns (review
+    /// parser#13). A `.` stays optional after the last statement and around
+    /// the other elements of a group (`FILTER`, `OPTIONAL`, `{ … }`, …).
+    fn require_triples_separator(&self, follows_triples: bool) -> Result<()> {
+        // An update.log record is read as earlier versions read it (see
+        // `parse_logged_update`).
+        if follows_triples && !self.logged {
+            return Err(self.err(format!(
+                "expected '.' between two triple patterns, found {} directly after one",
+                describe_token(self.peek())
+            )));
+        }
+        Ok(())
     }
 
     /// `{…} ( UNION {…} )*` — a group, optionally unioned with more groups.
@@ -858,20 +955,24 @@ impl<'s> Parser<'s> {
         Ok(left)
     }
 
-    /// Does the upcoming `{` open a sub-`SELECT`? (peek past the brace.)
-    fn brace_starts_subselect(&self) -> bool {
-        matches!(self.peek(), Token::LBrace)
-            && matches!(self.peek_at(1), Token::Word(w) if w.eq_ignore_ascii_case("SELECT"))
-    }
-
-    /// Parse `{ SELECT … }` into a [`GraphPattern::SubSelect`].
-    fn parse_subselect_group(&mut self) -> Result<GraphPattern> {
-        self.nested(|p| {
-            p.expect(&Token::LBrace, "'{'")?;
-            let sq = p.parse_select()?;
-            p.expect(&Token::RBrace, "'}'")?;
-            Ok(GraphPattern::SubSelect(Box::new(sq)))
-        })
+    /// The rest of a group whose body is a sub-query, the cursor at its
+    /// `SELECT`: `SubSelect '}'`, as a [`GraphPattern::SubSelect`]. The
+    /// sub-query is the whole group; to join it with other patterns, nest
+    /// it as a group of its own (`{ { SELECT … } ?s ?p ?o }`).
+    fn parse_subselect_body(&mut self) -> Result<GraphPattern> {
+        let mut chain = self.chain_begin();
+        let sq = self.parse_select()?;
+        if !matches!(self.peek(), Token::RBrace) {
+            return Err(self.err(format!(
+                "expected '}}' closing the group after its sub-SELECT, found {} (a sub-SELECT \
+                 is a whole group: write {{ {{ SELECT … }} … }} to join it with other patterns)",
+                describe_token(self.peek())
+            )));
+        }
+        self.bump();
+        self.chain_link(&mut chain)?;
+        self.chain_end(chain);
+        Ok(GraphPattern::SubSelect(Box::new(sq)))
     }
 
     /// Parse an inline `VALUES` block: `VALUES ?v { … }` or
@@ -1056,7 +1157,9 @@ impl<'s> Parser<'s> {
         let mut triples = Vec::new();
         let mut paths = Vec::new();
         self.expect(&Token::LBrace, "'{'")?;
+        let mut after_triples = false;
         loop {
+            let follows_triples = std::mem::take(&mut after_triples);
             match self.peek() {
                 Token::RBrace => {
                     self.bump();
@@ -1079,7 +1182,11 @@ impl<'s> Parser<'s> {
                         w.to_ascii_uppercase()
                     )))
                 }
-                _ => self.parse_triples_same_subject(&mut triples, &mut paths)?,
+                _ => {
+                    self.require_triples_separator(follows_triples)?;
+                    self.parse_triples_same_subject(&mut triples, &mut paths)?;
+                    after_triples = true;
+                }
             }
         }
         if !paths.is_empty() {
@@ -2435,11 +2542,31 @@ impl<'s> Parser<'s> {
     fn parse_solution_modifiers(
         &mut self,
     ) -> Result<(Vec<OrderCondition>, Option<usize>, Option<usize>)> {
+        // `OrderClause? LimitOffsetClauses?`, where `LimitOffsetClauses ::=
+        // LimitClause OffsetClause? | OffsetClause LimitClause?`: each clause
+        // at most once, ORDER BY before LIMIT/OFFSET, which come in either
+        // order. A repeated or misplaced clause is an error rather than
+        // the last one silently winning (review parser#13).
         let mut order_by = Vec::new();
         let mut limit = None;
         let mut offset = None;
         loop {
-            match self.keyword().as_deref() {
+            let kw = self.keyword();
+            let misplaced = match kw.as_deref() {
+                Some("ORDER") if !order_by.is_empty() => Some("ORDER BY may appear only once"),
+                Some("ORDER") if limit.is_some() || offset.is_some() => {
+                    Some("ORDER BY must come before LIMIT and OFFSET")
+                }
+                Some("LIMIT") if limit.is_some() => Some("LIMIT may appear only once"),
+                Some("OFFSET") if offset.is_some() => Some("OFFSET may appear only once"),
+                _ => None,
+            };
+            // An update.log record: the last one wins, as earlier versions
+            // read it (see `parse_logged_update`).
+            if let Some(why) = misplaced.filter(|_| !self.logged) {
+                return Err(self.err(format!("misplaced solution modifier: {why}")));
+            }
+            match kw.as_deref() {
                 Some("ORDER") => {
                     self.bump();
                     self.expect_keyword("BY")?;
@@ -2662,21 +2789,23 @@ impl<'s> Parser<'s> {
                     into,
                 })
             }
+            // In an update.log record CLEAR, DROP and CREATE are SILENT (see
+            // `parse_logged_update`).
             Some("CLEAR") => {
                 self.bump();
-                let silent = self.eat_keyword("SILENT");
+                let silent = self.eat_keyword("SILENT") || self.logged;
                 let target = self.parse_graph_target()?;
                 Ok(UpdateOp::Clear { target, silent })
             }
             Some("DROP") => {
                 self.bump();
-                let silent = self.eat_keyword("SILENT");
+                let silent = self.eat_keyword("SILENT") || self.logged;
                 let target = self.parse_graph_target()?;
                 Ok(UpdateOp::Drop { target, silent })
             }
             Some("CREATE") => {
                 self.bump();
-                let silent = self.eat_keyword("SILENT");
+                let silent = self.eat_keyword("SILENT") || self.logged;
                 self.expect_keyword("GRAPH")?;
                 let name = self.expect_graph_iri()?;
                 Ok(UpdateOp::Create { name, silent })
@@ -2709,7 +2838,9 @@ impl<'s> Parser<'s> {
         let mut patterns = Vec::new();
         let mut paths = Vec::new();
         self.expect(&Token::LBrace, "'{'")?;
+        let mut after_triples = false;
         loop {
+            let follows_triples = std::mem::take(&mut after_triples);
             match self.peek() {
                 Token::RBrace => {
                     self.bump();
@@ -2719,7 +2850,11 @@ impl<'s> Parser<'s> {
                     self.bump();
                 }
                 Token::Eof => return Err(self.err("unexpected end of template block")),
-                _ => self.parse_triples_same_subject(&mut patterns, &mut paths)?,
+                _ => {
+                    self.require_triples_separator(follows_triples)?;
+                    self.parse_triples_same_subject(&mut patterns, &mut paths)?;
+                    after_triples = true;
+                }
             }
         }
         if !paths.is_empty() {
@@ -2796,7 +2931,9 @@ impl<'s> Parser<'s> {
     fn parse_quad_template_block(&mut self) -> Result<Vec<QuadPattern>> {
         self.expect(&Token::LBrace, "'{'")?;
         let mut out = Vec::new();
+        let mut after_triples = false;
         loop {
+            let follows_triples = std::mem::take(&mut after_triples);
             match self.peek() {
                 Token::RBrace => {
                     self.bump();
@@ -2817,6 +2954,8 @@ impl<'s> Parser<'s> {
                 }
                 Token::Eof => return Err(self.err("unexpected end of template block")),
                 _ => {
+                    self.require_triples_separator(follows_triples)?;
+                    after_triples = true;
                     let mut patterns = Vec::new();
                     let mut paths = Vec::new();
                     self.parse_triples_same_subject(&mut patterns, &mut paths)?;
@@ -2887,7 +3026,9 @@ impl<'s> Parser<'s> {
     fn parse_ground_block(&mut self) -> Result<Vec<GroundTriple>> {
         self.expect(&Token::LBrace, "'{'")?;
         let mut out = Vec::new();
+        let mut after_triples = false;
         loop {
+            let follows_triples = std::mem::take(&mut after_triples);
             match self.peek() {
                 Token::RBrace => {
                     self.bump();
@@ -2907,7 +3048,9 @@ impl<'s> Parser<'s> {
                         }
                     };
                     self.expect(&Token::LBrace, "'{'")?;
+                    let mut inner_after_triples = false;
                     loop {
+                        let follows_triples = std::mem::take(&mut inner_after_triples);
                         match self.peek() {
                             Token::RBrace => {
                                 self.bump();
@@ -2917,12 +3060,20 @@ impl<'s> Parser<'s> {
                                 self.bump();
                             }
                             Token::Eof => return Err(self.err("unterminated GRAPH block")),
-                            _ => self.parse_ground_subject(&mut out, Some(g.as_str()))?,
+                            _ => {
+                                self.require_triples_separator(follows_triples)?;
+                                self.parse_ground_subject(&mut out, Some(g.as_str()))?;
+                                inner_after_triples = true;
+                            }
                         }
                     }
                 }
                 Token::Eof => return Err(self.err("unexpected end of query in DATA block")),
-                _ => self.parse_ground_subject(&mut out, None)?,
+                _ => {
+                    self.require_triples_separator(follows_triples)?;
+                    self.parse_ground_subject(&mut out, None)?;
+                    after_triples = true;
+                }
             }
         }
         Ok(out)
@@ -3003,7 +3154,19 @@ impl<'s> Parser<'s> {
         match tok {
             Token::Iri(s) => Ok(Term::Iri(self.resolve_iri(s))),
             Token::PName(p, l) => Ok(Term::Iri(self.expand_pname(p, l)?)),
-            Token::Blank(l) => Ok(Term::Blank(l.clone())),
+            // A labelled blank node is as forbidden as `[]` where SPARQL 1.1
+            // Update forbids blank nodes (DELETE DATA, DELETE WHERE, DELETE
+            // templates; review parser#13 / sparqlconf#16).
+            // An update.log record reads it as the stored node, as earlier
+            // versions did (see `parse_logged_update`).
+            Token::Blank(l) => match self.bnode_mode {
+                BnodeMode::Forbidden(_) if self.logged => Ok(Term::Blank(l.clone())),
+                BnodeMode::Forbidden(ctx) => Err(self.err(format!(
+                    "blank nodes are not allowed in {ctx} (SPARQL 1.1 Update), but _:{l} \
+                     denotes one"
+                ))),
+                BnodeMode::Var | BnodeMode::Fresh => Ok(Term::Blank(l.clone())),
+            },
             Token::Integer(s) => Ok(Term::typed_literal(s.clone(), xsd::INTEGER)),
             Token::Decimal(s) => Ok(Term::typed_literal(s.clone(), xsd::DECIMAL)),
             Token::Double(s) => Ok(Term::typed_literal(s.clone(), xsd::DOUBLE)),

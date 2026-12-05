@@ -11,6 +11,9 @@
 //!   copying a rule directory never sees a half-done operation;
 //! * PFN (feature `pfn-wasm`): see the second half of the file.
 
+#[path = "common/alloc_counter.rs"]
+mod alloc_counter;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -242,6 +245,27 @@ fn a_cancelled_execute_leaves_the_rule_as_it_was() {
     let one = t0.elapsed();
     db.reason_compile("R").unwrap();
     let q = "SELECT * WHERE { ?s <Rule:R> ?o }";
+    // review tests-b#5: the sweep below accepts both outcomes and never
+    // required a cancellation to happen (on a fast machine every factor
+    // took the Ok arm; with execute ignoring its flag the test still
+    // passed). A flag raised before the call must cancel the execute, every
+    // time — the deterministic case of the property this test is named for.
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let mut store = RuleStore::dir(&dir);
+    let e = manage::execute(&mut db, &mut store, "R", Some(cancelled))
+        .expect_err("an execute whose cancel flag is raised must be cancelled")
+        .to_string();
+    assert!(
+        e.to_lowercase().contains("cancel"),
+        "not a cancellation: {e}"
+    );
+    assert_eq!(count(&mut db, q), 0, "{e}");
+    assert_eq!(status(&mut db, "R"), "已编译");
+    // Not "executed": compile is not refused.
+    db.reason_compile("R").unwrap();
+    // A cancel arriving at some point while execute runs: whichever way it
+    // ends, the rule is consistent (timing only varies where it lands; the
+    // outcome is checked, not the order).
     for factor in [0.3, 0.6, 0.9, 1.2, 1.5, 2.0, 3.0] {
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = Arc::clone(&cancel);
@@ -255,6 +279,11 @@ fn a_cancelled_execute_leaves_the_rule_as_it_was() {
         h.join().unwrap();
         match r {
             Err(e) => {
+                // review tests-b#5: an error here must be the cancellation.
+                assert!(
+                    e.to_string().to_lowercase().contains("cancel"),
+                    "{factor}: not a cancellation: {e}"
+                );
                 assert_eq!(count(&mut db, q), 0, "{factor}: {e}");
                 assert_eq!(status(&mut db, "R"), "已编译");
                 // Not "executed": compile is not refused.
@@ -470,40 +499,134 @@ fn a_failing_pfn_call_in_a_sub_select_fails_the_statement() {
 /// many `"?x"` keys overflowed the stack and aborted the process.
 #[test]
 fn a_wide_pfn_argument_neither_overflows_the_stack_nor_takes_quadratic_time() {
-    let mut text = String::from("{");
-    for i in 0..130_000 {
-        if i > 0 {
-            text.push(',');
+    let wide = |n: usize| {
+        let mut text = String::from("{");
+        for i in 0..n {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":\"?x\""));
         }
-        text.push_str(&format!("\"k{i}\":\"?x\""));
-    }
-    text.push('}');
-    let args = gstore::pfn::call::parse_args("f", &text).unwrap();
+        text.push('}');
+        let args = gstore::pfn::call::parse_args("f", &text).unwrap();
+        (n, text, args)
+    };
+    let inputs = [wide(65_000), wide(130_000)];
     // The 2 MiB stack of a `gstore-task` thread.
-    let h = thread::Builder::new()
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
-            let t = Instant::now();
-            let mut calls = 0;
-            let r = gstore::pfn::call::evaluate(
-                "f",
-                &args,
-                false,
-                |v| (v == "x").then(|| vec!["<http://ex/a>".to_string()]),
-                |p| {
-                    calls += 1;
-                    assert!(p.contains(r#""k129999":"<http://ex/a>""#));
-                    Ok("1".into())
-                },
-                1 << 20,
-            );
-            (r.map_err(|e| e.to_string()), calls, t.elapsed())
+            let mut runs = Vec::new();
+            for (n, text, args) in &inputs {
+                let last = format!(r#""k{}":"<http://ex/a>""#, n - 1);
+                let calls = std::cell::Cell::new(0);
+                let expand = || {
+                    gstore::pfn::call::evaluate(
+                        "f",
+                        args,
+                        false,
+                        |v| (v == "x").then(|| vec!["<http://ex/a>".to_string()]),
+                        |p| {
+                            calls.set(calls.get() + 1);
+                            assert!(p.contains(&last));
+                            Ok("1".into())
+                        },
+                        1 << 20,
+                    )
+                };
+                let (r, bytes) = alloc_counter::allocated_during(expand);
+                let calls = calls.replace(0);
+                // review conc#16 (round-5 follow-up): the time too, as this
+                // thread's CPU time, the least of three runs.
+                let cpu = (0..3)
+                    .map(|_| {
+                        let t0 = thread_cpu_time();
+                        let _ = expand();
+                        thread_cpu_time() - t0
+                    })
+                    .min()
+                    .unwrap();
+                // The reference: parsing the same argument, a linear pass
+                // over the same keys, on the same thread and machine.
+                let parse_cpu = (0..3)
+                    .map(|_| {
+                        let t0 = thread_cpu_time();
+                        let _ = gstore::pfn::call::parse_args("f", text);
+                        thread_cpu_time() - t0
+                    })
+                    .min()
+                    .unwrap();
+                runs.push((r.map_err(|e| e.to_string()), calls, bytes, cpu, parse_cpu));
+            }
+            let _ = tx.send(runs);
         })
         .unwrap();
-    let (r, calls, took) = h.join().unwrap();
-    assert_eq!(r.unwrap(), "[1]");
-    assert_eq!(calls, 1);
-    assert!(took < Duration::from_secs(10), "{took:?}");
+    // A hang guard, not the measurement (a quadratic expansion of 130 000
+    // keys runs for many minutes).
+    let runs = rx
+        .recv_timeout(Duration::from_secs(300))
+        .expect("the expansion neither finished nor failed (a quadratic regression?)");
+    for (r, calls, ..) in &runs {
+        assert_eq!(r.as_deref(), Ok("[1]"));
+        assert_eq!(*calls, 1);
+    }
+    // review conc#16: linear, by the work done (the bytes the expansion
+    // allocates, the same on every machine) instead of a 10 s wall-clock
+    // bound: twice the keys may cost about twice the bytes, where a
+    // quadratic expansion costs four times as many.
+    let (half, full) = (runs[0].2, runs[1].2);
+    eprintln!("allocated: {half} bytes for 65 000 keys, {full} for 130 000");
+    assert!(
+        full * 2 < half * 5,
+        "{half} bytes for 65 000 keys, {full} for 130 000: more than linear"
+    );
+    // review conc#16 (round-5 follow-up): bytes alone miss the quadratic
+    // mechanism this test was written for — a per-key `Json::set`, which
+    // scans the object for the key: O(n^2) comparisons but O(n) bytes (it
+    // passed with that loop put back, at 30 s). So the time is compared
+    // too, against a generous ratio (convention 5). Comparing the doubled
+    // input with the half left too little room (a linear expansion measured
+    // 3.07x on a GitHub runner where that loop gives 3.4x-4x), so the
+    // expansion of 130 000 keys is compared with parsing the same argument,
+    // a linear pass over the same keys on the same thread: the expansion
+    // costs about 6-8 parses here, the quadratic loop about a thousand
+    // (30 s against 25 ms); the bound is 60.
+    let (expand, parse) = (runs[1].3, runs[1].4);
+    eprintln!("CPU time for 130 000 keys: expansion {expand:?}, parse {parse:?}");
+    assert!(
+        expand < parse * 60,
+        "expansion {expand:?} against parse {parse:?} for 130 000 keys: more than linear"
+    );
+}
+
+/// This thread's CPU time (64-bit Linux: `CLOCK_THREAD_CPUTIME_ID`, so a
+/// busy machine's other work does not count; elsewhere the wall clock since
+/// a fixed start).
+fn thread_cpu_time() -> Duration {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: `ts` is a valid, writable `struct timespec` (64-bit Linux
+        // layout: two 64-bit fields).
+        let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime");
+        Duration::new(ts.sec as u64, ts.nsec as u32)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        START.get_or_init(Instant::now).elapsed()
+    }
 }
 
 /// Finding: every argument combination was built (and held) before the
@@ -518,19 +641,24 @@ fn pfn_argument_combinations_are_counted_before_anything_is_built() {
     text.push('}');
     let args = gstore::pfn::call::parse_args("f", &text).unwrap();
     let values: Vec<String> = (0..4).map(|i| format!("<http://ex/{i}>")).collect();
-    let t = Instant::now();
-    let e = gstore::pfn::call::evaluate(
-        "f",
-        &args,
-        false,
-        |_| Some(values.clone()),
-        |_| panic!("no call is made"),
-        1 << 20,
-    )
-    .unwrap_err()
-    .to_string();
+    let (r, held) = alloc_counter::peak_during(|| {
+        gstore::pfn::call::evaluate(
+            "f",
+            &args,
+            false,
+            |_| Some(values.clone()),
+            |_| panic!("no call is made"),
+            1 << 20,
+        )
+    });
+    let e = r.unwrap_err().to_string();
     assert!(e.contains("more than 1000000 argument combinations"), "{e}");
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // review conc#16: nothing was built before the count, by the bytes held
+    // (the same on every machine) instead of a 1 s wall-clock bound: the
+    // 4^10 combinations of a 1 KB argument would hold a gigabyte, even the
+    // first thousand a megabyte.
+    eprintln!("held while counting: {held} bytes");
+    assert!(held < 256 << 10, "{held} bytes held while counting");
     // Under the limit, the calls are made in the order of the argument
     // texts, each once.
     let args = gstore::pfn::call::parse_args("f", r#"{"b":"?y","a":"?x","c":"k"}"#).unwrap();
@@ -734,13 +862,16 @@ mod runtime {
                 .unwrap();
         db.set_pfn_caller(Some(PfnCaller::new(reg, "root")));
         db.set_gfun_max_output_bytes(1 << 20);
-        let t = Instant::now();
-        let e = db
-            .query("SELECT (PFN.huge({}) AS ?v) WHERE {}")
-            .unwrap_err()
-            .to_string();
+        let (r, held) =
+            alloc_counter::peak_during(|| db.query("SELECT (PFN.huge({}) AS ?v) WHERE {}"));
+        let e = r.unwrap_err().to_string();
         assert!(e.contains("gfun_max_output_bytes"), "{e}");
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // review conc#16: the bound is checked before an escaped copy is
+        // built, by the bytes held (the same on every machine) instead of a
+        // 2 s wall-clock bound: the guest's 64 MiB of zero bytes escape to
+        // 384 MiB (`\u0000` each).
+        eprintln!("held by the huge emit: {held} bytes");
+        assert!(held < 192 << 20, "{held} bytes held");
         let rows = select_rows(db.query("SELECT (PFN.small({}) AS ?v) WHERE {}"));
         let cell = rows[0][0].clone().unwrap();
         let v = gstore::sparql_results::upstream_binding(&cell);
