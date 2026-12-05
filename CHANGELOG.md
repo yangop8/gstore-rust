@@ -43,18 +43,27 @@ same semver range. There is no API, configuration or on-disk format change.
   (RUSTSEC-2026-0410: the WebAssembly allocator shim corrupted memory on
   allocation failure). Both are built for the `rocksdb` feature only; zstd
   frames written by the earlier library stay readable.
-- **wasmi** 2.0.0 → 2.0.5 (`pfn-wasm`): 2.0.0 was yanked.
+- **wasmi** and **wasmi_core** 2.0.0 → 2.0.5 (`pfn-wasm`): 2.0.0 was
+  yanked; `Cargo.toml` now requires 2.0.5.
 - **rustls-pemfile** removed (RUSTSEC-2025-0134: unmaintained).
   `load_tls_config` and the HTTPS client's CA bundle now use the PEM reader
   of `rustls-pki-types` (re-exported as `rustls::pki_types`), which
   `rustls-pemfile` 2.2 itself wrapped: the same sections are taken (the
-  first PKCS#1, PKCS#8 or SEC1 key; every certificate) and the error
-  messages are unchanged. New tests cover certificates and keys among other
-  sections, files without them, malformed PEM and missing files.
+  first PKCS#1, PKCS#8 or SEC1 key; every certificate), and the error kinds
+  and messages are the ones `rustls-pemfile` gave (`server::pem_io_error`
+  keeps its wording, with section names as text). New tests cover
+  certificates and keys among other sections, files without them, malformed
+  PEM after a good section, unterminated sections, and open and read
+  errors.
 - rustls 0.23.48 deprecates its *ring* provider (*ring* has no post-quantum
-  key exchange). The crate keeps *ring*, built in one place
-  (`server::tls_crypto_provider`); moving to the `aws-lc-rs` provider is
-  recorded in `docs/REFACTOR_BACKLOG.md` (J.14).
+  key exchange) and puts P-384 first among its key exchange groups, ahead of
+  X25519, so gconsole and the HTTPS client now offer a P-384 key share
+  first; nothing else changes on the wire. The crate keeps *ring*, built in
+  one place (`server::tls_crypto_provider`); moving to the `aws-lc-rs`
+  provider is recorded in `docs/REFACTOR_BACKLOG.md` (J.14).
+- `Cargo.lock` is now lockfile format 4 (cargo 1.78 or newer; the MSRV
+  toolchain is 1.89). zstd-sys 2.2 no longer builds `bindgen` by default,
+  which drops bindgen 0.72, itertools 0.13 and rustc-hash 2 from the lock.
 - Still reported: `bincode` 1.3.3 is unmaintained (RUSTSEC-2025-0141, a
   warning with no fixed release). It encodes the saved database files, so
   replacing it is a format change; recorded in `docs/REFACTOR_BACKLOG.md`

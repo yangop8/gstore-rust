@@ -125,7 +125,7 @@
 > 更新(2026-07-02,**深度/生产硬化批次** —— 4个worktree子agent并行 + 主线程集成):把此前列为"深度/子集项"的一档全部补齐(除刻意偏离项)。8项:
 > - **HTTP多线程化 + 并发`/cancel`**:`Server`/`ApiServer` 改 per-connection worker(`Arc`共享state),请求不再全程持state锁——在途查询运行时并发`POST /cancel`可投递并中止之(`concurrent_cancel_aborts_running_query`),协作式取消端到端闭环。
 > - **HTTP gzip**(feature `gzip`,`flate2` 纯Rust `miniz_oxide` 后端,默认关):按`Accept-Encoding`压缩缓冲响应;默认构建仍零依赖不压缩。
-> - **HTTPS/TLS**(feature `tls`,`rustls` ring后端 + `rustls-pemfile`,默认关):`serve_forever_tls`/`load_tls_config`,`gserver` cfg门控`--tls-cert/--tls-key`;`tls_https_round_trip` 真HTTPS往返。
+> - **HTTPS/TLS**(feature `tls`,`rustls` ring后端,证书/私钥PEM由`rustls::pki_types`读取〔依赖安全更新后:`rustls-pemfile`已停止维护并移除〕,默认关):`serve_forever_tls`/`load_tls_config`,`gserver` cfg门控`--tls-cert/--tls-key`;`tls_https_round_trip` 真HTTPS往返。
 > - **StringIndex接查询规划**:`CONTAINS`/`STRSTARTS`/`STRENDS`(及无元字符`REGEX`)对 s/o 变量经字典trigram索引剪/播候选(sound超集,精确FILTER兜底),补齐 `kvstore::string_index` 的"wiring follow-up"。
 > - **集群副本容错生产级硬化**:per-shard N副本组(容忍 ⌊(N-1)/2⌋ 故障)+ 日志压缩快照 + InstallSnapshot式落后follower追赶 + 副本重入收敛。〔更正(gap-doc-claims#3):不是生产级——集群是实验特性,不接入`gserver`,状态在内存,线协议未鉴权(README "Experimental: cluster",GAP_PLAN §7第4项冻结)〕
 > - **out-of-core VS-tree内存路径**:统一签名过滤seam(内存树/磁盘流式树同实现),内存库也可走流式过滤;候选集与内存树逐一等价验证。

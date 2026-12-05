@@ -1511,9 +1511,18 @@ mIjSMKbBFgquUgIhAPHupNklmfNjoKbt7eKBPIKOTzsJbKSpBaMVuL/X4bNv
             "{e}"
         );
 
+        // Malformed PEM after a good certificate is reported, not skipped.
         let bad = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
-        let e = open(&bundle("bad.pem", bad)).unwrap_err();
+        let e = open(&bundle("bad.pem", &format!("{CERT_PEM}\n{bad}"))).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("InvalidCharacter"), "{e}");
+        let e = open(&bundle("open.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(
+            e.to_string()
+                .contains("section end \"CERTIFICATE\" missing"),
+            "{e}"
+        );
 
         let e = open(&dir.join("missing.pem")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");

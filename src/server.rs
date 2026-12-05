@@ -4294,27 +4294,41 @@ pub fn load_tls_config(
 }
 
 /// A PEM reading error as an `io::Error`: the underlying read error itself,
-/// or `InvalidData` for malformed PEM (base64, an unterminated section).
-/// The same mapping `rustls-pemfile` 2 made before it was replaced by
-/// `rustls-pki-types`' own PEM reader (RUSTSEC-2025-0134: unmaintained).
+/// or `InvalidData` for malformed PEM, with the messages `rustls-pemfile` 2.2
+/// gave before it was replaced by the PEM reader of `rustls-pki-types`
+/// (RUSTSEC-2025-0134: unmaintained) — the section names as text, where
+/// that reader's own `Display` prints them as byte lists.
 #[cfg(feature = "tls")]
 pub(crate) fn pem_io_error(e: rustls::pki_types::pem::Error) -> io::Error {
-    match e {
-        rustls::pki_types::pem::Error::Io(e) => e,
-        other => io::Error::new(io::ErrorKind::InvalidData, other),
-    }
+    use rustls::pki_types::pem::Error;
+    let message = match e {
+        Error::Io(e) => return e,
+        Error::MissingSectionEnd { end_marker } => format!(
+            "section end {:?} missing",
+            String::from_utf8_lossy(&end_marker)
+        ),
+        Error::IllegalSectionStart { line } => format!(
+            "illegal section start: {:?}",
+            String::from_utf8_lossy(&line)
+        ),
+        Error::Base64Decode(e) => e,
+        other => format!("{other:?}"),
+    };
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// The rustls crypto provider of the bundled TLS server and HTTPS client:
 /// *ring*, as before.
 ///
 /// rustls 0.23.48 deprecated `crypto::ring::default_provider` because *ring*
-/// has no post-quantum key exchange (X25519MLKEM768); the provider itself is
-/// unchanged and still supported. The crate keeps *ring* for its pure-Rust
-/// build (the `aws-lc-rs` provider, which has post-quantum key exchange,
-/// needs the `aws-lc-sys` C build); moving to it is a separate decision,
-/// recorded in `docs/REFACTOR_BACKLOG.md`. The deprecation is allowed here
-/// only, so every caller goes through this one place.
+/// has no post-quantum key exchange (X25519MLKEM768); the provider is still
+/// supported (that release also put P-384 first among its key exchange
+/// groups, ahead of X25519). The crate keeps *ring* for its pure-Rust build
+/// (the `aws-lc-rs` provider, which has post-quantum key exchange, needs the
+/// `aws-lc-sys` C build); moving to it is a separate decision, recorded in
+/// `docs/REFACTOR_BACKLOG.md`. The crate's code builds the provider here
+/// only (two integration-test clients, which cannot reach this crate-private
+/// helper, allow the deprecation themselves).
 #[cfg(feature = "tls")]
 #[allow(deprecated)]
 pub(crate) fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -5853,11 +5867,14 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         };
         let cert = write("cert.pem", CERT_PEM);
         let key = write("key.pem", KEY_PEM);
-        // Certificate and key in one file: each reader takes its sections.
-        let both = write("both.pem", &format!("{KEY_PEM}\n{CERT_PEM}"));
-        load_tls_config(&both, &both).expect("cert and key from one file");
+        // Certificate and key in one file, in either order: each reader
+        // skips the other's sections.
+        let key_first = write("key-first.pem", &format!("{KEY_PEM}\n{CERT_PEM}"));
+        load_tls_config(&key_first, &key_first).expect("key, then certificate");
+        let cert_first = write("cert-first.pem", &format!("{CERT_PEM}\n{KEY_PEM}"));
+        load_tls_config(&cert_first, &cert_first).expect("certificate, then key");
 
-        let err = |r: io::Result<Arc<rustls::ServerConfig>>| r.err().expect("an error");
+        let err = |r: io::Result<Arc<rustls::ServerConfig>>| r.expect_err("an error");
         let e = err(load_tls_config(&key, &key));
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         assert!(e.to_string().contains("no certificates found"), "{e}");
@@ -5870,27 +5887,45 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         assert!(e.to_string().contains("no private key found"), "{e}");
 
-        // Malformed PEM: a section whose body is not base64.
-        let bad = write(
-            "bad.pem",
-            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
-        );
-        assert_eq!(
-            err(load_tls_config(&bad, &key)).kind(),
-            io::ErrorKind::InvalidData
-        );
-        let bad_key = write(
-            "bad-key.pem",
-            "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n",
-        );
-        assert_eq!(
-            err(load_tls_config(&cert, &bad_key)).kind(),
-            io::ErrorKind::InvalidData
+        // Malformed PEM is reported, not skipped: a bad section after a good
+        // certificate, or before the key, fails the load with the message
+        // rustls-pemfile gave.
+        let bad_cert = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        let e = err(load_tls_config(
+            write("bad.pem", &format!("{CERT_PEM}\n{bad_cert}")),
+            &key,
+        ));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("InvalidCharacter"), "{e}");
+        let bad_key = "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n";
+        let e = err(load_tls_config(
+            &cert,
+            write("bad-key.pem", &format!("{bad_key}\n{KEY_PEM}")),
+        ));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("InvalidCharacter"), "{e}");
+        let e = err(load_tls_config(
+            write("open.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n"),
+            &key,
+        ));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(
+            e.to_string()
+                .contains("section end \"CERTIFICATE\" missing"),
+            "{e}"
         );
 
-        // A missing file is the open error itself.
+        // A missing file is the open error itself, and a read error the read
+        // error (a directory opens on Unix, and reading it fails).
         let e = err(load_tls_config(dir.join("missing.pem"), &key));
         assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        #[cfg(unix)]
+        {
+            let e = err(load_tls_config(&*dir, &key));
+            assert_eq!(e.kind(), io::ErrorKind::IsADirectory, "{e}");
+            let e = err(load_tls_config(&cert, &*dir));
+            assert_eq!(e.kind(), io::ErrorKind::IsADirectory, "{e}");
+        }
     }
 
     /// A `HEAD` response keeps its headers (`Content-Length` included) but
