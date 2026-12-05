@@ -4264,23 +4264,26 @@ pub fn load_tls_config(
     cert_pem: impl AsRef<std::path::Path>,
     key_pem: impl AsRef<std::path::Path>,
 ) -> std::io::Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::fs::File;
-    let mut cr = BufReader::new(File::open(cert_pem)?);
-    let certs = rustls_pemfile::certs(&mut cr).collect::<Result<Vec<_>, _>>()?;
+    let certs = CertificateDer::pem_reader_iter(File::open(cert_pem)?)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem_io_error)?;
     if certs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "no certificates found in the certificate PEM",
         ));
     }
-    let mut kr = BufReader::new(File::open(key_pem)?);
-    let key = rustls_pemfile::private_key(&mut kr)?.ok_or_else(|| {
-        io::Error::new(
+    let key = PrivateKeyDer::from_pem_reader(File::open(key_pem)?).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => io::Error::new(
             io::ErrorKind::InvalidData,
             "no private key found in the key PEM",
-        )
+        ),
+        other => pem_io_error(other),
     })?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = tls_crypto_provider();
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -4288,6 +4291,34 @@ pub fn load_tls_config(
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Arc::new(config))
+}
+
+/// A PEM reading error as an `io::Error`: the underlying read error itself,
+/// or `InvalidData` for malformed PEM (base64, an unterminated section).
+/// The same mapping `rustls-pemfile` 2 made before it was replaced by
+/// `rustls-pki-types`' own PEM reader (RUSTSEC-2025-0134: unmaintained).
+#[cfg(feature = "tls")]
+pub(crate) fn pem_io_error(e: rustls::pki_types::pem::Error) -> io::Error {
+    match e {
+        rustls::pki_types::pem::Error::Io(e) => e,
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
+    }
+}
+
+/// The rustls crypto provider of the bundled TLS server and HTTPS client:
+/// *ring*, as before.
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because *ring*
+/// has no post-quantum key exchange (X25519MLKEM768); the provider itself is
+/// unchanged and still supported. The crate keeps *ring* for its pure-Rust
+/// build (the `aws-lc-rs` provider, which has post-quantum key exchange,
+/// needs the `aws-lc-sys` C build); moving to it is a separate decision,
+/// recorded in `docs/REFACTOR_BACKLOG.md`. The deprecation is allowed here
+/// only, so every caller goes through this one place.
+#[cfg(feature = "tls")]
+#[allow(deprecated)]
+pub(crate) fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// CONSTRUCT / DESCRIBE triples as an `application/n-triples` body, one
@@ -5726,12 +5757,12 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
 
         // A rustls client that trusts the self-signed cert (added as a root).
         let mut roots = rustls::RootCertStore::empty();
-        let cert_der = rustls_pemfile::certs(&mut std::io::BufReader::new(CERT_PEM.as_bytes()))
-            .next()
-            .unwrap()
-            .unwrap();
+        let cert_der = {
+            use rustls::pki_types::pem::PemObject;
+            rustls::pki_types::CertificateDer::from_pem_slice(CERT_PEM.as_bytes()).unwrap()
+        };
         roots.add(cert_der).unwrap();
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = super::tls_crypto_provider();
         let client_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -5778,12 +5809,12 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         thread::spawn(move || s2.serve_forever_tls(config));
 
         let mut roots = rustls::RootCertStore::empty();
-        let cert_der = rustls_pemfile::certs(&mut std::io::BufReader::new(CERT_PEM.as_bytes()))
-            .next()
-            .unwrap()
-            .unwrap();
+        let cert_der = {
+            use rustls::pki_types::pem::PemObject;
+            rustls::pki_types::CertificateDer::from_pem_slice(CERT_PEM.as_bytes()).unwrap()
+        };
         roots.add(cert_der).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = super::tls_crypto_provider();
         let client_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -5804,6 +5835,62 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(body.contains("\"triples\":2"), "{body}");
         server.shutdown();
+    }
+
+    /// `load_tls_config` reads the PEM with the reader of `rustls-pki-types`
+    /// (which replaced the unmaintained `rustls-pemfile`): the certificate
+    /// and the key are found among other sections, and each failure keeps
+    /// its message and error kind.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_load_config_pem_sections_and_errors() {
+        let dir = tmp_dir("tls_pem");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let cert = write("cert.pem", CERT_PEM);
+        let key = write("key.pem", KEY_PEM);
+        // Certificate and key in one file: each reader takes its sections.
+        let both = write("both.pem", &format!("{KEY_PEM}\n{CERT_PEM}"));
+        load_tls_config(&both, &both).expect("cert and key from one file");
+
+        let err = |r: io::Result<Arc<rustls::ServerConfig>>| r.err().expect("an error");
+        let e = err(load_tls_config(&key, &key));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("no certificates found"), "{e}");
+
+        let e = err(load_tls_config(&cert, &cert));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("no private key found"), "{e}");
+
+        let e = err(load_tls_config(&cert, write("empty.pem", "")));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("no private key found"), "{e}");
+
+        // Malformed PEM: a section whose body is not base64.
+        let bad = write(
+            "bad.pem",
+            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        );
+        assert_eq!(
+            err(load_tls_config(&bad, &key)).kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_key = write(
+            "bad-key.pem",
+            "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n",
+        );
+        assert_eq!(
+            err(load_tls_config(&cert, &bad_key)).kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // A missing file is the open error itself.
+        let e = err(load_tls_config(dir.join("missing.pem"), &key));
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
     }
 
     /// A `HEAD` response keeps its headers (`Content-Length` included) but

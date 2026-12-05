@@ -12,11 +12,53 @@ gconsole, zip, logging and packaging) was developed from the Phase 1 head
 and merged after them; Phase 4 (reasoning rules and PFN functions) was
 developed from the Phases 0–3 head and merged after Phase 5; Phase 6 (scale
 and performance) was developed on the merged Phases 0–5. A review-fix
-campaign then fixed the findings of a code review of the Phase 6 tree; it
-comes first below, followed by Phase 6 and the CI notes. Then the
+campaign then fixed the findings of a code review of the Phase 6 tree, and
+the dependency security updates after it come first below, followed by the
+campaign, Phase 6 and the CI notes. Then the
 integration sections record what joining the earlier phases changed, newest
 first, and the remaining ones each phase, newest first (Phase 5, then
 Phase 4, …).
+
+### Dependency security updates (after the review-fix campaign)
+
+`cargo audit` (packaging.yml's non-blocking RustSec job) reported ten
+vulnerabilities in locked dependencies; all are fixed by updates within the
+same semver range. There is no API, configuration or on-disk format change.
+
+- **rustls** 0.23.41 → 0.23.48 (`tls` feature; also gnlqa through `ureq`):
+  RUSTSEC-2026-0285 (TLS 1.3 handshake messages accepted across encryption
+  levels), -0346 (`Debug` of client session values printed TLS secrets),
+  -0348 (Brotli certificate decompression could allocate 1 GiB before
+  authentication) and -0349 (an unauthenticated ServerHello could downgrade
+  later connections to classical key exchange). `Cargo.toml` now requires
+  0.23.46, the first fixed release.
+- **rustls-webpki** 0.103.13 → 0.103.17 (RUSTSEC-2026-0382: distrusted
+  intermediates could be accepted) and **webpki-roots** 1.0.8 → 1.0.12
+  (RUSTSEC-2026-0381: distrusted emSign intermediates; gnlqa's `ureq`).
+- **url** 2.5.8 → 2.5.9 (RUSTSEC-2026-0592: stack overflow in
+  `Url::origin()` on nested `blob:` URLs; gnlqa's `ureq`).
+- **libz-sys** 1.1.29 → 1.1.33 (RUSTSEC-2026-0418: the build script leaked
+  environment variables into the build directory; RUSTSEC-2026-0544: heap
+  buffer overflow) and **zstd-sys** 2.0.16 → 2.2.0, bundling zstd 1.6.0
+  (RUSTSEC-2026-0410: the WebAssembly allocator shim corrupted memory on
+  allocation failure). Both are built for the `rocksdb` feature only; zstd
+  frames written by the earlier library stay readable.
+- **wasmi** 2.0.0 → 2.0.5 (`pfn-wasm`): 2.0.0 was yanked.
+- **rustls-pemfile** removed (RUSTSEC-2025-0134: unmaintained).
+  `load_tls_config` and the HTTPS client's CA bundle now use the PEM reader
+  of `rustls-pki-types` (re-exported as `rustls::pki_types`), which
+  `rustls-pemfile` 2.2 itself wrapped: the same sections are taken (the
+  first PKCS#1, PKCS#8 or SEC1 key; every certificate) and the error
+  messages are unchanged. New tests cover certificates and keys among other
+  sections, files without them, malformed PEM and missing files.
+- rustls 0.23.48 deprecates its *ring* provider (*ring* has no post-quantum
+  key exchange). The crate keeps *ring*, built in one place
+  (`server::tls_crypto_provider`); moving to the `aws-lc-rs` provider is
+  recorded in `docs/REFACTOR_BACKLOG.md` (J.14).
+- Still reported: `bincode` 1.3.3 is unmaintained (RUSTSEC-2025-0141, a
+  warning with no fixed release). It encodes the saved database files, so
+  replacing it is a format change; recorded in `docs/REFACTOR_BACKLOG.md`
+  (J.14).
 
 ### Review-fix campaign (after Phase 6)
 

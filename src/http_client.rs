@@ -780,6 +780,8 @@ fn parse_reply(raw: &[u8]) -> io::Result<HttpReply> {
 /// backend, trusting the CA certificates of a PEM bundle.
 #[cfg(feature = "tls")]
 mod tls_client {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -822,9 +824,9 @@ mod tls_client {
         let path = bundle_path(ca_file)?;
         let pem = std::fs::read(&path)?;
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut io::BufReader::new(pem.as_slice())) {
+        for cert in CertificateDer::pem_slice_iter(&pem) {
             // A certificate the store rejects is skipped, not fatal.
-            let _ = roots.add(cert?);
+            let _ = roots.add(cert.map_err(crate::server::pem_io_error)?);
         }
         if roots.is_empty() {
             return Err(io::Error::new(
@@ -832,7 +834,7 @@ mod tls_client {
                 format!("no usable CA certificate in {}", path.display()),
             ));
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::server::tls_crypto_provider();
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
@@ -1464,6 +1466,57 @@ mIjSMKbBFgquUgIhAPHupNklmfNjoKbt7eKBPIKOTzsJbKSpBaMVuL/X4bNv
             seen[1].is_empty(),
             "nothing is sent to an unverified server"
         );
+    }
+
+    /// The CA bundle is read with the PEM reader of `rustls-pki-types`
+    /// (which replaced the unmaintained `rustls-pemfile`): certificates are
+    /// taken from among other sections, a bundle without one is refused
+    /// with its path named, and malformed PEM is `InvalidData`.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn ca_bundle_pem_is_read_section_by_section() {
+        /// Removes the directory, also when the test fails.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gstore_ca_bundle_pem_{}_{}",
+            std::process::id(),
+            crate::sysdb::clock::unix_millis()
+        ));
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        // No I/O happens before the handshake, so an in-memory stream will do.
+        let open = |ca: &Path| {
+            tls_client_stream(io::Cursor::new(Vec::<u8>::new()), "localhost", Some(ca)).map(|_| ())
+        };
+
+        // A private-key section before the certificate is skipped.
+        open(&bundle("mixed.pem", &format!("{KEY_PEM}\n{CERT_PEM}"))).expect("the certificate");
+
+        let no_cert = bundle("key-only.pem", KEY_PEM);
+        let e = open(&no_cert).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("no usable CA certificate"), "{e}");
+        assert!(
+            e.to_string().contains(&no_cert.display().to_string()),
+            "{e}"
+        );
+
+        let bad = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        let e = open(&bundle("bad.pem", bad)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+
+        let e = open(&dir.join("missing.pem")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
     }
 
     #[test]
