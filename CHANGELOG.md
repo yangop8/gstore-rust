@@ -68,8 +68,13 @@ Not from the audit: rustyline goes back one major version so that the
   did not build on 1.89 (the CI toolchain is newer, so no job noticed;
   19.0.0 was locked since gconsole's rewrite). `Cargo.toml` now asks for
   18.0.1 and the comment there says why it stays below 19; gconsole's code
-  is unchanged. `cargo +1.89 check --workspace --all-targets` with
-  `readline zip pfn-wasm tls gzip` passes.
+  is unchanged. `cargo +1.89 check --workspace --all-targets` with `readline
+  zip pfn-wasm tls gzip` passes. Of 19's fixes, gconsole (default features
+  off, circular completion, in-memory history) would reach only one: where
+  the termios `VEOF` and `VMIN` indices coincide (illumos / Solaris, Linux
+  on SPARC, AIX, Haiku), 18 reads Ctrl-A at an empty prompt as end of input.
+  The packaged targets (x86-64 and AArch64 Linux) and Windows are not
+  affected.
 - `Cargo.lock` is now lockfile format 4 (cargo 1.78 or newer; the MSRV
   toolchain is 1.89). zstd-sys 2.2 no longer builds `bindgen` by default,
   which drops bindgen 0.72, itertools 0.13 and rustc-hash 2 from the lock.
