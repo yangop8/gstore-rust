@@ -683,11 +683,14 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
 
     fn client() -> rustls::ClientConnection {
         let mut roots = rustls::RootCertStore::empty();
-        let cert = rustls_pemfile::certs(&mut io::BufReader::new(CERT_PEM.as_bytes()))
-            .next()
-            .unwrap()
-            .unwrap();
+        let cert = {
+            use rustls::pki_types::pem::PemObject;
+            rustls::pki_types::CertificateDer::from_pem_slice(CERT_PEM.as_bytes()).unwrap()
+        };
         roots.add(cert).unwrap();
+        // rustls 0.23.48 deprecated the *ring* provider (no post-quantum key
+        // exchange); the server under test uses it too (`tls_crypto_provider`).
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

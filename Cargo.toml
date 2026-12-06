@@ -33,13 +33,18 @@ rocksdb = { version = "0.22", optional = true }
 flate2 = { version = "1", optional = true }
 # Optional TLS for the bundled servers (see the `tls` feature). OFF by default.
 # `default-features = false` + `ring` selects the pure-ring crypto backend so we
-# do not pull in `aws-lc-rs`/bindgen; `rustls-pemfile` loads the cert + key PEM.
-rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "ring", "tls12"] }
-rustls-pemfile = { version = "2", optional = true }
+# do not pull in `aws-lc-rs`/bindgen. The cert + key PEM are read with the PEM
+# reader of `rustls-pki-types` (re-exported as `rustls::pki_types`), which
+# replaced the unmaintained `rustls-pemfile` (RUSTSEC-2025-0134). 0.23.46 is
+# the first release with the fixes for RUSTSEC-2026-0285/0346/0348/0349.
+rustls = { version = "0.23.46", optional = true, default-features = false, features = ["std", "ring", "tls12"] }
 # Optional line editing for `gconsole` (see the `readline` feature). OFF by
 # default: the default console reads plain lines. No default features: the
 # console keeps its own history file and needs no home-dir/file-lock helpers.
-rustyline = { version = "19", optional = true, default-features = false }
+# Held at 18: rustyline 19 uses the `cfg_select!` macro, which is not stable
+# on the MSRV (`rust-version` above), and declares no `rust-version` of its
+# own, so the resolver would not keep it off. Move to 19 with an MSRV bump.
+rustyline = { version = "18.0.1", optional = true, default-features = false }
 # Optional zip packages (see the `zip` feature). OFF by default. No default
 # features: only the `deflate` method (pure Rust), no encryption / bzip2 /
 # lzma / zstd / time.
@@ -50,7 +55,7 @@ zip = { version = "9", optional = true, default-features = false, features = ["d
 # module validation and its automatic dispatch-backend selection are enabled
 # (no WAT parser, SIMD or memory64 inside wasmi). `wat` 1.x (without the
 # component model) turns the WebAssembly text users write into modules.
-wasmi = { version = "2.0.0", optional = true, default-features = false, features = ["std", "validate", "auto-dispatch"] }
+wasmi = { version = "2.0.5", optional = true, default-features = false, features = ["std", "validate", "auto-dispatch"] }
 wat = { version = "1.263.0", optional = true, default-features = false }
 
 [features]
@@ -61,7 +66,7 @@ rocksdb = ["dep:rocksdb"]
 gzip = ["dep:flate2"]
 # HTTPS/TLS listeners for the bundled `Server` / `ApiServer` (see the
 # `serve_forever_tls` methods and `load_tls_config` in `src/server.rs`).
-tls = ["dep:rustls", "dep:rustls-pemfile"]
+tls = ["dep:rustls"]
 # `gconsole` line editing: arrow keys / Emacs keys, history recall and tab
 # completion of command and database names (see `src/console/mod.rs`).
 readline = ["dep:rustyline"]

@@ -12,11 +12,76 @@ gconsole, zip, logging and packaging) was developed from the Phase 1 head
 and merged after them; Phase 4 (reasoning rules and PFN functions) was
 developed from the Phases 0–3 head and merged after Phase 5; Phase 6 (scale
 and performance) was developed on the merged Phases 0–5. A review-fix
-campaign then fixed the findings of a code review of the Phase 6 tree; it
-comes first below, followed by Phase 6 and the CI notes. Then the
+campaign then fixed the findings of a code review of the Phase 6 tree, and
+the dependency security updates after it come first below, followed by the
+campaign, Phase 6 and the CI notes. Then the
 integration sections record what joining the earlier phases changed, newest
 first, and the remaining ones each phase, newest first (Phase 5, then
 Phase 4, …).
+
+### Dependency security updates (after the review-fix campaign)
+
+`cargo audit` (packaging.yml's non-blocking RustSec job) reported ten
+vulnerabilities in locked dependencies; all are fixed by updates within the
+same semver range. There is no API, configuration or on-disk format change.
+Not from the audit: rustyline goes back one major version so that the
+`readline` feature builds on the MSRV.
+
+- **rustls** 0.23.41 → 0.23.48 (`tls` feature; also gnlqa through `ureq`):
+  RUSTSEC-2026-0285 (TLS 1.3 handshake messages accepted across encryption
+  levels), -0346 (`Debug` of client session values printed TLS secrets),
+  -0348 (Brotli certificate decompression could allocate 1 GiB before
+  authentication) and -0349 (an unauthenticated ServerHello could downgrade
+  later connections to classical key exchange). `Cargo.toml` now requires
+  0.23.46, the first fixed release.
+- **rustls-webpki** 0.103.13 → 0.103.17 (RUSTSEC-2026-0382: distrusted
+  intermediates could be accepted) and **webpki-roots** 1.0.8 → 1.0.12
+  (RUSTSEC-2026-0381: distrusted emSign intermediates; gnlqa's `ureq`).
+- **url** 2.5.8 → 2.5.9 (RUSTSEC-2026-0592: stack overflow in
+  `Url::origin()` on nested `blob:` URLs; gnlqa's `ureq`).
+- **libz-sys** 1.1.29 → 1.1.33 (RUSTSEC-2026-0418: the build script leaked
+  environment variables into the build directory; RUSTSEC-2026-0544: heap
+  buffer overflow) and **zstd-sys** 2.0.16 → 2.2.0, bundling zstd 1.6.0
+  (RUSTSEC-2026-0410: the WebAssembly allocator shim corrupted memory on
+  allocation failure). Both are built for the `rocksdb` feature only; zstd
+  frames written by the earlier library stay readable.
+- **wasmi** and **wasmi_core** 2.0.0 → 2.0.5 (`pfn-wasm`): 2.0.0 was
+  yanked; `Cargo.toml` now requires 2.0.5.
+- **rustls-pemfile** removed (RUSTSEC-2025-0134: unmaintained).
+  `load_tls_config` and the HTTPS client's CA bundle now use the PEM reader
+  of `rustls-pki-types` (re-exported as `rustls::pki_types`), which
+  `rustls-pemfile` 2.2 itself wrapped: the same sections are taken (the
+  first PKCS#1, PKCS#8 or SEC1 key; every certificate), and the error kinds
+  and messages are the ones `rustls-pemfile` gave (`server::pem_io_error`
+  keeps its wording, with section names as text). New tests cover
+  certificates and keys among other sections, files without them, malformed
+  PEM after a good section, unterminated sections, and open and read
+  errors.
+- rustls 0.23.48 deprecates its *ring* provider (*ring* has no post-quantum
+  key exchange) and puts P-384 first among its key exchange groups, ahead of
+  X25519, so gconsole and the HTTPS client now offer a P-384 key share
+  first; nothing else changes on the wire. The crate keeps *ring*, built in
+  one place (`server::tls_crypto_provider`); moving to the `aws-lc-rs`
+  provider is recorded in `docs/REFACTOR_BACKLOG.md` (J.14).
+- **rustyline** 19.0.0 → 18.0.1 (`readline`): 19.0 uses the `cfg_select!`
+  macro, which is not stable on the MSRV (1.89), so `--features readline`
+  did not build on 1.89 (the CI toolchain is newer, so no job noticed;
+  19.0.0 was locked since gconsole's rewrite). `Cargo.toml` now asks for
+  18.0.1 and the comment there says why it stays below 19; gconsole's code
+  is unchanged. `cargo +1.89 check --workspace --all-targets` with `readline
+  zip pfn-wasm tls gzip` passes. Of 19's fixes, gconsole (default features
+  off, circular completion, in-memory history) would reach only one: where
+  the termios `VEOF` and `VMIN` indices coincide (illumos / Solaris, Linux
+  on SPARC, AIX, Haiku), 18 reads Ctrl-A at an empty prompt as end of input.
+  The packaged targets (x86-64 and AArch64 Linux) and Windows are not
+  affected.
+- `Cargo.lock` is now lockfile format 4 (cargo 1.78 or newer; the MSRV
+  toolchain is 1.89). zstd-sys 2.2 no longer builds `bindgen` by default,
+  which drops bindgen 0.72, itertools 0.13 and rustc-hash 2 from the lock.
+- Still reported: `bincode` 1.3.3 is unmaintained (RUSTSEC-2025-0141, a
+  warning with no fixed release). It encodes the saved database files, so
+  replacing it is a format change; recorded in `docs/REFACTOR_BACKLOG.md`
+  (J.14).
 
 ### Review-fix campaign (after Phase 6)
 
