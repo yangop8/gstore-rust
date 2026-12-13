@@ -229,6 +229,8 @@ const SHAPES: &[&str] = &[
     "SELECT DISTINCT (COUNT(*) AS ?c) WHERE { ?s :p ?o }",
     "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } HAVING (COUNT(*) > 3)",
     "SELECT (COUNT(DISTINCT *) AS ?c) WHERE { ?s :p ?o }",
+    "SELECT (COUNT(DISTINCT *) AS ?c) WHERE { { ?s :p ?o } UNION { ?s :p ?o } }",
+    "SELECT (COUNT(DISTINCT *) AS ?c) (COUNT(*) AS ?n) WHERE { ?s ?p [] }",
     "SELECT (COUNT(*) AS ?c) (SUM(1) AS ?d) WHERE { ?s :p ?o }",
     // COUNT(?v) / COUNT(DISTINCT ?v) on ids.
     "SELECT (COUNT(?o) AS ?c) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s :p ?o }",
@@ -329,6 +331,10 @@ const SHAPES: &[&str] = &[
     "SELECT (COUNT(DISTINCT ?o) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
     "SELECT (COUNT(DISTINCT ?b) AS ?c) WHERE { ?s :p ?o BIND(BNODE() AS ?b) }",
     "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s ?p ?o FILTER(?p != :q) }",
+    "SELECT (COUNT(?o) AS ?c) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s (:p|:q)+ ?o }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p* ?o }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s :p ?o MINUS { ?s :q ?o } }",
+    "SELECT (COUNT(?x) AS ?c) WHERE { { SELECT ?x WHERE { ?s :p ?x } ORDER BY DESC(?x) LIMIT 3 } }",
     "SELECT (COUNT(*) AS ?c) (COUNT(?x) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?o :q ?x } }",
     "SELECT (COUNT(?o) AS ?o) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
     "SELECT ?k (COUNT(*) AS ?c) WHERE { ?s ?p ?o BIND(?p AS ?k) } GROUP BY ?k ORDER BY DESC(?c) ?k",
@@ -494,6 +500,7 @@ fn count_only_queries_stream_their_solutions() {
     }
     for q in [
         "SELECT (COUNT(DISTINCT *) AS ?c) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(DISTINCT *) AS ?c) WHERE { ?s ?p ?o . ?o ?q ?x }",
         "SELECT (COUNT(STR(?o)) AS ?c) WHERE { ?s ?p ?o }",
         "SELECT (COUNT(?o) AS ?c) (SUM(1) AS ?n) WHERE { ?s ?p ?o }",
         "SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?s",
@@ -754,11 +761,20 @@ fn the_group_heap_is_used_exactly_when_it_pays() {
         assert_eq!(got, expected, "{q}");
         assert_eq!(stats.heap_topk, u64::from(heap), "{q}: {stats:?}");
     }
-    // A small number of groups (no VALUES): the heap keeps fewer rows than
-    // there are groups, else it is not used.
-    let (dict, store) = many_groups(30);
-    for (k, heap) in [(29, true), (30, false)] {
+    // Fewer groups (no VALUES): up to 1024 rows the heap only has to keep
+    // fewer rows than there are groups; above, an eighth is the limit.
+    for (groups, k, heap) in [
+        (30, 29, true),
+        (30, 30, false),
+        (2000, 1024, true),
+        (2000, 1025, false),
+    ] {
+        let (dict, store) = many_groups(groups);
         let (_, stats) = run(&dict, &store, &named, &top(k, ""), TopKOptions::ALL);
-        assert_eq!(stats.heap_topk, u64::from(heap), "LIMIT {k} of 30 groups");
+        assert_eq!(
+            stats.heap_topk,
+            u64::from(heap),
+            "LIMIT {k} of {groups} groups"
+        );
     }
 }

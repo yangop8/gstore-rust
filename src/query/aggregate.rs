@@ -40,7 +40,7 @@
 //!   executor at every BGP step; property paths hand out their copies, each
 //!   charged to the path budget, as in the full evaluation.
 //!
-//! Both are governed by [`TopKOptions::early_termination`]; with it off
+//! All three are governed by [`TopKOptions::early_termination`]; with it off
 //! (and under [`TopKOptions::NONE`]) the solutions are materialized and
 //! counted as before. What the two executors do differently and the answer
 //! does not show cannot be observed here: the memory the solutions would
