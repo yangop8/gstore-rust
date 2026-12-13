@@ -16,6 +16,7 @@
 //! range scans and sort-merge joins in the query engine.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,27 @@ type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 /// changes. On a read error (reported through
 /// [`read_scope::note_read_error`]) the `has_*` methods answer `true`: an id is
 /// never treated as unused when in doubt.
+///
+/// ## Lazy scans (provided)
+///
+/// [`for_each_po_by_s`](Self::for_each_po_by_s),
+/// [`for_each_o_by_sp`](Self::for_each_o_by_sp),
+/// [`for_each_ps_by_o`](Self::for_each_ps_by_o),
+/// [`for_each_s_by_po`](Self::for_each_s_by_po),
+/// [`for_each_so_by_p`](Self::for_each_so_by_p) and
+/// [`for_each_triple`](Self::for_each_triple) hand the entries of the list
+/// method they are named after to a visitor, **in the same order**, until it
+/// returns [`ControlFlow::Break`] — so a reader that needs only the first
+/// few (the streaming executor of `ASK`, `EXISTS` and `LIMIT`) does not pay
+/// for the whole list. They return `Break` exactly when the visitor broke.
+/// The defaults read the list method and visit it, so they are correct for
+/// every implementor; a backend may override them to read lazily (the
+/// in-memory store visits its own slices without a copy, an on-disk store
+/// reads a key range piece by piece), but an override must visit exactly
+/// the list the list method returns, in its order. A read error is handled
+/// as the list method handles it (reported, and the visit ends as the list
+/// would); a visitor never runs while a backend holds a lock a nested read
+/// would need.
 pub trait TripleSource {
     /// `s p o` — does this exact triple exist?
     fn exists(&self, sub: EntityLiteralId, pred: PredId, obj: EntityLiteralId) -> bool;
@@ -174,6 +196,79 @@ pub trait TripleSource {
     fn has_predicate(&self, pred: PredId) -> bool {
         read_scope::true_on_read_error(|| !self.so_by_p(pred).is_empty())
     }
+
+    // ---- provided lazy scans (see the trait docs) --------------------------
+
+    /// [`po_by_s`](Self::po_by_s), visited in order until `f` breaks.
+    fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_pairs(self.po_by_s(sub), f)
+    }
+    /// [`o_by_sp`](Self::o_by_sp), visited in order until `f` breaks.
+    fn for_each_o_by_sp(
+        &self,
+        sub: EntityLiteralId,
+        pred: PredId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        visit_ids(self.o_by_sp(sub, pred), f)
+    }
+    /// [`ps_by_o`](Self::ps_by_o), visited in order until `f` breaks.
+    fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_pairs(self.ps_by_o(obj), f)
+    }
+    /// [`s_by_po`](Self::s_by_po), visited in order until `f` breaks.
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        visit_ids(self.s_by_po(pred, obj), f)
+    }
+    /// [`so_by_p`](Self::so_by_p), visited in order until `f` breaks.
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_pairs(self.so_by_p(pred), f)
+    }
+    /// [`iter_all`](Self::iter_all) — every triple in `(p, s, o)` order —
+    /// visited until `f` breaks.
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        for t in self.iter_all() {
+            f(t)?;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The visitor of a lazy scan of ids ([`TripleSource::for_each_o_by_sp`],
+/// [`TripleSource::for_each_s_by_po`]): `Break` stops the scan.
+pub type IdVisitor<'a> = dyn FnMut(u32) -> ControlFlow<()> + 'a;
+/// The visitor of a lazy scan of pairs ([`TripleSource::for_each_po_by_s`],
+/// [`TripleSource::for_each_ps_by_o`], [`TripleSource::for_each_so_by_p`]),
+/// called with the pair's two components in the list method's order.
+pub type PairVisitor<'a> = dyn FnMut(u32, u32) -> ControlFlow<()> + 'a;
+/// The visitor of [`TripleSource::for_each_triple`].
+pub type TripleVisitor<'a> = dyn FnMut(IdTriple) -> ControlFlow<()> + 'a;
+
+/// Visit `ids` in order until `f` breaks.
+pub(crate) fn visit_ids(
+    ids: impl IntoIterator<Item = u32>,
+    f: &mut IdVisitor<'_>,
+) -> ControlFlow<()> {
+    for x in ids {
+        f(x)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Visit `pairs` in order until `f` breaks.
+pub(crate) fn visit_pairs(
+    pairs: impl IntoIterator<Item = (u32, u32)>,
+    f: &mut PairVisitor<'_>,
+) -> ControlFlow<()> {
+    for (a, b) in pairs {
+        f(a, b)?;
+    }
+    ControlFlow::Continue(())
 }
 
 /// The number of runs of equal first components in `pairs` — the number of
@@ -351,6 +446,52 @@ impl TripleSource for TripleStore {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         !TripleStore::so_by_p(self, pred).is_empty()
+    }
+
+    // Lazy scans: the store's own slices, visited without a copy.
+
+    fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_pairs(TripleStore::po_by_s(self, sub).iter().copied(), f)
+    }
+    fn for_each_o_by_sp(
+        &self,
+        sub: EntityLiteralId,
+        pred: PredId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let run = self
+            .data
+            .s2po
+            .get(&sub)
+            .map_or(&[][..], |v| range_by_first(v, pred));
+        visit_ids(run.iter().map(|&(_, o)| o), f)
+    }
+    fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_pairs(TripleStore::ps_by_o(self, obj).iter().copied(), f)
+    }
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let run = self
+            .data
+            .o2ps
+            .get(&obj)
+            .map_or(&[][..], |v| range_by_first(v, pred));
+        visit_ids(run.iter().map(|&(_, s)| s), f)
+    }
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_pairs(TripleStore::so_by_p(self, pred).iter().copied(), f)
+    }
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        for (&pred, pairs) in &self.data.p2so {
+            for &(sub, obj) in pairs {
+                f(IdTriple::new(sub, pred, obj))?;
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
