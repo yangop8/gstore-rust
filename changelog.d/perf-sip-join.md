@@ -3,9 +3,24 @@
 ## Changelog
 - **Behaviour change (materializing evaluator):** an OPTIONAL whose left
   side has no solution no longer evaluates its right side, as the streaming
-  executor (`LIMIT` / `ASK` / `EXISTS`) already did. An error only the right
-  side would raise (a failing or denied `SERVICE`) is therefore no longer
-  reported for such a query. Results are otherwise unchanged.
+  executor (`LIMIT` / `ASK` / `EXISTS`) already did. This includes an
+  OPTIONAL nested in another OPTIONAL's right side when none of its left
+  solutions is compatible with the outer left solutions (the restriction
+  below leaves its left side empty). An error only such a right side
+  would raise (a failing or denied `SERVICE`, an exceeded property-path
+  budget) is therefore no longer reported for such a query. Results are
+  otherwise unchanged.
+- **Order (one corner case):** queries without `ORDER BY` keep their
+  solution order, except when all of these hold: the right side of an
+  OPTIONAL that is now skipped (previous item) holds a BGP of two or more
+  patterns that is not a constant star of up to three patterns; a BGP
+  evaluated after it in the same query has the same compiled patterns (the
+  plan cache's key); and the two differ in their FILTER substring
+  constraints (`CONTAINS`, `STRSTARTS`, `STRENDS`, plain `REGEX`). The
+  later BGP then plans for itself instead of reusing the plan cached for
+  the skipped one, so its solutions — and a `LIMIT`/`OFFSET` slice without
+  `ORDER BY` — may come in another, equally valid order. The streaming
+  executor already behaved this way.
 - Faster OPTIONAL, group and UNION queries with a selective side (new
   module `src/query/sip.rs`, both executors). Rows and their order are
   unchanged; there is no API or format change:
@@ -29,20 +44,36 @@
     kit's `{ ?m :p :x } . { … } UNION { … }` shape.
   - Payoff rule: a conjunct or right side the store counts exactly is
     restricted only when fewer than half that many solutions pass into it.
-    Anything the store does not count is always restricted.
+    Anything the store does not count is always restricted — unless the
+    restriction cannot reach a BGP of it (an OPTIONAL right side that is a
+    BIND, VALUES, sub-SELECT, GRAPH, SERVICE or path is evaluated in full
+    without building the value sets).
   - Streaming executor: an OPTIONAL whose right side is a left-deep BGP
-    starting with a pattern on a variable the left side binds is looked up
-    for each left solution, using one plan prepared once. When these
-    lookups have cost about one full evaluation (the first pattern's
-    predicate count, or the triple count for a predicate variable), the
-    right side is evaluated in full with the same plan and probed for the
-    remaining left solutions. `EvalStats::join_probe_rows` also counts the
-    right solutions each lookup hands out.
+    without a mixed variable, starting with a pattern on a variable the
+    left side binds, is looked up for each left solution, using one plan
+    prepared once. When these lookups have cost about one full evaluation,
+    the right side is evaluated in full with the same plan and probed for
+    the remaining left solutions. A lookup is charged 64 posting-list
+    entries for each store lookup it makes (one for the first pattern,
+    one for each solution of a step before the last) plus the solutions
+    it extends. The full evaluation is
+    estimated by what it surely does: its first step reads the triples the
+    first pattern matches with its own constants (`count_s_by_po` /
+    `count_o_by_sp` / `count_po_by_s` / `count_ps_by_o` for a constant end,
+    else the predicate's or the store's count), and its second step looks
+    up each solution of the first, 64 entries each, counted where the
+    candidate sets tell how many there are (all those triples when no
+    variable of the first pattern has a candidate set; the candidates of
+    its one variable when the rest is constant). Later steps are not
+    counted. `EvalStats::join_probe_rows` also counts the right solutions
+    each lookup hands out.
   - A restricted BGP whose plan cannot depend on the candidate sets (one
     pattern, a constant star, or a cached plan) skips the VS-tree
     refinement under every `VsPolicy`, and no decision is counted in
-    `vs_stats()`. Any other restricted BGP is refined, planned and cached
-    exactly as before.
+    `vs_stats()`. So does the BGP right side of a streamed OPTIONAL (it is
+    prepared once for the per-solution lookups), also when it then runs in
+    full. Any other restricted BGP is refined, planned and cached exactly
+    as before.
   - A restricted all-variable pattern `?s ?p ?o`, e.g. `?m :title "X" .
     { ?m ?p ?o }` or `OPTIONAL { ?m ?p ?o }`, looks up each subject (or
     object) candidate and sorts the result back into the whole-store scan's
@@ -56,18 +87,26 @@
   - `tests/dt_sip_join.rs`: randomized equivalence with SIP off, `Auto`
     and `Always`, each with the materializing and the streaming executor,
     with and without a VS-tree (policies `Tree`, `Auto`, `Off`). Rows are
-    compared in order. It also runs 56 adversarial shapes.
-  - `tests/dt_sip_join_layouts.rs`: memory, snapshot, disk
+    compared in order. A second randomized test also generates mixed
+    variables, VALUES rows with UNDEF and sub-SELECTs with LIMIT. It also
+    runs 87 adversarial shapes.
+  - `tests/dt_sip_join_layouts.rs`: 21 queries on memory, snapshot, disk
     Materialize/Stream and RocksDB, each also inside an open transaction
     and after its rollback.
   - `tests/dt_sip_join_work.rs`: work counters (`bgp_bindings`,
     `join_probe_rows`, VS-tree reads, index entries read through a
-    counting store). Five of its six tests fail on the base code; the
-    sixth bounds the cost of the streamed lookups.
+    counting store). Five of its nine tests fail on the base code. Of
+    the other four, one bounds the cost of the streamed lookups on any
+    code, and three compare `SipMode::Auto` with `Off` through the new
+    test hook: one fails when the lookups are budgeted by the predicate's
+    count instead of the first pattern's own count, one when the budget
+    leaves out the second step's lookups, and one when a lookup is charged
+    one store lookup however many it makes.
   - 14 `sip-*` probes in `tests/executor_differential.rs`.
   - Unit tests: the hash join on either build side and at the
-    inline/allocated key boundary, and all-variable candidate lookups
-    against the filtered scan.
+    inline/allocated key boundary, all-variable candidate lookups
+    against the filtered scan, and the streamed lookups' estimate of the
+    first step's solutions.
   - Hidden test hook: `gstore::query::engine::sip_mode_on_this_thread`
     (`SipMode::{Off, Auto, Always}`).
 
@@ -88,8 +127,12 @@ none
     holding a superset of each entity's signature (it is used only while
     `index_valid`).
 - README.md "SPARQL semantics and known deviations": an OPTIONAL with no
-  left solution does not evaluate its right side, so errors only that
-  right side would raise are not reported, by either executor.
+  left solution does not evaluate its right side (nor does one nested in
+  another OPTIONAL's right side whose left solutions are all incompatible
+  with the outer left side), so errors only that right side would raise
+  are not reported, by either executor.
+- CHANGELOG.md: the order corner case under "Changelog" above, with its
+  exact conditions (plan guarantee G3).
 - docs/BENCHMARKS.md: the kit's OPTIONAL and UNION queries (numbers below).
 
 ## Measured numbers
@@ -101,13 +144,14 @@ rocksdb); **base 1.99.1** = a release build of f585d65 with rustc 1.99.1,
 the branch's compiler, to tell compiler effects from code effects;
 **branch** = a release build of this branch with rustc 1.99.1. Every
 answer was checked against the kit's expected answers: all OK for all
-three binaries in both sessions (38/38 for `--all`). The two bases are
+three binaries in every session (38/38 for `--all`). The two bases are
 within run-to-run noise of each other, so the differences below are the
 code's, not the compiler's.
 
-Session 1, quiet machine. The branch binary is 4e8c256; the final head
-adds only 2cfd914 (no `triple_count` call for an all-variable scan
-without candidates, which costs one field read on this store).
+Session 1, quiet machine. The branch binary is 4e8c256; 2cfd914 (no
+`triple_count` call for an all-variable scan without candidates, which
+costs one field read on this store) and the round-2 review's changes to
+the streamed lookups' budget (session 3) came later.
 
 `devcheck.py BIN q02 q04 q05 q10 --warm 5` (1-min load 7.4 / 2.7 / 1.2):
 
@@ -158,8 +202,8 @@ In session 2 the same comparison came out the other way round: x10 8193 / 7741 m
 8488 / 8519 ms. None of them runs the changed code. The single all-variable
 pattern of x10 only reached the `triple_count` call that 2cfd914 removes.
 
-Session 2: the final head 2cfd914. The machine was busy with other jobs
-(1-min load 5–22), so these numbers are noisier.
+Session 2: 2cfd914, before the round-2 review. The machine was busy with
+other jobs (1-min load 5–22), so these numbers are noisier.
 
 - Targets, warm 5 (base 1.99.1 / branch / base 1.89):
   - q02: 334 / 1.12 / 446 ms
@@ -207,6 +251,68 @@ Session 2: the final head 2cfd914. The machine was busy with other jobs
   first, unrestricted BGP consults the tree, because the restricted ones
   skip it. Fewer useless VS-tree seeds is package vs-seed's subject.
 
+Session 3 (round-2 review): the final code, 8b0a481 (later commits change
+only docs and tests), against the same base binaries and, for the lookup
+budget, two earlier states of this branch: **v1** = 5f37bad (budget: the
+predicate's count, as in the reviewed design) and **v2** = 005ec94 (budget:
+what the first pattern matches with its own constants, without the second
+step). The machine was busy (1-min load 3–10, other jobs and at times this
+branch's test suite), so small differences are noise.
+
+- Targets, warm 5 (base 1.99.1 / base 1.89 / branch; load 3.1 / 6.4 / 5.8):
+  - q02: 318 / 331 / 1.02 ms
+  - q04: 997 / 1038 / 3.96 ms
+  - q05: 3673 / 3841 / 3.69 ms
+  - q10: 221 / 229 / 93.1 ms
+  - x03: 675 / 711 / 733 ms
+  - x08: 12855 / 12960 / 0.151 ms
+  - x11: 2173 / 2135 / 0.152 ms
+  - x12: 314 / 338 / 0.210 ms
+  - x13: 311 / 325 / 0.423 ms
+  - server VmHWM: 5273 / 5286 / 2796 MiB
+- `--all`, warm 3: 38/38 OK for base 1.99.1 and the branch. Apart from
+  the targets, the largest gaps (x03, a01, x06, q18, x10: up to 12 %)
+  were re-measured alternating base 1.99.1 and branch twice (warm 5, load
+  6.4–7.5): x03 701 / 700 and 684 / 655 ms, a01 174 / 173 and 184 / 171
+  ms, x06 359 / 390 and 360 / 358 ms, q18 330 / 339 and 348 / 340 ms, x10
+  7630 / 7663 and 7424 / 7406 ms. q06 / q07 / q08 (19 %, 12 %, 5 % in the
+  `--all` run of v2) came out 533 / 519, 260 / 262 and 965 / 848 ms.
+- On-disk Stream mode, warm 3 (base 1.99.1 → branch, load 8.5–9.2): q02
+  330 → 4.42, q04 904 → 4.78, q05 4441 → 3.35, q10 116 → 29.8, x03 618 →
+  560, x08 14770 → 0.214, x11 3114 → 0.178, x12 304 → 0.629, x13 310 →
+  0.847 ms; server VmHWM 2834 → 334 MiB.
+- Scratch queries for the streamed OPTIONAL, not in the kit. S3: the
+  titles of one year (`?m ont:startYear Y`), `OPTIONAL { ?m ont:genre G ;
+  ont:numVotes ?n }`, `ORDER BY DESC(?n) ?m LIMIT 10` (streamed Top-K),
+  with G a genre of far fewer titles than the year has. S5: the same with
+  `ont:titleType T` for a title type of many more titles than the year.
+  S6: S3 as `COUNT(*)` (materializing). S7: S5 without `ORDER BY`, with a
+  `LIMIT` above the result size. S8: S3 with a genre of many more titles
+  than the year. S9: S3 with a genre of about as many titles as the year,
+  the budget's worst case. S4: `?m ont:director ?d OPTIONAL { ?m
+  ont:averageRating ?r BIND(?r AS ?x) }` as `COUNT(*)`, a right side the
+  restriction cannot reach. `compare.py --save` gave byte-identical
+  answers for base 1.99.1 and the branch, S1–S9.
+  - Snapshot, warm 5 (base 1.99.1 / branch, load 5.8): S1 892 / 864, S2
+    1252 / 681, S3 4.45 / 4.98, S4 715 / 712, S5 94.0 / 43.9, S6 2.73 /
+    1.74, S7 97.7 / 49.0, S8 110 / 49.0, S9 12.5 / 16.4 ms.
+  - The budget variants back to back (v1 / v2 / branch, warm 5, load 9–10,
+    so all slower): S3 22.9 / 8.93 / 9.91, S5 44.3 / 99.2 / 50.6, S7 46.1
+    / 100.0 / 48.2, S8 45.8 / 117 / 47.5, S9 12.1 / 13.6 / 17.4 ms. At
+    load 3–5 earlier: S3 4.72 (base 1.99.1) / 8.99 (v1) / 4.87 (v2), S5
+    100 / 43.8 / 99.8 ms.
+  - On-disk Stream mode, warm 3 (base 1.99.1 → branch, load 9.3): S3 20.8
+    → 12.1, S5 124 → 38.2, S7 125 → 28.1, S8 155 → 35.3, S9 21.0 → 26.8
+    ms.
+
+  So the final budget keeps v1's gain where the right side's first
+  pattern is large (S5, S7, S8: about twice as fast as the base) and v2's
+  protection where it is small (S3: within about 12 % of the base, where
+  v1 took about twice as long). S9 is the price: a right side about as
+  large as the left side reaches the budget late and then runs in full
+  (+31 % snapshot, +28 % Stream); by design at most about twice the right
+  side's work.
+
 Not measured here: RocksDB and disk Materialize timings. Their answers
 are covered by `tests/dt_sip_join_layouts.rs`.
 
@@ -221,20 +327,45 @@ are covered by `tests/dt_sip_join_layouts.rs`.
 - Cluster stores, for a later round: in these cases the evaluator asks the
   store for `triple_count`:
   - an exactly counted `?s ?p ?o` conjunct or OPTIONAL right side;
-  - a streamed per-row lookup whose first pattern has a predicate
-    variable (its budget).
+  - a streamed per-row lookup whose first pattern is all variables (its
+    budget).
 
   On a cluster that is one call per shard. While shards overlap it reads
   every predicate's list, which is as much as an unrestricted scan, even
   when the operand is then evaluated restricted. The count is not cached
   per query. An all-variable scan without candidates no longer asks for
-  it (2cfd914).
-- Plan-cache corner (not an ordering guarantee break of this package's
-  operators, listed for completeness): the materializing evaluator no
-  longer prepares the right side of an OPTIONAL with no left solution. A
-  structurally identical BGP later in the same evaluation with different
-  `FILTER` substring constraints therefore plans for itself instead of
-  reusing the cached plan, as the streaming executor already did.
+  it (2cfd914). Likewise every counted `?s <p> ?o` operand asks for
+  `count_so_by_p`, which the cluster views (`ShardedStore`, `Checked`)
+  answer with the trait default, the length of the merged `so_by_p` list:
+  one more read of that predicate's list per counted operand (the
+  optimizer already asks the same for such patterns of larger BGPs). An
+  override answering from `pred_card` (summed per shard, merged while
+  shards overlap) would make it cheap; not done here (outside this
+  package's files).
+- Deviation from the reviewed design (item 4, "estimated from the
+  predicate count"), round-2 review: budgeted by the predicate's count, a
+  right side starting with a rare constant (`?m :genre "rare" ; :votes
+  ?n`) was looked up for every left solution although its full
+  evaluation reads a few hundred triples (scratch query S3 below: 1.9×
+  the base's time), and one starting with a common constant switched to
+  the full evaluation while the lookups were still far cheaper (S5). The
+  budget is now the estimate described under "Changelog".
+- The streamed lookups' budget can still miss either way. When candidate
+  sets from the other patterns let the full evaluation's first step read
+  fewer triples than its pattern matches (a lookup per candidate instead
+  of the list), the lookups can run on for up to that count / 64 left
+  solutions before the switch. Steps after the second are not counted,
+  so for a long right side the switch can come while the lookups are
+  still cheaper. As with any such budget, a left side just large enough
+  to reach it costs up to about twice the full evaluation of the right
+  side (scratch query S9 under "Measured numbers": +31 %). Knowing the
+  left side's size up front (a counted left BGP) would avoid that; not
+  done here.
+- The streaming executor's group decides the payoff rule by the smallest
+  of the conjuncts evaluated before a counted one, which need not bind the
+  counted conjunct's variables; the restriction then comes from a larger
+  conjunct and only filters (results unchanged). The materializing
+  evaluator uses the joined solutions' count.
 - Not done: the streamed MINUS right side and non-BGP streamed OPTIONAL
   right sides are still evaluated in full on the first left solution.
   Sub-SELECT and GRAPH are never restricted.
