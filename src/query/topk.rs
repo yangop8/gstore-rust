@@ -736,10 +736,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// binds `avars` (`hint`: the variables they share): a BGP whose plan
     /// is left-deep, without a mixed variable, and starts with a pattern
     /// whose subject or object is in `avars` is looked up per left
-    /// solution (`sip`), until the lookups have cost about the triples of
-    /// that pattern's predicate — all triples for a predicate variable —
-    /// which one full evaluation reads at least; any other right side is
-    /// evaluated in full.
+    /// solution (`sip`), until the lookups have cost about one full
+    /// evaluation ([`lookup_budget`](Self::lookup_budget)); any other right
+    /// side is evaluated in full.
     fn optional_right(
         &self,
         b: &GraphPattern,
@@ -767,10 +766,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         };
         let seeded = |slot: &Slot| matches!(slot, Slot::Var(v) if avars.contains(v));
         let budget = match first {
-            Some(PatPlan { s, p, o }) if seeded(s) || seeded(o) => match (sip::mode(), p) {
-                (sip::SipMode::Always, _) => u64::MAX,
-                (_, Slot::Const(pred)) => self.store.pred_card(*pred) as u64,
-                (_, Slot::Var(_)) => self.store.triple_count(),
+            Some(first) if seeded(&first.s) || seeded(&first.o) => match sip::mode() {
+                sip::SipMode::Always => u64::MAX,
+                _ => self.lookup_budget(first),
             },
             _ => return OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
         };
@@ -781,6 +779,25 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 budget,
             },
             prepared => OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
+        }
+    }
+
+    /// About the work of one full evaluation of a right side whose plan
+    /// starts with `first` (an end of it bound by the left side), in
+    /// posting-list entries: the triples `first` matches with its own
+    /// constants, which the full evaluation's first step reads (exact
+    /// counts, contract C1 of [`TripleSource`]; the predicate's count when
+    /// only the predicate is constant, the store's count when nothing is).
+    /// A constant end counts: the full evaluation of `?m :kind :rare` reads
+    /// the subjects of `:rare`, not every `:kind` triple.
+    fn lookup_budget(&self, first: &PatPlan) -> u64 {
+        match (&first.s, &first.p, &first.o) {
+            (Slot::Const(s), Slot::Const(p), _) => self.store.count_o_by_sp(*s, *p),
+            (_, Slot::Const(p), Slot::Const(o)) => self.store.count_s_by_po(*p, *o),
+            (_, Slot::Const(p), _) => self.store.pred_card(*p) as u64,
+            (Slot::Const(s), _, _) => self.store.count_po_by_s(*s),
+            (_, _, Slot::Const(o)) => self.store.count_ps_by_o(*o),
+            _ => self.store.triple_count(),
         }
     }
 

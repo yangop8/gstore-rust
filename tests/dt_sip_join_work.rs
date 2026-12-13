@@ -13,7 +13,7 @@ use gstore::dict::Dictionary;
 use gstore::model::id::{EntityLiteralId, PredId};
 use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
-use gstore::query::engine::{EvalStats, TopKOptions};
+use gstore::query::engine::{sip_mode_on_this_thread, EvalStats, SipMode, TopKOptions};
 use gstore::query::{reset_vs_stats, vs_stats, Evaluator, QueryResult, VsPolicy};
 use gstore::signature::{EdgeDir, Signature, VsTree};
 use gstore::store::{TripleSource, TripleStore};
@@ -279,6 +279,62 @@ fn per_row_lookups_stop_after_about_one_full_evaluation() {
         "{:?} vs {:?}",
         w.stats,
         full.stats
+    );
+}
+
+#[test]
+fn per_row_lookups_are_budgeted_by_the_first_pattern_with_its_constants() {
+    // 2,000 entities with a score and a kind; one of them is `:rare`. The
+    // right side starts with `?e :kind :rare`: its full evaluation reads
+    // one triple, so the streamed lookups must stop at once (round-2
+    // review: budgeted by the predicate's 2,000 triples they went on for
+    // some 30 left solutions, each a store read the full evaluation does
+    // not make).
+    let mut dict = Dictionary::new();
+    let iri = |s: &str| Term::iri(format!("http://ex/{s}"));
+    let (kind, score) = (
+        dict.intern_predicate(&iri("kind").dict_key()),
+        dict.intern_predicate(&iri("score").dict_key()),
+    );
+    let (common, rare) = (
+        dict.intern_term(&iri("common")),
+        dict.intern_term(&iri("rare")),
+    );
+    let mut triples = Vec::new();
+    for e in 0..2000 {
+        let id = dict.intern_term(&iri(&format!("e{e}")));
+        let value = dict.intern_term(&Term::plain_literal(format!("s{}", e % 10)));
+        triples.push(IdTriple::new(id, kind, if e == 7 { rare } else { common }));
+        triples.push(IdTriple::new(id, score, value));
+    }
+    let mut store = TripleStore::new();
+    store.bulk_load(triples);
+    let q = parse(&format!(
+        "{PREFIX}SELECT * WHERE {{ ?e :score ?s OPTIONAL {{ ?e :kind :rare . ?e :score ?x }} }} LIMIT 100000"
+    ))
+    .unwrap();
+    let run = |mode: SipMode| -> (usize, u64) {
+        let _mode = sip_mode_on_this_thread(mode);
+        let counting = Counting {
+            inner: &store,
+            calls: Cell::new(0),
+            entries: Cell::new(0),
+            scans: Cell::new(0),
+        };
+        let ev = Evaluator::new(&dict, &counting).with_topk_options(TopKOptions::ALL);
+        let rows = match ev.evaluate(&q).unwrap() {
+            QueryResult::Select(rs) => rs.rows.len(),
+            other => panic!("unexpected result {other:?}"),
+        };
+        assert_eq!(ev.stats().streamed, 1);
+        (rows, counting.calls.get())
+    };
+    let (rows, calls) = run(SipMode::Auto);
+    let (full_rows, full_calls) = run(SipMode::Off);
+    assert_eq!((rows, full_rows), (2000, 2000));
+    assert!(
+        calls <= full_calls + 3,
+        "{calls} store reads with lookups, {full_calls} without"
     );
 }
 

@@ -70,7 +70,10 @@
 //! an operand the store does not count is always restricted (its full
 //! evaluation's cost is unknown — the known slow shape is an uncounted
 //! OPTIONAL right side under a huge left side, which pays the value sets
-//! for no gain). Leaving a restriction out never changes a result.
+//! for no gain) — unless the restriction cannot reach a BGP of it at all
+//! (an OPTIONAL right side that is a BIND, VALUES, sub-SELECT, GRAPH,
+//! SERVICE or path: `restriction_reaches`), when no value set is built.
+//! Leaving a restriction out never changes a result.
 //!
 //! # Streaming
 //!
@@ -83,10 +86,11 @@
 //! order of the full evaluation — each index lists the triples of a fixed
 //! key in the order of the wider scan it narrows (`(s, o)` of a predicate
 //! narrowed to one subject is that subject's objects, ascending). Once the
-//! lookups have cost about one full evaluation (the first pattern's
-//! predicate count; the triple count for a predicate variable), the right
-//! side is evaluated in full with the same plan and probed for the
-//! remaining left solutions. A group's counted conjunct is restricted to
+//! lookups have cost about one full evaluation (the triples the first
+//! pattern matches with its own constants: its predicate's count, the
+//! count of a constant end, or the store's count), the right side is
+//! evaluated in full with the same plan and probed for the remaining left
+//! solutions. A group's counted conjunct is restricted to
 //! the values of the conjuncts materialized before it.
 //!
 //! [`sip_mode_on_this_thread`] switches all of it off (or makes it ignore
@@ -424,15 +428,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// The solutions of an OPTIONAL's right side `b` that the left
     /// solutions `left` need: restricted to the values every left solution
-    /// gives the variables `b` shares with them when that pays
-    /// ([`restriction_pays`]), else all of them.
+    /// gives the variables `b` shares with them when the restriction can
+    /// reach a BGP of `b` ([`restriction_reaches`](Self::restriction_reaches))
+    /// and pays ([`restriction_pays`]), else all of them.
     pub(super) fn eval_optional_right(
         &self,
         left: &[Binding],
         b: &GraphPattern,
         layout: &VarLayout,
     ) -> Vec<Binding> {
-        if !restriction_pays(self.exact_count(b, layout), left.len()) {
+        if !self.restriction_reaches(b)
+            || !restriction_pays(self.exact_count(b, layout), left.len())
+        {
             return self.eval_pattern(b, layout);
         }
         let r = Restriction::from_sources(&[left], &pattern_vars(b, layout), layout);
@@ -458,11 +465,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 rows.extend(self.eval_restricted(b, layout, r));
                 rows
             }
-            GraphPattern::Filter(filters, inner)
-                if !filters
-                    .iter()
-                    .any(|f| self.expr_is_volatile(f) || expr_has_exists(f)) =>
-            {
+            GraphPattern::Filter(filters, inner) if self.filters_pass_restriction(filters) => {
                 let mut rows = match inner.as_ref() {
                     GraphPattern::Bgp(tps) => {
                         let cons = self.filter_string_constraints(filters, layout);
@@ -488,6 +491,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             _ => self.eval_pattern(gp, layout),
         }
+    }
+
+    /// Whether [`eval_restricted`](Self::eval_restricted) can hand a
+    /// restriction down to a BGP of `gp` (a group counts: its counted
+    /// conjuncts take it). Building the value sets for a right side it
+    /// cannot reach — a BIND, VALUES, sub-SELECT, GRAPH, SERVICE or path —
+    /// would only cost a sort of the left side's values.
+    fn restriction_reaches(&self, gp: &GraphPattern) -> bool {
+        match gp {
+            GraphPattern::Bgp(_) | GraphPattern::Join(_, _) => true,
+            GraphPattern::Union(a, b) => self.restriction_reaches(a) || self.restriction_reaches(b),
+            GraphPattern::Filter(filters, inner) => {
+                self.filters_pass_restriction(filters) && self.restriction_reaches(inner)
+            }
+            GraphPattern::LeftJoin(a, _, _) | GraphPattern::Minus(a, _) => {
+                self.restriction_reaches(a)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a restriction passes through FILTER `filters`: each keeps or
+    /// drops a solution on its own, unless it calls a volatile function or
+    /// holds an EXISTS, whose evaluations would then differ.
+    fn filters_pass_restriction(&self, filters: &[Expr]) -> bool {
+        !filters
+            .iter()
+            .any(|f| self.expr_is_volatile(f) || expr_has_exists(f))
     }
 
     /// [`eval_bgp_constrained`](Self::eval_bgp_constrained) restricted by
