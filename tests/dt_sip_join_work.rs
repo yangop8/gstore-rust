@@ -338,15 +338,11 @@ fn per_row_lookups_are_budgeted_by_the_first_pattern_with_its_constants() {
     );
 }
 
-#[test]
-fn per_row_lookups_go_on_while_cheaper_than_the_later_steps_of_the_full_evaluation() {
-    // 2,000 entities of `:kind :common` with two scores each; 50 of them
-    // are tagged. The right side's full evaluation reads the 2,000 common
-    // ones and looks up the scores of each: 50 lookups (one per tagged
-    // left solution, and one more for its scores) are far cheaper, and
-    // must not stop after the first pattern's 2,000 entries (round-2
-    // review: budgeted by its first step alone they stopped after some 30
-    // left solutions and the full evaluation ran after all).
+/// 2,000 entities of `:kind :common` with two scores each, every
+/// `tag_every`-th of them tagged `:t`; the query looks up the kind and
+/// scores of the tagged ones in a streamed OPTIONAL. Returns the rows, the
+/// store reads and the work counters of a run in `mode`.
+fn tagged_common_scores(tag_every: usize, mode: SipMode) -> (usize, u64, EvalStats) {
     let mut dict = Dictionary::new();
     let iri = |s: &str| Term::iri(format!("http://ex/{s}"));
     let (kind, score, tag) = (
@@ -366,7 +362,7 @@ fn per_row_lookups_go_on_while_cheaper_than_the_later_steps_of_the_full_evaluati
             let value = dict.intern_term(&Term::plain_literal(format!("s{}", (e + k) % 10)));
             triples.push(IdTriple::new(id, score, value));
         }
-        if e % 40 == 0 {
+        if e % tag_every == 0 {
             triples.push(IdTriple::new(id, tag, t));
         }
     }
@@ -376,24 +372,32 @@ fn per_row_lookups_go_on_while_cheaper_than_the_later_steps_of_the_full_evaluati
         "{PREFIX}SELECT * WHERE {{ ?e :tag :t OPTIONAL {{ ?e :kind :common . ?e :score ?x }} }} LIMIT 100000"
     ))
     .unwrap();
-    let run = |mode: SipMode| -> (usize, u64, EvalStats) {
-        let _mode = sip_mode_on_this_thread(mode);
-        let counting = Counting {
-            inner: &store,
-            calls: Cell::new(0),
-            entries: Cell::new(0),
-            scans: Cell::new(0),
-        };
-        let ev = Evaluator::new(&dict, &counting).with_topk_options(TopKOptions::ALL);
-        let rows = match ev.evaluate(&q).unwrap() {
-            QueryResult::Select(rs) => rs.rows.len(),
-            other => panic!("unexpected result {other:?}"),
-        };
-        assert_eq!(ev.stats().streamed, 1);
-        (rows, counting.calls.get(), ev.stats())
+    let _mode = sip_mode_on_this_thread(mode);
+    let counting = Counting {
+        inner: &store,
+        calls: Cell::new(0),
+        entries: Cell::new(0),
+        scans: Cell::new(0),
     };
-    let (rows, calls, stats) = run(SipMode::Auto);
-    let (full_rows, full_calls, full_stats) = run(SipMode::Off);
+    let ev = Evaluator::new(&dict, &counting).with_topk_options(TopKOptions::ALL);
+    let rows = match ev.evaluate(&q).unwrap() {
+        QueryResult::Select(rs) => rs.rows.len(),
+        other => panic!("unexpected result {other:?}"),
+    };
+    assert_eq!(ev.stats().streamed, 1);
+    (rows, counting.calls.get(), ev.stats())
+}
+
+#[test]
+fn per_row_lookups_go_on_while_cheaper_than_the_later_steps_of_the_full_evaluation() {
+    // 50 tagged entities. The right side's full evaluation reads the 2,000
+    // common ones and looks up the scores of each: 50 lookups (one per
+    // tagged left solution, and one more for its scores) are far cheaper,
+    // and must not stop after the first pattern's 2,000 entries (round-2
+    // review: budgeted by its first step alone they stopped after some 30
+    // left solutions and the full evaluation ran after all).
+    let (rows, calls, stats) = tagged_common_scores(40, SipMode::Auto);
+    let (full_rows, full_calls, full_stats) = tagged_common_scores(40, SipMode::Off);
     assert_eq!((rows, full_rows), (100, 100));
     // Without the switch: about two reads per tagged entity, against one
     // per common entity for the full evaluation.
@@ -404,6 +408,23 @@ fn per_row_lookups_go_on_while_cheaper_than_the_later_steps_of_the_full_evaluati
     assert!(
         stats.bgp_bindings * 4 < full_stats.bgp_bindings,
         "{stats:?} vs {full_stats:?}"
+    );
+}
+
+#[test]
+fn per_row_lookups_charge_every_store_lookup_they_make() {
+    // Every entity is tagged: each left solution's lookup makes two store
+    // lookups (its kind, then its scores), as many as the full evaluation
+    // makes per entity. The lookups must stop once they have cost about one
+    // full evaluation — after about half the left solutions — so the query
+    // costs at most about twice the full evaluation's reads (round-2
+    // review: charged one lookup each, they ran on for nearly all of them).
+    let (rows, calls, _) = tagged_common_scores(1, SipMode::Auto);
+    let (full_rows, full_calls, _) = tagged_common_scores(1, SipMode::Off);
+    assert_eq!((rows, full_rows), (4000, 4000));
+    assert!(
+        calls < full_calls * 2 + full_calls / 8,
+        "{calls} store reads with lookups, {full_calls} without"
     );
 }
 

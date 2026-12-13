@@ -535,8 +535,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                                 GO
                             })?;
                             let work = self.stats().bgp_bindings.wrapping_sub(before);
-                            *spent = spent.saturating_add(LOOKUP_COST.saturating_add(work));
                             let handed = found.len() as u64;
+                            // The store lookups it made: one for the first
+                            // pattern, one for each solution of a step
+                            // before the last (all but the `handed` ones).
+                            let lookups = work.saturating_sub(handed).saturating_add(1);
+                            *spent = spent
+                                .saturating_add(lookups.saturating_mul(LOOKUP_COST))
+                                .saturating_add(work);
                             self.bump(|s| {
                                 s.join_probe_rows = s.join_probe_rows.wrapping_add(handed)
                             });
@@ -2052,10 +2058,11 @@ enum OptionalRight {
     /// Not set up yet.
     Unset,
     /// Looked up per left solution with one prepared plan (`sip`): the work
-    /// spent on the lookups so far (in posting-list entries: a lookup costs
-    /// `LOOKUP_COST`, each solution it extends one) and about the work of
-    /// one full evaluation (`lookup_budget`), after which the right side is
-    /// evaluated in full.
+    /// spent on the lookups so far (in posting-list entries: each store
+    /// lookup they make costs `LOOKUP_COST` — one for the first pattern and
+    /// one per solution of each step before the last — and each solution
+    /// they extend one) and about the work of one full evaluation
+    /// (`lookup_budget`), after which the right side is evaluated in full.
     Lookup {
         plan: BgpPlan,
         spent: u64,
