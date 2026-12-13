@@ -31,14 +31,15 @@
 //!     counts make cheaper);
 //!   - a variable without a set is not seeded at all — by either kind of
 //!     tree — where the seed cannot pay off:
-//!     - *declined (single)*: the plan cannot read the variable's set — it
-//!       occurs in one pattern only (when the plan search is the greedy one
-//!       — more than 14 patterns, or more than 64 variables in the query —:
-//!       in one subject/object slot, while another variable occupies two or
-//!       more). A seed would admit every value that pattern's scan gives
-//!       the variable (each has the edge, so its signature has the bit), so
-//!       the solutions **and the plan** are those of `Tree`: nothing changes
-//!       but the work;
+//!     - *declined (single)*: the plan cannot read the variable's set: it
+//!       occurs in one pattern only — or, when the plan search is the
+//!       greedy one (more than 14 patterns, or more than 64 variables in the
+//!       query), in one subject/object slot while another variable occupies
+//!       two or more. (Only subject/object slots count: a mixed variable's
+//!       predicate position binds another, hidden slot.) A seed would admit
+//!       every value that pattern's scan gives the variable (each has the
+//!       edge, so its signature has the bit), so the solutions **and the
+//!       plan** are those of `Tree`: nothing changes but the work;
 //!     - *declined (large)*: its seed could hold more than [`SEED_LIMIT`]
 //!       entities — the least, over its query's predicate bits, of the
 //!       store's distinct subjects (out-edges) or objects (in-edges) summed
@@ -270,9 +271,10 @@ pub struct VsStats {
     pub walked: u64,
     /// Tree walked to give a variable without candidates its first set.
     pub seeded: u64,
-    /// No first set given (by [`VsPolicy::Auto`]): the variable occurs in
-    /// one pattern only, so its set cannot change the plan or the
-    /// solutions.
+    /// No first set given (by [`VsPolicy::Auto`]): the plan cannot read
+    /// the variable's set (it occurs in one pattern only; see the
+    /// [module docs](self) for the greedy planner), so a set could change
+    /// neither the plan nor the solutions.
     pub declined_single: u64,
     /// No first set given (by [`VsPolicy::Auto`]): the store's bound on the
     /// seed exceeds [`SEED_LIMIT`].
