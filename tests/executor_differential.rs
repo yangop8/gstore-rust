@@ -523,6 +523,22 @@ const PROBES: &[(&str, &str)] = &[
     ("not-exists", "SELECT ?s WHERE { ?s <http://ex/name> ?n FILTER NOT EXISTS { ?s <http://ex/knows> <http://ex/carol> } }"),
     ("exists-outer-var", "SELECT ?s ?k WHERE { ?s <http://ex/knows> ?k FILTER EXISTS { ?k <http://ex/knows> ?s } }"),
     ("exists-optional-var", "SELECT ?s ?e WHERE { ?s <http://ex/name> ?n OPTIONAL { ?s <http://ex/email> ?e } FILTER(!BOUND(?e) || EXISTS { ?s <http://ex/age> ?a }) }"),
+    // sideways information passing: restricted OPTIONAL right sides and
+    // counted group conjuncts (src/query/sip.rs)
+    ("sip-optional-selective", "SELECT ?s ?k WHERE { ?s <http://ex/age> 25 OPTIONAL { ?s <http://ex/knows> ?k } }"),
+    ("sip-optional-object-key", "SELECT ?k ?s WHERE { ?k <http://ex/name> \"Carol\" OPTIONAL { ?s <http://ex/knows> ?k } }"),
+    ("sip-optional-all-var", "SELECT ?p ?o WHERE { ?s <http://ex/name> \"Bob\" OPTIONAL { ?s ?p ?o } }"),
+    ("sip-group-all-var", "SELECT ?p ?o WHERE { ?s <http://ex/name> \"Bob\" . { ?s ?p ?o } }"),
+    ("sip-group-counted-union", "SELECT ?s ?v WHERE { ?s <http://ex/age> ?a . { ?s <http://ex/knows> ?v } UNION { ?s <http://ex/score> ?v } }"),
+    ("sip-group-tied-counts", "SELECT ?s ?k ?a WHERE { { ?s <http://ex/knows> ?k } { ?s <http://ex/age> ?a } }"),
+    ("sip-optional-union-without-key", "SELECT ?s ?v WHERE { ?s <http://ex/age> 30 OPTIONAL { { ?s <http://ex/knows> ?v } UNION { ?x <http://ex/val> ?v } } }"),
+    ("sip-optional-not-well-designed", "SELECT ?s ?k ?e WHERE { ?s <http://ex/name> ?n OPTIONAL { ?s <http://ex/knows> ?k OPTIONAL { ?n <http://ex/email> ?e } } }"),
+    ("sip-optional-group", "SELECT ?s ?k ?a WHERE { ?s <http://ex/age> 25 OPTIONAL { { ?s <http://ex/knows> ?k } { ?k <http://ex/age> ?a } } }"),
+    ("sip-optional-graph-key", "SELECT ?g ?o WHERE { GRAPH ?g { ?s <http://ex/p> ?x } OPTIONAL { ?g <http://ex/created> ?o } }"),
+    ("sip-optional-computed-key", "SELECT ?k ?n WHERE { BIND(<http://ex/alice> AS ?k) OPTIONAL { ?k <http://ex/name> ?n } }"),
+    ("sip-optional-values-key", "SELECT ?k ?n WHERE { VALUES ?k { <http://ex/bob> <http://ex/zed> \"Bob\" } OPTIONAL { ?k <http://ex/name> ?n } }"),
+    ("sip-optional-empty-left", "SELECT ?s ?k WHERE { ?s <http://ex/age> 99 OPTIONAL { ?s <http://ex/knows> ?k } }"),
+    ("sip-optional-limit", "SELECT ?s ?k WHERE { ?s <http://ex/name> ?n OPTIONAL { ?s <http://ex/knows> ?k } } LIMIT 3"),
     // property paths and negated property sets (review sparqlconf#3, #4, #9, #13)
     ("path-plus", "SELECT ?x ?y WHERE { ?x <http://ex/p>+ ?y }"),
     ("path-star-const", "SELECT ?y WHERE { <http://ex/a> <http://ex/p>* ?y }"),
