@@ -1919,6 +1919,46 @@ impl DiskStore {
         Ok(out)
     }
 
+    /// The smallest predicate id `>= from` that has a triple: one POS seek.
+    pub(crate) fn try_next_predicate(&self, from: PredId) -> io::Result<Option<PredId>> {
+        let pager = self.read_pager();
+        let mut cursor = io(self.pos.cursor_ge(&pager, &be32(from)))?;
+        match io(cursor.next_entry(&pager))? {
+            None => Ok(None),
+            Some((k, _)) if k.len() == 12 => Ok(Some(id_at(k, 0))),
+            Some(_) => Err(to_io(malformed("an index key has the wrong length"))),
+        }
+    }
+
+    /// [`try_iter_all`](Self::try_iter_all) — every triple in `(p, s, o)`
+    /// order — handed to `f` until it breaks (`Ok(Break)` then), one
+    /// predicate at a time: each present predicate (found by a POS seek)
+    /// is read as [`try_so_by_p`](Self::try_so_by_p) reads it — its POS range
+    /// sorted to `(s, o)` — so a visitor that stops early reads only the
+    /// predicates it reached, and at most one predicate's pairs are held.
+    /// No lock is held while `f` runs. Run to the end this reads the triples
+    /// in POS order and sorts each predicate's, where `try_iter_all` reads
+    /// the SPO tree once and buckets — somewhat slower, but it never holds
+    /// all the triples (twice) in memory.
+    pub fn try_for_each_triple(
+        &self,
+        f: &mut crate::store::TripleVisitor<'_>,
+    ) -> io::Result<ControlFlow<()>> {
+        let mut from = Some(0);
+        while let Some(next) = from {
+            let Some(p) = self.try_next_predicate(next)? else {
+                break;
+            };
+            for (s, o) in self.try_so_by_p(p)? {
+                if f(IdTriple::new(s, p, o)).is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            from = p.checked_add(1);
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     pub fn try_triple_count(&self) -> io::Result<u64> {
         Ok(self.triple_count)
     }
@@ -2440,9 +2480,13 @@ impl DiskStore {
 /// the index ranges each pattern touches through the page cache rather than
 /// materializing the whole graph in memory. Every method delegates to the
 /// matching `try_*` (so answers come in the trait's contract order); a read
-/// error degrades to an empty answer here and is *not* reported. Evaluate over
+/// error degrades to an empty answer here and is *not* reported. The lazy
+/// scans (`for_each_*`) keep the trait's defaults over these methods, so they
+/// too see a failed read as an empty list. Evaluate over
 /// [`DiskSource`] (as [`DiskStore::query`]
-/// does) or `DiskTriples` to have read errors fail the statement (C2).
+/// does) or `DiskTriples` to have read errors fail the statement (C2) — and
+/// to have a full scan read one predicate at a time
+/// ([`try_for_each_triple`](DiskStore::try_for_each_triple)).
 impl TripleSource for DiskStore {
     fn exists(&self, s: u32, p: u32, o: u32) -> bool {
         self.try_exists(s, p, o).unwrap_or(false)
