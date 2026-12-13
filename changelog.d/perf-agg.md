@@ -13,8 +13,9 @@
   store's 32-bit count saturates, a larger count is streamed), over
   `?s ?p ?o` the store's triple count. Otherwise it counts the streamed
   solutions without storing them (a `COUNT(DISTINCT ?v)` keeps the set of
-  distinct ids; cancel flag polled every 1024 solutions; path copies still
-  charged to the path budget). Governed by `TopKOptions::early_termination`.
+  distinct ids, dictionary ids in a bitmap per id range; cancel flag polled
+  every 1024 solutions; path copies still charged to the path budget).
+  Governed by `TopKOptions::early_termination`.
 - Query performance: `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the ids the
   variable is bound to instead of decoding every term (predicate columns
   included); the count's term is interned once per value per query.
@@ -45,8 +46,9 @@
   `EvalStats::heap_topk` also counts the group-row heap.
 - New: `src/query/aggregate.rs` (child module of the evaluator, like
   `topk.rs`) with its unit tests `src/query/aggregate_tests.rs` (the plain
-  grouping and sorting kept as the reference; ~75 query shapes × 6
-  modifiers × 4 option settings × 6 random datasets compared row for row);
+  grouping and sorting kept as the reference; ~120 query shapes × 6
+  modifiers × 4 option settings × 6 random datasets compared row for row,
+  plus work-counter, cancel, path-budget and heap-boundary tests);
   `tests/dt_aggregate.rs` (every layout and inside a transaction with
   deletes and inserts; default options vs `TopKOptions::NONE`; second
   formulations taking the other code path; exact `COUNT(*)`; work-counter
@@ -120,6 +122,62 @@ histogram 492 → 39 ms, GROUP BY LIMIT > groups 487 → 41 ms, top-10 actors
 3.76 s → 369 ms, all actors sorted 3.80 → 1.04 s, top-100 voted titles
 64 → 45 ms, titles sorted by year, title 1.21 s → 483 ms.
 
+Review (round 2), one session 19:46–21:45, same machine and commands.
+**branch-r2** = perf/agg 2ed8a21 (count-only SELECTs streamed),
+**branch-final** = 3e0320b (plus the bitmap set of a streamed
+`COUNT(DISTINCT)`; later commits only change this fragment), both built
+like base-1.99 (`cargo +1.99.1 build --release --locked -p gstore --bins`,
+`CARGO_PROFILE_RELEASE_DEBUG=0`). Snapshot `--all --warm 3`, all 38
+answers OK on every binary; runs back to back (base-1.99 19:46 load 5.5,
+branch-r2 19:59 load 8–10, base-1.89 20:47 load 1.3–1.6, branch-final
+21:42 load 4.5–8):
+
+| query | base-1.89 | base-1.99 | branch-r2 | branch-final |
+|---|---|---|---|---|
+| q11 | 7315 ms | 7353 ms | 913 ms | 843 ms |
+| q12 | 426 ms | 440 ms | 0.156 ms | 0.157 ms |
+| q13 | 700 ms | 703 ms | 231 ms | 226 ms |
+| q14 | 391 ms | 379 ms | 284 ms | 259 ms |
+| x02 | 47.4 ms | 50.6 ms | 49.6 ms | 48.7 ms |
+| x03 | 687 ms | 680 ms | 692 ms | 630 ms |
+| x05 | 509 ms | 500 ms | 170 ms | 174 ms |
+| x09 | 7716 ms | 7334 ms | 2155 ms | 2234 ms |
+| x10 | 7345 ms | 7230 ms | 1036 ms | 1096 ms |
+
+VmHWM after `--all`: base-1.89 8686 MiB, base-1.99 8681 MiB, branch-r2
+6172 MiB, branch-final 6160 MiB. x10 (`COUNT(DISTINCT ?p)` over all
+triples) was 2.3 s before the review (it still materialized).
+
+The branch runs had the untouched queries up to 17 % slower (q04, x08):
+load. Interleaved recheck with the kit's server and client (each binary
+in turn: base-1.99, branch-r2, base-1.99, branch-r2; warm 3; load 1.1;
+20:53): q04 1005 / 1024 vs 1023 / 1001 ms, q05 3796 / 3775 vs 3900 /
+3824, x08 12933 / 12804 vs 13253 / 12884, x11 2147 / 2162 vs 2287 / 2180,
+a03 8194 / 8165 vs 8479 / 8253, q02, q10, q17 within 4 %; x03 719 / 697
+vs 585 / 595 ms.
+
+Interleaved, the targets and 30 extra shapes on the kit's predicates
+(counts over joins, OPTIONAL, UNION, MINUS, sub-SELECTs; GROUP BY with
+ORDER BY … LIMIT; ORDER BY … LIMIT / OFFSET without grouping), answers
+identical on every binary (20:12–20:28, load 6 → 3), base-1.99 runs vs
+branch-r2 runs: q11 7627 / 7212 vs 835 / 785 ms, x09 7443 / 7177 vs
+2069 / 1907, x10 7744 / 7025 vs 1095 / 1029; the streaming heap's shapes
+(two keys with OFFSET 300000; DESC key with LIMIT 50000; one key LIMIT
+10) 1672 / 1603 vs 1620 / 1576, 733 / 676 vs 613 / 608, 1465 / 1310 vs
+1326 / 1271 ms; no shape slower than base-1.99. One shape slower than
+before the review: `COUNT(DISTINCT ?s)` over all triples, 2.7 s
+materialized, 4.4 s streamed (a hash set filled out of order), hence the
+bitmaps: interleaved (21:17, load 5.5), branch-r2 vs branch-final,
+`COUNT(DISTINCT ?s)` over all triples 4440 / 4316 vs 1015 / 1000 ms
+(base-1.99 8186), `COUNT(DISTINCT ?o)` 3495 / 3184 vs 1128 / 1126, x10
+1117 / 1106 vs 1021 / 1041, every other count shape equal or faster.
+
+Disk layout, Stream mode (`--mode stream --warm 3`, load 1.3–3,
+20:28–20:42), base-1.99 → branch-r2: q11 12223 → 747 ms, q12 638 →
+0.166 ms, q13 2446 → 134 ms, q14 1406 → 409 ms, x02 5.12 → 5.30 ms, x03
+757 → 487 ms, x05 1919 → 87.6 ms, x09 12908 → 3955 ms, x10 8084 →
+1859 ms; server VmHWM 5449 → 1084 MiB.
+
 Not measured: the RocksDB layout (`--rocks`; the branch binaries were built
 without the feature) — covered by `tests/dt_aggregate.rs` with
 `--features rocksdb`.
@@ -145,6 +203,18 @@ without the feature) — covered by `tests/dt_aggregate.rs` with
   dictionary: on a store whose dictionary read fails (contract C2), a query
   whose failing term sits only in a skipped key now answers where the
   plain path failed — as early termination already does for `LIMIT`.
+- Review (round 2), checked and kept: two mutants of the count code
+  survive because no input reaches them — a bound id that names no term,
+  and a synthetic id in a predicate-only column (only triple patterns
+  bind such a column); the checks stay as defence. Every other mutant
+  tried (cancel poll, alias check, trailing `VALUES`, `COUNT(DISTINCT *)`,
+  purity of keys, the heap thresholds) fails a test.
+- Seen in the review, before this package and not changed by it: a
+  stateful user function used both as a SELECT expression and as an
+  `ORDER BY … LIMIT` key is called in a different order by the streaming
+  heap (per solution) than by the full evaluation (all projections, then
+  all keys); `SELECT (COUNT(?p) AS ?p)` over a predicate variable (an alias
+  SPARQL forbids) renders the count with the predicate column's flag.
 - For the integrator: the "Query performance" CHANGELOG section should say
   that this package changes no answer and no row order (order_changes:
   none).
