@@ -955,6 +955,10 @@ impl LastKey {
     }
 }
 
+/// A scan's visitor: called with each `(key, value)`; `Ok(false)` stops the
+/// scan, an error ends it.
+type KeyVisitor<'f> = dyn FnMut(&[u8], &[u8]) -> std::result::Result<bool, String> + 'f;
+
 /// Visit the keys of `it` from `start` (an empty `start`: the first key) as
 /// long as they begin with `prefix`, until `f` returns `Ok(false)` or an
 /// error, recording each visited key in `last`. `Ok(true)` when the range
@@ -967,7 +971,7 @@ fn visit_range(
     prefix: &[u8],
     incomplete_resumes: bool,
     last: &mut LastKey,
-    f: &mut dyn FnMut(&[u8], &[u8]) -> std::result::Result<bool, String>,
+    f: &mut KeyVisitor<'_>,
 ) -> std::result::Result<bool, ScanError> {
     if start.is_empty() {
         it.seek_to_first();
