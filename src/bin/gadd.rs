@@ -27,9 +27,25 @@
 //! counted and logged to `<db_name>.db/parse_error.log`; `--strict` stops at
 //! the first one instead (what was inserted before it is kept and saved).
 //!
-//! Any database layout is accepted ([`Database::open`] detects it): for an
-//! in-memory snapshot the database is re-saved; for an on-disk (`gbuild --disk`)
-//! or RocksDB database the change is written through to its store.
+//! Any database layout is accepted ([`Database::open_with`] detects it): for
+//! an in-memory snapshot the database is re-saved; for an on-disk (`gbuild
+//! --disk`) or RocksDB database the change is written through to its store.
+//!
+//! An on-disk database is opened in **Stream** mode
+//! ([`DiskQueryMode::Stream`], see [`default_open_options_preferring`]):
+//! the open loads neither the dictionary nor the default graph into memory
+//! and rebuilds no stale VS-tree (unless `GSTORE_VSTREE_ON_OPEN=on` asks
+//! for it), and the change is written to the on-disk store by id.
+//! `GSTORE_DISK_QUERY_MODE=memory` opens it in Materialize mode instead, as
+//! earlier versions did: the dictionary and the default graph are loaded
+//! into memory first, and a stale `vstree.kv` is rebuilt at the open. In
+//! either mode the database's VS-tree (`vstree.kv`) is marked stale only
+//! when the default graph changes — the only graph it indexes; a stale one
+//! is rebuilt by the next Materialize-mode open, or a Stream-mode open with
+//! `vstree_on_open` (`GSTORE_VSTREE_ON_OPEN`, a server's `[storage]
+//! vstree_on_open`), and until then Stream mode evaluates queries without
+//! it. Both modes insert the same statements; a term new to the store may get
+//! another id in one than in the other (no query result depends on it).
 //!
 //! Exit status: 0 inserted, 1 failed, 2 invalid arguments; `-h`/`--help`.
 
@@ -38,9 +54,10 @@ mod cli;
 
 use std::process::ExitCode;
 
+use gstore::db::default_open_options_preferring;
 use gstore::parser::import::{self, ImportOptions, ParseErrorLog};
 use gstore::zipio::ZipLimits;
-use gstore::{db_dir_for, Database};
+use gstore::{db_dir_for, Database, DiskQueryMode};
 
 const TOOL: cli::Tool = cli::Tool {
     name: "gadd",
@@ -111,7 +128,9 @@ fn main() -> ExitCode {
     }
     let dir = db_dir_for(&name);
 
-    let mut db = match Database::open(&dir) {
+    // Stream mode unless the environment asks for another (see above).
+    let options = default_open_options_preferring(DiskQueryMode::Stream);
+    let mut db = match Database::open_with(&dir, &options) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("cannot load database '{dir}': {e}");
