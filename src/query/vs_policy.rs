@@ -57,7 +57,14 @@
 //!       only when it is smaller than one of the variable's distinct-value
 //!       statistics) lead the search to another plan. A `LIMIT` / `OFFSET`
 //!       over an unspecified order may then select a different, equally
-//!       valid slice;
+//!       valid slice. The decline saves the seed's cost and gives up its
+//!       pruning, which costs time where that pruning was large — mainly
+//!       two populations above the limit that barely overlap (`?x :p ?a .
+//!       ?x :q ?b` where few subjects have both predicates): the seed would
+//!       have cut the first scan to the overlap, without it the BGP scans
+//!       one population in full (the same answers, more time). Probing a
+//!       deterministic sample of the cheapest bit's entities could tell
+//!       that shape apart (not done);
 //!   - everything else (an in-memory tree's probes and walks) as `Tree`.
 //!
 //!   Wherever both compute a set (every variable but the declined ones), on
