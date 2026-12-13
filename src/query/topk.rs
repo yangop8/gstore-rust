@@ -59,7 +59,11 @@
 //! several keys, SELECT aliases) and ties are broken by the position of the
 //! solution in the WHERE solution sequence, which is what the full path's
 //! stable sort does. With `DISTINCT`, the heap holds the best distinct
-//! projected rows, each ranked by its best occurrence.
+//! projected rows, each ranked by its best occurrence. Without `DISTINCT`,
+//! when no key has an effect besides its value (no `EXISTS`, IRI call,
+//! `BNODE`, `RAND`, … — see the `aggregate` module), a solution's keys are
+//! computed lazily: a later key only while the earlier ones tie with the
+//! worst solution kept.
 //!
 //! # DP-B
 //!
@@ -1160,6 +1164,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         ctx: &OrderCtx<'_>,
         k: usize,
     ) -> Vec<Binding> {
+        // Keys without effects are computed lazily: a later key only while
+        // the earlier ones tie with the worst solution kept (module
+        // `aggregate`). Any other key is computed for every solution.
+        if ctx.order_by.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+            let mut top = self.top_rows(k, ctx.order_by, &ctx.full, false);
+            let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+                self.order_extend(ctx, &mut b);
+                self.push_top(&mut top, b, &ctx.full);
+                GO
+            });
+            return top.into_rows();
+        }
         let mut heap = BinaryHeap::with_capacity(k.min(1024) + 1);
         let mut seq = 0u64;
         let _ = self.stream_pattern(pattern, layout, &mut |mut b| {

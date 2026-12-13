@@ -100,6 +100,14 @@
 //! nor above 1024 rows unless it keeps at most an eighth of the possible
 //! rows (`group_heap_pays`). [`TopKOptions::bounded_heap`] governs it, and
 //! [`EvalStats::heap_topk`] counts it.
+//!
+//! The streaming executor's heap for `ORDER BY … LIMIT` without grouping
+//! (`topk`) keeps its best solutions in the same structure when every key
+//! is pure, so a solution that loses on its first key is never asked for
+//! the others (`ORDER BY DESC(?votes) ?title LIMIT k` decodes a title only
+//! for a solution tied on the votes). It keeps no `KeyMemo` there: the
+//! solutions are not stored, and a memo would grow with the distinct ids
+//! instead of with `k`.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -297,9 +305,22 @@ pub(super) struct TopRows<'q> {
     k: usize,
     order_by: &'q [OrderCondition],
     sources: Vec<KeySource<'q>>,
-    memos: Vec<KeyMemo>,
+    /// One per key when a bare variable's keys are memoized per id (group
+    /// rows), none when they are computed per row (streamed solutions).
+    memos: Option<Vec<KeyMemo>>,
     heap: BinaryHeap<Ranked>,
     seq: u64,
+}
+
+impl TopRows<'_> {
+    /// The rows kept, best first.
+    pub(super) fn into_rows(self) -> Vec<Binding> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|r| r.row)
+            .collect()
+    }
 }
 
 /// A key of a candidate row, as computed so far: memoized or its own.
@@ -342,7 +363,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut n = 0u64;
                 let _ = self.stream_pattern(pattern, layout, &mut |_| {
                     n += 1;
-                    if n % COUNT_POLL == 0 && self.cancelled() {
+                    if n.is_multiple_of(COUNT_POLL) && self.cancelled() {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
@@ -690,16 +711,29 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match heap {
             Some(k) => {
                 self.bump(|s| s.heap_topk += 1);
-                GroupRows::Best(Box::new(TopRows {
-                    k,
-                    order_by,
-                    sources: key_sources(order_by, glayout),
-                    memos: order_by.iter().map(|_| KeyMemo::default()).collect(),
-                    heap: BinaryHeap::with_capacity(k.min(HEAP_SMALL) + 1),
-                    seq: 0,
-                }))
+                GroupRows::Best(Box::new(self.top_rows(k, order_by, glayout, true)))
             }
             None => GroupRows::All(Vec::new()),
+        }
+    }
+
+    /// An empty heap of the best `k` rows of `layout` by `order_by`, whose
+    /// keys must all be pure ([`order_key_is_pure`](Self::order_key_is_pure));
+    /// `memoize`: compute a bare variable's key once per id.
+    pub(super) fn top_rows<'q>(
+        &self,
+        k: usize,
+        order_by: &'q [OrderCondition],
+        layout: &VarLayout,
+        memoize: bool,
+    ) -> TopRows<'q> {
+        TopRows {
+            k,
+            order_by,
+            sources: key_sources(order_by, layout),
+            memos: memoize.then(|| order_by.iter().map(|_| KeyMemo::default()).collect()),
+            heap: BinaryHeap::with_capacity(k.min(HEAP_SMALL) + 1),
+            seq: 0,
         }
     }
 
@@ -731,12 +765,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 all
             }
-            GroupRows::Best(top) => top
-                .heap
-                .into_sorted_vec()
-                .into_iter()
-                .map(|r| r.row)
-                .collect(),
+            GroupRows::Best(top) => top.into_rows(),
         }
     }
 
@@ -744,23 +773,36 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn top_key(
         &self,
         sources: &[KeySource<'_>],
-        memos: &mut [KeyMemo],
+        memos: &mut Option<Vec<KeyMemo>>,
         j: usize,
         row: &Binding,
         layout: &VarLayout,
     ) -> Got {
-        match sources[j] {
-            KeySource::Column { col, is_pred } => {
-                Got::Memo(self.memo_key(&mut memos[j], row.get(col).copied().flatten(), is_pred))
+        let id = |col: usize| row.get(col).copied().flatten();
+        match (&sources[j], memos) {
+            (&KeySource::Column { col, is_pred }, Some(memos)) => {
+                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred))
             }
-            KeySource::Expr(e) => Got::Own(order_key_tuple(&self.eval_value(e, row, layout))),
+            (&KeySource::Column { col, is_pred }, None) => Got::Own(order_key_tuple(
+                &id(col).and_then(|id| self.id_to_value(id, is_pred)),
+            )),
+            (KeySource::Expr(e), _) => Got::Own(order_key_tuple(&self.eval_value(e, row, layout))),
+        }
+    }
+
+    /// The key a [`top_key`](Self::top_key) result stands for.
+    fn got_key<'k>(memos: &'k Option<Vec<KeyMemo>>, j: usize, got: &'k Got) -> &'k OrderKey {
+        match (got, memos) {
+            (Got::Own(k), _) => k,
+            (Got::Memo(i), Some(memos)) => &memos[j].keys[*i],
+            (Got::Memo(_), None) => unreachable!("a memoized key without memos"),
         }
     }
 
     /// Offer `row` to the heap: kept if it is among the best `k` so far,
     /// its keys computed only as far as the comparison with the worst row
     /// kept needs them (see the module docs).
-    fn push_top(&self, top: &mut TopRows<'_>, row: Binding, layout: &VarLayout) {
+    pub(super) fn push_top(&self, top: &mut TopRows<'_>, row: Binding, layout: &VarLayout) {
         let TopRows {
             k,
             order_by,
@@ -782,11 +824,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let mut ord = Ordering::Equal;
             for j in 0..order_by.len() {
                 let key = self.top_key(sources, memos, j, &row, layout);
-                let mine = match &key {
-                    Got::Memo(i) => &memos[j].keys[*i],
-                    Got::Own(k) => k,
-                };
-                ord = worst.key[j].compare(mine);
+                ord = worst.key[j].compare(Self::got_key(memos, j, &key));
                 got.push(key);
                 if ord != Ordering::Equal {
                     break;
@@ -807,8 +845,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .enumerate()
             .map(|(j, (g, cond))| {
                 let k = match g {
-                    Got::Memo(i) => memos[j].keys[i].clone(),
                     Got::Own(k) => k,
+                    memoized => Self::got_key(memos, j, &memoized).clone(),
                 };
                 Dir::new(k, cond.descending)
             })
