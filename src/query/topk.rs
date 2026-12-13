@@ -37,8 +37,9 @@
 //!   side binds: its plan, prepared once, runs depth first from each left
 //!   solution, which yields the right solutions compatible with it in the
 //!   full evaluation's order, until these lookups have cost about one full
-//!   evaluation — then the right side is evaluated in full after all
-//!   (sideways information passing, see `sip`).
+//!   evaluation (what its first two steps surely cost) — then the right
+//!   side is evaluated in full after all (sideways information passing,
+//!   see `sip`).
 //! * **A group of several conjuncts** (`{ … } { … }`, a BGP next to
 //!   `VALUES`, a sub-SELECT, a path, …) — each conjunct is evaluated in full,
 //!   because their sizes decide the join order, except one the store counts
@@ -760,15 +761,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             PreparedBgp::Plan(p)
                 if p.exec.tree.is_none() && mixed_slots(&p.plans, layout).is_empty() =>
             {
-                p.exec.order.first().map(|&i| &p.plans[i])
+                p.exec.order.first().map(|&i| (p, &p.plans[i]))
             }
             _ => None,
         };
         let seeded = |slot: &Slot| matches!(slot, Slot::Var(v) if avars.contains(v));
         let budget = match first {
-            Some(first) if seeded(&first.s) || seeded(&first.o) => match sip::mode() {
+            Some((p, first)) if seeded(&first.s) || seeded(&first.o) => match sip::mode() {
                 sip::SipMode::Always => u64::MAX,
-                _ => self.lookup_budget(first),
+                _ => self.lookup_budget(first, &p.cands, p.exec.order.len()),
             },
             _ => return OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
         };
@@ -782,23 +783,39 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// About the work of one full evaluation of a right side whose plan
-    /// starts with `first` (an end of it bound by the left side), in
-    /// posting-list entries: the triples `first` matches with its own
-    /// constants, which the full evaluation's first step reads (exact
-    /// counts, contract C1 of [`TripleSource`]; the predicate's count when
-    /// only the predicate is constant, the store's count when nothing is).
-    /// A constant end counts: the full evaluation of `?m :kind :rare` reads
-    /// the subjects of `:rare`, not every `:kind` triple.
-    fn lookup_budget(&self, first: &PatPlan) -> u64 {
-        match (&first.s, &first.p, &first.o) {
+    /// About the work of one full evaluation of a right side whose
+    /// left-deep plan of `patterns` patterns starts with `first` (an end of
+    /// it bound by the left side; `cands`: the plan's candidate sets), in
+    /// the units the lookups are charged in (posting-list entries, a lookup
+    /// `LOOKUP_COST`), counting only what that evaluation surely does:
+    ///
+    /// - its first step reads the triples `first` matches with its own
+    ///   constants (exact counts, contract C1 of [`TripleSource`]; the
+    ///   predicate's count when only the predicate is constant, the store's
+    ///   count when nothing is). A constant end counts: the full evaluation
+    ///   of `?m :kind :rare` reads the subjects of `:rare`, not every
+    ///   `:kind` triple;
+    /// - its second step looks up each solution of the first
+    ///   ([`first_step_solutions`]).
+    ///
+    /// Later steps are not counted, so this stays below the full
+    /// evaluation's work (unless candidate sets from the other patterns let
+    /// its first step read fewer triples): the per-solution lookups stop
+    /// before they cost much more than evaluating in full.
+    fn lookup_budget(&self, first: &PatPlan, cands: &Candidates, patterns: usize) -> u64 {
+        let reads = match (&first.s, &first.p, &first.o) {
             (Slot::Const(s), Slot::Const(p), _) => self.store.count_o_by_sp(*s, *p),
             (_, Slot::Const(p), Slot::Const(o)) => self.store.count_s_by_po(*p, *o),
             (_, Slot::Const(p), _) => self.store.pred_card(*p) as u64,
             (Slot::Const(s), _, _) => self.store.count_po_by_s(*s),
             (_, _, Slot::Const(o)) => self.store.count_ps_by_o(*o),
             _ => self.store.triple_count(),
+        };
+        if patterns < 2 {
+            return reads;
         }
+        let lookups = first_step_solutions(first, cands, reads);
+        reads.saturating_add(lookups.saturating_mul(LOOKUP_COST))
     }
 
     /// [`eval_path_join`](Self::eval_path_join), depth first: the first
@@ -1998,6 +2015,37 @@ fn tree_leaves(tree: &JoinTree, out: &mut Vec<usize>) {
     }
 }
 
+/// At most the number of solutions the first step of a plan yields whose
+/// first pattern is `first` and matches `reads` triples with its own
+/// constants (`cands`: the plan's candidate sets): all of them when no
+/// variable of `first` has a candidate set; the candidates of its one
+/// variable when its other two positions are constant (every constant
+/// edge of a variable is intersected into its set, so each candidate is
+/// one of those triples); else 0 (not known without reading).
+fn first_step_solutions(first: &PatPlan, cands: &Candidates, reads: u64) -> u64 {
+    let var = |slot: &Slot| match slot {
+        Slot::Var(v) => Some(*v),
+        Slot::Const(_) => None,
+    };
+    let (s, p, o) = (var(&first.s), var(&first.p), var(&first.o));
+    if (s.is_some() && (s == o || s == p)) || (p.is_some() && p == o) {
+        // A repeated variable keeps only some of the triples.
+        return 0;
+    }
+    let constrained: Vec<usize> = [s, p, o]
+        .into_iter()
+        .flatten()
+        .filter(|v| cands.contains_key(v))
+        .collect();
+    match (constrained.as_slice(), s, p, o) {
+        ([], ..) => reads,
+        ([v], Some(_), None, None) | ([v], None, None, Some(_)) => {
+            cands.get(v).map_or(0, |set| set.len() as u64)
+        }
+        _ => 0,
+    }
+}
+
 /// The right side of a streamed OPTIONAL, set up on its first left
 /// solution ([`Evaluator::optional_right`]).
 enum OptionalRight {
@@ -2006,7 +2054,8 @@ enum OptionalRight {
     /// Looked up per left solution with one prepared plan (`sip`): the work
     /// spent on the lookups so far (in posting-list entries: a lookup costs
     /// `LOOKUP_COST`, each solution it extends one) and about the work of
-    /// one full evaluation, after which the right side is evaluated in full.
+    /// one full evaluation (`lookup_budget`), after which the right side is
+    /// evaluated in full.
     Lookup {
         plan: BgpPlan,
         spent: u64,
@@ -2927,5 +2976,27 @@ mod tests {
         assert_eq!(order("ABS(?x)"), None);
         assert_eq!(order("?nope + 1"), None);
         assert_eq!(order("?x * 4294967297"), None, "coefficient bound");
+    }
+
+    #[test]
+    fn first_step_solutions_never_exceed_what_the_first_pattern_yields() {
+        let v = Slot::Var;
+        let c = Slot::Const;
+        let pat = |s, p, o| PatPlan { s, p, o };
+        let mut cands = Candidates::default();
+        cands.insert(0, vec![3, 5, 9]);
+        // No candidate set on its variables: every triple it matches.
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), v(2)), &cands, 40), 40);
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), c(7)), &cands, 40), 40);
+        // One variable, the others constant: its candidates, each one of the
+        // matched triples.
+        assert_eq!(first_step_solutions(&pat(v(0), c(2), c(7)), &cands, 40), 3);
+        assert_eq!(first_step_solutions(&pat(c(7), c(2), v(0)), &cands, 40), 3);
+        // A candidate set on one of two variables, or a repeated variable:
+        // not known.
+        assert_eq!(first_step_solutions(&pat(v(0), c(2), v(1)), &cands, 40), 0);
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), v(0)), &cands, 40), 0);
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), v(1)), &cands, 40), 0);
+        assert_eq!(first_step_solutions(&pat(v(1), v(1), c(7)), &cands, 40), 0);
     }
 }

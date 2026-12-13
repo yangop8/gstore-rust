@@ -86,12 +86,16 @@
 //! order of the full evaluation — each index lists the triples of a fixed
 //! key in the order of the wider scan it narrows (`(s, o)` of a predicate
 //! narrowed to one subject is that subject's objects, ascending). Once the
-//! lookups have cost about one full evaluation (the triples the first
-//! pattern matches with its own constants: its predicate's count, the
-//! count of a constant end, or the store's count), the right side is
+//! lookups have cost about one full evaluation, the right side is
 //! evaluated in full with the same plan and probed for the remaining left
-//! solutions. A group's counted conjunct is restricted to
-//! the values of the conjuncts materialized before it.
+//! solutions. The estimate counts what the full evaluation surely does:
+//! its first step reads the triples the first pattern matches with its own
+//! constants (its predicate's count, the count of a constant end, or the
+//! store's count), and its second step looks up each solution of the first
+//! (counted only where the candidate sets tell how many there are). Later
+//! steps are not counted, so the lookups seldom cost much more than one
+//! full evaluation before the switch. A group's counted conjunct is
+//! restricted to the values of the conjuncts materialized before it.
 //!
 //! [`sip_mode_on_this_thread`] switches all of it off (or makes it ignore
 //! the payoff rule) for tests and benchmarks.
