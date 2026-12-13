@@ -23,7 +23,9 @@
 //!   only as far as solutions are taken; no intermediate result), a bushy
 //!   plan streams its left operand and probes the materialized right one.
 //!   Both use the plan the full evaluation would use (same candidates, same
-//!   plan cache).
+//!   plan cache). `ASK` / `EXISTS` of a lone all-variable pattern
+//!   `{ ?s ?p ?o }` reads no triple at all: it holds exactly when the
+//!   store's triple count is not zero.
 //!   A BGP with a *mixed* variable (a predicate variable also bound as a
 //!   subject/object, see `VarLayout::pred_alias`) runs its left-deep order
 //!   depth first with the same id translation as `eval_mixed_pipeline`.
@@ -347,7 +349,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     // ---- early termination ---------------------------------------------
 
     /// Whether `gp` has a solution — for `ASK` and `EXISTS`: stops at the
-    /// first one when early termination is on.
+    /// first one when early termination is on. With it on, a lone
+    /// all-variable pattern `{ ?s ?p ?o }` (three distinct variables, after
+    /// `EXISTS` substituted the outer solution's values) is answered by the
+    /// store's exact triple count, without a scan.
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
         // Only existence matters: a property path hands each pair out once.
         let _sets = self.path_set_mode(true);
@@ -355,6 +360,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return !self.eval_pattern(gp, layout).is_empty();
         }
         self.bump(|s| s.streamed += 1);
+        if all_variable_triple(gp) {
+            return self.store.triple_count() > 0;
+        }
         let mut found = false;
         let _ = self.stream_pattern(gp, layout, &mut |_| {
             found = true;
@@ -1838,6 +1846,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             out.extend(combos.into_iter().map(|c| (w, c)));
         }
         out
+    }
+}
+
+/// Whether `gp` is a single triple pattern of three distinct variables —
+/// `{ ?s ?p ?o }`, which has a solution exactly when the store holds a
+/// triple (no constant, no repeated variable, no candidate set to meet).
+fn all_variable_triple(gp: &GraphPattern) -> bool {
+    let GraphPattern::Bgp(tps) = gp else {
+        return false;
+    };
+    let [tp] = tps.as_slice() else {
+        return false;
+    };
+    match (&tp.subject, &tp.predicate, &tp.object) {
+        (PatternTerm::Var(s), PatternTerm::Var(p), PatternTerm::Var(o)) => {
+            s != p && s != o && p != o
+        }
+        _ => false,
     }
 }
 
