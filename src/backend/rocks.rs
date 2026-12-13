@@ -955,31 +955,37 @@ impl LastKey {
     }
 }
 
-/// A scan's visitor: called with each `(key, value)`; `Ok(false)` stops the
-/// scan, an error ends it.
-type KeyVisitor<'f> = dyn FnMut(&[u8], &[u8]) -> std::result::Result<bool, String> + 'f;
-
 /// Visit the keys of `it` from `start` (an empty `start`: the first key) as
 /// long as they begin with `prefix`, until `f` returns `Ok(false)` or an
 /// error, recording each visited key in `last`. `Ok(true)` when the range
 /// ended or `f` stopped; `Ok(false)` when `incomplete_resumes` and the
 /// iterator gave up with an `Incomplete` status (too many deleted keys in
 /// one step: the caller resumes after `last`).
-fn visit_range(
+///
+/// Generic and inlined, like the loop it replaced, so the visitor of a
+/// full scan (`iter_all`: every key of the store) is inlined into it; an
+/// empty `prefix` is not compared at all (a `bcmp` call per key in a
+/// profile of such a scan).
+#[inline]
+fn visit_range<F>(
     it: &mut DBRawIterator<'_>,
     start: &[u8],
     prefix: &[u8],
     incomplete_resumes: bool,
     last: &mut LastKey,
-    f: &mut KeyVisitor<'_>,
-) -> std::result::Result<bool, ScanError> {
+    f: &mut F,
+) -> std::result::Result<bool, ScanError>
+where
+    F: FnMut(&[u8], &[u8]) -> std::result::Result<bool, String>,
+{
     if start.is_empty() {
         it.seek_to_first();
     } else {
         it.seek(start);
     }
+    let bounded = !prefix.is_empty();
     while let Some((k, v)) = it.item() {
-        if !k.starts_with(prefix) || !f(k, v).map_err(ScanError::Visit)? {
+        if (bounded && !k.starts_with(prefix)) || !f(k, v).map_err(ScanError::Visit)? {
             return Ok(true);
         }
         last.set(k);
