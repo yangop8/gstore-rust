@@ -162,6 +162,11 @@ const QUERIES: &[&str] = &[
     "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :rating ?r } } LIMIT 7",
     "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :rating ?r } } ORDER BY ?d OFFSET 2 LIMIT 5",
     "ASK { ?f :director :d1 OPTIONAL { ?f :rating ?r } FILTER(!BOUND(?r)) }",
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :genre :G1 . ?f :rating ?r } } LIMIT 20",
+    "SELECT * WHERE { VALUES (?f ?d) { (:f1 UNDEF) (UNDEF :d1) (:f300 :d1) } OPTIONAL { ?f :director ?d } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { SELECT ?f ?r WHERE { ?f :rating ?r } LIMIT 2 } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { GRAPH ?g { ?f :rating ?r } } }",
+    "SELECT * WHERE { ?x :name \"N1\" OPTIONAL { ?s ?p ?x } }",
 ];
 
 /// Restores the thread's streaming hook — also when a query panics.

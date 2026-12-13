@@ -10,13 +10,14 @@
 //! SELECT streamed), without and with a VS-tree — and all runs must give
 //! the reference's rows in the reference's order.
 //!
-//! The randomized test generates small datasets and nested queries over
-//! them; the adversarial test runs hand-written shapes over a crafted
-//! dataset (not-well-designed nested OPTIONALs, UNION branches without the
-//! key, literal / IRI / computed / graph-name keys, duplicate and partly
-//! unbound left solutions, tied counts, EXISTS and sub-SELECTs, ORDER BY
-//! ties, OFFSET). The work the restriction saves is checked in
-//! `tests/dt_sip_join_work.rs`, the storage layouts in
+//! The randomized tests generate small datasets and nested queries over
+//! them (the second one also with mixed variables, VALUES rows with UNDEF
+//! and sub-SELECTs with LIMIT); the adversarial test runs hand-written
+//! shapes over a crafted dataset (not-well-designed nested OPTIONALs, UNION
+//! branches without the key, literal / IRI / computed / graph-name keys,
+//! duplicate and partly unbound left solutions, tied counts, EXISTS and
+//! sub-SELECTs, ORDER BY ties, OFFSET). The work the restriction saves is
+//! checked in `tests/dt_sip_join_work.rs`, the storage layouts in
 //! `tests/dt_sip_join_layouts.rs`.
 
 use std::collections::BTreeMap;
@@ -244,8 +245,18 @@ fn var(rng: &mut Rng) -> String {
 }
 
 /// A random triple pattern: mostly `?x :pK ?y`, sometimes with a constant
-/// end, a predicate variable or all three variables.
-fn triple(rng: &mut Rng, n: usize) -> String {
+/// end, a predicate variable or all three variables. `wide`: sometimes a
+/// predicate variable of the shared pool, which other patterns use as a
+/// subject or object (a mixed variable).
+fn triple(rng: &mut Rng, n: usize, wide: bool) -> String {
+    if wide && rng.chance(20) {
+        return format!(
+            "{} {} {}",
+            var(rng),
+            ["?a", "?b", "?p"][rng.below(3)],
+            var(rng)
+        );
+    }
     let p = format!(":p{}", rng.below(5));
     match rng.below(12) {
         0 => format!("{} {p} :e{}", var(rng), rng.below(n)),
@@ -258,31 +269,37 @@ fn triple(rng: &mut Rng, n: usize) -> String {
     }
 }
 
-/// A random group of one to three elements, nested up to `depth`.
-fn group(rng: &mut Rng, n: usize, depth: usize) -> String {
+/// A random group of one to three elements, nested up to `depth`. `wide`:
+/// also mixed variables (see [`triple`]), VALUES rows with UNDEF and
+/// sub-SELECTs with LIMIT.
+fn group(rng: &mut Rng, n: usize, depth: usize, wide: bool) -> String {
     let mut parts = Vec::new();
     for _ in 0..(1 + rng.below(3)) {
-        let pick = if depth == 0 { 0 } else { rng.below(14) };
+        let pick = match (depth, wide) {
+            (0, _) => 0,
+            (_, false) => rng.below(14),
+            (_, true) => rng.below(16),
+        };
         let part = match pick {
             0..=3 => {
-                let mut tps = vec![triple(rng, n)];
+                let mut tps = vec![triple(rng, n, wide)];
                 if rng.chance(30) {
-                    tps.push(triple(rng, n));
+                    tps.push(triple(rng, n, wide));
                 }
                 format!("{} .", tps.join(" . "))
             }
-            4..=6 => format!("OPTIONAL {{ {} }}", group(rng, n, depth - 1)),
+            4..=6 => format!("OPTIONAL {{ {} }}", group(rng, n, depth - 1, wide)),
             7 => format!(
                 "{{ {} }} UNION {{ {} }}",
-                group(rng, n, depth - 1),
-                group(rng, n, depth - 1)
+                group(rng, n, depth - 1, wide),
+                group(rng, n, depth - 1, wide)
             ),
-            8 => format!("{{ {} }}", group(rng, n, depth - 1)),
-            9 => format!("MINUS {{ {} }}", group(rng, n, depth - 1)),
+            8 => format!("{{ {} }}", group(rng, n, depth - 1, wide)),
+            9 => format!("MINUS {{ {} }}", group(rng, n, depth - 1, wide)),
             10 => match rng.below(4) {
                 0 => format!("FILTER({} != :e{})", var(rng), rng.below(n)),
                 1 => format!("FILTER(BOUND({}))", var(rng)),
-                2 => format!("FILTER EXISTS {{ {} }}", triple(rng, n)),
+                2 => format!("FILTER EXISTS {{ {} }}", triple(rng, n, wide)),
                 _ => format!("FILTER(CONTAINS(STR({}), \"1\"))", var(rng)),
             },
             11 => match rng.below(3) {
@@ -295,17 +312,35 @@ fn group(rng: &mut Rng, n: usize, depth: usize) -> String {
                 1 => format!("BIND(:e{} AS ?k)", rng.below(n)),
                 _ => "BIND(CONCAT(\"x\", \"y\") AS ?k)".to_string(),
             },
-            12 => format!("GRAPH ?g {{ {} }}", triple(rng, n)),
-            _ => format!("{{ SELECT * WHERE {{ {} }} }}", group(rng, n, depth - 1)),
+            12 => format!("GRAPH ?g {{ {} }}", triple(rng, n, wide)),
+            13 => format!(
+                "{{ SELECT * WHERE {{ {} }} }}",
+                group(rng, n, depth - 1, wide)
+            ),
+            14 => format!(
+                "VALUES ({} {}) {{ (:e{} UNDEF) (UNDEF :e{}) (:e{} :e{}) (UNDEF UNDEF) }}",
+                var(rng),
+                var(rng),
+                rng.below(n),
+                rng.below(n),
+                rng.below(n),
+                rng.below(n)
+            ),
+            _ => format!(
+                "{{ SELECT * WHERE {{ {} }} LIMIT {} }}",
+                group(rng, n, depth - 1, wide),
+                1 + rng.below(3)
+            ),
         };
         parts.push(part);
     }
     parts.join(" ")
 }
 
-/// A random query: a group under a random form and solution modifiers.
-fn random_query(rng: &mut Rng, n: usize) -> String {
-    let body = group(rng, n, 3);
+/// A random query: a group under a random form and solution modifiers
+/// (`wide`: see [`group`]).
+fn random_query(rng: &mut Rng, n: usize, wide: bool) -> String {
+    let body = group(rng, n, 3, wide);
     let q = match rng.below(10) {
         0 => format!("ASK {{ {body} }}"),
         1 => format!("SELECT * WHERE {{ {body} }} LIMIT {}", rng.below(4)),
@@ -330,7 +365,7 @@ fn randomized_queries_give_the_same_rows_in_the_same_order() {
             VsPolicy::Auto
         };
         for _ in 0..40 {
-            let q = random_query(&mut rng, n);
+            let q = random_query(&mut rng, n, false);
             total += 1;
             if data.check(&q, tree) {
                 parsed += 1;
@@ -338,6 +373,36 @@ fn randomized_queries_give_the_same_rows_in_the_same_order() {
         }
     }
     // The generator mostly writes valid queries.
+    assert!(
+        parsed * 10 > total * 9,
+        "{parsed} of {total} queries parsed"
+    );
+}
+
+#[test]
+fn randomized_queries_with_mixed_variables_and_partial_rows_keep_rows_and_order() {
+    // The wide generator also writes mixed variables (a variable both in a
+    // predicate position and as a subject or object), VALUES rows with
+    // UNDEF (left solutions that leave a key unbound) and sub-SELECTs with
+    // LIMIT (which a restriction must never reach).
+    let mut rng = Rng(0x0b5e_55ed);
+    let (mut parsed, mut total) = (0, 0);
+    for round in 0..24 {
+        let n = 4 + rng.below(12);
+        let data = random_data(&mut rng, n);
+        let tree = if round % 2 == 0 {
+            VsPolicy::Auto
+        } else {
+            VsPolicy::Tree
+        };
+        for _ in 0..40 {
+            let q = random_query(&mut rng, n, true);
+            total += 1;
+            if data.check(&q, tree) {
+                parsed += 1;
+            }
+        }
+    }
     assert!(
         parsed * 10 > total * 9,
         "{parsed} of {total} queries parsed"
@@ -465,6 +530,53 @@ const SHAPES: &[&str] = &[
     "SELECT DISTINCT ?d ?r WHERE { ?f :director ?d OPTIONAL { ?f :rating ?r } }",
     "ASK { ?f :director :d1 OPTIONAL { ?f :rating ?r } FILTER(!BOUND(?r)) }",
     "SELECT ?d (COUNT(?r) AS ?c) WHERE { ?f :director ?d OPTIONAL { ?f :rating ?r } } GROUP BY ?d",
+    // left solutions from VALUES rows with UNDEF: keys partly unbound
+    "SELECT * WHERE { VALUES (?f ?d) { (:f1 UNDEF) (UNDEF :d1) (:f2 :d0) (UNDEF UNDEF) } OPTIONAL { ?f :director ?d } }",
+    "SELECT * WHERE { VALUES (?f ?d) { (:f1 UNDEF) (:f4 :d1) } . { ?f :director ?d } }",
+    "SELECT * WHERE { VALUES (?f ?d) { (:f1 UNDEF) (UNDEF :d1) } OPTIONAL { ?f :director ?d } } LIMIT 3",
+    // a repeated variable in the right side
+    "SELECT * WHERE { ?d :name ?n OPTIONAL { ?d :knows ?d } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { ?f ?p ?f } }",
+    // sub-SELECTs with LIMIT / ORDER BY: a restriction must not reach them
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { SELECT ?f ?r WHERE { ?f :rating ?r } LIMIT 2 } }",
+    "SELECT * WHERE { ?f :director :d1 . { SELECT ?f ?r WHERE { ?f :rating ?r } ORDER BY DESC(?r) LIMIT 3 } }",
+    // the key bound only by the right side of a nested OPTIONAL or MINUS
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { ?x :rating ?r OPTIONAL { ?x :director ?f } } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { ?x :rating ?r MINUS { ?x :director :d1 } } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { ?f :rating ?r MINUS { ?f :genre :G1 } } }",
+    // duplicate right solutions
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { { ?f :rating ?r } UNION { ?f :rating ?r } } }",
+    // FILTERs: reading a variable out of their scope, volatile, the OPTIONAL's own
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { { ?f :rating ?r FILTER(?d = :d1) } } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { { ?f :rating ?r FILTER(RAND() < 2) } } }",
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :rating ?r FILTER(?d != :d1) } }",
+    // counted conjuncts that match nothing, and predicate variables they share
+    "SELECT * WHERE { { ?f :director ?d } { ?f :nopred ?x } }",
+    "SELECT * WHERE { ?f :director :d1 OPTIONAL { ?f :nopred ?x } }",
+    "SELECT * WHERE { { ?f ?p :d1 } { ?x ?p ?y } }",
+    "SELECT * WHERE { ?f :director :d1 . { ?f ?p ?o } { ?o ?q ?z } }",
+    "SELECT * WHERE { BIND(:d1 AS ?d) . { ?f :director ?d } }",
+    // an all-variable right side keyed by its object
+    "SELECT * WHERE { ?x :name \"N1\" OPTIONAL { ?s ?p ?x } }",
+    // a right side starting with a constant-object pattern (streamed lookups)
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :genre :G1 . ?f :rating ?r } }",
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :genre :G1 . ?f :rating ?r } } LIMIT 6",
+    // streamed lookups whose key some left solutions leave unbound
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :title ?t } OPTIONAL { ?x :title ?t . ?x :rating ?r } } LIMIT 9",
+    // OPTIONAL inside GRAPH
+    "SELECT * WHERE { GRAPH ?g { ?s ?p ?o OPTIONAL { ?s :rating ?r } } }",
+    "SELECT * WHERE { GRAPH :g1 { ?f :rating ?r OPTIONAL { ?f :rating ?r2 } } }",
+    // a mixed variable bound on the left, a subject on the right
+    "SELECT * WHERE { ?f ?p :d1 OPTIONAL { ?p :name ?n } }",
+    // chains of OPTIONALs, streamed
+    "SELECT * WHERE { ?d :name ?n OPTIONAL { ?f :director ?d OPTIONAL { ?f :rating ?r OPTIONAL { ?f :genre ?g } } } } LIMIT 7",
+    // counted conjuncts inside NOT EXISTS
+    "SELECT * WHERE { ?f :director ?d FILTER NOT EXISTS { { ?f :rating ?r } { ?f :genre ?g } } }",
+    // Top-K with ties over a restricted OPTIONAL
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :genre ?g } } ORDER BY ?g LIMIT 5",
+    "SELECT * WHERE { ?f :director ?d OPTIONAL { ?f :genre ?g } } ORDER BY DESC(?g) OFFSET 2 LIMIT 5",
+    // GROUP BY over a counted UNION conjunct
+    "SELECT ?f (COUNT(*) AS ?c) WHERE { ?f :director :d2 . { ?f :rating ?r } UNION { ?f :genre ?r } } GROUP BY ?f",
 ];
 
 #[test]
