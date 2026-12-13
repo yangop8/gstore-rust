@@ -1444,7 +1444,10 @@ impl DiskTriples {
                     break;
                 }
             };
-            if let Some(CachedList::Pairs(hit)) = self.list_cache().get(epoch, ListKey::SoByP(p)) {
+            // The cache's guard is released at the end of this statement,
+            // before the visitor runs: it may read through the cache too.
+            let hit = self.list_cache().get(epoch, ListKey::SoByP(p));
+            if let Some(CachedList::Pairs(hit)) = hit {
                 for &(s, o) in hit.iter() {
                     f(IdTriple::new(s, p, o))?;
                 }

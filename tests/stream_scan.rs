@@ -732,7 +732,8 @@ fn many_predicates() -> String {
 /// The on-disk full scan over many small predicates visits `iter_all` and
 /// stops exactly where the visitor breaks — around the start of every
 /// predicate, where a pass may end — through `DiskSource`, `DiskTriples`
-/// (cold, with its long lists cached, and in a transaction) and an overlay.
+/// (cold, with its long lists cached, and in a transaction) and an overlay;
+/// and its visitor may read through the list cache.
 #[test]
 fn full_scans_read_small_predicates_together_in_order() {
     let tmp = TempDir::new("passes");
@@ -762,6 +763,18 @@ fn full_scans_read_small_predicates_together_in_order() {
             let _ = db.backend().so_by_p(p);
         }
         check(db.backend(), "DiskTriples (warm)");
+        // A visitor may read through the list cache (as the next pattern of
+        // a streamed join does): the scan holds none of its guards while the
+        // visitor runs — a cached predicate's pairs included.
+        let want = db.backend().iter_all();
+        let mut seen = Vec::new();
+        let flow = db.backend().for_each_triple(&mut |t| {
+            assert!(db.backend().s_by_po(t.pred, t.obj).contains(&t.sub));
+            seen.push(t);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(flow, ControlFlow::Continue(()));
+        assert!(seen == want, "DiskTriples (warm): nested reads");
         db.begin().unwrap();
         for u in [
             "DELETE WHERE { ?s <http://ex/m3> ?o }",
