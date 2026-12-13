@@ -7,13 +7,17 @@
 //!   one bounded at it is.
 //! - The battery: kit-shaped queries over a synthetic film graph (variable
 //!   stars, anchored stars, OPTIONAL, UNION, FILTER, FILTER EXISTS, ASK,
-//!   COUNT, GROUP BY, LIMIT / OFFSET, ORDER BY) plus random BGPs, on every
-//!   layout a VS-tree serves — in memory, on disk in Stream and in
-//!   Materialize mode, RocksDB (feature `rocksdb`) — and again inside an
-//!   open transaction that deleted triples (the trees then hold stale
-//!   bits), under `Tree`, `Auto`, `Auto` declining every seed (seed limit
-//!   0) and `Off`, each with the streaming executor on and off
-//!   (`TopKOptions::ALL` / `NONE`):
+//!   COUNT, GROUP BY, LIMIT / OFFSET, ORDER BY), adversarial shapes around
+//!   the declined variables (nested OPTIONALs, UNION branches without the
+//!   variable, VALUES / BIND terms, a literal spelled as an IRI, mixed and
+//!   shared predicate variables, repeated patterns, empty joins, ORDER BY
+//!   ties, BGPs the greedy planner plans) plus random BGPs, on every layout
+//!   a VS-tree serves — in memory, on disk in Stream and in Materialize
+//!   mode, RocksDB (feature `rocksdb`) — and again inside an open
+//!   transaction that deleted triples (the trees then hold stale bits) and
+//!   then inserted new entities, under `Tree`, `Auto`, `Auto` declining
+//!   every seed (seed limit 0) and `Off`, each with the streaming executor
+//!   on and off (`TopKOptions::ALL` / `NONE`):
 //!   - every answer equals an oracle's (a database built afresh from the
 //!     surviving triples, `Off`), with `ORDER BY` in order; a `LIMIT`
 //!     without `ORDER BY` is a slice of the right size of the full answer;
@@ -167,9 +171,204 @@ fn film_graph() -> Vec<String> {
             ));
         }
     }
+    // Three predicates are nodes too (a `label` each), so a variable can be
+    // bound in predicate position and as a subject (a mixed variable); one
+    // person's nickname is spelled as another person's IRI (a literal and
+    // an IRI with the same lexical form).
+    for name in ["knows", "director", "actor"] {
+        out.push(format!("{} {} \"{name}\" .", pred(name), pred("label")));
+    }
+    out.push(format!(
+        "{} {} \"http://ex/person/1\" .",
+        person(PERSONS - 1),
+        pred("nick")
+    ));
     out.sort();
     out.dedup();
     out
+}
+
+/// Adversarial shapes around the variables `Auto` declines (review
+/// vs-seed round 2): nested and not-well-designed OPTIONALs, UNION branches
+/// that leave the variable unbound, VALUES / BIND terms (some not in the
+/// dictionary), a literal spelled as an IRI, MINUS, EXISTS inside OPTIONAL,
+/// a sub-SELECT, repeated patterns, empty joins of two populations (the
+/// *declined (large)* shape), mixed and shared predicate variables, ORDER
+/// BY ties under LIMIT, DISTINCT / OFFSET, and two BGPs the greedy planner
+/// plans (a query of more than 64 variables, a BGP of 15 patterns).
+fn adversarial_queries() -> Vec<(String, bool, Option<usize>)> {
+    let q = |body: &str| format!("PREFIX o: <{NS}> {body}");
+    let wide: Vec<String> = (0..65).map(|i| format!("?w{i}")).collect();
+    let ones = vec!["1"; wide.len()].join(" ");
+    vec![
+        (
+            q(
+                "SELECT ?p ?n ?m ?d ?y WHERE { ?p o:name ?n OPTIONAL { ?p o:knownFor ?m \
+               OPTIONAL { ?m o:director ?d . ?d o:deathYear ?y } } }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT * WHERE { ?p o:deathYear ?d OPTIONAL { ?q o:knows ?r \
+               OPTIONAL { ?p o:knows ?r } } }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT * WHERE { { ?p o:deathYear ?d } UNION { ?m o:genre \"G1\" } \
+               OPTIONAL { ?p o:knows ?q . ?q o:knownFor ?k } }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT * WHERE { VALUES ?p { <http://ex/person/1> <http://ex/person/2> \
+               <http://ex/nobody> \"Person 3\" 42 } ?p o:knownFor ?m . ?m o:genre ?g }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q("SELECT * WHERE { ?m o:startYear ?y \
+               BIND(IRI(CONCAT(\"http://ex/person/\", STR(?y - 1980))) AS ?p) \
+               ?p o:knownFor ?m2 . ?m2 o:director ?d }"),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT ?x ?y WHERE { ?x o:nick ?l . ?y o:name ?n ; o:knownFor ?m \
+               FILTER(STR(?y) = ?l) }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q("SELECT * WHERE { ?x o:nick ?v . ?v o:name ?n }"),
+            false,
+            None,
+        ),
+        (
+            q("SELECT ?p ?n WHERE { ?p o:name ?n MINUS { ?p o:deathYear ?d ; o:knownFor ?m } }"),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT ?p ?m WHERE { ?p o:name ?n OPTIONAL { ?p o:knownFor ?m \
+               FILTER EXISTS { ?m o:director ?d . ?d o:deathYear ?y } } }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT ?p ?c WHERE { ?p o:deathYear ?dy { SELECT ?p (COUNT(?m) AS ?c) \
+               WHERE { ?p o:knownFor ?m . ?m o:genre ?g } GROUP BY ?p } }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q("SELECT ?p ?m WHERE { ?p o:knownFor ?m . ?p o:knownFor ?m . ?m o:director ?d }"),
+            false,
+            None,
+        ),
+        (
+            q("SELECT ?p WHERE { ?p o:knownFor ?m . ?p o:knownFor ?m2 . ?p o:deathYear ?d }"),
+            false,
+            None,
+        ),
+        (
+            q("SELECT * WHERE { ?x o:deathYear ?d . ?x o:title ?t }"),
+            false,
+            None,
+        ),
+        (
+            q("ASK { ?x o:name ?n . ?x o:averageRating ?r }"),
+            true,
+            None,
+        ),
+        (
+            q("SELECT ?r ?l ?a ?b WHERE { ?r o:label ?l . ?a ?r ?b . ?b o:deathYear ?y }"),
+            false,
+            None,
+        ),
+        (
+            q("SELECT * WHERE { ?a ?r ?b . ?b ?r ?c . ?c o:deathYear ?y }"),
+            false,
+            None,
+        ),
+        (
+            q("SELECT ?p ?m WHERE { ?p o:knownFor ?m . ?m o:startYear ?y } ORDER BY ?y LIMIT 10"),
+            false,
+            Some(10),
+        ),
+        (
+            q(
+                "SELECT DISTINCT ?d WHERE { ?m o:director ?d . ?d o:knownFor ?k . ?k o:genre ?g } \
+               ORDER BY ?d LIMIT 5 OFFSET 2",
+            ),
+            true,
+            None,
+        ),
+        (
+            q("SELECT * WHERE { ?p o:knows ?q . ?q o:deathYear ?d } LIMIT 1000 OFFSET 3"),
+            false,
+            Some(1000),
+        ),
+        (
+            q("SELECT * WHERE { ?p o:deathYear ?d OPTIONAL { ?p o:knownFor ?m } } LIMIT 6"),
+            false,
+            Some(6),
+        ),
+        (
+            q(
+                "SELECT * WHERE { ?p o:knownFor ?m OPTIONAL { ?p o:deathYear ?d } \
+               FILTER(!BOUND(?d) || ?d > 1990) }",
+            ),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT ?d (COUNT(*) AS ?c) WHERE { ?m o:director ?d . ?m o:actor ?a . \
+               ?a o:deathYear ?y } GROUP BY ?d HAVING (COUNT(*) > 1) ORDER BY ?d",
+            ),
+            true,
+            None,
+        ),
+        (
+            q("ASK { ?p o:name ?n FILTER NOT EXISTS { ?p o:knownFor ?m } }"),
+            true,
+            None,
+        ),
+        (
+            q(&format!(
+                "SELECT ?p ?m ?d ?k WHERE {{ VALUES ({}) {{ ({ones}) }} \
+                 ?p o:knownFor ?m . ?m o:director ?d . ?d o:knows ?k }}",
+                wide.join(" ")
+            )),
+            false,
+            None,
+        ),
+        (
+            q(
+                "SELECT * WHERE { ?m o:title ?t . ?m o:startYear ?y . ?m o:director ?d . \
+               ?d o:name ?dn . ?m o:actor ?a . ?a o:name ?an . ?m o:averageRating ?r . \
+               ?m o:genre ?g . ?d o:birthYear ?db . ?a o:birthYear ?ab . \
+               ?other o:director ?d . ?other o:title ?ot . ?other o:startYear ?oy . \
+               ?a o:knownFor ?ak . ?ak o:title ?akt }",
+            ),
+            false,
+            None,
+        ),
+    ]
 }
 
 /// The battery's fixed queries (kit shapes), each with whether its order is
@@ -509,6 +708,7 @@ fn every_layout_and_policy_answers_the_battery_alike() {
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     let mut layouts = layouts(&tmp, "battery", &text);
     let mut queries = fixed_queries();
+    queries.extend(adversarial_queries());
     queries.extend(random_queries(77, 30));
     // The full answer of each query without its LIMIT (for the slices).
     let unlimited: Vec<(String, bool, Option<usize>)> = queries
@@ -523,6 +723,17 @@ fn every_layout_and_policy_answers_the_battery_alike() {
         .collect();
     let want = oracle(&lines, &queries);
     let full = oracle(&lines, &unlimited);
+    // The adversarial shapes have answers to compare (all but the two
+    // empty joins of a literal as a subject and of two disjoint
+    // populations).
+    let adversarial = adversarial_queries();
+    let empty: Vec<&String> = adversarial
+        .iter()
+        .zip(oracle(&lines, &adversarial))
+        .filter(|(_, rows)| rows.is_empty())
+        .map(|((q, _, _), _)| q)
+        .collect();
+    assert_eq!(empty.len(), 2, "{empty:#?}");
     let decided = check_battery(&mut layouts, &queries, &want, &full, false, "fresh");
     assert!(decided.declined_single > 0, "{decided:?}");
     assert_eq!(
@@ -580,6 +791,48 @@ fn every_layout_and_policy_answers_the_battery_alike() {
         &full_txn,
         true,
         "in a transaction",
+    );
+    // The same transaction then inserts new persons (new entities, with the
+    // edges the declined and the seeded variables join on) and some of the
+    // deleted triples again.
+    let mut added: Vec<String> = Vec::new();
+    for i in 0..12 {
+        let p = person(PERSONS + i);
+        added.push(format!("{p} {} \"Person {}\" .", pred("name"), PERSONS + i));
+        added.push(format!("{p} {} {} .", pred("deathYear"), int(1990 + i)));
+        added.push(format!(
+            "{p} {} {} .",
+            pred("knownFor"),
+            film(rng.below(FILMS))
+        ));
+        added.push(format!(
+            "{p} {} {} .",
+            pred("knows"),
+            person(rng.below(PERSONS))
+        ));
+        added.push(format!(
+            "{} {} {p} .",
+            film(rng.below(FILMS)),
+            pred("actor")
+        ));
+    }
+    added.extend(gone.iter().take(40).cloned());
+    let mut after: Vec<String> = kept.iter().chain(&added).cloned().collect();
+    after.sort();
+    after.dedup();
+    let want_ins = oracle(&after, &queries);
+    let full_ins = oracle(&after, &unlimited);
+    for l in &mut layouts {
+        l.db.query(&format!("INSERT DATA {{ {} }}", added.join("\n")))
+            .unwrap();
+    }
+    check_battery(
+        &mut layouts,
+        &queries,
+        &want_ins,
+        &full_ins,
+        true,
+        "in a transaction, after inserts",
     );
     for l in &mut layouts {
         l.db.rollback().unwrap();

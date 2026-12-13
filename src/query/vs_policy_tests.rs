@@ -689,6 +689,90 @@ fn the_greedy_planner_keeps_the_seeds_of_its_nodes() {
     }
 }
 
+/// [`wide_bgp`] with node variables in predicate position too (*mixed*
+/// variables: there they bind a hidden predicate-space slot, see
+/// `VarLayout::pred_alias`) and now and then a pattern repeated.
+fn mixed_bgp(rng: &mut Rng, max: usize) -> Vec<TriplePattern> {
+    let mut tps = wide_bgp(rng, max);
+    for tp in &mut tps {
+        if rng.chance(25) {
+            let v = ["a", "b", "c", "d", "e", "f", "g", "h"][rng.below(8)];
+            tp.predicate = PatternTerm::Var(v.into());
+        }
+    }
+    if rng.chance(30) {
+        let again = tps[rng.below(tps.len())].clone();
+        tps.push(again);
+    }
+    tps
+}
+
+/// review vs-seed round 2: `Auto` counts a variable's subject/object slots
+/// only — its predicate-position occurrences are another (hidden) variable
+/// for the planners — so with mixed variables and repeated patterns too the
+/// one-pattern declines keep `Tree`'s plan on every planner, and its rows
+/// in order under both executors.
+#[test]
+fn mixed_and_repeated_variables_keep_the_plan() {
+    let _no_large = scoped_seed_limit(u64::MAX);
+    let (d, store) = graph(71);
+    let tmp = TempDir::new("mixed");
+    let mem = VsTree::build(entries(&store));
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let mut rng = Rng(7171);
+    let (mut mixed, mut declined) = (0, 0);
+    for i in 0..150 {
+        let tps = mixed_bgp(&mut rng, 18);
+        for layout in [bgp_layout(&tps), wide_layout(&tps)] {
+            if !layout.pred_alias.is_empty() {
+                mixed += 1;
+            }
+            for (kind, tree) in [("memory", &mem), ("disk", &disk)] {
+                let what = format!(
+                    "bgp {i} ({kind}, {} vars): {}",
+                    layout.len(),
+                    select_text(&tps)
+                );
+                let (want, _) = prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Tree);
+                let (got, st) = prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Auto);
+                assert_eq!(st.declined_large, 0, "{what}");
+                assert_same_where_computed(
+                    &got.as_ref().map(|g| g.0.clone()),
+                    &want.as_ref().map(|w| w.0.clone()),
+                    st,
+                    &what,
+                );
+                assert_eq!(
+                    got.as_ref().map(|g| &g.1),
+                    want.as_ref().map(|w| &w.1),
+                    "the plan differs: {what}"
+                );
+                declined += st.declined_single;
+                if tps.len() <= 8 {
+                    let rows = |policy| {
+                        let ev = Evaluator::with_vstree(&d, &store, tree).with_vs_policy(policy);
+                        ev.eval_bgp(&tps, &layout)
+                    };
+                    assert_eq!(rows(VsPolicy::Auto), rows(VsPolicy::Tree), "{what}");
+                }
+            }
+        }
+        if tps.len() <= 6 {
+            for streaming in [false, true] {
+                let prev = force_streaming_on_this_thread(streaming);
+                let want = rows_under(&d, &store, &mem, &tps, VsPolicy::Tree);
+                let got = rows_under(&d, &store, &mem, &tps, VsPolicy::Auto);
+                force_streaming_on_this_thread(prev);
+                assert_eq!(got, want, "bgp {i} streaming {streaming}");
+            }
+        }
+    }
+    assert!(
+        mixed > 20 && declined > 50,
+        "{mixed} mixed, {declined} declined"
+    );
+}
+
 /// review vs-seed round 1 (trigger): `Auto` neither walks an in-memory
 /// tree nor lists posting lists for a variable of one pattern; `Tree` still
 /// walks. Fails with the decline removed (the seed was walked / listed).
