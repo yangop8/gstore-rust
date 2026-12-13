@@ -1,4 +1,5 @@
-//! Persistent storage backends (feature-gated).
+//! Persistent storage backends (feature-gated). Currently the
+//! RocksDB-backed [`rocks::RocksStore`].
 //!
 //! These backends implement the same [`TripleSource`](crate::store::TripleSource)
 //! + [`MutableStore`](crate::store::MutableStore) seam as the in-memory

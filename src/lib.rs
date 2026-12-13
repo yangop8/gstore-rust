@@ -53,8 +53,8 @@
 //!     codec (library only)
 
 pub mod analytics;
-/// Persistent storage backends (feature-gated). Currently the RocksDB-backed
-/// [`backend::rocks::RocksStore`]; compiled only with `--features rocksdb`.
+// Persistent storage backends: compiled only with `--features rocksdb`
+// (documented in the module itself, so that its links resolve in one scope).
 #[cfg(feature = "rocksdb")]
 pub mod backend;
 // Bulk index build (sorted, bottom-up, bounded memory, crash-safe install).

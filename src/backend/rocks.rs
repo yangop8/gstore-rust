@@ -151,7 +151,7 @@
 //! Every prefix scan runs a raw iterator whose `iterate_upper_bound` is the
 //! prefix's successor, decoding each key in place (no allocation per key).
 //! An iterator or point-read error is reported through
-//! [`note_read_error`](crate::store::read_scope::note_read_error), so the
+//! [`note_read_error`], so the
 //! statement reading it fails instead of seeing a silently shortened list —
 //! and so is a key whose length is not the one its column family's
 //! decoder needs (a damaged store, or a key another tool wrote): it is
@@ -168,11 +168,11 @@
 //! places every SPO triple straight into its predicate's slice (sized by the
 //! exact `c|p`), in `(p, s, o)` order. `so_by_p` chooses by the mirrored
 //! counters: a predicate whose subjects have long object runs (`c|p` ≥
-//! [`SEEK_RUN`] × `u|p`) walks its `x|p` subjects with one SPO seek each;
-//! any other reads its POS range and sorts it (a seek costs about as much
-//! as reading tens of keys, so for short runs — LUBM's predicates average
-//! 1–3 objects per subject — the scan and sort is faster; measured at univ
-//! 8).
+//! 32 × `u|p`, the crate's `SEEK_RUN`) walks its `x|p` subjects with one
+//! SPO seek each; any other reads its POS range and sorts it (a seek costs
+//! about as much as reading tens of keys, so for short runs — LUBM's
+//! predicates average 1–3 objects per subject — the scan and sort is
+//! faster; measured at univ 8).
 //!
 //! ## Tuning (options only; the format is unchanged)
 //!
