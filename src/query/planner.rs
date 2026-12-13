@@ -17,7 +17,7 @@
 //! consumes. Constants from gStore: `SAMPLE_PRO`, `SAMPLE_CACHE_MAX`,
 //! `SMALL_QUERY_VAR_NUM`, `PARAM_SIZE`, `PARAM_PRE`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::store::TripleSource;
 
@@ -203,12 +203,15 @@ fn heuristic_order(
 
     let mut frontier = neighbors_in(graph, first, &node_set, &placed);
     while order.len() < nodes.len() {
+        // Equal scores go to the lowest variable index (`max_by` keeps the
+        // last of equal maxima, so the index decides them explicitly).
         let next = frontier
             .iter()
             .copied()
             .max_by(|&a, &b| {
                 node_score(graph, a, &placed, store, var_num)
                     .total_cmp(&node_score(graph, b, &placed, store, var_num))
+                    .then_with(|| b.cmp(&a))
             })
             // disconnected component: take any remaining node
             .or_else(|| nodes.iter().copied().find(|v| !placed.contains(v)));
@@ -251,6 +254,8 @@ fn sampling_order(
 
     let mut frontier = neighbors_in(graph, first, &node_set, &placed);
     while order.len() < nodes.len() {
+        // `min_by` keeps the first of equal minima: the lowest variable
+        // index, the frontier being iterated in ascending order.
         let pick = frontier
             .iter()
             .copied()
@@ -385,14 +390,18 @@ fn whole_db_size(store: &impl TripleSource, graph: &Graph, v: usize) -> usize {
     }
 }
 
-/// Neighbour nodes of `v` that are in `node_set` and not yet placed.
+/// Neighbour nodes of `v` that are in `node_set` and not yet placed — in
+/// ascending order, so the frontier the planners pick from is iterated the
+/// same way on every call and ties between equal scores are settled
+/// deterministically (a `HashSet`'s iteration order is random per set: it
+/// made plans, and the order of solutions, differ from run to run).
 fn neighbors_in(
     graph: &Graph,
     v: usize,
     node_set: &HashSet<usize>,
     placed: &HashSet<usize>,
-) -> HashSet<usize> {
-    let mut out = HashSet::new();
+) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
     for e in &graph.edges[v] {
         if let Some(n) = e.neighbor {
             if node_set.contains(&n) && !placed.contains(&n) {
@@ -547,6 +556,53 @@ mod tests {
         assert_eq!(s.pred_card(1), 2);
         assert_eq!(s.pred_distinct_subj(0), 2000);
         assert_eq!(s.num_predicates(), 2);
+    }
+
+    /// A star of `arms` equal arms `?x p ?yᵢ . ?yᵢ q ?zᵢ` (x = 0, yᵢ = i,
+    /// zᵢ = arms + i): every `?yᵢ` scores the same, so the planner settles a
+    /// tie between them at every step.
+    fn equal_arms(arms: usize) -> (TripleStore, Vec<PatPlan>, usize) {
+        let mut d = Dictionary::new();
+        let p = d.intern_predicate(&Term::iri("p").dict_key());
+        let q = d.intern_predicate(&Term::iri("q").dict_key());
+        let mut s = TripleStore::new();
+        s.bulk_load(vec![
+            IdTriple::new(1, p, 2),
+            IdTriple::new(1, p, 3),
+            IdTriple::new(2, q, 4),
+            IdTriple::new(3, q, 5),
+        ]);
+        let mut plans = Vec::new();
+        for i in 1..=arms {
+            plans.push(pp(Slot::Var(0), Slot::Const(p), Slot::Var(i)));
+            plans.push(pp(Slot::Var(i), Slot::Const(q), Slot::Var(arms + i)));
+        }
+        (s, plans, 2 * arms + 1)
+    }
+
+    /// Review (vs-seed round 1): the frontier was a `HashSet`, whose
+    /// iteration order is random per set, so equal scores were settled
+    /// differently from call to call — and with them the plan and the
+    /// order of solutions (between runs, and between the two executors).
+    /// Ties now go to the lowest variable index. Three arms take the
+    /// NodeScore heuristic, six the sampling order.
+    #[test]
+    fn ties_are_settled_the_same_way_on_every_call() {
+        for arms in [3, 6] {
+            let (s, plans, num_vars) = equal_arms(arms);
+            let cands = candidates::generate(&plans, &s);
+            let first = plan(&plans, &s, &cands, num_vars);
+            for _ in 0..40 {
+                assert_eq!(plan(&plans, &s, &cands, num_vars), first, "{arms} arms");
+            }
+            // ?x, then ?y₁ … ?yₖ in index order: each `?x p ?yᵢ` once its
+            // ?yᵢ is placed, then the satellites' `?yᵢ q ?zᵢ`.
+            let want: Vec<usize> = (0..arms)
+                .map(|i| 2 * i)
+                .chain((0..arms).map(|i| 2 * i + 1))
+                .collect();
+            assert_eq!(first, want, "{arms} arms");
+        }
     }
 
     #[test]
