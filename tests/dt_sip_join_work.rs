@@ -342,7 +342,10 @@ fn per_row_lookups_are_budgeted_by_the_first_pattern_with_its_constants() {
 /// `tag_every`-th of them tagged `:t`; the query looks up the kind and
 /// scores of the tagged ones in a streamed OPTIONAL. Returns the rows, the
 /// store reads and the work counters of a run in `mode`.
-fn tagged_common_scores(tag_every: usize, mode: SipMode) -> (usize, u64, EvalStats) {
+fn tagged_common_scores(
+    tag_every: usize,
+    mode: SipMode,
+) -> (Vec<Vec<Option<String>>>, u64, EvalStats) {
     let mut dict = Dictionary::new();
     let iri = |s: &str| Term::iri(format!("http://ex/{s}"));
     let (kind, score, tag) = (
@@ -381,7 +384,7 @@ fn tagged_common_scores(tag_every: usize, mode: SipMode) -> (usize, u64, EvalSta
     };
     let ev = Evaluator::new(&dict, &counting).with_topk_options(TopKOptions::ALL);
     let rows = match ev.evaluate(&q).unwrap() {
-        QueryResult::Select(rs) => rs.rows.len(),
+        QueryResult::Select(rs) => rs.rows,
         other => panic!("unexpected result {other:?}"),
     };
     assert_eq!(ev.stats().streamed, 1);
@@ -398,7 +401,8 @@ fn per_row_lookups_go_on_while_cheaper_than_the_later_steps_of_the_full_evaluati
     // left solutions and the full evaluation ran after all).
     let (rows, calls, stats) = tagged_common_scores(40, SipMode::Auto);
     let (full_rows, full_calls, full_stats) = tagged_common_scores(40, SipMode::Off);
-    assert_eq!((rows, full_rows), (100, 100));
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows, full_rows);
     // Without the switch: about two reads per tagged entity, against one
     // per common entity for the full evaluation.
     assert!(
@@ -419,9 +423,16 @@ fn per_row_lookups_charge_every_store_lookup_they_make() {
     // full evaluation — after about half the left solutions — so the query
     // costs at most about twice the full evaluation's reads (round-2
     // review: charged one lookup each, they ran on for nearly all of them).
+    // The rows after the switch come from the full evaluation, probed: the
+    // same rows in the same order.
     let (rows, calls, _) = tagged_common_scores(1, SipMode::Auto);
     let (full_rows, full_calls, _) = tagged_common_scores(1, SipMode::Off);
-    assert_eq!((rows, full_rows), (4000, 4000));
+    assert_eq!(rows.len(), 4000);
+    assert_eq!(rows, full_rows);
+    assert!(
+        calls > full_calls,
+        "the lookups should have run for a while: {calls} vs {full_calls}"
+    );
     assert!(
         calls < full_calls * 2 + full_calls / 8,
         "{calls} store reads with lookups, {full_calls} without"
