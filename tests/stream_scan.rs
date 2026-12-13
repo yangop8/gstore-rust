@@ -768,6 +768,27 @@ const FIXED: &[&str] = &[
     "ASK { ?s <http://ex/dense> ?o . ?o <http://ex/p0> ?x }",
     "SELECT ?s ?x WHERE { ?s <http://ex/dense> ?o . ?o ?q ?x } LIMIT 40",
     "SELECT ?s ?x WHERE { ?s <http://ex/dense> ?o . ?o <http://ex/p3> ?x }",
+    // All-variable EXISTS against outer values the substitution may or may
+    // not turn into constants: unbound (VALUES UNDEF, an OPTIONAL that did
+    // not match, a UNION branch that does not bind it), a literal, a term
+    // the store does not hold, a computed (synthetic) one, a predicate.
+    "SELECT ?x WHERE { VALUES ?x { <http://ex/s1> \"v1\" UNDEF 42 <http://ex/none> <http://ex/p0> } FILTER EXISTS { ?x ?b ?c } }",
+    "SELECT ?x WHERE { VALUES ?x { <http://ex/s1> \"v1\" UNDEF 42 <http://ex/none> <http://ex/p0> } FILTER NOT EXISTS { ?a ?x ?c } }",
+    "SELECT ?x WHERE { VALUES ?x { <http://ex/hub> \"v1\" UNDEF <http://ex/none> } FILTER EXISTS { ?a ?b ?x } }",
+    "SELECT ?s ?y WHERE { ?s <http://ex/p1> ?o OPTIONAL { ?o <http://ex/p2> ?y } FILTER NOT EXISTS { ?y ?b ?c } }",
+    "SELECT ?s ?y ?z WHERE { ?s <http://ex/p1> ?o OPTIONAL { ?o <http://ex/p2> ?y OPTIONAL { ?y <http://ex/p3> ?z } } FILTER EXISTS { ?a ?b ?z } } LIMIT 9",
+    "SELECT ?s ?c WHERE { { ?s <http://ex/p1> ?o } UNION { ?s <http://ex/p2> ?c } FILTER NOT EXISTS { ?c ?b ?d } }",
+    "SELECT ?s ?c WHERE { ?s <http://ex/p1> ?o BIND(CONCAT(\"x\", STR(?o)) AS ?c) FILTER EXISTS { ?c ?b ?d } }",
+    "SELECT ?s ?c WHERE { ?s <http://ex/p1> ?o BIND(?o AS ?c) FILTER EXISTS { ?a ?b ?c } } LIMIT 11",
+    "ASK { ?s ?p ?o } VALUES ?s { <http://ex/none> }",
+    "ASK { ?s ?p ?o FILTER(isLiteral(?s)) }",
+    "ASK { ?s ?p ?o MINUS { ?s ?p ?o } }",
+    "SELECT * WHERE { { ?s <http://ex/p0> ?o } UNION { ?s ?p ?o } } OFFSET 2380 LIMIT 40",
+    "SELECT * WHERE { ?s ?p ?o MINUS { ?s <http://ex/dense> ?x } } LIMIT 30",
+    "SELECT * WHERE { ?s <http://ex/p0> ?o OPTIONAL { ?o ?p ?x OPTIONAL { ?x ?q ?y } } } LIMIT 40",
+    "SELECT DISTINCT ?p WHERE { ?s ?p ?o } LIMIT 3",
+    "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?p LIMIT 10",
+    "SELECT * WHERE { { SELECT ?s WHERE { ?s ?p ?o } OFFSET 2000 LIMIT 5 } ?s ?q ?x }",
 ];
 
 /// A term of a random query: a variable of `vars`, or a constant.
@@ -896,6 +917,101 @@ fn queries_answer_alike_through_the_lazy_scans_and_through_the_lists() {
         drop(Database::build_rocksdb_from_files("ss", &dir, &[&nt]).unwrap());
         let db = Database::open_rocksdb(&dir).unwrap();
         check_queries(&db, db.backend(), "rocksdb");
+    }
+}
+
+/// The changes the transaction tests make: whole subjects of the dense
+/// predicate, a long run and literals go; new triples (some new terms) come.
+const TXN_UPDATES: &[&str] = &[
+    "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(STRSTARTS(STR(?s), \"http://ex/d1\")) }",
+    "DELETE { ?s <http://ex/p2> ?o } WHERE { ?s <http://ex/p2> ?o FILTER(isLiteral(?o)) }",
+    "DELETE WHERE { <http://ex/L1> <http://ex/long> ?o }",
+    "INSERT DATA { <http://ex/d5> <http://ex/dense> <http://ex/zz> . \
+     <http://ex/new> <http://ex/p0> <http://ex/s1> . <http://ex/s3> <http://ex/long> \"w5\" . \
+     <http://ex/s3> <http://ex/p1> <http://ex/hub> . <http://ex/zz> <http://ex/p3> \"v1\" }",
+];
+
+#[test]
+fn queries_answer_alike_inside_a_stream_transaction() {
+    // A Stream-mode store reads through its transaction overlay: the lazy
+    // merges of the overlay over the on-disk scans.
+    let tmp = TempDir::new("txn_queries");
+    let nt = data_file(tmp.path(), 0x5CA9);
+    let mut db = open_disk(&tmp.path().join("disk"), &nt, DiskQueryMode::Stream);
+    db.begin().unwrap();
+    for u in TXN_UPDATES {
+        db.query(u).unwrap();
+    }
+    check_queries(&db, db.backend(), "disk/stream in a transaction");
+    db.rollback().unwrap();
+}
+
+/// `ASK { ?s ?p ?o }` and its `EXISTS` / `NOT EXISTS` forms on `db`, one
+/// answer (debug-printed) per query.
+fn all_variable_answers(db: &mut Database) -> Vec<String> {
+    [
+        "ASK { ?s ?p ?o }",
+        "SELECT ?x WHERE { VALUES ?x { 1 } FILTER EXISTS { ?s ?p ?o } }",
+        "SELECT ?x WHERE { VALUES ?x { 1 } FILTER NOT EXISTS { ?s ?p ?o } }",
+        "ASK { ?s ?p ?o FILTER(true) }",
+    ]
+    .iter()
+    .map(|q| format!("{:?}", select(db, q)))
+    .collect()
+}
+
+#[test]
+fn the_triple_count_answer_follows_a_transaction_on_every_layout() {
+    // One default-graph triple. In a transaction it is inserted again (no
+    // change), then deleted (empty), then another is inserted and deleted
+    // again: the count path (early termination on) must answer at each step
+    // as the scan does (early termination off), and as the expected
+    // emptiness says.
+    let tmp = TempDir::new("txn_count");
+    let data = tmp.path().join("one.nt");
+    fs::write(&data, "<http://ex/a> <http://ex/p> <http://ex/b> .\n").unwrap();
+    let steps: &[(&str, bool)] = &[
+        (
+            "INSERT DATA { <http://ex/a> <http://ex/p> <http://ex/b> }",
+            true,
+        ),
+        (
+            "DELETE DATA { <http://ex/a> <http://ex/p> <http://ex/b> }",
+            false,
+        ),
+        (
+            "DELETE DATA { <http://ex/a> <http://ex/p> <http://ex/b> }",
+            false,
+        ),
+        ("INSERT DATA { <http://ex/c> <http://ex/q> \"x\" }", true),
+        ("DELETE DATA { <http://ex/c> <http://ex/q> \"x\" }", false),
+        (
+            "INSERT DATA { GRAPH <http://ex/g> { <http://ex/a> <http://ex/p> <http://ex/b> } }",
+            false,
+        ),
+    ];
+    for layout in layouts() {
+        let scratch = TempDir::new("txn_count_db");
+        let mut db = open_layout(layout, &data, scratch.path());
+        db.begin().unwrap();
+        for (i, (u, holds)) in steps.iter().enumerate() {
+            db.query(u)
+                .unwrap_or_else(|e| panic!("{layout:?}: {u}: {e}"));
+            db.set_topk_options(TopKOptions::ALL);
+            let counted = all_variable_answers(&mut db);
+            db.set_topk_options(TopKOptions::NONE);
+            let scanned = all_variable_answers(&mut db);
+            assert_eq!(counted, scanned, "{layout:?} step {}: {u}", i + 1);
+            let want = format!("{:?}", vec![vec![Some(holds.to_string())]]);
+            assert_eq!(counted[0], want, "{layout:?} step {}: {u}", i + 1);
+        }
+        db.rollback().unwrap();
+        db.set_topk_options(TopKOptions::ALL);
+        assert_eq!(
+            select(&mut db, "ASK { ?s ?p ?o }"),
+            vec![vec![Some("true".to_string())]],
+            "{layout:?}: rolled back"
+        );
     }
 }
 
