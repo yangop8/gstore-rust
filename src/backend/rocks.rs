@@ -150,10 +150,12 @@
 //!
 //! Every prefix scan runs a raw iterator, decoding each key in place (no
 //! allocation per key), and stops at the first key outside the prefix.
-//! Scans of the triple orderings and of the `stats` CF (the query path)
-//! reuse idle iterators from a pool (below); every other scan, and the
-//! rest of a pooled scan that had to be resumed, runs a fresh iterator
-//! whose `iterate_upper_bound` is the prefix's successor.
+//! Prefix scans of the triple orderings and of the `stats` CF (the query
+//! path) reuse idle iterators from a pool (below); every other scan — of
+//! another column family, of a whole column family (an empty prefix:
+//! `iter_all`), and the rest of a pooled scan that had to be resumed —
+//! runs a fresh iterator whose `iterate_upper_bound` is the prefix's
+//! successor (none for an empty prefix).
 //! An iterator or point-read error is reported through
 //! [`note_read_error`], so the
 //! statement reading it fails instead of seeing a silently shortened list —
@@ -183,11 +185,11 @@
 //! Creating a RocksDB iterator takes a consistent view of the store (the
 //! current memtables and table files) and sets up a cursor in each — a
 //! cost that dominated short scans: a join probing `o_by_sp` once per row
-//! paid it per row. So the scans of the `spo`, `pos`, `osp` and `stats`
-//! column families lease an idle iterator of that column family from the
-//! store's pool and give it back when they end; a scan that finds none
-//! creates one. A pooled iterator has no upper bound (it serves any
-//! prefix), so it is created with a skip limit of 256 deleted or
+//! paid it per row. So the prefix scans of the `spo`, `pos`, `osp` and
+//! `stats` column families lease an idle iterator of that column family
+//! from the store's pool and give it back when they end; a scan that
+//! finds none creates one. A pooled iterator has no upper bound (it serves
+//! any prefix), so it is created with a skip limit of 256 deleted or
 //! overwritten keys per step (`max_skippable_internal_keys`): when a step
 //! would skip more — a run of deletions RocksDB has not compacted away
 //! yet, inside the prefix or past its end — it stops with an `Incomplete`
@@ -928,7 +930,11 @@ impl LastKey {
     #[inline]
     fn set(&mut self, k: &[u8]) {
         self.set = true;
-        if k.len() <= self.inline.len() {
+        if let Ok(k) = <&[u8; KEY3_LEN]>::try_from(k) {
+            // A triple key (most keys): a fixed-size copy.
+            self.inline[..KEY3_LEN].copy_from_slice(k);
+            self.len = KEY3_LEN;
+        } else if k.len() <= self.inline.len() {
             self.inline[..k.len()].copy_from_slice(k);
             self.len = k.len();
         } else {
@@ -957,10 +963,12 @@ impl LastKey {
 
 /// Visit the keys of `it` from `start` (an empty `start`: the first key) as
 /// long as they begin with `prefix`, until `f` returns `Ok(false)` or an
-/// error, recording each visited key in `last`. `Ok(true)` when the range
-/// ended or `f` stopped; `Ok(false)` when `incomplete_resumes` and the
-/// iterator gave up with an `Incomplete` status (too many deleted keys in
-/// one step: the caller resumes after `last`).
+/// error, recording each visited key in `last` when `incomplete_resumes`
+/// (a pooled iterator's scan, the only one that can resume). `Ok(true)`
+/// when the range ended or `f` stopped; `Ok(false)` when
+/// `incomplete_resumes` and the iterator gave up with an `Incomplete`
+/// status (too many deleted keys in one step: the caller resumes after
+/// `last`).
 ///
 /// Generic and inlined, like the loop it replaced, so the visitor of a
 /// full scan (`iter_all`: every key of the store) is inlined into it; an
@@ -988,7 +996,9 @@ where
         if (bounded && !k.starts_with(prefix)) || !f(k, v).map_err(ScanError::Visit)? {
             return Ok(true);
         }
-        last.set(k);
+        if incomplete_resumes {
+            last.set(k);
+        }
         it.next();
     }
     match it.status() {
@@ -2074,10 +2084,11 @@ impl RocksStore {
     /// Visit every `(key, value)` of column family `cf` that starts with
     /// `prefix` (empty: the whole CF), ascending, until `f` returns
     /// `Ok(false)` or an error. Nothing is copied: `f` decodes in place.
-    /// The scan leases a pooled iterator when `cf` is pooled; if that one
-    /// gives up on a run of deleted keys (`Incomplete`), the scan goes on
-    /// after the last key it visited on a fresh iterator bounded by the
-    /// prefix's successor — the one other scans use (see the module docs).
+    /// The scan leases a pooled iterator when `cf` is pooled and `prefix`
+    /// is not empty; if that one gives up on a run of deleted keys
+    /// (`Incomplete`), the scan goes on after the last key it visited on a
+    /// fresh iterator bounded by the prefix's successor — the one other
+    /// scans use (see the module docs).
     fn try_scan(
         &self,
         cf: &str,
@@ -2090,7 +2101,15 @@ impl RocksStore {
             }
         }
         let mut last = LastKey::new();
-        let start = match pooled_cf(cf) {
+        // A scan of a whole column family (`iter_all`) takes a fresh
+        // iterator, as before the pool: creating one costs nothing next to
+        // reading every key, and the scan then pays no per-key bookkeeping.
+        let pooled = if prefix.is_empty() {
+            None
+        } else {
+            pooled_cf(cf)
+        };
+        let start = match pooled {
             None => prefix.to_vec(),
             Some(i) => {
                 let mut lease = self.lease(i);
@@ -3568,6 +3587,10 @@ mod tests {
         // Another column family has iterators of its own.
         assert_eq!(store.s_by_po(2, 105), vec![1]);
         assert_eq!(store.pool_counts().0, c1 + 1);
+        // A scan of a whole column family takes a fresh iterator.
+        let before = store.pool_counts();
+        assert_eq!(store.iter_all().len(), 10);
+        assert_eq!(store.pool_counts(), before, "iter_all leases nothing");
 
         // A write: the next scan sees it, on a new iterator.
         assert!(store.insert(IdTriple::new(1, 2, 200)));
