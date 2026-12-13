@@ -45,7 +45,13 @@
 //! `vstree_on_open` (`GSTORE_VSTREE_ON_OPEN`, a server's `[storage]
 //! vstree_on_open`), and until then Stream mode evaluates queries without
 //! it. Both modes insert the same statements; a term new to the store may get
-//! another id in one than in the other (no query result depends on it).
+//! another id in one than in the other (no query's answers depend on it,
+//! though the order of an unordered query's solutions may). A statement the
+//! on-disk store cannot hold (a term longer than its key limit) stops a
+//! Stream-mode run at that statement, keeping and saving what came before
+//! it; in Materialize mode the in-memory insert goes on past it while the
+//! failed write-through stops the run's writes to the store, so only part
+//! of what came before it may have reached the store.
 //!
 //! Exit status: 0 inserted, 1 failed, 2 invalid arguments; `-h`/`--help`.
 

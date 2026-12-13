@@ -5818,14 +5818,16 @@ mod tests {
     /// request of a client is served on its one connection. (Each accepted
     /// connection waits a moment for a worker; that wait used to make
     /// responses close their connections, and with real clients the
-    /// reconnects fed more of it.) Eight workers: the two kept-alive
-    /// connections and the churning one — with the previous churning one
-    /// still finishing — never leave fewer idle workers than waiting
-    /// connections, so the pool is never saturated.
+    /// reconnects fed more of it.) Sixteen workers: the two kept-alive
+    /// connections hold two, the one churning client has one connection
+    /// waiting at a time, and a worker is busy with an earlier churning
+    /// connection only from the moment it closes it until it counts itself
+    /// idle again — the pool saturates only if thirteen workers stall in
+    /// that gap at once, so it never does.
     #[test]
     fn keep_alive_survives_connection_churn_while_workers_are_idle() {
         let opts = HttpOptions {
-            threads: 8,
+            threads: 16,
             ..HttpOptions::default()
         };
         let (srv, addr, serving) = start_with(opts);

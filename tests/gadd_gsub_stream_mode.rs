@@ -3,7 +3,9 @@
 //!
 //! * A randomized equivalence: the same random batches of inserts and
 //!   removals — default-graph triples and named-graph quads mixed in one
-//!   batch, terms new and old, duplicates, absent statements, ids freed and
+//!   batch, terms new and old (escapes, non-ASCII text, literals and IRIs
+//!   near the on-disk key limit, typed and language-tagged literals in
+//!   forms a store may normalize), duplicates, absent statements, ids freed and
 //!   reused — applied with `insert_sources` / `remove_sources` (the calls
 //!   `gadd` / `gsub` make) to an in-memory database and to on-disk databases
 //!   opened in Stream and in Materialize mode leave the same statements and
@@ -45,19 +47,43 @@ impl Rng {
     }
 }
 
+/// One random object term. Besides plain IRIs and literals, the shapes a
+/// dictionary may encode or normalize specially: N-Quads escapes and
+/// non-ASCII text, an empty literal, literals and IRIs of almost the
+/// on-disk key limit (half a 4 KiB page), a non-ASCII IRI, a mixed-case
+/// language tag, a non-canonical integer and an explicit `xsd:string`.
+/// Each lexical form generated stands for a term no other generated form
+/// can denote (no `"t0"@en-gb` beside `"t0"@EN-gb`, no `"10"` beside
+/// `"0010"`, no `"x0"` beside `"x0"^^xsd:string`), so the text model stays
+/// exact whatever a store normalizes.
+fn random_object(rng: &mut Rng) -> String {
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    match rng.below(14) {
+        0..=3 => format!("<http://ex/s{}>", rng.below(9)),
+        4 | 5 => format!("\"v{}\"", rng.below(6)),
+        6 => format!("\"v{}\"@en", rng.below(3)),
+        7 => format!("\"{}\"^^<{XSD}integer>", rng.below(4)),
+        8 => match rng.below(3) {
+            0 => format!("\"t{}\"@EN-gb", rng.below(2)),
+            1 => format!("\"00{}\"^^<{XSD}integer>", 10 + rng.below(3)),
+            _ => format!("\"x{}\"^^<{XSD}string>", rng.below(2)),
+        },
+        9 => format!(
+            "\"line\\nbreak \\\"q\\\" \\\\ \u{e9}\u{4e2d}\\t{}\"",
+            rng.below(3)
+        ),
+        10 => "\"\"".to_string(),
+        11 => format!("\"{}{}\"", "L".repeat(1900), rng.below(2)),
+        12 => format!("<http://ex/{}{}>", "long/".repeat(370), rng.below(2)),
+        _ => format!("<http://ex/\u{e9}t\u{e9}/{}>", rng.below(2)),
+    }
+}
+
 /// One random statement as an N-Quads line (no blank nodes).
 fn random_statement(rng: &mut Rng) -> String {
     let s = format!("<http://ex/s{}>", rng.below(9));
     let p = format!("<http://ex/p{}>", rng.below(5));
-    let o = match rng.below(5) {
-        0 | 1 => format!("<http://ex/s{}>", rng.below(9)),
-        2 => format!("\"v{}\"", rng.below(6)),
-        3 => format!("\"v{}\"@en", rng.below(3)),
-        _ => format!(
-            "\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-            rng.below(4)
-        ),
-    };
+    let o = random_object(rng);
     match rng.below(3) {
         0 => format!("{s} {p} {o} <http://ex/g{}> .", rng.below(3)),
         _ => format!("{s} {p} {o} ."),
@@ -217,9 +243,10 @@ fn stream_materialize_and_memory_apply_the_same_random_updates() {
     }
 }
 
-/// Run a tool; its standard output. `mode` sets `GSTORE_DISK_QUERY_MODE`,
-/// `None` leaves it unset (whatever the test run has set).
-fn run(bin: &str, mode: Option<&str>, args: &[&str]) -> String {
+/// Run a tool. `mode` sets `GSTORE_DISK_QUERY_MODE`; `None` removes it
+/// (and `GSTORE_VSTREE_ON_OPEN` is always removed), so the tool's own
+/// default applies whatever the test run has set.
+fn output(bin: &str, mode: Option<&str>, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .env_remove("GSTORE_DISK_QUERY_MODE")
@@ -227,7 +254,12 @@ fn run(bin: &str, mode: Option<&str>, args: &[&str]) -> String {
     if let Some(m) = mode {
         cmd.env("GSTORE_DISK_QUERY_MODE", m);
     }
-    let out = cmd.output().unwrap();
+    cmd.output().unwrap()
+}
+
+/// [`output`] of a run that must succeed: its standard output.
+fn run(bin: &str, mode: Option<&str>, args: &[&str]) -> String {
+    let out = output(bin, mode, args);
     assert!(
         out.status.success(),
         "{bin} {args:?} ({mode:?}) failed: {out:?}"
@@ -322,6 +354,124 @@ fn gadd_and_gsub_open_in_stream_mode_unless_asked_for_materialize() {
         [
             "<http://ex/a> <http://ex/p> <http://ex/b>",
             "<http://ex/b> <http://ex/p> <http://ex/c>",
+        ]
+    );
+}
+
+/// `--strict` stops at the first statement that does not parse and keeps
+/// (and saves) what was applied before it — the same in Stream mode (the
+/// default) as in Materialize mode: the same exit status, the same counts
+/// reported, the same statements left on disk.
+#[test]
+fn a_strict_run_keeps_the_same_prefix_in_stream_and_materialize_mode() {
+    let tmp = TempDir::new("gadd_gsub_strict");
+    let write = |name: &str, text: &str| {
+        let p = tmp.join(name);
+        fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let base = write(
+        "base.nq",
+        "<http://ex/a> <http://ex/p> <http://ex/b> .\n\
+         <http://ex/b> <http://ex/p> <http://ex/c> <http://ex/g> .\n",
+    );
+    // Two statements, a line that does not parse, one more.
+    let add = write(
+        "add.nq",
+        "<http://ex/c> <http://ex/p> \"new\" .\n\
+         <http://ex/d> <http://ex/q> <http://ex/a> <http://ex/g> .\n\
+         <http://ex/e> <http://ex/p> .\n\
+         <http://ex/f> <http://ex/p> <http://ex/a> .\n",
+    );
+    let sub = write(
+        "sub.nq",
+        "<http://ex/a> <http://ex/p> <http://ex/b> .\n\
+         <http://ex/d> <http://ex/q> <http://ex/a> <http://ex/g> .\n\
+         \"not a subject\" <http://ex/p> <http://ex/c> .\n\
+         <http://ex/b> <http://ex/p> <http://ex/c> <http://ex/g> .\n",
+    );
+    let (gbuild, gadd, gsub) = (
+        env!("CARGO_BIN_EXE_gbuild"),
+        env!("CARGO_BIN_EXE_gadd"),
+        env!("CARGO_BIN_EXE_gsub"),
+    );
+    // Per mode: (exit code, stderr's count line) of gadd and gsub, and the
+    // statements after each.
+    let mut seen = Vec::new();
+    for mode in [None, Some("memory")] {
+        let name = tmp.join(format!("t_{}", mode.unwrap_or("default")));
+        let name = name.to_str().unwrap();
+        let dir = format!("{name}.db");
+        run(gbuild, None, &["--disk", name, &base]);
+        let mut steps = Vec::new();
+        for (bin, file) in [(gadd, &add), (gsub, &sub)] {
+            let out = output(bin, mode, &["--strict", name, file]);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let counted = stderr
+                .lines()
+                .find(|l| l.contains("triple(s), then failed"))
+                .map(|l| l.split(", then").next().unwrap().to_string());
+            assert!(counted.is_some(), "{bin} ({mode:?}): {out:?}");
+            let mut db = Database::open_with(&dir, &OpenOptions::materialize()).unwrap();
+            steps.push((out.status.code(), counted, state(&mut db)));
+        }
+        assert_eq!(steps[0].0, Some(1), "{mode:?}: {steps:?}");
+        assert_eq!(steps[1].0, Some(1), "{mode:?}: {steps:?}");
+        seen.push(steps);
+    }
+    assert_eq!(
+        seen[0], seen[1],
+        "Stream mode (default) vs Materialize mode"
+    );
+}
+
+/// A statement the on-disk store cannot hold — a term longer than its
+/// B+ tree key limit — stops a Stream-mode `gadd` (the default) at that
+/// statement: what came before it is kept and saved, the run fails (exit
+/// status 1) and says how many statements it inserted. (In Materialize
+/// mode the in-memory insert goes on past it while the failed write-through
+/// stops the run's writes, so only part of the prefix may reach the store.)
+#[test]
+fn a_term_too_long_for_the_store_stops_gadd_at_its_statement() {
+    let tmp = TempDir::new("gadd_long_term");
+    let base = tmp.join("base.nt");
+    fs::write(&base, "<http://ex/a> <http://ex/p> <http://ex/b> .\n").unwrap();
+    let add = tmp.join("add.nq");
+    fs::write(
+        &add,
+        format!(
+            "<http://ex/c> <http://ex/p> \"one\" .\n\
+             <http://ex/c> <http://ex/p> \"{}\" .\n\
+             <http://ex/d> <http://ex/p> \"two\" .\n\
+             <http://ex/e> <http://ex/p> \"three\" <http://ex/g> .\n",
+            "Z".repeat(3000)
+        ),
+    )
+    .unwrap();
+    let name = tmp.join("t");
+    let name = name.to_str().unwrap();
+    run(
+        env!("CARGO_BIN_EXE_gbuild"),
+        None,
+        &["--disk", name, base.to_str().unwrap()],
+    );
+    let out = output(
+        env!("CARGO_BIN_EXE_gadd"),
+        None,
+        &[name, add.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        stderr.contains("inserted 1 triple(s), then failed") && stderr.contains("key"),
+        "{stderr}"
+    );
+    let mut db = Database::open_with(format!("{name}.db"), &OpenOptions::materialize()).unwrap();
+    assert_eq!(
+        state(&mut db),
+        [
+            "<http://ex/a> <http://ex/p> <http://ex/b>",
+            "<http://ex/c> <http://ex/p> \"one\"",
         ]
     );
 }
