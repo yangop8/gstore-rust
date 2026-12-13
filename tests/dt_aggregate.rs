@@ -306,6 +306,28 @@ const BATTERY: &[(&str, Across, Option<&str>)] = &[
         Across::InOrder,
         None,
     ),
+    // Review: inside GRAPH the named graph's own store counts; anonymous
+    // variables; a trailing VALUES (joined after grouping, no shortcut).
+    (
+        "SELECT ?n WHERE { GRAPH :g { SELECT (COUNT(*) AS ?n) WHERE { ?s :p ?o } } }",
+        Across::InOrder,
+        Some("SELECT ?n WHERE { GRAPH :g { SELECT (SUM(1) AS ?n) WHERE { ?s :p ?o } } }"),
+    ),
+    (
+        "SELECT ?g ?n WHERE { GRAPH ?g { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } }",
+        Across::InOrder,
+        Some("SELECT ?g ?n WHERE { GRAPH ?g { SELECT (SUM(1) AS ?n) WHERE { ?s ?p ?o } } }"),
+    ),
+    (
+        "SELECT (COUNT(*) AS ?n) WHERE { [] :q [] }",
+        Across::InOrder,
+        Some("SELECT (SUM(1) AS ?n) WHERE { [] :q [] }"),
+    ),
+    (
+        "SELECT (COUNT(*) AS ?n) WHERE { ?s :q ?o } VALUES ?z { 1 2 }",
+        Across::InOrder,
+        Some("SELECT (SUM(1) AS ?n) WHERE { ?s :q ?o } VALUES ?z { 1 2 }"),
+    ),
     // COUNT(?v) on ids.
     (
         "SELECT (COUNT(?nm) AS ?n) WHERE { ?s :p ?o OPTIONAL { ?o :name ?nm } }",
@@ -334,6 +356,17 @@ const BATTERY: &[(&str, Across, Option<&str>)] = &[
         "SELECT (COUNT(DISTINCT ?v) AS ?n) (COUNT(?v) AS ?m) WHERE { ?s :n ?v }",
         Across::InOrder,
         None,
+    ),
+    // Review: a mixed predicate variable (entity-space ids) with VALUES
+    // terms that are and are not predicates.
+    (
+        "SELECT (COUNT(DISTINCT ?x) AS ?n) (COUNT(?x) AS ?m) \
+         WHERE { { ?s ?x ?o } UNION { VALUES ?x { :p :q :zz :s1 } } }",
+        Across::InOrder,
+        Some(
+            "SELECT (COUNT(DISTINCT COALESCE(?x)) AS ?n) (COUNT(COALESCE(?x)) AS ?m) \
+             WHERE { { ?s ?x ?o } UNION { VALUES ?x { :p :q :zz :s1 } } }",
+        ),
     ),
     (
         "SELECT ?s (COUNT(DISTINCT ?nm) AS ?n) WHERE { ?s :p ?o OPTIONAL { ?s :r ?nm } } \

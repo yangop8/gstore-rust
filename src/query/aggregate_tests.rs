@@ -291,6 +291,74 @@ const SHAPES: &[&str] = &[
     "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY (STR(?o)) DESC(?s)",
     "SELECT ?s ?o (STR(?o) AS ?k) WHERE { ?s ?p ?o } ORDER BY ?k ?s",
     "SELECT * WHERE { ?s ?p ?o BIND(STR(?o) AS ?k) } ORDER BY DESC(?k) ?s ?p",
+    // Review: COUNT(*) inside GRAPH (the named graph's own store counts),
+    // anonymous variables, a constant object, an IRI that names no
+    // predicate, a trailing VALUES (joined after grouping: no shortcut),
+    // a mixed predicate variable, nested OPTIONALs, inside EXISTS / ASK /
+    // a join.
+    "SELECT (COUNT(*) AS ?c) WHERE { GRAPH :g { ?s :p ?o } }",
+    "SELECT ?c WHERE { GRAPH :g { SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } } }",
+    "SELECT ?g ?c WHERE { GRAPH ?g { SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o } } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { [] :p [] }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p \"a\" }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :e1 ?o }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o FILTER(true) }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o . ?p ?q ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } $ VALUES ?x { 1 2 }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } $ VALUES ?c { 3 7 11 }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?o :q ?x OPTIONAL { ?x :r ?y } } }",
+    "SELECT ?s WHERE { ?s :p ?o FILTER EXISTS { SELECT (COUNT(*) AS ?c) WHERE { ?s :q ?x } } }",
+    "SELECT ?s WHERE { ?s :p ?o \
+     FILTER NOT EXISTS { { SELECT (COUNT(*) AS ?c) WHERE { ?s :q ?x } } FILTER(?c = 0) } }",
+    "SELECT * WHERE { ?s :q ?o { SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } } }",
+    // Review: COUNT(?v) over a variable a nested OPTIONAL leaves unbound,
+    // a mixed predicate variable (entity-space ids, VALUES terms that are
+    // and are not predicates), UNION branches binding IRIs, literals and
+    // computed terms equal to dictionary terms, a copy of a predicate.
+    "SELECT (COUNT(?y) AS ?c) (COUNT(DISTINCT ?y) AS ?d) \
+     WHERE { ?s :p ?o OPTIONAL { ?o :q ?x OPTIONAL { ?x :r ?y } } }",
+    "SELECT (COUNT(DISTINCT ?p) AS ?c) (COUNT(?p) AS ?d) \
+     WHERE { { ?s ?p ?o } UNION { VALUES ?p { :p :q :zz :e1 } } }",
+    "SELECT (COUNT(DISTINCT ?p) AS ?c) (COUNT(?p) AS ?d) WHERE { ?s ?p ?o . ?p ?q ?x }",
+    "SELECT (COUNT(DISTINCT ?x) AS ?c) (COUNT(?x) AS ?d) WHERE { { ?s :p ?x } UNION { ?x :q ?o } \
+     UNION { BIND(:e1 AS ?x) } UNION { BIND(\"a\" AS ?x) } UNION { BIND(STR(:e1) AS ?x) } }",
+    "SELECT (COUNT(DISTINCT ?k) AS ?c) (COUNT(?k) AS ?d) WHERE { ?s ?p ?o BIND(?p AS ?k) }",
+    "SELECT (COUNT(?x) AS ?c) (COUNT(DISTINCT ?x) AS ?d) (COUNT(*) AS ?n) \
+     WHERE { VALUES ?x { 1 01 1.0 \"1\" :e1 UNDEF 1 } }",
+    "SELECT (COUNT(DISTINCT ?g) AS ?c) (COUNT(?s) AS ?d) WHERE { GRAPH ?g { ?s ?p ?o } }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
+    "SELECT (COUNT(DISTINCT ?b) AS ?c) WHERE { ?s :p ?o BIND(BNODE() AS ?b) }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s ?p ?o FILTER(?p != :q) }",
+    "SELECT (COUNT(*) AS ?c) (COUNT(?x) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?o :q ?x } }",
+    "SELECT (COUNT(?o) AS ?o) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
+    "SELECT ?k (COUNT(*) AS ?c) WHERE { ?s ?p ?o BIND(?p AS ?k) } GROUP BY ?k ORDER BY DESC(?c) ?k",
+    // Review: group-row keys on a predicate column, a term from MIN/MAX,
+    // a boolean and an IF key, COUNT(DISTINCT) in ORDER BY, GROUP BY
+    // without an aggregate.
+    "SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p ORDER BY DESC(?p)",
+    "SELECT ?s (MAX(?o) AS ?m) WHERE { ?s ?p ?o } GROUP BY ?s ORDER BY DESC(?m) ?s",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?o ORDER BY (?c > 2) DESC(STR(?o))",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?c) (IF(isIRI(?o), 0, 1)) ?o",
+    "SELECT ?o WHERE { ?s ?p ?o } GROUP BY ?o ORDER BY DESC(COUNT(DISTINCT ?s)) DESC(?o)",
+    "SELECT ?o ?s WHERE { ?s ?p ?o } GROUP BY ?o ?s ORDER BY DESC(?o) ?s",
+    // Review: the streaming heap without grouping — DISTINCT (eager), keys
+    // with effects (eager), an expression key, a predicate column, an
+    // unknown variable, CONSTRUCT.
+    "SELECT DISTINCT ?o WHERE { ?s ?p ?o } ORDER BY DESC(?o)",
+    "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY (xsd:string(?o)) ?s",
+    "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY (EXISTS { ?o :p ?z }) ?o ?s",
+    "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY (?o + 1) DESC(?s)",
+    "SELECT ?s ?p WHERE { ?s ?p ?o } ORDER BY DESC(?p) ?s",
+    "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?nope ?o",
+    "CONSTRUCT { ?s :x ?o } WHERE { ?s ?p ?o } ORDER BY DESC(?o) ?s",
+];
+
+/// More shapes, run without solution modifiers (`ASK` takes none).
+const ONCE: &[&str] = &[
+    "ASK { { SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o . ?o :q ?x } } FILTER(?c > 2) }",
+    "ASK { { SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } } FILTER(?c = 0) }",
+    "ASK { ?s :p ?o FILTER EXISTS { { SELECT (COUNT(?x) AS ?c) WHERE { ?s :q ?x } } FILTER(?c > 1) } }",
 ];
 
 /// Solution modifiers appended to each shape.
@@ -341,28 +409,30 @@ fn the_fast_paths_return_the_plain_rows_in_the_plain_order() {
     let mut checked = 0;
     for seed in 1..=6u64 {
         let (dict, store, named) = data(seed, 40 + 25 * seed as usize);
-        for shape in SHAPES {
-            for m in MODIFIERS {
-                let q = if shape.contains('$') {
-                    format!("{PREFIX}{}", shape.replace('$', m))
-                } else {
-                    format!("{PREFIX}{shape}{m}")
-                };
-                let expected = {
-                    let _plain = Plain::on();
-                    run(&dict, &store, &named, &q, TopKOptions::NONE).0
-                };
-                // BNODE() labels differ per evaluation: compare the rest.
-                if shape.contains("BNODE") {
-                    let got = run(&dict, &store, &named, &q, TopKOptions::ALL).0;
-                    assert_eq!(got.is_ok(), expected.is_ok(), "{q}");
-                    continue;
-                }
-                for opts in SETTINGS {
-                    let (got, _) = run(&dict, &store, &named, &q, opts);
-                    assert_eq!(got, expected, "seed {seed}, {opts:?}:\n{q}");
-                    checked += 1;
-                }
+        let shapes = SHAPES
+            .iter()
+            .flat_map(|shape| MODIFIERS.iter().map(move |m| (*shape, *m)))
+            .chain(ONCE.iter().map(|shape| (*shape, "")));
+        for (shape, m) in shapes {
+            let q = if shape.contains('$') {
+                format!("{PREFIX}{}", shape.replace('$', m))
+            } else {
+                format!("{PREFIX}{shape}{m}")
+            };
+            let expected = {
+                let _plain = Plain::on();
+                run(&dict, &store, &named, &q, TopKOptions::NONE).0
+            };
+            // BNODE() labels differ per evaluation: compare the rest.
+            if shape.contains("BNODE") {
+                let got = run(&dict, &store, &named, &q, TopKOptions::ALL).0;
+                assert_eq!(got.is_ok(), expected.is_ok(), "{q}");
+                continue;
+            }
+            for opts in SETTINGS {
+                let (got, _) = run(&dict, &store, &named, &q, opts);
+                assert_eq!(got, expected, "seed {seed}, {opts:?}:\n{q}");
+                checked += 1;
             }
         }
     }
@@ -437,6 +507,8 @@ fn the_group_heap_pays_only_when_it_keeps_few_rows() {
     assert!(!group_heap_pays(2000, 15_999));
 }
 
+/// A cancel requested before the query starts is reported (the count
+/// never runs).
 #[test]
 fn a_cancelled_streamed_count_reports_the_cancel() {
     let (dict, store, named) = data(9, 400);
@@ -449,4 +521,209 @@ fn a_cancelled_streamed_count_reports_the_cancel() {
         .with_named(&named)
         .with_cancel(cancel);
     assert!(matches!(ev.evaluate(&q), Err(GStoreError::Cancelled)));
+}
+
+/// Review (G5): the streamed count polls the cancel flag itself. Its
+/// solutions come from a `VALUES` block through a `BIND` — no BGP step or
+/// `FILTER` of the streaming executor polls there — and the user function
+/// of the `BIND` requests the cancel at its 10th call: the count stops at
+/// its next poll (1024 solutions) and the query reports the cancel; with
+/// the poll removed it ran through all 5000 solutions.
+#[test]
+fn a_streamed_count_polls_the_cancel_flag() {
+    let (dict, store, named) = data(9, 40);
+    let values: String = (0..5000).map(|i| format!("{i} ")).collect();
+    let q = parse(&format!(
+        "{PREFIX}SELECT (COUNT(*) AS ?c) WHERE {{ VALUES ?x {{ {values} }} \
+         BIND(trip(?x) AS ?y) }}"
+    ))
+    .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicU64::new(0));
+    let (flag, seen) = (Arc::clone(&cancel), Arc::clone(&calls));
+    let ev = Evaluator::new(&dict, &store)
+        .with_named(&named)
+        .with_cancel(Arc::clone(&cancel))
+        .with_function("trip", move |_| {
+            if seen.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 10 {
+                flag.store(true, AtomicOrdering::SeqCst);
+            }
+            Some(Value::Int(1))
+        });
+    assert!(matches!(ev.evaluate(&q), Err(GStoreError::Cancelled)));
+    let n = calls.load(AtomicOrdering::SeqCst);
+    assert!(
+        (10..=COUNT_POLL).contains(&n),
+        "{n} solutions after the cancel at the 10th"
+    );
+    assert_eq!(ev.stats().streamed, 1, "the count was streamed");
+}
+
+/// A dataset for the path budget: `:a0`…`:a4 :p :h`, `:h :q :h` (a
+/// self-loop, so `(:q|:q)/(:q|:q)` reaches `:h` from `:h` by 4 routes).
+fn path_data() -> (Dictionary, TripleStore) {
+    let mut dict = Dictionary::new();
+    let p = dict.intern_predicate(&ex("p").dict_key());
+    let q = dict.intern_predicate(&ex("q").dict_key());
+    let h = dict.intern_term(&ex("h"));
+    let mut ids = vec![IdTriple::new(h, q, h)];
+    for i in 0..5 {
+        let a = dict.intern_term(&ex(&format!("a{i}")));
+        ids.push(IdTriple::new(a, p, h));
+    }
+    let mut store = TripleStore::new();
+    store.bulk_load(ids);
+    (dict, store)
+}
+
+/// Review (G5): a streamed `COUNT(*)` hands out and charges a property
+/// path's copies exactly as the full evaluation does — under every budget
+/// both executors answer the same count, or both refuse.
+#[test]
+fn streamed_counts_charge_the_path_budget_as_the_full_evaluation() {
+    let (dict, store) = path_data();
+    let named = BTreeMap::new();
+    let two = "(:q|:q)/(:q|:q)";
+    let shapes = [
+        format!("SELECT (COUNT(*) AS ?c) WHERE {{ :h {two}/(:q|:q) ?x }}"),
+        format!("SELECT (COUNT(*) AS ?c) WHERE {{ ?a :p ?h . ?h {two} ?x }}"),
+        format!("SELECT (COUNT(*) AS ?c) WHERE {{ ?a :p ?h OPTIONAL {{ ?h {two} ?x }} }}"),
+        format!("SELECT (COUNT(*) AS ?c) WHERE {{ {{ ?a :p ?h }} UNION {{ ?h {two} ?x }} }}"),
+        format!("SELECT (COUNT(*) AS ?c) WHERE {{ ?a :p ?h . ?h {two} ?x FILTER(?a != :a0) }}"),
+    ];
+    for q in &shapes {
+        let q = format!("{PREFIX}{q}");
+        let query = parse(&q).unwrap();
+        let (mut refused, mut answered) = (0, 0);
+        for max in 0..=40u64 {
+            let eval = |opts: TopKOptions| {
+                let ev = Evaluator::new(&dict, &store)
+                    .with_named(&named)
+                    .with_topk_options(opts)
+                    .with_path_max_duplicates(max);
+                let r = ev.evaluate(&query).map_err(|e| e.to_string());
+                (r, ev.stats())
+            };
+            let (full, _) = eval(TopKOptions::NONE);
+            let (streamed, stats) = eval(TopKOptions::ALL);
+            assert_eq!(streamed, full, "budget {max}: {q}");
+            assert_eq!(stats.streamed, 1, "{q}");
+            match full {
+                Ok(_) => answered += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(answered > 0 && refused > 0, "{q}: {answered} / {refused}");
+    }
+}
+
+/// Review: a sort key with an effect besides its value — here a registered
+/// user function counting its calls — is computed for every row, in the
+/// plain order (no lazy keys): the answers, which show the counts, match
+/// the plain evaluation's under every setting, in the group heap's place
+/// and in the streaming heap's.
+#[test]
+fn a_key_with_effects_is_computed_for_every_row() {
+    let (dict, store, named) = data(5, 200);
+    let queries = [
+        "SELECT ?o (COUNT(*) AS ?c) (MAX(?s) AS ?m) WHERE { ?s ?p ?o } GROUP BY ?o \
+         ORDER BY DESC(?c) DESC(tick()) LIMIT 3",
+        "SELECT ?o ?s WHERE { ?s ?p ?o } ORDER BY ?o DESC(tick()) LIMIT 3",
+        "SELECT ?o (COUNT(*) AS ?c) (tick() AS ?t) WHERE { ?s ?p ?o } GROUP BY ?o \
+         ORDER BY DESC(?c) ?t LIMIT 2",
+    ];
+    let eval = |q: &str, opts: TopKOptions| {
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ev = Evaluator::new(&dict, &store)
+            .with_named(&named)
+            .with_topk_options(opts)
+            .with_function("tick", move |_| {
+                Some(Value::Int(ticks.fetch_add(1, AtomicOrdering::SeqCst) as i64))
+            });
+        let r = ev.evaluate(&parse(q).unwrap()).map_err(|e| e.to_string());
+        (r, ev.stats())
+    };
+    for q in queries {
+        let q = format!("{PREFIX}{q}");
+        let expected = {
+            let _plain = Plain::on();
+            eval(&q, TopKOptions::NONE).0
+        };
+        assert!(expected.is_ok(), "{q}: {expected:?}");
+        for opts in SETTINGS {
+            assert_eq!(eval(&q, opts).0, expected, "{opts:?}: {q}");
+        }
+    }
+    // The group heap is not used with such a key.
+    let (_, stats) = eval(&format!("{PREFIX}{}", queries[0]), TopKOptions::ALL);
+    assert_eq!(stats.heap_topk, 0, "{stats:?}");
+}
+
+/// `:e0`…`:e{n-1}` with one to three `:p` triples each.
+fn many_groups(n: usize) -> (Dictionary, TripleStore) {
+    let mut dict = Dictionary::new();
+    let p = dict.intern_predicate(&ex("p").dict_key());
+    let objs: Vec<u32> = (0..3)
+        .map(|i| dict.intern_term(&ex(&format!("o{i}"))))
+        .collect();
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let s = dict.intern_term(&ex(&format!("e{i}")));
+        for o in &objs[..1 + i % 3] {
+            ids.push(IdTriple::new(s, p, *o));
+        }
+    }
+    let mut store = TripleStore::new();
+    store.bulk_load(ids);
+    (dict, store)
+}
+
+/// Review (round-1 fix, `group_heap_pays`): the group heap is used when it
+/// keeps fewer rows than possible — the groups times the trailing `VALUES`
+/// rows — and, above 1024 rows, at most an eighth of them; the answers are
+/// the plain ones either way.
+#[test]
+fn the_group_heap_is_used_exactly_when_it_pays() {
+    let groups = 9000;
+    let (dict, store) = many_groups(groups);
+    let named = BTreeMap::new();
+    let top = |k: usize, values: &str| {
+        format!(
+            "{PREFIX}SELECT ?s ?z (COUNT(*) AS ?c) WHERE {{ ?s :p ?o }} GROUP BY ?s \
+             ORDER BY DESC(?c) ?s ?z LIMIT {k} {values}"
+        )
+    };
+    let cases = [
+        // (LIMIT, trailing VALUES, heap expected)
+        (10, "", true),
+        (1024, "", true),
+        (groups / 8, "", true),
+        (groups / 8 + 1, "", false),
+        (groups - 1, "", false),
+        (groups, "", false),
+        (groups + 5, "", false),
+        // Two VALUES rows: twice the rows possible.
+        (1000, "VALUES ?z { 1 2 }", true),
+        (2 * groups / 8, "VALUES ?z { 1 2 }", true),
+        (2 * groups / 8 + 1, "VALUES ?z { 1 2 }", false),
+        // No VALUES row: no row at all.
+        (10, "VALUES ?z { }", false),
+    ];
+    for (k, values, heap) in cases {
+        let q = top(k, values);
+        let expected = {
+            let _plain = Plain::on();
+            run(&dict, &store, &named, &q, TopKOptions::NONE).0
+        };
+        let (got, stats) = run(&dict, &store, &named, &q, TopKOptions::ALL);
+        assert_eq!(got, expected, "{q}");
+        assert_eq!(stats.heap_topk, u64::from(heap), "{q}: {stats:?}");
+    }
+    // A small number of groups (no VALUES): the heap keeps fewer rows than
+    // there are groups, else it is not used.
+    let (dict, store) = many_groups(30);
+    for (k, heap) in [(29, true), (30, false)] {
+        let (_, stats) = run(&dict, &store, &named, &top(k, ""), TopKOptions::ALL);
+        assert_eq!(stats.heap_topk, u64::from(heap), "LIMIT {k} of 30 groups");
+    }
 }
