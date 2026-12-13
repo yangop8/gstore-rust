@@ -9,7 +9,8 @@
 //!   RocksDB (with `--features rocksdb`: a predicate with long object runs,
 //!   short-run ones of at most 2048 triples, and a longer short-run one,
 //!   walked by seeks and then read from its POS range; a full scan that
-//!   seeks its first 64 subjects, then reads the rest as `iter_all`).
+//!   seeks its first subjects, then reads the rest as `iter_all` — each
+//!   stopped before, at and after the cut between two subjects' runs).
 //! * Queries answer the same rows in the same order over each store as over
 //!   the same store with its lazy scans hidden (the trait's defaults over
 //!   the lists: the store as the executors read it before), under the
@@ -458,7 +459,8 @@ fn check_scan<T: PartialEq + Debug>(
         .chain(extra.iter().copied())
         .collect();
     if n > 2048 {
-        // Where the seeks of a RocksDB walk end (64 subjects in).
+        // Where the seeks of a RocksDB walk may end (one subject per 256
+        // triples, at most 64 subjects in).
         stops.extend(60..=90);
     }
     stops.retain(|&k| (1..=n).contains(&k));
@@ -507,20 +509,36 @@ fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &st
         );
     }
     for (&p, want) in k.preds.iter().zip(&want.so_by_p) {
+        // Before, at and after the start of each of the first 100 subjects'
+        // runs: a RocksDB walk is cut between two runs.
+        let runs: Vec<usize> = (0..want.len())
+            .filter(|&i| i == 0 || want[i - 1].0 != want[i].0)
+            .take(100)
+            .flat_map(|i| [i, i + 1])
+            .collect();
         check_scan(
             want,
-            &[],
+            &runs,
             &|| format!("{ctx}: for_each_so_by_p({p})"),
             |f| st.for_each_so_by_p(p, &mut |s, o| f((s, o))),
         );
     }
     // Every predicate's first triples, and every stop among the first 300
-    // (a RocksDB full scan seeks its first 64 subjects, then reads the rest
-    // as `iter_all`).
+    // (a RocksDB full scan seeks its first subjects — one per 256 triples,
+    // at most 64 — then reads the rest as `iter_all`).
+    let run = |t: &IdTriple| (t.pred, t.sub);
     let stops: Vec<usize> = (0..want.all.len())
         .filter(|&i| i == 0 || want.all[i - 1].pred != want.all[i].pred)
         .flat_map(|i| [i, i + 1, i + 2])
         .chain(1..=300)
+        // Around the start of each of the first 100 `(p, s)` runs: a
+        // RocksDB full scan is cut between two runs.
+        .chain(
+            (0..want.all.len())
+                .filter(|&i| i == 0 || run(&want.all[i - 1]) != run(&want.all[i]))
+                .take(100)
+                .flat_map(|i| [i, i + 1]),
+        )
         .collect();
     check_scan(
         &want.all,
