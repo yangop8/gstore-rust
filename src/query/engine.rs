@@ -5041,13 +5041,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return out;
             }
         }
-        if let (None, None, None) = known {
+        if matches!(known, (None, None, None)) && (s_cands.is_some() || o_cands.is_some()) {
             // `?s ?p ?o` with few subject (or object) candidates — a
             // restricted all-variable pattern such as `OPTIONAL { ?m ?p ?o }`:
             // each candidate's triples, sorted back into `iter_all`'s
             // `(p, s, o)` order, instead of reading every triple of the store
             // and filtering them (round-1 review of sip-join: 260 ms and
-            // 317 MiB for one candidate on 27.7 M triples).
+            // 317 MiB for one candidate on 27.7 M triples). Without candidates
+            // the store's `triple_count` is not asked for: on a cluster it is
+            // a call to every shard.
             let total = usize::try_from(self.store.triple_count()).unwrap_or(usize::MAX);
             let small = |c: &[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < total;
             let mut out = Vec::new();
