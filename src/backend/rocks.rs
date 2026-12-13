@@ -146,10 +146,14 @@
 //! is kept until [`RocksStore::take_error`] collects it — the `Database` facade
 //! surfaces it at its next commit point. Nothing panics on an I/O failure.
 //!
-//! ## Reads: bounded raw-iterator scans, exact counts
+//! ## Reads: raw-iterator scans, exact counts
 //!
-//! Every prefix scan runs a raw iterator whose `iterate_upper_bound` is the
-//! prefix's successor, decoding each key in place (no allocation per key).
+//! Every prefix scan runs a raw iterator, decoding each key in place (no
+//! allocation per key), and stops at the first key outside the prefix.
+//! Scans of the triple orderings and of the `stats` CF (the query path)
+//! reuse idle iterators from a pool (below); every other scan, and the
+//! rest of a pooled scan that had to be resumed, runs a fresh iterator
+//! whose `iterate_upper_bound` is the prefix's successor.
 //! An iterator or point-read error is reported through
 //! [`note_read_error`], so the
 //! statement reading it fails instead of seeing a silently shortened list —
@@ -174,6 +178,40 @@
 //! predicates average 1–3 objects per subject — the scan and sort is
 //! faster; measured at univ 8).
 //!
+//! ## Pooled scan iterators
+//!
+//! Creating a RocksDB iterator takes a consistent view of the store (the
+//! current memtables and table files) and sets up a cursor in each — a
+//! cost that dominated short scans: a join probing `o_by_sp` once per row
+//! paid it per row. So the scans of the `spo`, `pos`, `osp` and `stats`
+//! column families lease an idle iterator of that column family from the
+//! store's pool and give it back when they end; a scan that finds none
+//! creates one. A pooled iterator has no upper bound (it serves any
+//! prefix), so it is created with a skip limit of 256 deleted or
+//! overwritten keys per step (`max_skippable_internal_keys`): when a step
+//! would skip more — a run of deletions RocksDB has not compacted away
+//! yet, inside the prefix or past its end — it stops with an `Incomplete`
+//! status, and the scan goes on from the successor of the last key it
+//! visited (that key followed by a `0x00` byte: the store uses RocksDB's
+//! bytewise comparator) on a fresh iterator bounded by the prefix's
+//! successor, as every scan did before. The scan's answer is the same
+//! either way.
+//!
+//! An iterator sees the store as it was when it was created, so the pool
+//! never hands out one older than the last change: every write batch, every
+//! metadata write, [`flush`](RocksStore::flush), SST ingestion and closing
+//! the store bump the pool's generation and empty the pool. An iterator
+//! leased before the bump is dropped when it is given back (its scan, which
+//! overlapped the write, keeps the view it started with, as a fresh
+//! iterator's scan would); one a racing scan gives back after the pool was
+//! emptied carries the old generation and is dropped instead of being
+//! leased. The pool keeps at most 64 idle iterators (one given back to a
+//! full pool is dropped), and every pooled scan first retires the idle
+//! iterators created more than a second ago — so, between writes, an idle
+//! iterator pins the RocksDB version it was created on (table files
+//! compaction has since replaced stay on disk) until the next write, close,
+//! or pooled scan more than a second after its creation.
+//!
 //! ## Tuning (options only; the format is unchanged)
 //!
 //! [`RocksTuning`]: one LRU block cache shared by every column family (and
@@ -187,11 +225,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use rocksdb::{
     checkpoint::Checkpoint, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    IngestExternalFileOptions, Options, ReadOptions, WriteBatch, DB,
+    DBRawIterator, ErrorKind, IngestExternalFileOptions, Options, ReadOptions, WriteBatch, DB,
 };
 
 use crate::error::{GStoreError, Result};
@@ -613,6 +652,10 @@ struct PredCounts {
 /// [`TripleSource`] + [`MutableStore`] seam as [`TripleStore`](crate::store::TripleStore),
 /// so it is a drop-in [`StorageBackend`](crate::store::StorageBackend).
 pub struct RocksStore {
+    /// The idle scan iterators (see the module docs). Declared before `db`:
+    /// fields are dropped in declaration order, and every pooled iterator
+    /// reads `db`.
+    pool: IterPool,
     db: DB,
     // In-memory caches of the four global counters (reloaded from the `stats` CF
     // on open) so the hot read path never touches disk for them.
@@ -725,6 +768,226 @@ const SKIP_AFTER: u32 = 8;
 /// least this many triples per distinct subject (see the module docs).
 pub(crate) const SEEK_RUN: u64 = 32;
 
+// ---- the scan iterator pool (see the module docs) ---------------------------
+
+/// The column families whose scans lease pooled iterators: the triple
+/// orderings and the statistics, which the query path reads.
+const POOLED_CFS: [&str; 4] = [CF_SPO, CF_POS, CF_OSP, CF_STATS];
+/// The most idle iterators the pool keeps.
+const POOL_MAX_IDLE: usize = 64;
+/// A pooled scan retires the idle iterators created longer ago than this.
+const POOL_MAX_AGE: Duration = Duration::from_secs(1);
+/// The deleted or overwritten keys a pooled iterator skips in one step
+/// before it stops with an `Incomplete` status (and its scan resumes on a
+/// fresh, bounded iterator).
+const POOL_SKIP_LIMIT: u64 = 256;
+
+/// The index in [`POOLED_CFS`] of column family `cf`, if its scans are
+/// pooled.
+fn pooled_cf(cf: &str) -> Option<usize> {
+    POOLED_CFS.iter().position(|&c| c == cf)
+}
+
+/// An iterator of the pool. Its lifetime is extended to `'static`: the
+/// pool that holds it is a field of the [`RocksStore`] declared before the
+/// `db` it reads, so it is dropped first, and a leased one borrows the
+/// store (see [`IterPool`]).
+type PoolIter = DBRawIterator<'static>;
+
+/// An idle iterator, or one on lease.
+struct PoolEntry {
+    /// The index of its column family in [`POOLED_CFS`].
+    cf: usize,
+    /// The pool's generation when it was created (see [`IterPool`]).
+    generation: u64,
+    /// When it was created.
+    born: Instant,
+    it: PoolIter,
+}
+
+/// The idle scan iterators of a store (see the module docs).
+///
+/// `generation` moves after every change of the store's contents (and
+/// at close); an iterator is tagged with the generation read *before* it
+/// was created, so it can only be newer than its tag, never older, and
+/// one tagged with an older generation than the current one is never
+/// leased. Writers bump the generation after their write is applied:
+/// a scan that starts after the write returned sees the new generation
+/// and so a view that includes the write.
+#[derive(Default)]
+struct IterPool {
+    generation: AtomicU64,
+    idle: Mutex<Vec<PoolEntry>>,
+    /// Pooled iterators created, leases served from the pool, and scans
+    /// resumed on a fresh iterator after an `Incomplete` status (tests
+    /// read them; relaxed counters).
+    created: AtomicU64,
+    reused: AtomicU64,
+    resumed: AtomicU64,
+}
+
+impl IterPool {
+    fn lock(&self) -> MutexGuard<'_, Vec<PoolEntry>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An idle iterator of column family `cf` of the current generation,
+    /// if there is one. Idle iterators of an older generation, or created
+    /// more than [`POOL_MAX_AGE`] ago, are retired first (dropped once the
+    /// lock is released: dropping one may release table files).
+    fn take(&self, cf: usize) -> Option<PoolEntry> {
+        let now = Instant::now();
+        let generation = self.generation.load(Ordering::SeqCst);
+        let mut retired = Vec::new();
+        let found = {
+            let mut idle = self.lock();
+            let mut i = 0;
+            while i < idle.len() {
+                let e = &idle[i];
+                if e.generation != generation || now.duration_since(e.born) > POOL_MAX_AGE {
+                    retired.push(idle.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            idle.iter()
+                .rposition(|e| e.cf == cf)
+                .map(|i| idle.swap_remove(i))
+        };
+        drop(retired);
+        if found.is_some() {
+            self.reused.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Return a leased iterator: kept for reuse if no change happened since
+    /// it was created and the pool has room, else dropped.
+    fn give_back(&self, e: PoolEntry) {
+        if e.generation != self.generation.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut idle = self.lock();
+        if idle.len() < POOL_MAX_IDLE {
+            idle.push(e);
+        } else {
+            drop(idle);
+            drop(e);
+        }
+    }
+
+    /// The store changed (or closes): no idle iterator may be leased again.
+    /// Bumps the generation, then drops every idle iterator.
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let stale = std::mem::take(&mut *self.lock());
+        drop(stale);
+    }
+}
+
+/// A pooled iterator on lease: given back to the pool when dropped.
+struct Lease<'a> {
+    pool: &'a IterPool,
+    entry: Option<PoolEntry>,
+}
+
+impl Lease<'_> {
+    fn it(&mut self) -> &mut PoolIter {
+        &mut self.entry.as_mut().expect("a lease holds its iterator").it
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(e) = self.entry.take() {
+            self.pool.give_back(e);
+        }
+    }
+}
+
+/// The last key a pooled scan visited, kept so that the scan can resume
+/// after it: inline up to 16 bytes (every key the pooled column families
+/// hold), on the heap for a longer one (a damaged store's).
+struct LastKey {
+    inline: [u8; 16],
+    len: usize,
+    heap: Vec<u8>,
+    set: bool,
+}
+
+impl LastKey {
+    fn new() -> LastKey {
+        LastKey {
+            inline: [0; 16],
+            len: 0,
+            heap: Vec::new(),
+            set: false,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, k: &[u8]) {
+        self.set = true;
+        if k.len() <= self.inline.len() {
+            self.inline[..k.len()].copy_from_slice(k);
+            self.len = k.len();
+        } else {
+            self.heap.clear();
+            self.heap.extend_from_slice(k);
+            self.len = usize::MAX;
+        }
+    }
+
+    /// Where a resumed scan of `prefix` starts: the smallest key after the
+    /// last one visited (that key followed by `0x00`, in RocksDB's bytewise
+    /// order), or the prefix itself when none was visited.
+    fn resume_at(&self, prefix: &[u8]) -> Vec<u8> {
+        if !self.set {
+            return prefix.to_vec();
+        }
+        let mut k = if self.len == usize::MAX {
+            self.heap.clone()
+        } else {
+            self.inline[..self.len].to_vec()
+        };
+        k.push(0);
+        k
+    }
+}
+
+/// Visit the keys of `it` from `start` (an empty `start`: the first key) as
+/// long as they begin with `prefix`, until `f` returns `Ok(false)` or an
+/// error, recording each visited key in `last`. `Ok(true)` when the range
+/// ended or `f` stopped; `Ok(false)` when `incomplete_resumes` and the
+/// iterator gave up with an `Incomplete` status (too many deleted keys in
+/// one step: the caller resumes after `last`).
+fn visit_range(
+    it: &mut DBRawIterator<'_>,
+    start: &[u8],
+    prefix: &[u8],
+    incomplete_resumes: bool,
+    last: &mut LastKey,
+    f: &mut dyn FnMut(&[u8], &[u8]) -> std::result::Result<bool, String>,
+) -> std::result::Result<bool, ScanError> {
+    if start.is_empty() {
+        it.seek_to_first();
+    } else {
+        it.seek(start);
+    }
+    while let Some((k, v)) = it.item() {
+        if !k.starts_with(prefix) || !f(k, v).map_err(ScanError::Visit)? {
+            return Ok(true);
+        }
+        last.set(k);
+        it.next();
+    }
+    match it.status() {
+        Ok(()) => Ok(true),
+        Err(e) if incomplete_resumes && e.kind() == ErrorKind::Incomplete => Ok(false),
+        Err(e) => Err(ScanError::Read(e.into_string())),
+    }
+}
+
 impl RocksStore {
     /// Open (creating if absent) a RocksDB triple store at directory `path`,
     /// with the default [`RocksTuning`] (shared block cache, bloom filters).
@@ -765,6 +1028,7 @@ impl RocksStore {
             .map_err(|e| GStoreError::Database(format!("rocksdb open: {e}")))?;
 
         let mut store = RocksStore {
+            pool: IterPool::default(),
             db,
             triple_count: 0,
             num_predicates: 0,
@@ -836,11 +1100,15 @@ impl RocksStore {
     /// Flush memtables to SST so all data is durable on disk (every column
     /// family: triples, statistics, dictionary, named graphs and metadata).
     pub fn flush(&self) -> Result<()> {
+        // Idle iterators pin the memtables being flushed (see the module
+        // docs): let them go.
+        self.pool.invalidate();
         for name in ALL_CFS {
             self.db
                 .flush_cf(self.cf(name))
                 .map_err(|e| GStoreError::Database(format!("rocksdb flush: {e}")))?;
         }
+        self.pool.invalidate();
         Ok(())
     }
 
@@ -883,9 +1151,11 @@ impl RocksStore {
         }
         let mut opts = IngestExternalFileOptions::default();
         opts.set_move_files(true);
-        self.db
-            .ingest_external_file_cf_opts(self.cf(cf), &opts, files.to_vec())
-            .map_err(|e| GStoreError::Database(format!("rocksdb ingest ({cf}): {e}")))
+        let res = self
+            .db
+            .ingest_external_file_cf_opts(self.cf(cf), &opts, files.to_vec());
+        self.pool.invalidate();
+        res.map_err(|e| GStoreError::Database(format!("rocksdb ingest ({cf}): {e}")))
     }
 
     /// Collect (and clear) the first write error recorded since the last call.
@@ -946,7 +1216,11 @@ impl RocksStore {
     /// Write `wb` atomically (every write of this store goes through here),
     /// then run the write hook, if one is installed.
     fn write(&self, wb: WriteBatch) -> std::result::Result<(), rocksdb::Error> {
-        self.db.write(wb)?;
+        let res = self.db.write(wb);
+        // Also after a failed write: no pooled view taken before a write
+        // whose outcome is unknown is leased after it.
+        self.pool.invalidate();
+        res?;
         let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
         let hook = self
             .write_hook
@@ -1661,9 +1935,9 @@ impl RocksStore {
 
     /// Store a metadata value (database name, layout markers).
     pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.db
-            .put_cf(self.cf(CF_META), key.as_bytes(), value)
-            .map_err(|e| GStoreError::Database(format!("rocksdb write (meta): {e}")))
+        let res = self.db.put_cf(self.cf(CF_META), key.as_bytes(), value);
+        self.pool.invalidate();
+        res.map_err(|e| GStoreError::Database(format!("rocksdb write (meta): {e}")))
     }
 
     /// Read a metadata value.
@@ -1754,10 +2028,46 @@ impl RocksStore {
         self.db.raw_iterator_cf_opt(self.cf(cf), opts)
     }
 
+    /// An iterator of column family `POOLED_CFS[cf]` on lease from the pool
+    /// (see the module docs): an idle one, else a new one (no upper bound,
+    /// the pool's skip limit).
+    fn lease(&self, cf: usize) -> Lease<'_> {
+        if let Some(entry) = self.pool.take(cf) {
+            return Lease {
+                pool: &self.pool,
+                entry: Some(entry),
+            };
+        }
+        // The generation before the iterator: its view is at least as new.
+        let generation = self.pool.generation.load(Ordering::SeqCst);
+        let mut opts = ReadOptions::default();
+        opts.set_max_skippable_internal_keys(POOL_SKIP_LIMIT);
+        let it = self.db.raw_iterator_cf_opt(self.cf(POOLED_CFS[cf]), opts);
+        // SAFETY: only the lifetime changes (the type is otherwise the same).
+        // The iterator reads `self.db`, which outlives it: it is either on
+        // lease — the `Lease` borrows `self` — or idle in `self.pool`, which
+        // is emptied when the store is dropped (`Drop` invalidates it) and
+        // is in any case dropped before `db` (field order).
+        let it = unsafe { std::mem::transmute::<DBRawIterator<'_>, PoolIter>(it) };
+        self.pool.created.fetch_add(1, Ordering::Relaxed);
+        Lease {
+            pool: &self.pool,
+            entry: Some(PoolEntry {
+                cf,
+                generation,
+                born: Instant::now(),
+                it,
+            }),
+        }
+    }
+
     /// Visit every `(key, value)` of column family `cf` that starts with
     /// `prefix` (empty: the whole CF), ascending, until `f` returns
-    /// `Ok(false)` or an error. The iterator is bounded by the prefix's
-    /// successor, and nothing is copied: `f` decodes in place.
+    /// `Ok(false)` or an error. Nothing is copied: `f` decodes in place.
+    /// The scan leases a pooled iterator when `cf` is pooled; if that one
+    /// gives up on a run of deleted keys (`Incomplete`), the scan goes on
+    /// after the last key it visited on a fresh iterator bounded by the
+    /// prefix's successor — the one other scans use (see the module docs).
     fn try_scan(
         &self,
         cf: &str,
@@ -1769,19 +2079,20 @@ impl RocksStore {
                 return Err(ScanError::Read(e));
             }
         }
-        let mut it = self.raw_iter(cf, prefix_end(prefix));
-        if prefix.is_empty() {
-            it.seek_to_first();
-        } else {
-            it.seek(prefix);
-        }
-        while let Some((k, v)) = it.item() {
-            if !k.starts_with(prefix) || !f(k, v).map_err(ScanError::Visit)? {
-                break;
+        let mut last = LastKey::new();
+        let start = match pooled_cf(cf) {
+            None => prefix.to_vec(),
+            Some(i) => {
+                let mut lease = self.lease(i);
+                if visit_range(lease.it(), prefix, prefix, true, &mut last, &mut f)? {
+                    return Ok(());
+                }
+                self.pool.resumed.fetch_add(1, Ordering::Relaxed);
+                last.resume_at(prefix)
             }
-            it.next();
-        }
-        it.status().map_err(|e| ScanError::Read(e.into_string()))
+        };
+        let mut it = self.raw_iter(cf, prefix_end(prefix));
+        visit_range(&mut it, &start, prefix, false, &mut last, &mut f).map(|_| ())
     }
 
     /// Visit every key of `cf` starting with `prefix`, ascending, decoded in
@@ -2849,6 +3160,8 @@ impl Drop for RocksStore {
     /// failure is ignored (the WAL still holds every write).
     fn drop(&mut self) {
         let _ = self.flush();
+        // Whatever the flush did: no pooled iterator outlives the store.
+        self.pool.invalidate();
     }
 }
 
@@ -3186,6 +3499,242 @@ mod tests {
         drop(scope);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the scan iterator pool ------------------------------------------
+
+    /// A scratch directory removed when dropped (also when the test fails).
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            Dir(scratch(tag))
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl RocksStore {
+        /// `(created, reused, resumed)` of the pool.
+        fn pool_counts(&self) -> (u64, u64, u64) {
+            (
+                self.pool.created.load(Ordering::Relaxed),
+                self.pool.reused.load(Ordering::Relaxed),
+                self.pool.resumed.load(Ordering::Relaxed),
+            )
+        }
+
+        /// Write a raw key, as another tool might (a write like any other:
+        /// the pool's generation moves).
+        fn put_raw(&self, cf: &str, key: &[u8]) {
+            self.db.put_cf(self.cf(cf), key, b"").unwrap();
+            self.pool.invalidate();
+        }
+    }
+
+    /// Scans reuse an idle iterator of their column family; every write
+    /// batch, removal, flush and metadata write moves the generation, so the
+    /// next scan sees the change on a new iterator — never a stale view.
+    #[test]
+    fn pooled_scans_reuse_iterators_and_see_every_write() {
+        let dir = Dir::new("pool_reuse");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        for o in 0..10 {
+            assert!(store.insert(IdTriple::new(1, 2, 100 + o)));
+        }
+        let (c0, r0, _) = store.pool_counts();
+        assert_eq!(store.o_by_sp(1, 2), (100..110).collect::<Vec<_>>());
+        for _ in 0..5 {
+            assert_eq!(store.o_by_sp(1, 2).len(), 10);
+            assert_eq!(store.po_by_s(1).len(), 10);
+        }
+        let (c1, r1, _) = store.pool_counts();
+        assert_eq!(c1, c0 + 1, "one iterator serves every scan of `spo`");
+        assert_eq!(r1, r0 + 10);
+        // Another column family has iterators of its own.
+        assert_eq!(store.s_by_po(2, 105), vec![1]);
+        assert_eq!(store.pool_counts().0, c1 + 1);
+
+        // A write: the next scan sees it, on a new iterator.
+        assert!(store.insert(IdTriple::new(1, 2, 200)));
+        assert!(store.pool.lock().is_empty(), "a write empties the pool");
+        assert_eq!(store.o_by_sp(1, 2).last(), Some(&200));
+        assert_eq!(store.pool_counts().0, c1 + 2);
+        assert!(store.remove(IdTriple::new(1, 2, 100)));
+        assert_eq!(store.o_by_sp(1, 2).first(), Some(&101));
+        assert_eq!(store.pool_counts().0, c1 + 3);
+        // A flush and a metadata write move it too.
+        for change in 0..2 {
+            assert_eq!(store.o_by_sp(1, 2).len(), 10);
+            assert!(!store.pool.lock().is_empty());
+            match change {
+                0 => store.flush().unwrap(),
+                _ => store.put_meta("pool-test", b"x").unwrap(),
+            }
+            assert!(store.pool.lock().is_empty(), "change {change}");
+        }
+        // Reads in a transaction see its own writes.
+        store.begin_journal().unwrap();
+        assert_eq!(store.o_by_sp(1, 2).len(), 10);
+        assert!(store.insert(IdTriple::new(1, 2, 300)));
+        assert_eq!(store.o_by_sp(1, 2).last(), Some(&300));
+        store.rollback_journal().unwrap();
+        assert_eq!(store.o_by_sp(1, 2).last(), Some(&200));
+        drop(store);
+    }
+
+    /// An iterator given back after a write is dropped, and one that a
+    /// racing scan pushed back after the pool was emptied (it carries the
+    /// old generation) is never leased: the next scan creates a new one.
+    #[test]
+    fn a_stale_iterator_is_never_leased() {
+        let dir = Dir::new("pool_stale");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        assert!(store.insert(IdTriple::new(1, 2, 3)));
+        let spo = pooled_cf(CF_SPO).unwrap();
+        // Given back after the generation moved: dropped.
+        let lease = store.lease(spo);
+        store.pool.invalidate();
+        drop(lease);
+        assert!(store.pool.lock().is_empty());
+        // Pushed back with the old generation (the race): not leased.
+        let mut lease = store.lease(spo);
+        let entry = lease.entry.take().unwrap();
+        store.pool.invalidate();
+        store.pool.lock().push(entry);
+        drop(lease);
+        let (c0, r0, _) = store.pool_counts();
+        assert_eq!(store.o_by_sp(1, 2), vec![3]);
+        assert_eq!(store.pool_counts().0, c0 + 1, "a new iterator");
+        assert_eq!(store.pool_counts().1, r0, "the stale one was not reused");
+        assert_eq!(store.pool.lock().len(), 1, "only the new one is idle");
+        drop(store);
+    }
+
+    /// The pool keeps at most `POOL_MAX_IDLE` iterators, and a pooled scan
+    /// retires the idle ones created more than `POOL_MAX_AGE` ago.
+    #[test]
+    fn the_pool_is_bounded_and_retires_old_iterators() {
+        let dir = Dir::new("pool_bounds");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        assert!(store.insert(IdTriple::new(1, 2, 3)));
+        let spo = pooled_cf(CF_SPO).unwrap();
+        let leases: Vec<Lease<'_>> = (0..POOL_MAX_IDLE + 6).map(|_| store.lease(spo)).collect();
+        drop(leases);
+        assert_eq!(store.pool.lock().len(), POOL_MAX_IDLE);
+        // Age every idle iterator past the limit (no clock is waited for).
+        let Some(old) = Instant::now().checked_sub(POOL_MAX_AGE * 2) else {
+            return; // the clock started too recently to go back that far
+        };
+        for e in store.pool.lock().iter_mut() {
+            e.born = old;
+        }
+        let (c0, r0, _) = store.pool_counts();
+        assert_eq!(store.o_by_sp(1, 2), vec![3]);
+        assert_eq!(store.pool_counts(), (c0 + 1, r0, 0));
+        assert_eq!(store.pool.lock().len(), 1, "the old ones were retired");
+        drop(store);
+    }
+
+    /// Deletion churn: runs of deleted keys longer than the pooled
+    /// iterators' skip limit — inside a scanned prefix and right after it,
+    /// in the memtable and, after a flush, in a table file. A pooled scan
+    /// gives up on such a run (`Incomplete`) and resumes after the last key
+    /// it visited on a bounded iterator: the lists are complete, in order,
+    /// and no read error is reported.
+    #[test]
+    fn deletion_runs_resume_on_a_bounded_iterator() {
+        let dir = Dir::new("pool_churn");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        const P: PredId = 7;
+        let run = POOL_SKIP_LIMIT as u32 * 3;
+        // Subject 10: live objects around a run of deleted ones.
+        let live: Vec<u32> = (0..5).chain(50_000..50_005).collect();
+        for &o in &live {
+            assert!(store.insert(IdTriple::new(10, P, o)));
+        }
+        for o in 100..100 + run {
+            assert!(store.insert(IdTriple::new(10, P, o)));
+        }
+        // Subject 11: every triple deleted (a run right after subject 10's
+        // prefix); subject 12: live.
+        for o in 0..run {
+            assert!(store.insert(IdTriple::new(11, P, o)));
+        }
+        assert!(store.insert(IdTriple::new(12, P, 1)));
+        for o in 100..100 + run {
+            assert!(store.remove(IdTriple::new(10, P, o)));
+        }
+        for o in 0..run {
+            assert!(store.remove(IdTriple::new(11, P, o)));
+        }
+        for flushed in [false, true] {
+            if flushed {
+                store.flush().unwrap();
+            }
+            let scope = crate::store::read_scope::ReadScope::enter();
+            let (_, _, resumed0) = store.pool_counts();
+            assert_eq!(store.o_by_sp(10, P), live, "flushed: {flushed}");
+            assert_eq!(
+                store.po_by_s(10),
+                live.iter().map(|&o| (P, o)).collect::<Vec<_>>()
+            );
+            assert_eq!(store.o_by_sp(11, P), Vec::<u32>::new());
+            assert_eq!(store.o_by_sp(12, P), vec![1]);
+            assert_eq!(scope.take_error(), None, "flushed: {flushed}");
+            let resumed = store.pool_counts().2 - resumed0;
+            assert!(resumed >= 3, "flushed: {flushed}: {resumed} resumed scans");
+            assert_eq!(store.check_stats(), Ok(()));
+        }
+        drop(store);
+    }
+
+    /// A key longer than its column family's keys inside a pooled range: a
+    /// list read fails the statement (as without the pool), and a raw scan
+    /// that accepts it resumes after it — the whole key, not a prefix of it
+    /// — when a run of deleted keys follows.
+    #[test]
+    fn an_over_long_key_inside_a_pooled_range() {
+        let dir = Dir::new("pool_long_key");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        const P: PredId = 3;
+        let run = POOL_SKIP_LIMIT as u32 * 3;
+        assert!(store.insert(IdTriple::new(20, P, 1)));
+        for o in 1000..1000 + run {
+            assert!(store.insert(IdTriple::new(20, P, o)));
+        }
+        for o in 1000..1000 + run {
+            assert!(store.remove(IdTriple::new(20, P, o)));
+        }
+        assert!(store.insert(IdTriple::new(20, P, 900_000)));
+        // 24 bytes, between `(20, P, 1)` and the deleted run.
+        let mut long = key3(20, P, 2).to_vec();
+        long.extend_from_slice(&[0xAB; 12]);
+        store.put_raw(CF_SPO, &long);
+
+        let scope = crate::store::read_scope::ReadScope::enter();
+        let _ = store.o_by_sp(20, P);
+        let err = scope.take_error().expect("the over-long key is reported");
+        assert!(err.contains("corrupt rocksdb key"), "{err}");
+        drop(scope);
+
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let (_, _, resumed0) = store.pool_counts();
+        let res = store.try_scan(CF_SPO, &key2(20, P), |k, _| {
+            seen.push(k.to_vec());
+            Ok(true)
+        });
+        assert!(res.is_ok());
+        assert_eq!(
+            seen,
+            vec![key3(20, P, 1).to_vec(), long, key3(20, P, 900_000).to_vec()]
+        );
+        assert!(store.pool_counts().2 > resumed0, "the scan resumed");
+        drop(store);
     }
 
     /// Damaged `c|p` counters (well-formed values that are wrong) make
