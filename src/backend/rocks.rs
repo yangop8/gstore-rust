@@ -174,6 +174,20 @@
 //! 1–3 objects per subject — the scan and sort is faster; measured at univ
 //! 8).
 //!
+//! The lazy scans of the streaming executor (`ASK`, `EXISTS`, `LIMIT`) read
+//! only as far as they are visited: `for_each_s_by_po` visits the POS range
+//! as the iterator reads it; `for_each_so_by_p` walks the `x|p` subjects
+//! with SPO seeks — all of them for long object runs, as `so_by_p` does,
+//! otherwise at most 64 before it reads the rest of the predicate from its
+//! sorted POS range (a predicate of at most 2048 triples is read sorted at
+//! once); `for_each_triple` walks the predicates (each found by a POS seek)
+//! that way for at most 64 subjects in all before it reads the rest as
+//! `iter_all` does, past the last triple visited (a store of at most 2048
+//! triples is read whole) — so a scan that runs on costs and checks what
+//! `iter_all` does, and one that stops early pays a few seeks. Run to the
+//! end they visit exactly the lists the list methods return, in their
+//! order.
+//!
 //! ## Tuning (options only; the format is unchanged)
 //!
 //! [`RocksTuning`]: one LRU block cache shared by every column family (and
@@ -185,6 +199,7 @@
 //! without them open either way.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -198,7 +213,9 @@ use crate::error::{GStoreError, Result};
 use crate::model::id::{is_literal_id, EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
-use crate::store::{MutableStore, TripleSource};
+use crate::store::{
+    visit_pairs, IdVisitor, MutableStore, PairVisitor, TripleSource, TripleVisitor,
+};
 
 pub(crate) const CF_SPO: &str = "spo";
 pub(crate) const CF_POS: &str = "pos";
@@ -1800,6 +1817,28 @@ impl RocksStore {
         }
     }
 
+    /// [`scan`](Self::scan), stopping when `f` breaks (and returning
+    /// `Break` then). The iterator stays open while `f` runs: RocksDB reads
+    /// take no lock, so `f` may read the store again.
+    fn scan_until(
+        &self,
+        cf: &str,
+        prefix: &[u8],
+        len: usize,
+        mut f: impl FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut flow = ControlFlow::Continue(());
+        let res = self.try_scan(cf, prefix, |k, _| {
+            check_len(cf, k, len)?;
+            flow = f(k);
+            Ok(flow.is_continue())
+        });
+        if let Err(ScanError::Read(e) | ScanError::Visit(e)) = res {
+            note_read_error(format!("rocksdb read ({cf}): {e}"));
+        }
+        flow
+    }
+
     /// The number of keys of `cf` starting with `prefix` (each `len` bytes).
     fn count_keys(&self, cf: &str, prefix: &[u8], len: usize) -> u64 {
         let mut n = 0u64;
@@ -2057,16 +2096,10 @@ impl TripleSource for RocksStore {
     /// each followed by its objects from an SPO seek to `(s, p)`; otherwise
     /// the POS range sorted (see the module docs). Both give the same list.
     fn so_by_p(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
-        let c = self.pred_counts(pred);
-        if c.card >= SEEK_RUN.saturating_mul(c.subjects.max(1)) {
+        if self.long_object_runs(pred) {
             return self.so_by_p_seek(pred);
         }
-        let mut out = reserved(c.card);
-        self.scan(CF_POS, &be(pred), KEY3_LEN, |k| {
-            out.push((de(&k[8..12]), de(&k[4..8])))
-        });
-        out.sort_unstable();
-        out
+        self.so_by_p_scan(pred)
     }
 
     /// Distinct subjects of a predicate: its `x|p` counter keys, ascending.
@@ -2188,7 +2221,105 @@ impl TripleSource for RocksStore {
     fn has_predicate(&self, pred: PredId) -> bool {
         self.preds.contains_key(&pred)
     }
+
+    // ---- lazy scans (see the module docs) -----------------------------------
+
+    /// The POS `(p, o)` range, visited as it is read.
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.scan_until(CF_POS, &key2(pred, obj), KEY3_LEN, |k| f(de(&k[8..12])))
+    }
+
+    /// A predicate with long object runs walks its `x|p` subjects with an
+    /// SPO seek each, as [`so_by_p`](TripleSource::so_by_p) does, visiting
+    /// each run as it is read. Any other predicate of more than 2048
+    /// triples is walked the same way for at most 64 subjects, so a visitor
+    /// that stops early pays a few seeks instead of the whole range; the
+    /// rest then comes from its sorted POS range, past the last pair
+    /// visited. A shorter one is read sorted at once (the seeks would gain
+    /// nothing).
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        let mut seeks = if self.long_object_runs(pred) {
+            u64::MAX
+        } else if self.pred_counts(pred).card > LAZY_SCAN_MIN {
+            LAZY_SEEKS
+        } else {
+            return visit_pairs(self.so_by_p_scan(pred), f);
+        };
+        match self.walk_so_by_p(pred, &mut seeks, f) {
+            SeekWalk::Stopped => ControlFlow::Break(()),
+            SeekWalk::Done => ControlFlow::Continue(()),
+            SeekWalk::Cut(last) => {
+                let rest = self.so_by_p_scan(pred);
+                let from = last.map_or(0, |l| rest.partition_point(|&x| x <= l));
+                visit_pairs(rest[from..].iter().copied(), f)
+            }
+        }
+    }
+
+    /// A store of at most 2048 triples is read whole, as
+    /// [`iter_all`](TripleSource::iter_all) reads it. A larger one is
+    /// walked one predicate at a time (each found by a POS seek) through its
+    /// `x|p` subjects, an SPO seek each, for at most 64 subjects in all, so
+    /// a visitor that stops early pays a few seeks; the rest then comes from
+    /// `iter_all`, past the last triple visited — a scan that runs on reads
+    /// (and checks) the store as `iter_all` does.
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        let key = |t: &IdTriple| (t.pred, t.sub, t.obj);
+        let mut last: Option<IdTriple> = None;
+        if self.triple_count() > LAZY_SCAN_MIN {
+            let mut seeks = LAZY_SEEKS;
+            let mut from = Some(0);
+            loop {
+                let Some(p) = from.and_then(|next| self.next_predicate(next)) else {
+                    return ControlFlow::Continue(());
+                };
+                let walk = self.walk_so_by_p(p, &mut seeks, &mut |s, o| {
+                    let t = IdTriple::new(s, p, o);
+                    last = Some(t);
+                    f(t)
+                });
+                match walk {
+                    SeekWalk::Stopped => return ControlFlow::Break(()),
+                    SeekWalk::Done => from = p.checked_add(1),
+                    SeekWalk::Cut(_) => break,
+                }
+            }
+        }
+        let all = self.iter_all_by_pred();
+        let start = last.map_or(0, |l| all.partition_point(|t| key(t) <= key(&l)));
+        for &t in &all[start..] {
+            f(t)?;
+        }
+        ControlFlow::Continue(())
+    }
 }
+
+/// How far a lazy walk of a predicate's subjects
+/// ([`RocksStore::walk_so_by_p`]) went.
+enum SeekWalk {
+    /// The visitor broke.
+    Stopped,
+    /// Every subject was walked (or a read error, reported, ended the walk).
+    Done,
+    /// The seek budget ran out before the next subject; the last pair
+    /// visited, if any (the walk stops between two subjects' runs).
+    Cut(Option<(EntityLiteralId, EntityLiteralId)>),
+}
+
+/// The SPO seeks a lazy `so_by_p` of a predicate with short object runs
+/// makes before it reads the rest of the predicate from its POS range, and
+/// a lazy full scan before it reads the rest of the store as `iter_all`.
+const LAZY_SEEKS: u64 = 64;
+
+/// A predicate with short object runs and at most this many triples is read
+/// sorted at once by a lazy `so_by_p` (its POS range is short), and a store
+/// of at most this many triples whole by a lazy full scan.
+const LAZY_SCAN_MIN: u64 = 2048;
 
 /// An empty list with room for `hint` items when that much can be had: a
 /// capacity taken from a stored counter must not abort the process (an
@@ -2201,16 +2332,57 @@ fn reserved<T>(hint: u64) -> Vec<T> {
 }
 
 impl RocksStore {
+    /// Whether `pred`'s subjects have long object runs (`c|p` ≥
+    /// [`SEEK_RUN`] × `u|p`): then [`so_by_p`](TripleSource::so_by_p) seeks
+    /// each subject's run instead of sorting the POS range.
+    fn long_object_runs(&self, pred: PredId) -> bool {
+        let c = self.pred_counts(pred);
+        c.card >= SEEK_RUN.saturating_mul(c.subjects.max(1))
+    }
+
+    /// [`so_by_p`](TripleSource::so_by_p) through the predicate's POS range,
+    /// sorted to `(s, o)`.
+    fn so_by_p_scan(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
+        let mut out = reserved(self.pred_counts(pred).card);
+        self.scan(CF_POS, &be(pred), KEY3_LEN, |k| {
+            out.push((de(&k[8..12]), de(&k[4..8])))
+        });
+        out.sort_unstable();
+        out
+    }
+
     /// [`so_by_p`](TripleSource::so_by_p) through the `x|p` subjects and SPO
     /// seeks.
     fn so_by_p_seek(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
         let mut out = reserved(self.pred_counts(pred).card);
+        // No seek budget: every subject is walked.
+        let mut seeks = u64::MAX;
+        self.walk_so_by_p(pred, &mut seeks, &mut |s, o| {
+            out.push((s, o));
+            ControlFlow::Continue(())
+        });
+        out
+    }
+
+    /// Visit `pred`'s `(s, o)` pairs through its `x|p` subjects (ascending),
+    /// one SPO seek to `(s, p)` each, until `f` breaks or the `seeks` budget
+    /// is spent (one per subject walked; the walk then stops before the next
+    /// subject). A read error is reported and ends the walk
+    /// ([`SeekWalk::Done`]).
+    fn walk_so_by_p(&self, pred: PredId, seeks: &mut u64, f: &mut PairVisitor<'_>) -> SeekWalk {
         if let Some(e) = self.injected_read_failure() {
             note_read_error(format!("rocksdb read ({CF_SPO}): {e}"));
-            return out;
+            return SeekWalk::Done;
         }
         let mut spo = self.raw_iter(CF_SPO, None);
+        let mut last = None;
+        let mut end = SeekWalk::Done;
         let res = self.try_scan(CF_STATS, &tag1(T_PS, pred), |k, _| {
+            if *seeks == 0 {
+                end = SeekWalk::Cut(last);
+                return Ok(false);
+            }
+            *seeks -= 1;
             check_len(CF_STATS, k, TAG2_LEN)?;
             let s = de(&k[5..9]);
             let at = key2(s, pred);
@@ -2220,7 +2392,12 @@ impl RocksStore {
                     break;
                 }
                 check_len(CF_SPO, key, KEY3_LEN)?;
-                out.push((s, de(&key[8..12])));
+                let o = de(&key[8..12]);
+                last = Some((s, o));
+                if f(s, o).is_break() {
+                    end = SeekWalk::Stopped;
+                    return Ok(false);
+                }
                 spo.next();
             }
             // Checked after every subject's run: the next seek resets the
@@ -2230,12 +2407,48 @@ impl RocksStore {
                 .map(|()| true)
                 .map_err(|e| format!("rocksdb read ({CF_SPO}): {}", e.into_string()))
         });
-        match res {
-            Ok(()) => {}
-            Err(ScanError::Read(e)) => note_read_error(format!("rocksdb read ({CF_STATS}): {e}")),
-            Err(ScanError::Visit(e)) => note_read_error(e),
+        let failed = match res {
+            Ok(()) => false,
+            Err(ScanError::Read(e)) => {
+                note_read_error(format!("rocksdb read ({CF_STATS}): {e}"));
+                true
+            }
+            Err(ScanError::Visit(e)) => {
+                note_read_error(e);
+                true
+            }
+        };
+        if failed {
+            SeekWalk::Done
+        } else {
+            end
         }
-        out
+    }
+
+    /// The smallest predicate id `>= from` with a triple: one POS seek. A
+    /// read error is reported (`None`).
+    fn next_predicate(&self, from: PredId) -> Option<PredId> {
+        if let Some(e) = self.injected_read_failure() {
+            note_read_error(format!("rocksdb read ({CF_POS}): {e}"));
+            return None;
+        }
+        let mut it = self.raw_iter(CF_POS, None);
+        it.seek(be(from));
+        let found = match it.key() {
+            None => None,
+            Some(k) => match check_len(CF_POS, k, KEY3_LEN) {
+                Ok(()) => Some(de(&k[0..4])),
+                Err(e) => {
+                    note_read_error(format!("rocksdb read ({CF_POS}): {e}"));
+                    return None;
+                }
+            },
+        };
+        if let Err(e) = it.status() {
+            note_read_error(format!("rocksdb read ({CF_POS}): {}", e.into_string()));
+            return None;
+        }
+        found
     }
 
     /// [`iter_all`](TripleSource::iter_all) (see there).
