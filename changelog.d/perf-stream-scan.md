@@ -86,18 +86,18 @@
   `DiskStore`, `DiskSource`, `DiskTriples` cold / warm / in a transaction,
   RocksDB with each predicate shape; the on-disk full scan over 600 small
   predicates and ones of 2047, 2048 and 5000 triples, read in passes,
-  stopped before and at every predicate's start, cold, warm, in a
-  transaction and through an overlay; 102 queries answer the same rows in
-  the same order through the lazy scans as through the lists and under
-  every executor setting, on memory, disk Stream (also inside a
-  transaction) and RocksDB; a cancelled scan of 40000 triples stops after
-  exactly 2048; `LIMIT 1` reads one triple, `ASK { ?s ?p ?o }` and `FILTER
-  EXISTS { ?a ?b ?c }` none; `WITH` / `USING` updates with `FILTER (NOT)
-  EXISTS { ?s ?p ?o }`, a transaction that empties the store, and one that
-  re-inserts, deletes twice, inserts then deletes, and inserts into a named
-  graph, on every layout, early termination on and off);
-  `tests/executor_differential.rs` gains probes for the all-variable
-  patterns.
+  stopped before and at every predicate's start, cold, warm (its visitor
+  also reading through the list cache), in a transaction and through an
+  overlay; 102 queries answer the same rows in the same order through the
+  lazy scans as through the lists and under every executor setting, on
+  memory, disk Stream (also inside a transaction) and RocksDB; a cancelled
+  scan of 40000 triples stops after exactly 2048; `LIMIT 1` reads one
+  triple, `ASK { ?s ?p ?o }` and `FILTER EXISTS { ?a ?b ?c }` none; `WITH` /
+  `USING` updates with `FILTER (NOT) EXISTS { ?s ?p ?o }`, a transaction
+  that empties the store, and one that re-inserts, deletes twice, inserts
+  then deletes, and inserts into a named graph, on every layout, early
+  termination on and off); `tests/executor_differential.rs` gains probes for
+  the all-variable patterns.
 
 ## GAP_PLAN status line
 
