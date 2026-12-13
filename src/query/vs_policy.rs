@@ -40,6 +40,14 @@
 //!   answers, but plans — and so the order of solutions without `ORDER BY` —
 //!   may differ.
 //!
+//! Under every policy, a BGP evaluated *restricted* (an OPTIONAL's right
+//! side or a group's conjunct cut to the values the solutions before it
+//! bind, see the engine's `sip` module) whose plan cannot depend on the
+//! candidate sets — one pattern, a constant star, or a plan already cached —
+//! is not refined at all (no decision is counted): the refinement only drops
+//! values no solution has, so the same plan gives the same solutions in the
+//! same order without it.
+//!
 //! The policy comes from, in order: the evaluator
 //! ([`Evaluator::with_vs_policy`](super::Evaluator::with_vs_policy)), a
 //! [`scoped_vs_policy`] override of the current thread, the process default

@@ -32,15 +32,24 @@
 //!   OPTIONAL property path whose end point the left side binds: it is
 //!   walked from each left solution's value, once per distinct value (the
 //!   materializing executor does the same, so the rows come in the same
-//!   order; round-3 review of sparqlconf#9).
+//!   order; round-3 review of sparqlconf#9); and an OPTIONAL right side
+//!   that is a left-deep BGP starting with a pattern on a variable the left
+//!   side binds: its plan, prepared once, runs depth first from each left
+//!   solution, which yields the right solutions compatible with it in the
+//!   full evaluation's order, until these lookups have cost about one full
+//!   evaluation — then the right side is evaluated in full after all
+//!   (sideways information passing, see `sip`).
 //! * **A group of several conjuncts** (`{ … } { … }`, a BGP next to
 //!   `VALUES`, a sub-SELECT, a path, …) — each conjunct is evaluated in full,
-//!   because their sizes decide the join order; the join itself then streams
-//!   (depth first over hash-indexed conjuncts, no intermediate result). A
-//!   property path whose end point another conjunct binds is the exception:
-//!   it is walked from the value each streamed solution binds, once per
-//!   distinct value, in the order the full evaluation uses (`PathJoin`,
-//!   review sparqlconf#9).
+//!   because their sizes decide the join order, except one the store counts
+//!   exactly (`?s <p> ?o`, `?s ?p ?o`, a UNION of such): its count is its
+//!   size, and it is evaluated at its turn, restricted to the values of the
+//!   conjuncts before it (`sip`); the join itself then streams (depth first
+//!   over hash-indexed conjuncts, no intermediate result). A property path
+//!   whose end point another conjunct binds is the exception: it is walked
+//!   from the value each streamed solution binds, once per distinct value,
+//!   in the order the full evaluation uses (`PathJoin`, review
+//!   sparqlconf#9).
 //! * **Property path** — its `(start, end)` pairs are walked in full, as
 //!   counts of routes, but the copies a pair reached by several routes
 //!   stands for are handed out one at a time, each past the first charged
@@ -247,7 +256,9 @@ pub struct EvalStats {
     /// out, plus the rows a lookup on part of the shared variables scanned
     /// or indexed — about the operators' output, where comparing every
     /// left solution with every right one would count |left| × |right|.
-    /// Counted for the evaluation calls ([`Evaluator::evaluate`],
+    /// A streamed OPTIONAL that looks its right side up per left solution
+    /// counts the right solutions each lookup hands out. Counted for the
+    /// evaluation calls ([`Evaluator::evaluate`],
     /// [`Evaluator::eval_update_modify`]) that ran them.
     pub join_probe_rows: u64,
 }
@@ -489,12 +500,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .into_iter()
                     .filter(|v| avars.contains(v))
                     .collect();
-                let mut right: Option<Probe> = None;
+                let mut right = OptionalRight::Unset;
                 self.stream_pattern(a, layout, &mut |l| {
-                    let probe = right
-                        .get_or_insert_with(|| Probe::new(self.eval_pattern(b, layout), &hint));
+                    if let OptionalRight::Unset = right {
+                        right = self.optional_right(b, &avars, &hint, layout);
+                    }
                     let mut matched = false;
-                    probe.for_each_compatible(&l, &mut |m| {
+                    let mut keep = |m: Binding| -> Flow {
                         if filters
                             .iter()
                             .all(|f| self.eval_ebv(f, &m, layout) == Some(true))
@@ -504,7 +516,48 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         } else {
                             GO
                         }
-                    })?;
+                    };
+                    let mut exhausted = false;
+                    match &mut right {
+                        OptionalRight::Lookup {
+                            plan,
+                            spent,
+                            budget,
+                        } => {
+                            // The right solutions compatible with `l`, in
+                            // the order of the full evaluation: the plan run
+                            // depth first from `l` (see `sip`).
+                            let before = self.stats().bgp_bindings;
+                            let mut found = Vec::new();
+                            self.stream_left_deep(plan, 0, l.clone(), &mut |m| {
+                                found.push(m);
+                                GO
+                            })?;
+                            let work = self.stats().bgp_bindings.wrapping_sub(before);
+                            *spent = spent.saturating_add(LOOKUP_COST.saturating_add(work));
+                            let handed = found.len() as u64;
+                            self.bump(|s| {
+                                s.join_probe_rows = s.join_probe_rows.wrapping_add(handed)
+                            });
+                            exhausted = *spent > *budget;
+                            for m in found {
+                                keep(m)?;
+                            }
+                        }
+                        OptionalRight::Probe(probe) => probe.for_each_compatible(&l, &mut keep)?,
+                        OptionalRight::Unset => {}
+                    }
+                    if exhausted {
+                        // About one full evaluation spent on lookups:
+                        // evaluate the right side with the same plan and
+                        // probe it from now on.
+                        if let OptionalRight::Lookup { plan, .. } =
+                            std::mem::replace(&mut right, OptionalRight::Unset)
+                        {
+                            let rows = self.run_bgp(PreparedBgp::Plan(plan), layout);
+                            right = OptionalRight::Probe(Probe::new(rows, &hint));
+                        }
+                    }
                     if matched {
                         GO
                     } else {
@@ -623,10 +676,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Stream a group of conjuncts (see [`eval_join`](Self::eval_join)):
-    /// every conjunct is evaluated in full, as their sizes decide the join
-    /// order; the join then runs depth first. A property path whose end
-    /// point another conjunct binds is not evaluated in full but walked
-    /// from each bound value (see [`PathJoin`], review sparqlconf#9).
+    /// the conjuncts are taken in [`join_plan`](Self::join_plan)'s order —
+    /// each one evaluated in full, as their sizes decide the order, except
+    /// one the store counts exactly, which is evaluated at its turn,
+    /// restricted to the values of the conjuncts before it (`sip`) — and
+    /// the join then runs depth first. A property path whose end point
+    /// another conjunct binds is not evaluated in full but walked from each
+    /// bound value (see [`PathJoin`], review sparqlconf#9).
     fn stream_join(
         &self,
         conjuncts: &[&GraphPattern],
@@ -636,35 +692,35 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if let Some(group) = PathJoin::new(conjuncts, layout) {
             return self.stream_path_join(&group, layout, sink);
         }
-        let mut parts: Vec<Option<(Vec<Binding>, Vec<usize>)>> = conjuncts
-            .iter()
-            .map(|c| Some((self.eval_pattern(c, layout), pattern_vars(c, layout))))
-            .collect();
-        let order = {
-            let meta: Vec<(usize, &[usize])> = parts
-                .iter()
-                .map(|p| {
-                    p.as_ref()
-                        .map(|(b, v)| (b.len(), v.as_slice()))
-                        .unwrap_or_default()
-                })
-                .collect();
-            greedy_join_order(&meta)
-        };
-        let Some((&first, rest)) = order.split_first() else {
+        let mut plan = self.join_plan(conjuncts, layout);
+        let Some((&first, rest)) = plan.order.split_first() else {
             return GO;
         };
-        let (start, mut acc_vars) = parts[first].take().unwrap_or_default();
-        let mut probes = Vec::with_capacity(rest.len());
+        let part = plan.parts[first].take();
+        let start =
+            self.join_part_rows(part, conjuncts[first], &plan.vars[first], &[], None, layout);
+        let mut acc_vars = plan.vars[first].clone();
+        let mut probes: Vec<Probe> = Vec::with_capacity(rest.len());
         for &i in rest {
-            let (rows, vars) = parts[i].take().unwrap_or_default();
+            // A conjunct without a solution: so is the group.
+            if start.is_empty() || probes.last().is_some_and(|p| p.rows.is_empty()) {
+                return GO;
+            }
+            let vars = &plan.vars[i];
+            let rows = {
+                let sources: Vec<&[Binding]> = std::iter::once(start.as_slice())
+                    .chain(probes.iter().map(|p| p.rows.as_slice()))
+                    .collect();
+                let part = plan.parts[i].take();
+                self.join_part_rows(part, conjuncts[i], vars, &sources, None, layout)
+            };
             let shared: Vec<usize> = acc_vars
                 .iter()
                 .copied()
                 .filter(|v| vars.contains(v))
                 .collect();
             probes.push(Probe::new(rows, &shared));
-            for v in vars {
+            for &v in vars {
                 if !acc_vars.contains(&v) {
                     acc_vars.push(v);
                 }
@@ -674,6 +730,58 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             join_dfs(&probes, b, sink)?;
         }
         GO
+    }
+
+    /// Set up the right side `b` of a streamed OPTIONAL whose left side
+    /// binds `avars` (`hint`: the variables they share): a BGP whose plan
+    /// is left-deep, without a mixed variable, and starts with a pattern
+    /// whose subject or object is in `avars` is looked up per left
+    /// solution (`sip`), until the lookups have cost about the triples of
+    /// that pattern's predicate — all triples for a predicate variable —
+    /// which one full evaluation reads at least; any other right side is
+    /// evaluated in full.
+    fn optional_right(
+        &self,
+        b: &GraphPattern,
+        avars: &[usize],
+        hint: &[usize],
+        layout: &VarLayout,
+    ) -> OptionalRight {
+        let GraphPattern::Bgp(tps) = b else {
+            return OptionalRight::Probe(Probe::new(self.eval_pattern(b, layout), hint));
+        };
+        if !sip::active() {
+            return OptionalRight::Probe(Probe::new(self.eval_pattern(b, layout), hint));
+        }
+        // Prepared as a restricted BGP: a plan that cannot depend on the
+        // candidate sets skips the VS-tree refinement, which only drops
+        // values no solution has.
+        let prepared = self.prepare_bgp_for(tps, layout, &HashMap::new(), true);
+        let first = match &prepared {
+            PreparedBgp::Plan(p)
+                if p.exec.tree.is_none() && mixed_slots(&p.plans, layout).is_empty() =>
+            {
+                p.exec.order.first().map(|&i| &p.plans[i])
+            }
+            _ => None,
+        };
+        let seeded = |slot: &Slot| matches!(slot, Slot::Var(v) if avars.contains(v));
+        let budget = match first {
+            Some(PatPlan { s, p, o }) if seeded(s) || seeded(o) => match (sip::mode(), p) {
+                (sip::SipMode::Always, _) => u64::MAX,
+                (_, Slot::Const(pred)) => self.store.pred_card(*pred) as u64,
+                (_, Slot::Var(_)) => self.store.triple_count(),
+            },
+            _ => return OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
+        };
+        match prepared {
+            PreparedBgp::Plan(plan) => OptionalRight::Lookup {
+                plan,
+                spent: 0,
+                budget,
+            },
+            prepared => OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
+        }
     }
 
     /// [`eval_path_join`](Self::eval_path_join), depth first: the first
@@ -1871,6 +1979,24 @@ fn tree_leaves(tree: &JoinTree, out: &mut Vec<usize>) {
             tree_leaves(r, out);
         }
     }
+}
+
+/// The right side of a streamed OPTIONAL, set up on its first left
+/// solution ([`Evaluator::optional_right`]).
+enum OptionalRight {
+    /// Not set up yet.
+    Unset,
+    /// Looked up per left solution with one prepared plan (`sip`): the work
+    /// spent on the lookups so far (in posting-list entries: a lookup costs
+    /// `LOOKUP_COST`, each solution it extends one) and about the work of
+    /// one full evaluation, after which the right side is evaluated in full.
+    Lookup {
+        plan: BgpPlan,
+        spent: u64,
+        budget: u64,
+    },
+    /// Evaluated in full, hash-indexed on the shared variables.
+    Probe(Probe),
 }
 
 /// One materialized join operand, indexed for probing: yields, for a left
