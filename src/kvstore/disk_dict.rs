@@ -11,8 +11,16 @@
 //!   [`IvArray`] in place ([`IvArray::get_with`], no intermediate copy) into a
 //!   shared `Arc<str>`, kept in a bounded [`TermCache`] (64 MiB by default).
 //! * **string → id** (query constants): the `*2id` B+tree
-//!   ([`BTree::get_with`]), kept in a bounded [`KeyCache`] (16 MiB by default).
-//!   Only hits are cached, so a later intern can never be shadowed.
+//!   ([`BTree::get_with`]), kept in a bounded [`KeyCache`] (12 MiB by
+//!   default). A key the tree does not hold — typically a computed value a
+//!   query turns into an id per row — is remembered in a bounded
+//!   absent-key cache (4 MiB by default), valid only while the pages are
+//!   at the [write generation](Pager::write_generation) it was looked up
+//!   at: any page write (a term interned by any path, a triple written)
+//!   and any rolled-back operation moves it, so a term written since is
+//!   never reported absent. [`intern`](DiskTermSource::intern) neither
+//!   probes nor fills that cache (its own page writes would empty it
+//!   anyway).
 //! * [`prefetch`](DiskTermSource::prefetch) and
 //!   [`resolve_sorted`](DiskTermSource::resolve_sorted) take ids sorted
 //!   ascending and read them with [`IvArray::for_each_key`]: one directory
@@ -69,7 +77,10 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::dict::cache::{KeyCache, TermCache, DEFAULT_KEY_CACHE_BYTES, DEFAULT_TERM_CACHE_BYTES};
+use crate::dict::cache::{
+    split_key_budget, AbsentKeyCache, KeyCache, TermCache, DEFAULT_KEY_CACHE_BYTES,
+    DEFAULT_TERM_CACHE_BYTES,
+};
 use crate::dict::{CacheStats, DiskTermSource, Space};
 use crate::error::{GStoreError, Result};
 
@@ -269,6 +280,9 @@ pub struct DiskDict {
     free_counts: [AtomicUsize; 3],
     terms: TermCache,
     keys: KeyCache,
+    /// Keys the `*2id` trees do not hold, by pager write generation (see
+    /// the module docs).
+    absent: AbsentKeyCache,
     /// The public generation (see [`DiskTermSource::generation`]): bumped by
     /// every term interned through this backend.
     generation: AtomicU64,
@@ -345,7 +359,8 @@ impl DiskDict {
             pred_count: AtomicUsize::new(pred_count),
             free_counts: Default::default(),
             terms: TermCache::new(DEFAULT_TERM_CACHE_BYTES),
-            keys: KeyCache::new(DEFAULT_KEY_CACHE_BYTES),
+            keys: KeyCache::new(split_key_budget(DEFAULT_KEY_CACHE_BYTES).0),
+            absent: AbsentKeyCache::new(split_key_budget(DEFAULT_KEY_CACHE_BYTES).1),
             generation: AtomicU64::new(0),
             cache_epoch: AtomicU64::new(0),
             writable: false,
@@ -455,10 +470,13 @@ impl DiskDict {
     }
 
     /// Replace the caches with empty ones of the given byte budgets
-    /// (`id → string` and `string → id`).
+    /// (`id → string` and `string → id`; the latter split between known and
+    /// absent keys, three quarters to one quarter).
     pub fn with_cache_budgets(mut self, term_bytes: usize, key_bytes: usize) -> DiskDict {
+        let (known, absent) = split_key_budget(key_bytes);
         self.terms = TermCache::new(term_bytes);
-        self.keys = KeyCache::new(key_bytes);
+        self.keys = KeyCache::new(known);
+        self.absent = AbsentKeyCache::new(absent);
         self
     }
 
@@ -599,21 +617,43 @@ fn decode(bytes: &[u8]) -> Arc<str> {
     }
 }
 
-impl DiskTermSource for DiskDict {
-    fn lookup(&self, space: Space, key: &str) -> Result<Option<u32>> {
+impl DiskDict {
+    /// The absent-key cache's `(hits, misses, evictions, invalidations)`
+    /// (see the module docs; an invalidation is a page write it saw).
+    #[cfg(test)]
+    fn absent_key_counters(&self) -> (u64, u64, u64, u64) {
+        self.absent.counters()
+    }
+
+    /// Key → id through the key cache and the `*2id` tree; with
+    /// `use_absent`, also through the absent-key cache (probed, and filled
+    /// on a miss — see the module docs).
+    fn lookup_key(&self, space: Space, key: &str, use_absent: bool) -> Result<Option<u32>> {
         let epoch = self.epoch();
         if let Some(id) = self.keys.get_at(space, key, epoch) {
             return Ok(Some(id));
         }
-        // The literal tree stores the *public* id (offset by LITERAL_FIRST_ID).
-        let found = self
-            .tree(space)
-            .get_with(&self.pager(), key.as_bytes(), |v| {
+        let (found, write_gen) = {
+            let pager = self.pager();
+            // Read under the read guard: no page changes while it is held.
+            let write_gen = pager.write_generation();
+            if use_absent && self.absent.contains_at(space, key, write_gen) {
+                return Ok(None);
+            }
+            // The literal tree stores the *public* id (offset by LITERAL_FIRST_ID).
+            let found = self.tree(space).get_with(&pager, key.as_bytes(), |v| {
                 <[u8; 4]>::try_from(v).map(u32::from_be_bytes)
             })?;
+            (found, write_gen)
+        };
         self.after_read();
         match found {
-            None => Ok(None),
+            None => {
+                if use_absent {
+                    self.absent.insert_at(space, key, write_gen);
+                }
+                Ok(None)
+            }
             Some(Ok(id)) => {
                 self.keys.insert_at(space, key, id, epoch);
                 Ok(Some(id))
@@ -623,6 +663,14 @@ impl DiskTermSource for DiskDict {
                 space.name()
             ))),
         }
+    }
+}
+
+impl DiskTermSource for DiskDict {
+    /// Through the key cache, then the absent-key cache, then the tree (see
+    /// the module docs).
+    fn lookup(&self, space: Space, key: &str) -> Result<Option<u32>> {
+        self.lookup_key(space, key, true)
     }
 
     fn resolve(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
@@ -647,7 +695,9 @@ impl DiskTermSource for DiskDict {
     /// An error (an exhausted id space, an over-long key, a write failure)
     /// rolls the operation back: nothing of the term stays in the pages.
     fn intern(&self, space: Space, key: &str) -> Result<u32> {
-        if let Some(id) = self.lookup(space, key)? {
+        // Not through the absent-key cache: a new term's page writes would
+        // empty it anyway (see the module docs).
+        if let Some(id) = self.lookup_key(space, key, false)? {
             return Ok(id);
         }
         if !self.writable {
@@ -846,19 +896,24 @@ impl DiskTermSource for DiskDict {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The `key_*` figures cover the known-key and the absent-key caches
+    /// together (the string → id budget); the counters are those of the
+    /// term and key caches — one hit or miss per look-up — with the
+    /// absent-key cache's evictions.
     fn cache_stats(&self) -> CacheStats {
         let (th, tm, te, ti) = self.terms.cache().counters();
         let (kh, km, ke, ki) = self.keys.counters();
+        let (_, _, ae, _) = self.absent.counters();
         CacheStats {
             term_entries: self.terms.cache().len(),
             term_bytes: self.terms.cache().bytes(),
             term_budget: self.terms.cache().budget(),
-            key_entries: self.keys.len(),
-            key_bytes: self.keys.bytes(),
-            key_budget: self.keys.budget(),
+            key_entries: self.keys.len() + self.absent.len(),
+            key_bytes: self.keys.bytes() + self.absent.bytes(),
+            key_budget: self.keys.budget() + self.absent.budget(),
             hits: th + kh,
             misses: tm + km,
-            evictions: te + ke,
+            evictions: te + ke + ae,
             invalidations: ti.max(ki),
         }
     }
@@ -1199,5 +1254,104 @@ mod tests {
         drop((dd, ds));
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(wal(&path)).ok();
+    }
+
+    /// A backend whose tree reads are counted (the test hook runs once per
+    /// look-up that read the pages).
+    fn counting_reads(dd: DiskDict) -> (Arc<DiskDict>, Arc<AtomicUsize>) {
+        let mut dd = dd;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&reads);
+        dd.read_hook = Some(Arc::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        }));
+        (Arc::new(dd), reads)
+    }
+
+    /// A key the trees do not hold is read from the pages once; later
+    /// look-ups are answered from the absent-key cache while no page
+    /// changes. A term written since by another path sharing the pager —
+    /// here the store's own intern, which this backend's caches never see —
+    /// is found, and so is the absence after a rolled-back operation.
+    #[test]
+    fn an_absent_key_is_cached_until_a_page_changes() {
+        let (_files, mut ds, dd) = reclaiming("absent");
+        let (dd, reads) = counting_reads(Arc::into_inner(dd).unwrap());
+        let key = "<http://ex/later>";
+        assert_eq!(dd.lookup(Space::Entity, key).unwrap(), None);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        for _ in 0..3 {
+            assert_eq!(dd.lookup(Space::Entity, key).unwrap(), None);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "answered from the cache");
+        assert_eq!(dd.absent_key_counters().0, 3, "three hits");
+        // The absent-key cache counts toward the string → id budget.
+        let st = dd.cache_stats();
+        assert_eq!(st.key_entries, 1);
+        assert!(st.key_bytes > 0 && st.key_bytes <= st.key_budget);
+
+        // A rolled-back operation (an over-long key, after the intern's own
+        // read of the tree) moves the write generation: the next look-up
+        // reads the pages again.
+        let huge = format!("<http://ex/{}>", "x".repeat(64 * 1024));
+        assert!(dd.intern(Space::Entity, &huge).is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(dd.lookup(Space::Entity, key).unwrap(), None);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "read again after the rollback"
+        );
+        assert_eq!(dd.lookup(Space::Entity, key).unwrap(), None);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+        // Written behind the backend's back: found at once.
+        let id = ds.intern_entity(key).unwrap();
+        assert_eq!(dd.lookup(Space::Entity, key).unwrap(), Some(id));
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        drop((dd, ds));
+    }
+
+    /// The write generation an absent key is cached at is the one of the
+    /// pages it was read from, not a later one: a look-up that read "absent"
+    /// and is parked while the term is written must not cache the absence
+    /// for the pages that hold the term.
+    #[test]
+    fn an_absence_read_before_a_write_is_not_cached_after_it() {
+        let (_files, mut ds, _) = reclaiming("absent_race");
+        let mut dd = DiskDict::open_shared(ds.shared_pager()).unwrap().writable();
+        let (parked, go) = park_first_read(&mut dd);
+        let dd = Arc::new(dd);
+        let key = "<http://ex/racing>";
+        let reader = {
+            let dd = Arc::clone(&dd);
+            std::thread::spawn(move || dd.lookup(Space::Entity, key).unwrap())
+        };
+        parked.recv().unwrap(); // the reader found no `key` and is parked
+        let id = ds.intern_entity(key).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(reader.join().unwrap(), None, "absent when it was read");
+        assert_eq!(dd.lookup(Space::Entity, key).unwrap(), Some(id));
+        drop((dd, ds));
+    }
+
+    /// Review of round 1: interning neither probes nor fills the absent-key
+    /// cache — its own page writes would empty it, so that work was wasted
+    /// on every new term.
+    #[test]
+    fn interning_leaves_the_absent_key_cache_alone() {
+        let (_files, _ds, dd) = reclaiming("absent_intern");
+        for i in 0..5 {
+            dd.intern(Space::Entity, &format!("<http://ex/new{i}>"))
+                .unwrap();
+            dd.intern(Space::Literal, &format!("\"new {i}\"")).unwrap();
+        }
+        dd.intern(Space::Entity, "<x>").unwrap();
+        assert_eq!(dd.absent_key_counters(), (0, 0, 0, 0));
+        assert_eq!(dd.absent.len(), 0);
+        // A query's look-up does use it.
+        assert_eq!(dd.lookup(Space::Literal, "\"computed\"").unwrap(), None);
+        assert_eq!(dd.absent.len(), 1);
+        drop(dd);
     }
 }
