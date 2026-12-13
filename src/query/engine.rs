@@ -277,6 +277,62 @@ struct BitClass {
     card: u64,
 }
 
+/// Where the subject/object variables of a BGP occur, for `Auto`'s seed
+/// decisions (`refine_candidates_with_vstree`): whether the plan can read a
+/// variable's candidate set at all ([`optimizer::plan_reads_candidates`]).
+struct SeedOccurrences {
+    /// Per variable index (of the query's layout).
+    vars: Vec<optimizer::Occurrence>,
+    /// Some variable occupies two or more subject/object slots.
+    join_node: bool,
+    /// The BGP's patterns.
+    patterns: usize,
+    /// The query's variables (the planner's `num_vars`).
+    num_vars: usize,
+}
+
+impl SeedOccurrences {
+    fn new(tps: &[TriplePattern], layout: &VarLayout) -> SeedOccurrences {
+        let empty = optimizer::Occurrence {
+            patterns: 0,
+            slots: 0,
+        };
+        let mut vars = vec![empty; layout.len()];
+        for tp in tps {
+            // The subject/object slots `compile_node_slot` gives this
+            // variable (a mixed variable's predicate slot is another one).
+            let slot = |t: &PatternTerm| match t {
+                PatternTerm::Var(v) => Some(layout.index[v]),
+                PatternTerm::Term(_) => None,
+            };
+            let (s, o) = (slot(&tp.subject), slot(&tp.object));
+            for v in [s, o].into_iter().flatten() {
+                vars[v].slots += 1;
+            }
+            for v in [s, o.filter(|&o| Some(o) != s)].into_iter().flatten() {
+                vars[v].patterns += 1;
+            }
+        }
+        let join_node = vars.iter().any(|o| o.slots >= 2);
+        SeedOccurrences {
+            vars,
+            join_node,
+            patterns: tps.len(),
+            num_vars: layout.len(),
+        }
+    }
+
+    /// Whether the plan of the BGP can read the candidate set of `var`.
+    fn plan_reads(&self, var: usize) -> bool {
+        optimizer::plan_reads_candidates(
+            self.patterns,
+            self.num_vars,
+            self.vars[var],
+            self.join_node,
+        )
+    }
+}
+
 /// Keep the members of `set` that `members` holds (both sorted, distinct):
 /// a binary search per member of a set much smaller than `members`, else
 /// one merge pass over both.
@@ -4498,8 +4554,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// tightens), or seed a variable without a set with them. Applies to
     /// subject variables (always entities). How the tree is consulted follows
     /// the [`VsPolicy`]: `Auto` computes the very sets `Tree` computes, more
-    /// cheaply where that is provably exact (see [`vs_policy`]); `Off` leaves
-    /// the sets alone.
+    /// cheaply where that is provably exact, and declines the seeds that
+    /// cannot pay off (see [`vs_policy`]); `Off` leaves the sets alone.
     fn refine_candidates_with_vstree(
         &self,
         candidates: &mut Candidates,
@@ -4518,6 +4574,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 subj_vars.insert(layout.index[v]);
             }
         }
+        // Where the variables occur, for `Auto`'s seed decisions only: built
+        // on the first one (review vs-seed round 1).
+        let mut occurrences: Option<SeedOccurrences> = None;
         for &vidx in &subj_vars {
             // The query signature, and `cut`: the bits of the edges with a
             // known neighbour. `candidates::generate` cut the variable's set
@@ -4585,18 +4644,36 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         vs_policy::count(|s| s.store_checked += 1);
                         continue;
                     }
-                    None if !vstree.can_probe() => {
-                        // No set and an out-of-core tree: `sig` holds predicate
-                        // bits only (no edge has a known neighbour, see above);
-                        // the entities with those bits come from the posting
-                        // lists.
+                    None => {
+                        // No set, so a seed: `sig` holds predicate bits only
+                        // (no edge has a known neighbour, see above). Declined
+                        // where it cannot pay off (see `vs_policy`): the plan
+                        // cannot read the set (every value of the variable's
+                        // one pattern has the bits, so the set filters
+                        // nothing) ...
                         debug_assert!(cut.is_empty());
-                        if !vstree.is_empty() {
-                            let set = self.entities_with_predicate_bits(&sig);
-                            candidates.insert(vidx, set);
+                        let occurrences =
+                            occurrences.get_or_insert_with(|| SeedOccurrences::new(tps, layout));
+                        if !occurrences.plan_reads(vidx) {
+                            vs_policy::count(|s| s.declined_single += 1);
+                            continue;
                         }
-                        vs_policy::count(|s| s.listed += 1);
-                        continue;
+                        // ... or the store's bound on its size is too large.
+                        if self.seed_bound(&sig) > vs_policy::seed_limit() {
+                            vs_policy::count(|s| s.declined_large += 1);
+                            continue;
+                        }
+                        if !vstree.can_probe() {
+                            // An out-of-core tree: the entities with those
+                            // bits come from the posting lists.
+                            if !vstree.is_empty() {
+                                let set = self.entities_with_predicate_bits(&sig);
+                                candidates.insert(vidx, set);
+                            }
+                            vs_policy::count(|s| s.listed += 1);
+                            continue;
+                        }
+                        // An in-memory tree is walked below (*seeded*).
                     }
                     _ => {}
                 }
@@ -4676,6 +4753,41 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // Cheapest lists first (ties in the fixed bit order above).
         classes.sort_by_key(|c| c.card);
         Some(classes)
+    }
+
+    /// The store's bound on the entities a seed for the query signature
+    /// `bits` (predicate bits only) holds, from its exact statistics: the
+    /// least, over the bits, of the distinct subjects (an out-edge bit) or
+    /// objects (an in-edge bit) of the predicates behind the bit, summed. An
+    /// entity has a bit iff it is such a subject (object), so a seed from a
+    /// tree consistent with the store — or from the store's posting lists —
+    /// holds at most that many (a walk of a tree with stale bits after
+    /// deletes may hold more; declining it is sound all the same). A
+    /// saturated statistic (the disk layout's `u32`, see
+    /// [`predicate_bit_classes`](Self::predicate_bit_classes)) makes the
+    /// bit's sum unbounded. Deterministic: statistics only, no list read.
+    fn seed_bound(&self, bits: &Signature) -> u64 {
+        let limit = self.dict.id_limit(Space::Predicate);
+        let mut bound = u64::MAX;
+        for dir in [EdgeDir::Out, EdgeDir::In] {
+            for bit in bits.predicate_bits(dir).set_bits() {
+                let mut sum = 0u64;
+                for p in Signature::predicates_with_bit(bit, dir, limit) {
+                    let d = match dir {
+                        EdgeDir::Out => self.store.pred_distinct_subj(p),
+                        EdgeDir::In => self.store.pred_distinct_obj(p),
+                    };
+                    let d = if d >= u32::MAX as usize {
+                        u64::MAX
+                    } else {
+                        d as u64
+                    };
+                    sum = sum.saturating_add(d);
+                }
+                bound = bound.min(sum);
+            }
+        }
+        bound
     }
 
     /// The members of one bit class: the entities with an edge in the

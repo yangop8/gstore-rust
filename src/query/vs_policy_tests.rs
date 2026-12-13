@@ -1,18 +1,25 @@
 //! Exactness of [`VsPolicy::Auto`]: on a VS-tree consistent with the store it
 //! computes, for every BGP, the very candidate sets [`VsPolicy::Tree`]
-//! computes (so the plans and the order of solutions are the same), and on an
-//! out-of-core tree it never reads a page of the tree. After deletes (the
-//! tree then holds stale bits) an in-memory tree still gives equal sets and an
-//! out-of-core one gives subsets of `Tree`'s that still hold every answer.
+//! computes wherever it computes one, and on an out-of-core tree it never
+//! reads a page of the tree. The seeds it declines leave a variable without
+//! a set: one of a single pattern (*declined single*) never changes the plan
+//! or a row — on every planner: the exact DPs and the greedy one, for BGPs
+//! of up to 20 patterns and queries of more than 64 variables — and one the
+//! store bounds above the seed limit (*declined large*) never changes an
+//! answer. After deletes (the tree then holds stale bits) an in-memory tree
+//! still gives equal sets and an out-of-core one gives subsets of `Tree`'s
+//! that still hold every answer.
 //!
-//! A child module of the engine, so it can look at the candidate sets
-//! `prepare_bgp` hands the planner.
+//! A child module of the engine, so it can look at the candidate sets and
+//! the plan `prepare_bgp` hands the executors.
 
 use super::*;
 use crate::dict::Dictionary;
 use crate::model::IdTriple;
 use crate::parser::sparql::ast::{GraphPattern, PatternTerm, TriplePattern};
-use crate::query::vs_policy::{reset_vs_stats, vs_stats, VsPolicy, VsStats};
+use crate::query::vs_policy::{
+    reset_vs_stats, scoped_seed_limit, vs_stats, VsPolicy, VsStats, SEED_LIMIT,
+};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::TripleStore;
 
@@ -161,14 +168,61 @@ fn candidates_under(
     tps: &[TriplePattern],
     policy: VsPolicy,
 ) -> (Option<Candidates>, VsStats) {
-    let layout = VarLayout::build(&GraphPattern::Bgp(tps.to_vec()));
+    let (prepared, st) = prepared_under(d, store, tree, tps, &bgp_layout(tps), policy);
+    (prepared.map(|p| p.0), st)
+}
+
+/// The layout of `SELECT * WHERE { tps }`.
+fn bgp_layout(tps: &[TriplePattern]) -> VarLayout {
+    VarLayout::build(&GraphPattern::Bgp(tps.to_vec()))
+}
+
+/// A plan as `prepare_bgp` chose it: the left-deep order and the bushy
+/// tree, if any.
+type Plan = (Vec<usize>, Option<JoinTree>);
+
+/// The candidate sets and the plan `prepare_bgp` hands the executors under
+/// `policy` for `tps` in `layout` (`None` when the BGP is empty or
+/// trivial), with the decisions it counted.
+fn prepared_under(
+    d: &Dictionary,
+    store: &TripleStore,
+    tree: &VsTree,
+    tps: &[TriplePattern],
+    layout: &VarLayout,
+    policy: VsPolicy,
+) -> (Option<(Candidates, Plan)>, VsStats) {
     let ev = Evaluator::with_vstree(d, store, tree).with_vs_policy(policy);
     reset_vs_stats();
-    let cands = match ev.prepare_bgp(tps, &layout, &HashMap::new()) {
-        PreparedBgp::Plan(p) => Some(p.cands),
+    let prepared = match ev.prepare_bgp(tps, layout, &HashMap::new()) {
+        PreparedBgp::Plan(p) => Some((p.cands, (p.exec.order, p.exec.tree))),
         _ => None,
     };
-    (cands, vs_stats())
+    (prepared, vs_stats())
+}
+
+/// `Auto`'s sets (`got`) are `Tree`'s (`want`) wherever `Auto` computes
+/// one, and it computes all of them but the seeds it declined (`st`).
+fn assert_same_where_computed(
+    got: &Option<Candidates>,
+    want: &Option<Candidates>,
+    st: VsStats,
+    what: &str,
+) {
+    match (got, want) {
+        (Some(got), Some(want)) => {
+            for (v, set) in got {
+                assert_eq!(Some(set), want.get(v), "{what}: var {v}");
+            }
+            assert_eq!(
+                (want.len() - got.len()) as u64,
+                st.declined(),
+                "{what}: only the declined seeds are missing"
+            );
+            assert!(got.keys().all(|v| want.contains_key(v)), "{what}");
+        }
+        (got, want) => assert_eq!(got.is_none(), want.is_none(), "{what}"),
+    }
 }
 
 /// The rows of `SELECT * WHERE { tps }` under `policy`, in solution order.
@@ -244,18 +298,19 @@ fn auto_computes_the_trees_sets_and_never_reads_a_disk_tree() {
                 // Both ways of testing a bit class give the same sets.
                 for forced in [Some(true), Some(false)] {
                     FORCE_LISTS.with(|f| f.set(forced));
-                    let (got, _) = candidates_under(&d, &store, tree, &tps, VsPolicy::Auto);
+                    let (got, st) = candidates_under(&d, &store, tree, &tps, VsPolicy::Auto);
                     FORCE_LISTS.with(|f| f.set(None));
-                    assert_eq!(got, want, "seed {seed} bgp {i} ({kind}, lists {forced:?})");
+                    let what = format!("seed {seed} bgp {i} ({kind}, lists {forced:?})");
+                    assert_same_where_computed(&got, &want, st, &what);
                 }
                 let pages = tree.disk_pages_read();
                 let (got, st) = candidates_under(&d, &store, tree, &tps, VsPolicy::Auto);
-                assert_eq!(
-                    got,
-                    want,
-                    "seed {seed} bgp {i} ({kind}): {}",
-                    select_text(&tps)
-                );
+                let what = format!("seed {seed} bgp {i} ({kind}): {}", select_text(&tps));
+                assert_same_where_computed(&got, &want, st, &what);
+                // The graph is far below the seed limit: one-pattern
+                // declines only.
+                assert_eq!(st.declined_large, 0, "{what}");
+                decisions.declined_single += st.declined_single;
                 if kind == "disk" {
                     assert_eq!(tree.disk_pages_read(), pages, "Auto read the disk tree");
                     assert_eq!(st.tree_reads(), 0);
@@ -282,6 +337,7 @@ fn auto_computes_the_trees_sets_and_never_reads_a_disk_tree() {
         }
         // Every kind of decision was exercised.
         assert!(decisions.skipped > 0 && decisions.store_checked > 0 && decisions.listed > 0);
+        assert!(decisions.declined_single > 0);
     }
 }
 
@@ -303,21 +359,22 @@ fn after_deletes_auto_stays_sound_and_never_looser_than_the_tree() {
         }
         for i in 0..150 {
             let tps = bgp(&mut rng);
-            // In memory, Auto only skips exact refinements: equal sets.
+            // In memory, Auto only skips exact refinements: equal sets
+            // (wherever it computes one).
             let (want, _) = candidates_under(&d, &store, &mem, &tps, VsPolicy::Tree);
-            let (got, _) = candidates_under(&d, &store, &mem, &tps, VsPolicy::Auto);
-            assert_eq!(got, want, "seed {seed} bgp {i} (memory)");
+            let (got, st) = candidates_under(&d, &store, &mem, &tps, VsPolicy::Auto);
+            let what = format!("seed {seed} bgp {i} (memory)");
+            assert_same_where_computed(&got, &want, st, &what);
             // On disk, Auto tests the current store: the walk's sets minus
             // the stale entries.
             let (want, _) = candidates_under(&d, &store, &disk, &tps, VsPolicy::Tree);
-            let (got, _) = candidates_under(&d, &store, &disk, &tps, VsPolicy::Auto);
+            let (got, st) = candidates_under(&d, &store, &disk, &tps, VsPolicy::Auto);
             match (&got, &want) {
                 (Some(got), Some(want)) => {
-                    // A variable the walk seeds is seeded by Auto too.
-                    assert_eq!(
-                        got.keys().collect::<BTreeSet<_>>(),
-                        want.keys().collect::<BTreeSet<_>>()
-                    );
+                    // A variable the walk seeds is seeded by Auto too, unless
+                    // Auto declined its seed.
+                    assert!(got.keys().all(|v| want.contains_key(v)));
+                    assert_eq!((want.len() - got.len()) as u64, st.declined());
                     for (v, set) in got {
                         let tree_set = &want[v];
                         assert!(
@@ -452,4 +509,379 @@ fn shortcuts_give_the_plain_plans_rows_in_order() {
         }
         assert!(stars > 50, "too few stars with solutions: {stars}");
     }
+}
+
+// ---- declined seeds (vs-seed) --------------------------------------------
+
+/// A random BGP of 1–`max` patterns over the variables `?a`–`?h`, mostly
+/// constant predicates between variables (so many variables have no set
+/// and are seeds), some constant neighbours, now and then a predicate
+/// variable (`?p`, `?q`, `?r`).
+fn wide_bgp(rng: &mut Rng, max: usize) -> Vec<TriplePattern> {
+    let node_var = |rng: &mut Rng| {
+        PatternTerm::Var(["a", "b", "c", "d", "e", "f", "g", "h"][rng.below(8)].into())
+    };
+    let n = 1 + rng.below(max);
+    (0..n)
+        .map(|_| {
+            let subject = if rng.chance(92) {
+                node_var(rng)
+            } else {
+                PatternTerm::Term(entity(rng.below(ENTITIES)))
+            };
+            let predicate = if rng.chance(90) {
+                let bound = if rng.chance(60) { 12 } else { PREDICATES };
+                PatternTerm::Term(predicate(rng.below(bound)))
+            } else {
+                PatternTerm::Var(["p", "q", "r"][rng.below(3)].into())
+            };
+            let object = match rng.below(20) {
+                0..=15 => node_var(rng),
+                16..=18 => PatternTerm::Term(entity(rng.below(ENTITIES))),
+                _ => PatternTerm::Term(literal(rng.below(LITERALS))),
+            };
+            TriplePattern {
+                subject,
+                predicate,
+                object,
+            }
+        })
+        .collect()
+}
+
+/// `tps` plus 22 all-variable patterns over 66 other variables: a layout of
+/// more than 64 variables, which makes the optimizer plan `tps` greedily
+/// however few patterns it has.
+fn wide_layout(tps: &[TriplePattern]) -> VarLayout {
+    let mut all = tps.to_vec();
+    for i in 0..22 {
+        let v = |c: &str| PatternTerm::Var(format!("{c}{i}"));
+        all.push(TriplePattern {
+            subject: v("x"),
+            predicate: v("y"),
+            object: v("z"),
+        });
+    }
+    let layout = VarLayout::build(&GraphPattern::Bgp(all));
+    assert!(layout.len() > 64);
+    layout
+}
+
+/// The planner `optimize_until` runs for `n` patterns in `layout`.
+fn planner_of(n: usize, layout: &VarLayout) -> &'static str {
+    if n <= 1 {
+        "none"
+    } else if n <= 14 && layout.len() <= 64 {
+        "dp"
+    } else {
+        "greedy"
+    }
+}
+
+/// review vs-seed round 1: a seed `Auto` declines because the variable
+/// occurs in one pattern only changes neither the plan nor a row, on every
+/// planner — the left-deep and bushy DPs (≤ 14 patterns), the greedy
+/// planner with 2-opt (15–20 patterns, and any BGP of a query with more
+/// than 64 variables) — for both kinds of tree; the rows, in order, of both
+/// executors for the BGPs small enough to evaluate quickly (up to 8
+/// patterns; the greedy planner through the wide layout). (With no seed
+/// declined as large, which the limit here rules out.)
+#[test]
+fn one_pattern_declines_keep_the_plan_and_the_rows_on_every_planner() {
+    let _no_large = scoped_seed_limit(u64::MAX);
+    for seed in 21..=23u64 {
+        let (d, store) = graph(seed);
+        let tmp = TempDir::new("single");
+        let mem = VsTree::build(entries(&store));
+        let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+        let mut rng = Rng(seed * 6007 + 1);
+        // Declines per planner.
+        let mut declined: BTreeMap<&str, u64> = BTreeMap::new();
+        for i in 0..120 {
+            let tps = wide_bgp(&mut rng, 20);
+            let small = tps.len() <= 8;
+            for (kind, tree) in [("memory", &mem), ("disk", &disk)] {
+                for layout in [bgp_layout(&tps), wide_layout(&tps)] {
+                    let what = format!(
+                        "seed {seed} bgp {i} ({kind}, {} vars): {}",
+                        layout.len(),
+                        select_text(&tps)
+                    );
+                    let (want, st_tree) =
+                        prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Tree);
+                    let (got, st) = prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Auto);
+                    assert_eq!(st.declined_large, 0, "{what}");
+                    assert_eq!(st.total(), st_tree.total(), "{what}");
+                    assert_same_where_computed(
+                        &got.as_ref().map(|g| g.0.clone()),
+                        &want.as_ref().map(|w| w.0.clone()),
+                        st,
+                        &what,
+                    );
+                    assert_eq!(
+                        got.as_ref().map(|g| &g.1),
+                        want.as_ref().map(|w| &w.1),
+                        "the plan differs: {what}"
+                    );
+                    *declined.entry(planner_of(tps.len(), &layout)).or_default() +=
+                        st.declined_single;
+                    // The materializing executor's rows, in order.
+                    if small {
+                        let rows = |policy| {
+                            let ev =
+                                Evaluator::with_vstree(&d, &store, tree).with_vs_policy(policy);
+                            ev.eval_bgp(&tps, &layout)
+                        };
+                        assert_eq!(rows(VsPolicy::Auto), rows(VsPolicy::Tree), "{what}");
+                    }
+                }
+                if small && i % 2 == 0 {
+                    // Whole queries, both executors, rows in order.
+                    for streaming in [false, true] {
+                        let prev = force_streaming_on_this_thread(streaming);
+                        let want = rows_under(&d, &store, tree, &tps, VsPolicy::Tree);
+                        let got = rows_under(&d, &store, tree, &tps, VsPolicy::Auto);
+                        force_streaming_on_this_thread(prev);
+                        assert_eq!(got, want, "seed {seed} bgp {i} streaming {streaming}");
+                    }
+                }
+            }
+        }
+        // Each planner met one-pattern variables, and declined them.
+        for planner in ["dp", "greedy"] {
+            assert!(
+                declined.get(planner).copied().unwrap_or(0) > 0,
+                "seed {seed}: no decline on the {planner} planner: {declined:?}"
+            );
+        }
+    }
+}
+
+/// The greedy planner reads the sets of its nodes: a variable of one
+/// subject/object slot is not one while another variable has two — but when
+/// none has two, every variable is a node, and its seed is not declined as
+/// single. `?x p ?x` (two slots, one pattern) is a node too.
+#[test]
+fn the_greedy_planner_keeps_the_seeds_of_its_nodes() {
+    let _no_large = scoped_seed_limit(u64::MAX);
+    let (d, store) = graph(31);
+    let mem = VsTree::build(entries(&store));
+    let var = |v: &str| PatternTerm::Var(v.into());
+    let pat = |s: &str, p: usize, o: &str| TriplePattern {
+        subject: var(s),
+        predicate: PatternTerm::Term(predicate(p)),
+        object: var(o),
+    };
+    // Disconnected one-slot variables only: all nodes on the greedy path.
+    let lonely = vec![pat("a", 1, "b"), pat("c", 2, "e")];
+    // One pattern, two slots of one variable, plus a one-slot variable.
+    let self_loop = vec![pat("a", 1, "a"), pat("c", 2, "e")];
+    for (tps, dp_declines, greedy_declines) in [(lonely, 2, 0), (self_loop, 2, 1)] {
+        for (layout, want) in [
+            (bgp_layout(&tps), dp_declines),
+            (wide_layout(&tps), greedy_declines),
+        ] {
+            let what = format!("{} ({} vars)", select_text(&tps), layout.len());
+            let (_, st) = prepared_under(&d, &store, &mem, &tps, &layout, VsPolicy::Auto);
+            assert_eq!(st.declined_single, want, "{what}");
+            assert_eq!(st.seeded, 2 - want, "{what}");
+        }
+    }
+}
+
+/// review vs-seed round 1 (trigger): `Auto` neither walks an in-memory
+/// tree nor lists posting lists for a variable of one pattern; `Tree` still
+/// walks. Fails with the decline removed (the seed was walked / listed).
+#[test]
+fn auto_does_not_seed_a_one_pattern_variable() {
+    let (d, store) = graph(41);
+    let tmp = TempDir::new("trigger");
+    let mem = VsTree::build(entries(&store));
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    // ?a in two patterns (a seed), ?b and ?c in one each.
+    let q = |s: &str, p: usize, o: &str| TriplePattern {
+        subject: PatternTerm::Var(s.into()),
+        predicate: PatternTerm::Term(predicate(p)),
+        object: PatternTerm::Var(o.into()),
+    };
+    let tps = vec![q("b", 1, "a"), q("a", 2, "x"), q("c", 3, "y")];
+    let layout = bgp_layout(&tps);
+    let (b, c) = (layout.index["b"], layout.index["c"]);
+    for (kind, tree) in [("memory", &mem), ("disk", &disk)] {
+        let (got, st) = prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Auto);
+        let (cands, _) = got.unwrap();
+        assert_eq!(st.declined_single, 2, "{kind}");
+        assert!(!cands.contains_key(&b) && !cands.contains_key(&c), "{kind}");
+        if kind == "memory" {
+            assert_eq!((st.seeded, st.tree_reads()), (1, 1), "{kind}");
+        } else {
+            assert_eq!((st.listed, st.tree_reads()), (1, 0), "{kind}");
+        }
+        let (got, st) = prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Tree);
+        let (cands, _) = got.unwrap();
+        assert_eq!((st.seeded, st.declined()), (3, 0), "{kind}");
+        assert!(cands.contains_key(&b) && cands.contains_key(&c), "{kind}");
+    }
+}
+
+/// The seed bound by brute force: per predicate bit of the query, the
+/// distinct subjects (out) / objects (in) of every predicate with that bit,
+/// summed; the least of those sums.
+fn brute_force_bound(d: &Dictionary, store: &TripleStore, sig: &Signature) -> u64 {
+    let triples: Vec<IdTriple> = TripleSource::iter_all(store);
+    let limit = d.id_limit(Space::Predicate);
+    let mut bound = u64::MAX;
+    for dir in [EdgeDir::Out, EdgeDir::In] {
+        for bit in sig.predicate_bits(dir).set_bits() {
+            let mut sum = 0u64;
+            for p in Space::Predicate.first_id()..limit {
+                if Signature::predicate_bit(p, dir) != bit {
+                    continue;
+                }
+                let ends: BTreeSet<u32> = triples
+                    .iter()
+                    .filter(|t| t.pred == p)
+                    .map(|t| if dir == EdgeDir::Out { t.sub } else { t.obj })
+                    .collect();
+                sum += ends.len() as u64;
+            }
+            bound = bound.min(sum);
+        }
+    }
+    bound
+}
+
+/// The predicate-bit signature of variable `v` in `tps` (its edges with a
+/// constant predicate), as `refine_candidates_with_vstree` encodes a
+/// variable without constant neighbours.
+fn predicate_signature(d: &Dictionary, tps: &[TriplePattern], v: &str) -> Signature {
+    let mut sig = Signature::new();
+    for tp in tps {
+        let PatternTerm::Term(Term::Iri(iri)) = &tp.predicate else {
+            continue;
+        };
+        let Some(p) = d.predicate_id(&Term::iri(iri.clone()).dict_key()) else {
+            continue;
+        };
+        if matches!(&tp.subject, PatternTerm::Var(x) if x == v) {
+            sig.encode_query_edge(Some(p), None, EdgeDir::Out);
+        }
+        if matches!(&tp.object, PatternTerm::Var(x) if x == v) {
+            sig.encode_query_edge(Some(p), None, EdgeDir::In);
+        }
+    }
+    sig
+}
+
+/// `seed_bound` is the brute-force bound, never below the seed `Tree`
+/// computes on a consistent tree, and `Auto` declines a seed exactly when
+/// it exceeds the limit: at the bound it seeds (the same set as `Tree`),
+/// one below it declines — and the answers stay `Tree`'s.
+#[test]
+fn a_seed_is_declined_exactly_above_the_limit() {
+    let (d, store) = graph(51);
+    let tmp = TempDir::new("large");
+    let mem = VsTree::build(entries(&store));
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let mut rng = Rng(5151);
+    let (mut seeded, mut declined) = (0, 0);
+    for i in 0..150 {
+        let tps = wide_bgp(&mut rng, 6);
+        let layout = bgp_layout(&tps);
+        let (Some((tree_sets, _)), _) =
+            prepared_under(&d, &store, &mem, &tps, &layout, VsPolicy::Tree)
+        else {
+            continue;
+        };
+        // The seeds: subject variables without a set from pass 1 whose plan
+        // reads their set.
+        let ev = Evaluator::with_vstree(&d, &store, &mem);
+        let plans: Vec<PatPlan> = tps
+            .iter()
+            .map(|tp| ev.compile_pattern(tp, &layout).unwrap())
+            .collect();
+        let pass1 = candidates::generate(&plans, &store);
+        let occurrences = SeedOccurrences::new(&tps, &layout);
+        let subjects: BTreeSet<&str> = tps
+            .iter()
+            .filter_map(|tp| match &tp.subject {
+                PatternTerm::Var(v) => Some(v.as_str()),
+                PatternTerm::Term(_) => None,
+            })
+            .collect();
+        for v in subjects {
+            let vidx = layout.index[v];
+            let sig = predicate_signature(&d, &tps, v);
+            if pass1.contains_key(&vidx) || sig.is_empty() || !occurrences.plan_reads(vidx) {
+                continue;
+            }
+            let bound = ev.seed_bound(&sig);
+            assert_eq!(bound, brute_force_bound(&d, &store, &sig), "bgp {i} ?{v}");
+            assert!(bound >= tree_sets[&vidx].len() as u64, "bgp {i} ?{v}");
+            for tree in [&mem, &disk] {
+                let at = {
+                    let _limit = scoped_seed_limit(bound);
+                    prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Auto).0
+                };
+                assert_eq!(
+                    at.unwrap().0.get(&vidx),
+                    tree_sets.get(&vidx),
+                    "bgp {i} ?{v}"
+                );
+                seeded += 1;
+                if bound > 0 {
+                    let _limit = scoped_seed_limit(bound - 1);
+                    let (below, st) =
+                        prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Auto);
+                    assert!(!below.unwrap().0.contains_key(&vidx), "bgp {i} ?{v}");
+                    assert!(st.declined_large > 0, "bgp {i} ?{v}");
+                    assert_eq!(
+                        sorted(rows_under(&d, &store, tree, &tps, VsPolicy::Auto)),
+                        sorted(rows_under(&d, &store, tree, &tps, VsPolicy::Tree)),
+                        "bgp {i}: {}",
+                        select_text(&tps)
+                    );
+                    declined += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        seeded > 20 && declined > 20,
+        "{seeded} seeded, {declined} declined"
+    );
+}
+
+/// With every seed declined (limit 0: all but those the store bounds by 0,
+/// which are empty) the answers are `Tree`'s under both executors; the
+/// default limit is far above this graph's bounds (nothing declined as
+/// large).
+#[test]
+fn declining_every_seed_keeps_the_answers() {
+    let (d, store) = graph(61);
+    let tmp = TempDir::new("all");
+    let mem = VsTree::build(entries(&store));
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let mut rng = Rng(6161);
+    let mut large = 0;
+    for i in 0..80 {
+        let tps = wide_bgp(&mut rng, 8);
+        for tree in [&mem, &disk] {
+            let (_, st) = candidates_under(&d, &store, tree, &tps, VsPolicy::Auto);
+            assert_eq!(st.declined_large, 0, "default limit {SEED_LIMIT}");
+            for streaming in [false, true] {
+                let prev = force_streaming_on_this_thread(streaming);
+                let want = sorted(rows_under(&d, &store, tree, &tps, VsPolicy::Tree));
+                let (got, st) = {
+                    let _all = scoped_seed_limit(0);
+                    let (_, st) = candidates_under(&d, &store, tree, &tps, VsPolicy::Auto);
+                    (rows_under(&d, &store, tree, &tps, VsPolicy::Auto), st)
+                };
+                force_streaming_on_this_thread(prev);
+                assert_eq!(sorted(got), want, "bgp {i}: {}", select_text(&tps));
+                large += st.declined_large;
+            }
+        }
+    }
+    assert!(large > 50, "{large} declined as large");
 }
