@@ -46,7 +46,9 @@
 //! candidate sets — one pattern, a constant star, or a plan already cached —
 //! is not refined at all (no decision is counted): the refinement only drops
 //! values no solution has, so the same plan gives the same solutions in the
-//! same order without it.
+//! same order without it. So is the BGP right side of an OPTIONAL the
+//! streaming executor runs (prepared once, for lookups per left solution),
+//! also when it then runs it in full.
 //!
 //! The policy comes from, in order: the evaluator
 //! ([`Evaluator::with_vs_policy`](super::Evaluator::with_vs_policy)), a
