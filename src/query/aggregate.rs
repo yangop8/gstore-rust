@@ -35,7 +35,8 @@
 //!   (`stream_pattern`, the executor of `LIMIT` / `ASK` / `EXISTS`) and
 //!   counted — the same solutions as the full evaluation, never stored;
 //!   `COUNT(?v)` and `COUNT(DISTINCT ?v)` count them as below (a
-//!   `DISTINCT` count keeps the set of the distinct ids it saw). The
+//!   `DISTINCT` count keeps the set of the distinct ids it saw, dictionary
+//!   ids in a bitmap per id range — an `IdSet`). The
 //!   count polls the cancel flag every 1024 solutions, and the streaming
 //!   executor at every BGP step; property paths hand out their copies, each
 //!   charged to the path budget, as in the full evaluation.
@@ -136,6 +137,41 @@ const HEAP_SHARE: usize = 8;
 
 /// How often (in solutions) a streamed count polls the cancel flag.
 const COUNT_POLL: u64 = 1024;
+
+/// How many ids of each dictionary range an [`IdSet`] keeps in its bitmap
+/// (at most 32 MiB each); larger ones go to its hash set.
+const ID_BITMAP_LIMIT: u32 = 1 << 28;
+
+/// The distinct ids a streamed `COUNT(DISTINCT ?v)` has seen. The
+/// dictionary numbers its entity (and predicate) ids from 0 and its literal
+/// ids from `LITERAL_FIRST_ID`, densely: each range is a bitmap, indexed by
+/// the id's offset in it, so an insert touches one bit of a compact map —
+/// a hash set of millions of ids misses the cache on almost every insert,
+/// as a scan hands a column's ids out of order. Other ids (synthetic ones,
+/// and offsets from [`ID_BITMAP_LIMIT`] on) are kept in a hash set.
+#[derive(Default)]
+struct IdSet {
+    maps: [Vec<u64>; 2],
+    others: HashSet<u32, FxBuildHasher>,
+}
+
+impl IdSet {
+    /// Add `id`; whether it was not in the set yet.
+    fn insert(&mut self, id: u32) -> bool {
+        let (range, offset) = (id / LITERAL_FIRST_ID, id % LITERAL_FIRST_ID);
+        if range > 1 || offset >= ID_BITMAP_LIMIT {
+            return self.others.insert(id);
+        }
+        let map = &mut self.maps[range as usize];
+        let (word, bit) = ((offset / 64) as usize, 1u64 << (offset % 64));
+        if word >= map.len() {
+            map.resize((word + 1).next_power_of_two(), 0);
+        }
+        let new = map[word] & bit == 0;
+        map[word] |= bit;
+        new
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -428,8 +464,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> Vec<u64> {
         self.bump(|s| s.streamed += 1);
         let mut counts = vec![0u64; items.len()];
-        let mut seen: Vec<HashSet<u32, FxBuildHasher>> =
-            items.iter().map(|_| HashSet::default()).collect();
+        let mut seen: Vec<IdSet> = items.iter().map(|_| IdSet::default()).collect();
         let mut n = 0u64;
         let _ = self.stream_pattern(pattern, layout, &mut |b| {
             for (i, item) in items.iter().enumerate() {

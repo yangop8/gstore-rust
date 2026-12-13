@@ -477,6 +477,56 @@ fn count_star_over_a_join_streams_without_storing() {
     assert_eq!(full_stats.streamed, 0);
 }
 
+/// Review: the set of a streamed `COUNT(DISTINCT ?v)` holds exactly the
+/// ids a hash set holds, whatever their range: bitmap words and their
+/// growth, both ends of each dictionary range and of the bitmaps, synthetic
+/// ids, in random orders.
+#[test]
+fn the_distinct_id_set_is_a_set() {
+    let edges = [
+        0,
+        1,
+        63,
+        64,
+        65,
+        4095,
+        4096,
+        ID_BITMAP_LIMIT - 1,
+        ID_BITMAP_LIMIT,
+        ID_BITMAP_LIMIT + 1,
+        LITERAL_FIRST_ID - 1,
+        LITERAL_FIRST_ID,
+        LITERAL_FIRST_ID + 1,
+        LITERAL_FIRST_ID + ID_BITMAP_LIMIT - 1,
+        LITERAL_FIRST_ID + ID_BITMAP_LIMIT,
+        2 * LITERAL_FIRST_ID - 1,
+        2 * LITERAL_FIRST_ID,
+        SYNTH_BASE,
+        u32::MAX,
+    ];
+    let mut rng = Rng(7);
+    for round in 0..8 {
+        let mut ids: Vec<u32> = edges.to_vec();
+        for _ in 0..4000 {
+            let id = match rng.below(4) {
+                0 => rng.below(1 << 14) as u32,
+                1 => LITERAL_FIRST_ID + rng.below(1 << 14) as u32,
+                2 => edges[rng.below(edges.len())],
+                _ => rng.next() as u32,
+            };
+            ids.push(id);
+        }
+        if round % 2 == 1 {
+            ids.reverse();
+        }
+        let mut set = IdSet::default();
+        let mut reference: HashSet<u32> = HashSet::new();
+        for id in ids {
+            assert_eq!(set.insert(id), reference.insert(id), "{id}");
+        }
+    }
+}
+
 /// Review: a query whose only results are counts — `COUNT(?v)` and
 /// `COUNT(DISTINCT ?v)` too, next to `COUNT(*)` — streams its solutions
 /// (one pattern included: only `COUNT(*)` alone reads the store's count);
