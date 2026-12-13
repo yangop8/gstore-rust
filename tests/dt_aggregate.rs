@@ -21,7 +21,8 @@
 //!   counts are stale until the commit), and again after the rollback.
 //! * **The fast paths run.** On an in-memory database, through the
 //!   evaluator's counters ([`EvalStats`]): `COUNT(*)` over one pattern reads
-//!   the store's count (no binding produced), `COUNT(*)` over a join is
+//!   the store's count (no binding produced), `COUNT(*)` over a join and
+//!   a query whose only results are `COUNT(?v)` / `COUNT(DISTINCT ?v)` are
 //!   streamed, and `ORDER BY … LIMIT` after `GROUP BY` keeps a bounded heap
 //!   of group rows — unless `OFFSET + LIMIT` reaches the number of groups.
 //!   These fail on the code before the package.
@@ -738,6 +739,25 @@ fn count_star_over_a_join_is_streamed() {
     for q in [
         "SELECT (COUNT(*) AS ?n) WHERE { ?s :p ?o . ?o :q ?x }",
         "SELECT (COUNT(*) AS ?n) WHERE { ?s :p ?o OPTIONAL { ?o :name ?nm } }",
+    ] {
+        let (plain, plain_stats) = evaluate(&db, q, TopKOptions::NONE);
+        let (fast, stats) = evaluate(&db, q, TopKOptions::ALL);
+        assert_eq!(fast, plain, "{q}");
+        assert_eq!(plain_stats.streamed, 0, "{q}: {plain_stats:?}");
+        assert_eq!(stats.streamed, 1, "{q}: {stats:?}");
+    }
+}
+
+/// Failing before: a query whose only results are `COUNT(?v)` /
+/// `COUNT(DISTINCT ?v)` materialized every solution; it now counts them as
+/// the streaming executor produces them.
+#[test]
+fn count_only_queries_are_streamed() {
+    let db = memory_db();
+    for q in [
+        "SELECT (COUNT(DISTINCT ?p) AS ?n) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(?nm) AS ?n) (COUNT(DISTINCT ?nm) AS ?d) (COUNT(*) AS ?m) \
+         WHERE { ?s :p ?o OPTIONAL { ?o :name ?nm } }",
     ] {
         let (plain, plain_stats) = evaluate(&db, q, TopKOptions::NONE);
         let (fast, stats) = evaluate(&db, q, TopKOptions::ALL);

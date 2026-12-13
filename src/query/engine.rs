@@ -138,9 +138,10 @@
 //! The groups come in the order of their first solutions, each group's
 //! solutions in WHERE order. What the evaluator does to aggregate faster
 //! (module `aggregate`, source `src/query/aggregate.rs`) changes neither the
-//! rows nor their order: a SELECT whose only result is `COUNT(*)` takes the
-//! store's count of a single triple pattern or counts streamed solutions
-//! without storing them; `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the
+//! rows nor their order: a SELECT whose only results are `COUNT(*)`,
+//! `COUNT(?v)` or `COUNT(DISTINCT ?v)` counts the streamed solutions
+//! without storing them (`COUNT(*)` alone over a single triple pattern
+//! takes the store's count); `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the
 //! bound ids without decoding a term; `GROUP BY` keys on ids; `ORDER BY`
 //! computes each row's sort keys once; and `ORDER BY … LIMIT` after
 //! `GROUP BY` keeps only the best group rows in a bounded heap.
@@ -165,9 +166,9 @@
 //! WHERE order — and [`TopKOptions`] switches them off
 //! ([`Evaluator::with_topk_options`] /
 //! [`Database::set_topk_options`](crate::Database::set_topk_options));
-//! [`EvalStats`] counts the work. The same switches govern the `COUNT(*)`
-//! shortcut and the group-row heap of aggregate queries (see "Aggregate
-//! queries").
+//! [`EvalStats`] counts the work. The same switches govern the counts
+//! without the solutions and the group-row heap of aggregate queries (see
+//! "Aggregate queries").
 //!
 //! # SPARQL Update templates
 //!
@@ -226,7 +227,7 @@ fn key_term(s: &str) -> Option<Term> {
 #[path = "topk.rs"]
 mod topk;
 
-// Aggregation and sorting without full-materialization costs: COUNT(*) from
+// Aggregation and sorting without full-materialization costs: counts from
 // the store or streamed, COUNT(?v) on ids, cheap GROUP BY keys, the best
 // group rows in a heap, ORDER BY keys computed once. A child module for the
 // same reason as `topk`.
@@ -1990,11 +1991,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, rows)));
             }
         }
-        // A query whose only result is `COUNT(*)` counts its solutions from
-        // the store or by streaming them, without storing one (see
-        // `aggregate`).
+        // A query whose only results are counts (`COUNT(*)`, `COUNT(?v)`,
+        // `COUNT(DISTINCT ?v)`) counts its solutions from the store or by
+        // streaming them, without storing one (see `aggregate`).
         if gfns.is_empty() && has_agg {
-            if let Some(row) = self.count_star_row(q, pattern, &layout)? {
+            if let Some(row) = self.count_only_row(q, pattern, &layout)? {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, vec![row])));
             }
         }

@@ -4,15 +4,17 @@
 - No answer and no row order changes: every aggregate and `ORDER BY` query
   returns the rows of the plain evaluation, in the same order (ties
   included), on every layout, with the Top-K options on or off.
-- Query performance: a SELECT whose only result is `COUNT(*)` (every
-  projection `(COUNT(*) AS ?x)`; no `GROUP BY`, `HAVING`, `ORDER BY`,
+- Query performance: a SELECT whose only results are counts (every
+  projection `(COUNT(*) AS ?x)` or `(COUNT([DISTINCT] ?v) AS ?x)` over a
+  variable, each under its own alias; no `GROUP BY`, `HAVING`, `ORDER BY`,
   trailing `VALUES` or projected graph function) no longer materializes its
-  solutions. Over one triple pattern `?s <p> ?o` it reads the store's exact
-  per-predicate count (below 2³¹; the on-disk store's 32-bit count
-  saturates, a larger count is streamed), over `?s ?p ?o` the store's triple
-  count; over anything else it counts the streamed solutions without storing
-  them (cancel flag polled every 1024 solutions; path copies still charged to
-  the path budget). Governed by `TopKOptions::early_termination`.
+  solutions. With only `COUNT(*)`: over one triple pattern `?s <p> ?o` it
+  reads the store's exact per-predicate count (below 2³¹; the on-disk
+  store's 32-bit count saturates, a larger count is streamed), over
+  `?s ?p ?o` the store's triple count. Otherwise it counts the streamed
+  solutions without storing them (a `COUNT(DISTINCT ?v)` keeps the set of
+  distinct ids; cancel flag polled every 1024 solutions; path copies still
+  charged to the path budget). Governed by `TopKOptions::early_termination`.
 - Query performance: `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the ids the
   variable is bound to instead of decoding every term (predicate columns
   included); the count's term is interned once per value per query.
@@ -38,9 +40,9 @@
   no grouping) computes a solution's later sort keys only while the earlier
   ones tie with the worst solution kept, when every key is free of effects
   (same list as above); memory stays `O(k)` (no per-id memo there).
-- `EvalStats::streamed` also counts a streamed `COUNT(*)` (one answered from
-  the store's count counts nowhere); `EvalStats::heap_topk` also counts the
-  group-row heap.
+- `EvalStats::streamed` also counts a streamed count-only SELECT (a
+  `COUNT(*)` answered from the store's count counts nowhere);
+  `EvalStats::heap_topk` also counts the group-row heap.
 - New: `src/query/aggregate.rs` (child module of the evaluator, like
   `topk.rs`) with its unit tests `src/query/aggregate_tests.rs` (the plain
   grouping and sorting kept as the reference; ~75 query shapes × 6
@@ -129,11 +131,10 @@ without the feature) — covered by `tests/dt_aggregate.rs` with
   count still runs the OPTIONAL's per-solution lookups. Counting an
   OPTIONAL without enumerating it (left count plus right multiplicities)
   would be a new special case — not done.
-- `COUNT(DISTINCT ?v)` (x10) and `GROUP BY` (q11, x09) still materialize
-  the WHERE solutions before counting / grouping (x10: one solution per
-  triple, 2.3 s; q11: one per actor credit, ~0.8 s): a streamed `COUNT(DISTINCT ?v)` and a
-  streaming GROUP BY would remove that — not done (only `COUNT(*)`-only
-  queries stream).
+- `GROUP BY` (q11, x09) still materializes the WHERE solutions before
+  grouping (q11: one solution per actor credit, ~0.8 s): a streaming
+  `GROUP BY` would remove that — not done. A count-only SELECT (x10's
+  `COUNT(DISTINCT ?p)`) streams since the review.
 - Backlog item "GroupTopK KeyMemo clones a memoized OrderKey per lookup":
   the comparison borrows the memoized key; a key is cloned only when its
   row enters the heap.

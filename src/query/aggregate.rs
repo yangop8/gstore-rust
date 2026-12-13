@@ -10,27 +10,32 @@
 //! evaluation returns, in the same order — ties included — so switching the
 //! [`TopKOptions`] off changes no result.
 //!
-//! # `COUNT(*)` without the solutions
+//! # Counts without the solutions
 //!
-//! A SELECT whose only result is `COUNT(*)` — every projection is
-//! `(COUNT(*) AS ?x)`, without `DISTINCT` inside the aggregate, and the
-//! query has no `GROUP BY`, `HAVING`, `ORDER BY`, trailing `VALUES` or
-//! projected graph function — shows no solution, only how many there are.
-//! It is counted without storing a solution:
+//! A SELECT whose only results are counts — every projection is
+//! `(COUNT(*) AS ?x)` (without `DISTINCT`) or `(COUNT([DISTINCT] ?v) AS
+//! ?x)` over a variable, and the query has no `GROUP BY`, `HAVING`,
+//! `ORDER BY`, trailing `VALUES` or projected graph function — shows no
+//! solution, only how many there are. It is counted without storing a
+//! solution:
 //!
-//! * one triple pattern `?s <p> ?o` (two different variables): the store's
-//!   exact count of `<p>`'s triples (`TripleSource::count_so_by_p`, contract
-//!   C1), when it is below 2³¹ (`EXACT_COUNT_LIMIT`). The on-disk store
-//!   keeps a predicate's count in 32 bits that saturate at `u32::MAX` (an
-//!   unknown count), and a transaction's overlay adjusts a saturated count
-//!   by its own deletes and inserts; a count below 2³¹ is exact unless a
-//!   transaction deleted more than 2³¹ triples of the predicate. Above it
-//!   the solutions are streamed, as below. An unknown predicate counts 0;
-//! * `?s ?p ?o` (three different variables): the store's triple count
-//!   (`TripleSource::triple_count`), exact in every store;
+//! * when every projection is `COUNT(*)`, one triple pattern `?s <p> ?o`
+//!   (two different variables): the store's exact count of `<p>`'s triples
+//!   (`TripleSource::count_so_by_p`, contract C1), when it is below 2³¹
+//!   (`EXACT_COUNT_LIMIT`). The on-disk store keeps a predicate's count in
+//!   32 bits that saturate at `u32::MAX` (an unknown count), and a
+//!   transaction's overlay adjusts a saturated count by its own deletes and
+//!   inserts; a count below 2³¹ is exact unless a transaction deleted more
+//!   than 2³¹ triples of the predicate. Above it the solutions are
+//!   streamed, as below. An unknown predicate counts 0;
+//! * when every projection is `COUNT(*)`, `?s ?p ?o` (three different
+//!   variables): the store's triple count (`TripleSource::triple_count`),
+//!   exact in every store;
 //! * anything else: the WHERE solutions are streamed one at a time
 //!   (`stream_pattern`, the executor of `LIMIT` / `ASK` / `EXISTS`) and
-//!   counted — the same solutions as the full evaluation, never stored. The
+//!   counted — the same solutions as the full evaluation, never stored;
+//!   `COUNT(?v)` and `COUNT(DISTINCT ?v)` count them as below (a
+//!   `DISTINCT` count keeps the set of the distinct ids it saw). The
 //!   count polls the cancel flag every 1024 solutions, and the streaming
 //!   executor at every BGP step; property paths hand out their copies, each
 //!   charged to the path budget, as in the full evaluation.
@@ -129,7 +134,7 @@ const HEAP_SMALL: usize = 1024;
 /// See [`HEAP_SMALL`].
 const HEAP_SHARE: usize = 8;
 
-/// How often (in solutions) a streamed `COUNT(*)` polls the cancel flag.
+/// How often (in solutions) a streamed count polls the cancel flag.
 const COUNT_POLL: u64 = 1024;
 
 #[cfg(test)]
@@ -149,30 +154,64 @@ fn plain() -> bool {
     false
 }
 
-/// Whether the only result of `q` is `COUNT(*)` (see the module docs).
-fn count_star_only(q: &SelectQuery) -> bool {
+/// One projection of a query whose only results are counts (see
+/// [`count_items`]).
+#[derive(Clone, Copy)]
+enum CountItem {
+    /// `COUNT(*)`: every solution.
+    Star,
+    /// `COUNT([DISTINCT] ?v)` over the variable in column `col` (`None`: a
+    /// variable the pattern never binds, which counts nothing).
+    Var { col: Option<usize>, distinct: bool },
+}
+
+/// The projections of `q` when its only results are counts — every
+/// projection is `(COUNT(*) AS ?x)` (without `DISTINCT`) or
+/// `(COUNT([DISTINCT] ?v) AS ?x)` over a variable, each under an alias of
+/// its own, and the query has no `GROUP BY`, `HAVING`, `ORDER BY` or
+/// trailing `VALUES` (see the module docs); `None` for any other query.
+/// (Two projections under one alias share its column in the plain
+/// evaluation, which shows the last one's value twice.)
+fn count_items(q: &SelectQuery, layout: &VarLayout) -> Option<Vec<CountItem>> {
     let Projection::Items(items) = &q.projection else {
-        return false;
+        return None;
     };
-    !items.is_empty()
-        && q.group_by.is_empty()
-        && q.having.is_empty()
-        && q.order_by.is_empty()
-        && q.values.is_none()
-        && items.iter().all(|it| {
-            matches!(
-                it,
-                SelectItem::Expr(
-                    Expr::Aggregate {
-                        func: AggFunc::Count,
-                        distinct: false,
-                        arg: None,
-                        ..
-                    },
-                    _
-                )
-            )
-        })
+    if items.is_empty()
+        || !q.group_by.is_empty()
+        || !q.having.is_empty()
+        || !q.order_by.is_empty()
+        || q.values.is_some()
+    {
+        return None;
+    }
+    let mut aliases = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let SelectItem::Expr(
+            Expr::Aggregate {
+                func: AggFunc::Count,
+                distinct,
+                arg,
+                ..
+            },
+            alias,
+        ) = it
+        else {
+            return None;
+        };
+        if !aliases.insert(alias) {
+            return None;
+        }
+        out.push(match arg.as_deref() {
+            None if !*distinct => CountItem::Star,
+            Some(Expr::Var(v)) => CountItem::Var {
+                col: layout.index.get(v).copied(),
+                distinct: *distinct,
+            },
+            _ => return None,
+        });
+    }
+    Some(out)
 }
 
 /// Whether the best `k` of at most `possible` group rows are worth a heap
@@ -339,43 +378,97 @@ pub(super) enum GroupRows<'q> {
 }
 
 impl<'a, S: TripleSource> Evaluator<'a, S> {
-    // ---- COUNT(*) -------------------------------------------------------
+    // ---- counts without the solutions ------------------------------------
 
-    /// The one result row of a query whose only result is `COUNT(*)`,
-    /// counted from the store or streamed (see the module docs); `None`
-    /// when `q` is not such a query or early termination is off.
-    pub(super) fn count_star_row(
+    /// The one result row of a query whose only results are counts
+    /// ([`count_items`]): every count from the store or from the streamed
+    /// solutions (see the module docs); `None` when `q` is not such a query
+    /// or early termination is off.
+    pub(super) fn count_only_row(
         &self,
         q: &SelectQuery,
         pattern: &GraphPattern,
         layout: &VarLayout,
     ) -> Result<Option<Vec<Option<u32>>>> {
-        if !self.topk.early_termination || !count_star_only(q) || plain() {
+        if !self.topk.early_termination || plain() {
             return Ok(None);
         }
-        let Projection::Items(items) = &q.projection else {
+        let Some(items) = count_items(q, layout) else {
             return Ok(None);
         };
-        let n = match self.store_count(pattern) {
-            Some(n) => n,
-            None => {
-                self.bump(|s| s.streamed += 1);
-                let mut n = 0u64;
-                let _ = self.stream_pattern(pattern, layout, &mut |_| {
-                    n += 1;
-                    if n.is_multiple_of(COUNT_POLL) && self.cancelled() {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                });
-                n
-            }
+        let stored = if items.iter().all(|it| matches!(it, CountItem::Star)) {
+            self.store_count(pattern)
+        } else {
+            None
+        };
+        let counts = match stored {
+            Some(n) => vec![n; items.len()],
+            None => self.stream_counts(&items, pattern, layout),
         };
         // A cancelled stream stops early: report it, never a short count.
         self.check_cancel()?;
-        let id = self.int_id(n as i64);
-        Ok(Some(vec![Some(id); items.len()]))
+        Ok(Some(
+            counts
+                .into_iter()
+                .map(|n| Some(self.int_id(n as i64)))
+                .collect(),
+        ))
+    }
+
+    /// Count the solutions of `pattern` for each of `items` as the
+    /// streaming executor hands them out, storing none: `COUNT(*)` every
+    /// solution, `COUNT(?v)` those binding `?v` to an id that names a term,
+    /// `COUNT(DISTINCT ?v)` the distinct terms — as
+    /// [`count_var`](Self::count_var) counts a group's solutions.
+    fn stream_counts(
+        &self,
+        items: &[CountItem],
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Vec<u64> {
+        self.bump(|s| s.streamed += 1);
+        let mut counts = vec![0u64; items.len()];
+        let mut seen: Vec<HashSet<u32, FxBuildHasher>> =
+            items.iter().map(|_| HashSet::default()).collect();
+        let mut n = 0u64;
+        let _ = self.stream_pattern(pattern, layout, &mut |b| {
+            for (i, item) in items.iter().enumerate() {
+                match *item {
+                    CountItem::Star => counts[i] += 1,
+                    CountItem::Var { col: None, .. } => {}
+                    CountItem::Var {
+                        col: Some(col),
+                        distinct,
+                    } => {
+                        let Some(id) = b.get(col).copied().flatten() else {
+                            continue;
+                        };
+                        if !self.id_names_a_term(id) {
+                            continue;
+                        }
+                        if !distinct {
+                            counts[i] += 1;
+                            continue;
+                        }
+                        let key = if layout.is_pred[col] {
+                            self.predicate_term_id(id)
+                        } else {
+                            id
+                        };
+                        if seen[i].insert(key) {
+                            counts[i] += 1;
+                        }
+                    }
+                }
+            }
+            n += 1;
+            if n.is_multiple_of(COUNT_POLL) && self.cancelled() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        counts
     }
 
     /// The exact number of solutions of `pattern` from the store's counts,

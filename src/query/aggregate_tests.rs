@@ -471,6 +471,39 @@ fn count_star_over_a_join_streams_without_storing() {
     assert_eq!(full_stats.streamed, 0);
 }
 
+/// Review: a query whose only results are counts — `COUNT(?v)` and
+/// `COUNT(DISTINCT ?v)` too, next to `COUNT(*)` — streams its solutions
+/// (one pattern included: only `COUNT(*)` alone reads the store's count);
+/// any other projection, `COUNT(DISTINCT *)` or a count over an expression
+/// does not.
+#[test]
+fn count_only_queries_stream_their_solutions() {
+    for q in [
+        "SELECT (COUNT(DISTINCT ?p) AS ?c) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(?o) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
+        "SELECT (COUNT(DISTINCT ?x) AS ?c) (COUNT(?x) AS ?d) \
+         WHERE { ?s :p ?o OPTIONAL { ?o :q ?x } }",
+        "SELECT (COUNT(?nope) AS ?c) WHERE { ?s :p ?o }",
+    ] {
+        let (fast, stats) = stats_of(q, TopKOptions::ALL);
+        let (full, full_stats) = stats_of(q, TopKOptions::NONE);
+        assert_eq!(fast, full, "{q}");
+        assert_eq!(stats.streamed, 1, "{q}");
+        assert_eq!(full_stats.streamed, 0, "{q}");
+        assert!(full_stats.bgp_bindings > 0, "{q}");
+    }
+    for q in [
+        "SELECT (COUNT(DISTINCT *) AS ?c) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(STR(?o)) AS ?c) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(?o) AS ?c) (SUM(1) AS ?n) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?s",
+        "SELECT (COUNT(*) AS ?c) (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }",
+    ] {
+        let (_, stats) = stats_of(q, TopKOptions::ALL);
+        assert_eq!(stats.streamed, 0, "{q}");
+    }
+}
+
 #[test]
 fn order_by_limit_after_group_by_keeps_a_heap() {
     let q =
@@ -533,30 +566,32 @@ fn a_cancelled_streamed_count_reports_the_cancel() {
 fn a_streamed_count_polls_the_cancel_flag() {
     let (dict, store, named) = data(9, 40);
     let values: String = (0..5000).map(|i| format!("{i} ")).collect();
-    let q = parse(&format!(
-        "{PREFIX}SELECT (COUNT(*) AS ?c) WHERE {{ VALUES ?x {{ {values} }} \
-         BIND(trip(?x) AS ?y) }}"
-    ))
-    .unwrap();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let calls = Arc::new(AtomicU64::new(0));
-    let (flag, seen) = (Arc::clone(&cancel), Arc::clone(&calls));
-    let ev = Evaluator::new(&dict, &store)
-        .with_named(&named)
-        .with_cancel(Arc::clone(&cancel))
-        .with_function("trip", move |_| {
-            if seen.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 10 {
-                flag.store(true, AtomicOrdering::SeqCst);
-            }
-            Some(Value::Int(1))
-        });
-    assert!(matches!(ev.evaluate(&q), Err(GStoreError::Cancelled)));
-    let n = calls.load(AtomicOrdering::SeqCst);
-    assert!(
-        (10..=COUNT_POLL).contains(&n),
-        "{n} solutions after the cancel at the 10th"
-    );
-    assert_eq!(ev.stats().streamed, 1, "the count was streamed");
+    for count in ["COUNT(*)", "COUNT(DISTINCT ?y)"] {
+        let q = parse(&format!(
+            "{PREFIX}SELECT ({count} AS ?c) WHERE {{ VALUES ?x {{ {values} }} \
+             BIND(trip(?x) AS ?y) }}"
+        ))
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
+        let (flag, seen) = (Arc::clone(&cancel), Arc::clone(&calls));
+        let ev = Evaluator::new(&dict, &store)
+            .with_named(&named)
+            .with_cancel(Arc::clone(&cancel))
+            .with_function("trip", move |_| {
+                if seen.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 10 {
+                    flag.store(true, AtomicOrdering::SeqCst);
+                }
+                Some(Value::Int(1))
+            });
+        assert!(matches!(ev.evaluate(&q), Err(GStoreError::Cancelled)));
+        let n = calls.load(AtomicOrdering::SeqCst);
+        assert!(
+            (10..=COUNT_POLL).contains(&n),
+            "{count}: {n} solutions after the cancel at the 10th"
+        );
+        assert_eq!(ev.stats().streamed, 1, "{count}: the count was streamed");
+    }
 }
 
 /// A dataset for the path budget: `:a0`…`:a4 :p :h`, `:h :q :h` (a
