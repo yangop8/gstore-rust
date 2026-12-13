@@ -1280,10 +1280,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// flag to `true` from another thread aborts an in-progress read at the next
     /// pattern/phase boundary with [`GStoreError::Cancelled`]. Checked at query
     /// entry, between BGP join patterns, after pattern evaluation, and inside a
-    /// pattern's scan after every 1024th triple it reads — so a large
+    /// pattern's scan after every 1024th triple it hands out — so a large
     /// multi-pattern join is cancellable, and so is a single unbounded scan
-    /// (`?s ?p ?o`): it is preempted mid-scan, the store read lazily, not read
-    /// whole first.
+    /// (`?s ?p ?o`): it is preempted mid-scan, at the next poll. (A backend
+    /// may still read a piece of the store at once before handing its
+    /// triples out — the on-disk store a predicate's list, RocksDB the rest
+    /// of the store once a full scan runs past its first 64 subjects; see
+    /// [`TripleSource::for_each_triple`].)
     pub fn with_cancel(
         mut self,
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,

@@ -133,10 +133,12 @@
 //! every 1024th triple a pattern's scan reads and at every filtered
 //! solution, DP-B before every match; a cancelled query still reports
 //! [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
-//! Streaming holds no candidate list (a backend's lazy scan holds what it
-//! reads at once: the on-disk store one predicate's pairs for a full scan);
-//! the heap `O(k)` solutions; DP-B the semi-join-reduced edges of the tree
-//! plus the list elements it computed.
+//! Streaming a BGP holds no candidate list (a backend's lazy scan holds what
+//! it reads at once: the on-disk store one predicate's pairs for a full
+//! scan; a predicate scan restricted to few object candidates collects
+//! their triples to sort them), except with a mixed variable, which keeps
+//! one candidate list per BGP depth; the heap `O(k)` solutions; DP-B the
+//! semi-join-reduced edges of the tree plus the list elements it computed.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
