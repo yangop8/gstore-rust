@@ -35,17 +35,39 @@
   the change is written to the store by id. `GSTORE_DISK_QUERY_MODE=memory`
   selects Materialize mode (the previous behaviour); a value that is not
   understood is logged and ignored, leaving Stream mode. Snapshot and
-  RocksDB databases are opened as before. `gbuild` is unchanged: it applies
-  a disk query mode only when `GSTORE_DISK_QUERY_MODE` sets one. In either
-  mode the VS-tree is marked stale only when the default graph changes
-  (the only graph it indexes); after a Stream-mode `gadd` / `gsub` that
-  changed it, the next Materialize-mode open rebuilds it (a Stream-mode
-  open only with `vstree_on_open`), exactly as after a Materialize-mode
-  run — except that a Stream-mode run no longer rebuilds a tree that was
+  RocksDB databases are opened as before. `gbuild` and `gquery` are
+  unchanged (`gbuild --disk` reopens nothing; `--incremental` and `gquery`
+  open in the built-in Materialize mode unless `GSTORE_DISK_QUERY_MODE`
+  names one). In either mode the VS-tree is marked stale only when the
+  default graph changes (the only graph it indexes); after a Stream-mode
+  `gadd` / `gsub` that changed it, the next Materialize-mode open
+  rebuilds it (a Stream-mode open only with `vstree_on_open`), exactly as
+  after a Materialize-mode run — except that a Stream-mode run no longer rebuilds a tree that was
   *already* stale as a side effect of its open. Both modes leave the same
   statements; a term new to the store may get another id in Stream mode
   than in Materialize mode when one batch mixes default-graph triples and
-  named-graph quads (by design; no query result depends on ids).
+  named-graph quads (by design). No query's answers depend on ids, but
+  **solution order** does: after such a mixed-batch `gadd`, a query
+  without `ORDER BY` over the affected terms may list its solutions in
+  another order than after the same `gadd` in Materialize mode (so
+  `LIMIT` / `OFFSET` over it may select another, equally valid slice).
+  Batches of default-graph triples only, or of quads only, number terms
+  identically in both modes (checked: same order of an unordered query
+  after a Stream- and a Materialize-mode `gadd` of each kind; a mixed batch
+  gave another order).
+- **A statement the on-disk store cannot hold now stops `gadd` at that
+  statement** (a consequence of the Stream default; behaviour change on
+  the failure path): a term longer than the disk layout's B+ tree key
+  limit (2038 bytes) fails the run with exit status 1 and `inserted N
+  triple(s), then failed: … exceeds the 2038-byte key limit`, keeping and
+  saving the N statements before it, as `gadd` documents for failures. In
+  Materialize mode (the earlier default, still selected by
+  `GSTORE_DISK_QUERY_MODE=memory`) the in-memory insert went on past it,
+  the failed write-through stopped the run's writes and `gadd` reported
+  `inserted M triple(s) but saving failed`, with only an unspecified part
+  of the statements before it on disk (measured: 38 787 of the 50 000
+  statements before an over-long literal). `gsub` is unaffected (an
+  over-long term is simply absent).
 - New library function `gstore::db::default_open_options_preferring(mode)`:
   the process's default open options with `mode` in place of the built-in
   `DEFAULT_DISK_QUERY_MODE` only (installed options and the environment
@@ -70,7 +92,16 @@
   and queries after reopening each on-disk one in the other mode; a
   binary-level test showing through the VS-tree's staleness that `gadd` /
   `gsub` open in Stream mode by default and in Materialize mode on request
-  (fails on the base binaries).
+  (fails on the base binaries). Added in review: the randomized
+  equivalence draws objects a dictionary may encode or normalize
+  specially (escapes and non-ASCII text, an empty literal, literals and
+  IRIs near the key limit, a mixed-case language tag, a non-canonical
+  integer, an explicit `xsd:string`);
+  `a_strict_run_keeps_the_same_prefix_in_stream_and_materialize_mode`
+  (`--strict` `gadd` / `gsub` stopping at a statement that does not
+  parse: same exit status, counts and statements in both modes);
+  `a_term_too_long_for_the_store_stops_gadd_at_its_statement` (fails on
+  the base binaries).
 
 ## GAP_PLAN status line
 none
@@ -93,7 +124,8 @@ none
   `gquery` and the other tools keep the built-in default. A Stream-mode
   `gadd` / `gsub` does not rebuild a stale `vstree.kv`; the next
   Materialize-mode open (or a Stream-mode open with `vstree_on_open`)
-  does.
+  does. A `gadd` stopped by a statement the store cannot hold (a term
+  over the 2038-byte key limit) keeps and saves what came before it.
 - docs/DEPLOY.md, worker pool (`thread_num`, `queue_size`): kept-alive
   connections hold their workers until the pool is saturated; size
   `thread_num` above the expected number of concurrently kept-alive
@@ -174,6 +206,94 @@ base-1.99 and the branch: base-1.99 618/1080/9402/476/418/390 ms then
 564/951/8284/535/400/409 ms — the same within this machine's noise, so
 the difference to base is the compiler and the load, not this package.
 
+### Review re-measurement (independent reviewer, same session)
+2026-12-13 19:25–22:45 UTC, the same kit and machine (load 1–13 from
+other agents' jobs, given per run below). Binaries: **base** =
+`bin-baseline` (f585d65, rustc 1.89.0, features rocksdb); **base-1.99** =
+f585d65 built with rustc 1.99.1 (`cargo +1.99.1 build --release --locked
+-p gstore --bins`, default features); **branch** = b72ac73 (this package
+plus the review's test and doc commit, which changes no non-test code
+but `gadd`'s docs), built the same way.
+
+`python3 -I /home/user/imdb-tools/ka_sweep.py BIN` (defaults: `stream`
+layout, `thread_num` 30, 500 requests per kept-alive client in bursts of
+20 with exp:100 ms pauses, 2 churn clients), two passes in the orders
+base, base-1.99, branch and branch, base-1.99, base (load 8–13):
+
+| clients | base forced closes (pass 1 / 2) | base errors | base-1.99 forced closes | base-1.99 errors | branch forced closes | branch errors |
+|---|---|---|---|---|---|---|
+| 1 | 26.8 % / 38.5 % | 4 / 6 | 26.9 % / 37.7 % | 9 / 1 | 0 / 0 | 0 / 0 |
+| 2 | 27.1 % / 40.0 % | 16 / 13 | 44.0 % / 41.5 % | 8 / 7 | 0 / 0 | 0 / 0 |
+| 4 | 27.5 % / 49.7 % | 10 / 22 | 38.4 % / 28.8 % | 17 / 26 | 0 / 0 | 0 / 0 |
+| 8 | 33.6 % / 44.7 % | 49 / 45 | 37.8 % / 47.5 % | 45 / 41 | 0 / 0 | 0 / 0 |
+| 16 | 41.2 % / 47.7 % | 67 / 78 | 41.0 % / 44.5 % | 48 / 82 | 0 / 0 | 0 / 0 |
+
+Errors are `BrokenPipe` on reused connections (base pass 2 also one
+`ConnectionReset`). Requests per second (pass 1 / 2) for 1, 2, 4, 8, 16
+clients: base 174.5/173.9, 346.1/353.2, 641.8/649.9, 1091.9/1146.7,
+2013.0/2106.4; branch 176.6/177.5, 357.3/360.7, 647.9/654.9,
+1166.0/1162.3, 2126.2/2164.4. The branch's only closes are the
+100-request keep-alive limit (5, 10, 20, 40, 80); branch p99 4.06–4.68
+ms against base's 3.09–7.79 ms under the same load. The churn clients
+saw no error with any binary. This confirms the implementer's table.
+
+A **saturated** pool, which the default sweep never reaches: the same
+sweep with `--server-threads 8 --clients 4,8,16,24` (8 workers for up to
+24 kept-alive clients plus 2 churn clients; load 1–3):
+
+| clients | base forced closes / errors | base-1.99 | branch |
+|---|---|---|---|
+| 4 | 34.3 % / 23 | 33.1 % / 17 | 0 % / 0 |
+| 8 | 33.0 % / 36 | 32.8 % / 42 | 9.5 % / 9 |
+| 16 | 43.3 % / 73 | 41.3 % / 83 | 34.6 % / 68 |
+| 24 | 54.0 % / 97 | 51.4 % / 132 | 51.3 % / 107 |
+
+Once kept-alive clients and churn exceed the workers, the pool really is
+saturated and kept-alive connections yield as review http#15 requires
+(a client that sends on a connection the server has just closed sees
+`BrokenPipe`); the branch then closes no more than base (its rule yields
+only where base's does: `waiting > idle` implies `waiting > 0`), and fewer
+while the pool is only sometimes saturated (8 clients). Throughput was
+the same (base 3242.9, branch 3230.1 req/s at 24 clients).
+
+`BENCH_BIN=BIN BENCH_RESULTS=DIR python3 -I
+/home/user/imdb-tools/bench.py update LAYOUT` (the kit's 100 000-triple
+batch on a copy of the 3049 MiB on-disk database; check OK in every run;
+load 1–3):
+
+| binary, layout (mode) | gadd wall s / user s / peak RSS MiB | gsub wall s / user s / peak RSS MiB |
+|---|---|---|
+| base, disk-default (Materialize) | 22.2 / 19.7 / 2096 | 29.9 / 26.6 / 2253 |
+| base-1.99, disk-default (Materialize) | 21.8 / 19.6 / 2092 | 29.6 / 26.4 / 2249 |
+| **branch, disk-default (now Stream)** | **16.7 / 15.5 / 59** | **18.7 / 18.4 / 53** |
+| branch, `materialize` | 22.8 / 19.8 / 2092 | 31.1 / 27.3 / 2249 |
+
+This confirms the implementer's table (gadd −23 % wall time and −97 %
+peak memory against base-1.99's default, gsub −37 % and −98 %). A larger
+batch, looking for a size where Stream mode loses (`--batch 400000`,
+branch, load 5–7): `disk-default` (Stream) gadd 71.8 s / 91 MiB, gsub
+86.4 s / 62 MiB; `materialize` gadd 77.8 s / 2092 MiB, gsub 89.8 s / 2288
+MiB, check OK. Past the Materialize open both modes cost the same per
+added statement (about 184 µs between 100 000 and 400 000 here), so
+Stream mode keeps its lead of about the open time (−8 % at 400 000) and
+its memory: a larger batch did not make the new default slower.
+
+`python3 -I /home/user/imdb-tools/devcheck.py BIN --all` (snapshot
+database, warm 3): branch 38 OK, 0 MISMATCH, 0 ERROR (VmHWM 8669 MiB,
+load 3); base 38 OK (VmHWM 8682 MiB, load 9). Sum of warm medians: base
+60.9 s, branch 57.7 s; the largest differences (q06 −18 %, q10 −21 %, q14
+−13 %, x12 −13 %, branch faster) are in queries whose code this package
+does not touch. The sub-millisecond controls (q01 q03 q15 q19) read
+0.11–0.18 ms on base and 0.16–0.31 ms on the branch in these two runs;
+rerun back to back with `devcheck.py BIN q01 q03 q15 q19 q20 x04 --warm
+40` (load 3–6) they were the same: q01 / q03 / q15 / q19 / q20 / x04
+warm medians branch 0.111 / 0.133 / 0.093 / 0.121 / 0.312 / 0.173 ms,
+base-1.99 0.127 / 0.134 / 0.117 / 0.137 / 0.329 / 0.166 ms, base 0.112 /
+0.130 / 0.135 / 0.118 / 0.307 / 0.152 ms. The `--all` gap was the
+machine (the two runs saw different loads), not the gauge, which adds
+one atomic load per response and per idle-wait tick and three atomic
+updates per connection.
+
 ## Requests/Not yet
 - Pre-existing, not changed (found while testing the TLS path): a
   plain-HTTP request sent to the TLS port holds its worker until the
@@ -192,3 +312,12 @@ the difference to base is the compiler and the load, not this package.
   one kept-alive connection. Counting a yielding connection as
   "about to be idle" would avoid it; not needed while `thread_num`
   exceeds the kept-alive clients.
+- Found in review, not this package's (both modes, unchanged): a large
+  `gadd` costs more per statement than a small one. On a synthetic
+  2-million-triple disk database (release branch binaries, kit lock held,
+  load ~1) `gadd` of 50 000 / 200 000 new triples took 3.9 / 24.2 s user
+  in Stream mode and 5.6 / 27.7 s in Materialize mode (4× the statements,
+  6× / 5× the time; Stream mode's peak RSS grew from 48 to 167 MiB; not
+  profiled); `gsub` scaled linearly (7.4 / 29.9 s Stream, 7.4 / 29.6 s Materialize). Stream
+  mode was not slower than Materialize at either size, so the new default
+  has no crossover there; the superlinear store cost is a later target.
