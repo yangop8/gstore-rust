@@ -10,7 +10,9 @@
 //!   short-run ones of at most 2048 triples, and a longer short-run one,
 //!   walked by seeks and then read from its POS range; a full scan that
 //!   seeks its first subjects, then reads the rest as `iter_all` — each
-//!   stopped before, at and after the cut between two subjects' runs).
+//!   stopped before, at and after the cut between two subjects' runs). The
+//!   on-disk full scan over many small predicates (read together, in
+//!   passes) stops before and at the start of every predicate.
 //! * Queries answer the same rows in the same order over each store as over
 //!   the same store with its lazy scans hidden (the trait's defaults over
 //!   the lists: the store as the executors read it before), under the
@@ -697,6 +699,93 @@ fn lazy_scans_visit_the_lists_in_order_on_every_store() {
         churn(&mut overlay, rocks, 3);
         check_store(&overlay.view(rocks), "OverlayView<RocksStore>");
     }
+}
+
+/// Many small predicates around larger ones (N-Triples): 600 predicates of
+/// one to five triples each, and among them predicates of 2047, 2048 and
+/// 5000 triples — the on-disk full scan reads small predicates together in
+/// passes of up to 2048 triples and a larger predicate alone.
+fn many_predicates() -> String {
+    let mut out = String::new();
+    let mut add = |p: &str, n: u32, salt: u32| {
+        for j in 0..n {
+            out.push_str(&format!(
+                "{} {} {} .\n",
+                iri(&format!("s{}", (salt * 7 + j) % 300)),
+                iri(p),
+                iri(&format!("o{}", salt + j * 13))
+            ));
+        }
+    };
+    for i in 0..600 {
+        add(&format!("m{i}"), i % 5 + 1, i);
+        match i {
+            200 => add("big", 5000, i),
+            350 => add("under", 2047, i),
+            351 => add("at", 2048, i),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The on-disk full scan over many small predicates visits `iter_all` and
+/// stops exactly where the visitor breaks — around the start of every
+/// predicate, where a pass may end — through `DiskSource`, `DiskTriples`
+/// (cold, with its long lists cached, and in a transaction) and an overlay.
+#[test]
+fn full_scans_read_small_predicates_together_in_order() {
+    let tmp = TempDir::new("passes");
+    let nt = tmp.path().join("many.nt");
+    fs::write(&nt, many_predicates()).unwrap();
+    let dir = tmp.path().join("disk");
+    let check = |st: &dyn TripleSource, ctx: &str| {
+        let scope = ReadScope::enter();
+        let want = st.iter_all();
+        assert!(want.len() > 9000, "{ctx}: {} triples", want.len());
+        let stops: Vec<usize> = (0..want.len())
+            .filter(|&i| i == 0 || want[i - 1].pred != want[i].pred)
+            .flat_map(|i| [i, i + 1])
+            .collect();
+        check_scan(&want, &stops, &|| format!("{ctx}: for_each_triple"), |f| {
+            st.for_each_triple(&mut |t| f(t))
+        });
+        assert_eq!(scope.take_error(), None, "{ctx}: a read error was noted");
+    };
+    {
+        let mut db = open_disk(&dir, &nt, DiskQueryMode::Stream);
+        assert!(matches!(db.backend(), Backend::Disk(_)));
+        check(db.backend(), "DiskTriples (cold)");
+        // The long lists cached: a pass starts at each of them.
+        let preds: BTreeSet<PredId> = db.backend().iter_all().iter().map(|t| t.pred).collect();
+        for p in preds {
+            let _ = db.backend().so_by_p(p);
+        }
+        check(db.backend(), "DiskTriples (warm)");
+        db.begin().unwrap();
+        for u in [
+            "DELETE WHERE { ?s <http://ex/m3> ?o }",
+            "DELETE WHERE { <http://ex/s7> <http://ex/big> ?o }",
+            "INSERT DATA { <http://ex/s1> <http://ex/m4> <http://ex/new> . \
+             <http://ex/new> <http://ex/at> <http://ex/o1> . <http://ex/new> <http://ex/fresh> <http://ex/o2> }",
+        ] {
+            db.query(u).unwrap();
+        }
+        check(db.backend(), "DiskTriples (in a transaction)");
+        db.rollback().unwrap();
+        check(db.backend(), "DiskTriples (rolled back)");
+    }
+    let store = DiskStore::open(dir.join("kvstore.kv"), 64).unwrap();
+    let source = DiskSource::new(&store);
+    assert_eq!(
+        source.iter_all(),
+        store.try_iter_all().unwrap(),
+        "DiskSource lists every triple"
+    );
+    check(&source, "DiskSource");
+    let mut overlay = Overlay::new();
+    churn(&mut overlay, &source, 4);
+    check(&overlay.view(&source), "OverlayView<DiskSource>");
 }
 
 // ---- queries through the lazy scans and through the lists -----------------------

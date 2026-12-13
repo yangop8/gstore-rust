@@ -78,7 +78,7 @@ use crate::store::{
 };
 
 use super::pager::{FailureFlag, Pager};
-use super::store::DiskStore;
+use super::store::{DiskStore, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -227,9 +227,10 @@ impl TripleSource for DiskSource<'_> {
         or_true(self.store.try_has_predicate(pred))
     }
 
-    // A full scan reads one predicate at a time, as far as the visitor goes
-    // (`DiskStore::try_for_each_triple`); the other lazy scans keep the
-    // defaults (their lists are read whole and sorted anyway, or short).
+    // A full scan reads a predicate, or a run of small ones, at a time, as far
+    // as the visitor goes (`DiskStore::try_for_each_triple`); the other lazy
+    // scans keep the defaults (their lists are read whole and sorted anyway,
+    // or short).
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         or_report_flow(self.store.try_for_each_triple(f))
     }
@@ -249,6 +250,10 @@ fn or_report_flow(r: io::Result<ControlFlow<()>>) -> ControlFlow<()> {
 
 /// Lists with at least this many entries are kept in the [`ListCache`].
 const LIST_CACHE_MIN_LEN: usize = 2048;
+// A full scan's pass holds a cacheable list only as its first predicate,
+// where `for_each_committed_triple` looks the list up.
+const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
+
 /// The byte budget of the [`ListCache`] (entries are charged 4 or 8 bytes
 /// each, plus [`LIST_ENTRY_OVERHEAD`]).
 const LIST_CACHE_BYTES: usize = 32 << 20;
@@ -1419,16 +1424,19 @@ impl DiskTriples {
     }
 
     /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
-    /// store: one predicate at a time (found by a POS seek), each from the
-    /// [`ListCache`] when it holds the predicate's pairs, else read and
-    /// sorted as `so_by_p` reads it — but not cached: a full scan would push
-    /// the lists queries reuse out of the cache, and `iter_all`, the list it
-    /// visits, never used the cache either.
+    /// store, a pass at a time as
+    /// [`DiskStore::try_for_each_triple`] reads it — one predicate, or a run
+    /// of small ones — except that a pass's first predicate (found by a POS
+    /// seek) is visited from the [`ListCache`] when it holds the predicate's
+    /// pairs: a list long enough to be cached starts a pass of its own (its
+    /// statistics permitting). What a pass reads is not cached: a full scan
+    /// would push the lists queries reuse out of the cache, and `iter_all`,
+    /// the list it visits, never used the cache either.
     fn for_each_committed_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         let epoch = self.epoch();
         let mut from = Some(0);
-        while let Some(next) = from {
-            let p = match self.store.try_next_predicate(next) {
+        while let Some(start) = from {
+            let p = match self.store.try_next_predicate(start) {
                 Ok(Some(p)) => p,
                 Ok(None) => break,
                 Err(e) => {
@@ -1436,21 +1444,26 @@ impl DiskTriples {
                     break;
                 }
             };
-            let hit = self.list_cache().get(epoch, ListKey::SoByP(p));
-            let pairs = match hit {
-                Some(CachedList::Pairs(hit)) => Listed::Cached(hit),
-                _ => match self.store.try_so_by_p(p) {
-                    Ok(list) => Listed::Read(list),
-                    Err(e) => {
-                        report(e);
-                        break;
-                    }
-                },
-            };
-            for &(s, o) in pairs.as_slice() {
-                f(IdTriple::new(s, p, o))?;
+            if let Some(CachedList::Pairs(hit)) = self.list_cache().get(epoch, ListKey::SoByP(p)) {
+                for &(s, o) in hit.iter() {
+                    f(IdTriple::new(s, p, o))?;
+                }
+                from = p.checked_add(1);
+                continue;
             }
-            from = p.checked_add(1);
+            let (pass, next) = match self.store.try_triple_pass(p, TRIPLE_PASS) {
+                Ok(pass) => pass,
+                Err(e) => {
+                    report(e);
+                    break;
+                }
+            };
+            for (q, pairs) in pass {
+                for (s, o) in pairs {
+                    f(IdTriple::new(s, q, o))?;
+                }
+            }
+            from = next;
         }
         ControlFlow::Continue(())
     }

@@ -1284,8 +1284,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// multi-pattern join is cancellable, and so is a single unbounded scan
     /// (`?s ?p ?o`): it is preempted mid-scan, at the next poll. (A backend
     /// may still read a piece of the store at once before handing its
-    /// triples out — the on-disk store a predicate's list, RocksDB the rest
-    /// of the store once a full scan runs past its first 64 subjects; see
+    /// triples out — the on-disk store a predicate's list or a run of small
+    /// predicates, RocksDB the rest of the store once a full scan runs past
+    /// its first seeks (at most 64 subjects); see
     /// [`TripleSource::for_each_triple`].)
     pub fn with_cancel(
         mut self,
