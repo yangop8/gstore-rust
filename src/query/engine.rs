@@ -135,6 +135,16 @@
 //! variable that is neither grouped nor aggregated reads its value in the
 //! group's first solution (SPARQL would reject the query).
 //!
+//! The groups come in the order of their first solutions, each group's
+//! solutions in WHERE order. What the evaluator does to aggregate faster
+//! (module `aggregate`, source `src/query/aggregate.rs`) changes neither the
+//! rows nor their order: a SELECT whose only result is `COUNT(*)` takes the
+//! store's count of a single triple pattern or counts streamed solutions
+//! without storing them; `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the
+//! bound ids without decoding a term; `GROUP BY` keys on ids; `ORDER BY`
+//! computes each row's sort keys once; and `ORDER BY … LIMIT` after
+//! `GROUP BY` keeps only the best group rows in a bounded heap.
+//!
 //! # Arithmetic
 //!
 //! Numbers follow XPath type promotion (see [`Value`]). Dividing two integers
@@ -155,7 +165,9 @@
 //! WHERE order — and [`TopKOptions`] switches them off
 //! ([`Evaluator::with_topk_options`] /
 //! [`Database::set_topk_options`](crate::Database::set_topk_options));
-//! [`EvalStats`] counts the work.
+//! [`EvalStats`] counts the work. The same switches govern the `COUNT(*)`
+//! shortcut and the group-row heap of aggregate queries (see "Aggregate
+//! queries").
 //!
 //! # SPARQL Update templates
 //!
@@ -213,6 +225,13 @@ fn key_term(s: &str) -> Option<Term> {
 // BGP/join machinery below.
 #[path = "topk.rs"]
 mod topk;
+
+// Aggregation and sorting without full-materialization costs: COUNT(*) from
+// the store or streamed, COUNT(?v) on ids, cheap GROUP BY keys, the best
+// group rows in a heap, ORDER BY keys computed once. A child module for the
+// same reason as `topk`.
+#[path = "aggregate.rs"]
+mod aggregate;
 use topk::PreparedBgp;
 pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
 
@@ -415,6 +434,10 @@ fn is_synth(id: u32) -> bool {
 struct Extras {
     terms: Vec<Term>,
     index: HashMap<Term, u32>,
+    /// The id of each integer value an aggregate counted so far (see
+    /// [`Evaluator::int_id`]): the dictionary's id of its `xsd:integer`
+    /// term, or the synthetic one interned here.
+    ints: HashMap<i64, u32>,
 }
 
 impl Extras {
@@ -1967,6 +1990,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, rows)));
             }
         }
+        // A query whose only result is `COUNT(*)` counts its solutions from
+        // the store or by streaming them, without storing one (see
+        // `aggregate`).
+        if gfns.is_empty() && has_agg {
+            if let Some(row) = self.count_star_row(q, pattern, &layout)? {
+                return Ok((result_vars, is_pred, apply_row_modifiers(q, vec![row])));
+            }
+        }
 
         // Upstream's LIMIT pushdown: a WHERE clause that is one BGP, with a
         // LIMIT and no ORDER BY, stops its BGP after LIMIT rows (OFFSET is not
@@ -2624,34 +2655,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
 
-        // Group key = the GROUP BY expression values (empty ⇒ one group). A
-        // plain variable keys by its bound term itself (RDF term identity, in
-        // the variable's own id space); an expression by its computed value.
-        use std::collections::hash_map::Entry;
-        let mut order: Vec<Vec<Option<u32>>> = Vec::new();
-        let mut groups: HashMap<Vec<Option<u32>>, Vec<usize>> = HashMap::new();
-        for (i, b) in solutions.iter().enumerate() {
-            let key: Vec<Option<u32>> = q
-                .group_by
-                .iter()
-                .map(|e| match e {
-                    Expr::Var(v) => layout.index.get(v).and_then(|&vi| b[vi]),
-                    e => self.eval_value(e, b, layout).map(|v| self.value_to_id(&v)),
-                })
-                .collect();
-            match groups.entry(key.clone()) {
-                Entry::Occupied(mut o) => o.get_mut().push(i),
-                Entry::Vacant(v) => {
-                    order.push(key);
-                    v.insert(vec![i]);
-                }
-            }
-        }
-        // Aggregating with no GROUP BY over zero rows still yields one group.
-        if q.group_by.is_empty() && solutions.is_empty() {
-            order.push(Vec::new());
-            groups.insert(Vec::new(), Vec::new());
-        }
+        // Group key = the GROUP BY expression values (empty ⇒ one group,
+        // also over zero rows): a plain variable keys by its bound term
+        // itself (RDF term identity, in the variable's own id space), an
+        // expression by its computed value. The groups come in the order of
+        // their first solutions (see `aggregate`).
+        let groups = self.group_solutions(solutions, &q.group_by, layout);
 
         // §18.2.4.1: lift every aggregate into a hidden group-row column.
         let mut aggs: Vec<Expr> = Vec::new();
@@ -2708,11 +2717,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             None => Vec::new(),
         };
 
-        let mut grows: Vec<Binding> = Vec::new();
+        // The group rows, or with ORDER BY … LIMIT only the best ones (see
+        // `aggregate`).
+        let mut grows = self.group_rows(q, &order_by, &glayout, groups.len());
         // Variable-free graph-function values: item index → (id, bytes).
         let mut fixed_gfn: HashMap<usize, (Option<u32>, usize)> = HashMap::new();
-        for key in &order {
-            let sols: Vec<&Binding> = groups[key].iter().map(|&i| &solutions[i]).collect();
+        let mut sols: Vec<&Binding> = Vec::new();
+        for g in 0..groups.len() {
+            sols.clear();
+            sols.extend(groups.members(g).iter().map(|&i| &solutions[i]));
             let gb = self.group_row(&sols, layout, &glayout, &aggs);
             // HAVING: drop groups failing any constraint.
             if !having
@@ -2783,12 +2796,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         continue;
                     }
                 }
-                grows.push(gb);
+                self.push_group_row(&mut grows, gb, &glayout);
             }
         }
-        if !order_by.is_empty() {
-            self.sort_solutions(&mut grows, &order_by, &glayout);
-        }
+        let grows = self.finish_group_rows(grows, &order_by, &glayout);
         Ok(grows
             .iter()
             .map(|gb| {
@@ -2910,11 +2921,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         )
                     })
                     .count();
-                return Some(self.value_to_id(&Value::Int(n as i64)));
+                return Some(self.int_id(n as i64));
             }
-            return Some(self.value_to_id(&Value::Int(sols.len() as i64)));
+            return Some(self.int_id(sols.len() as i64));
         }
         let arg = arg?;
+        // COUNT([DISTINCT] ?v) counts the ids ?v is bound to, without
+        // decoding them (see `aggregate`).
+        if let (AggFunc::Count, Expr::Var(v)) = (func, arg) {
+            if let Some(id) = self.count_var(v, distinct, sols, layout) {
+                return Some(id);
+            }
+        }
         // COUNT / SUM / AVG over every value need only the values.
         if !distinct && matches!(func, AggFunc::Count | AggFunc::Sum | AggFunc::Avg) {
             let vals: Vec<Value> = sols
@@ -6598,48 +6616,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         Some(Value::Bool(f(a, c)))
-    }
-
-    // ---- ordering ---------------------------------------------------------
-
-    fn sort_solutions(
-        &self,
-        solutions: &mut [Binding],
-        order_by: &[OrderCondition],
-        layout: &VarLayout,
-    ) {
-        // Evaluate every sort key exactly once per solution, then sort on the
-        // cached keys. Re-evaluating inside the comparator would be O(n log n)
-        // evaluations and, for a non-deterministic key such as `ORDER BY
-        // RAND()`, an inconsistent comparator — which `slice::sort_by` is
-        // allowed to (and since Rust 1.81 may) answer with a panic.
-        let keys: Vec<Vec<_>> = solutions
-            .iter()
-            .map(|s| {
-                order_by
-                    .iter()
-                    .map(|cond| order_key(&self.eval_value(&cond.expr, s, layout)))
-                    .collect()
-            })
-            .collect();
-        let mut perm: Vec<usize> = (0..solutions.len()).collect();
-        perm.sort_by(|&a, &b| {
-            for (k, cond) in order_by.iter().enumerate() {
-                let ord = keys[a][k].cmp(&keys[b][k]);
-                let ord = if cond.descending { ord.reverse() } else { ord };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
-        let sorted: Vec<Binding> = perm
-            .iter()
-            .map(|&i| std::mem::take(&mut solutions[i]))
-            .collect();
-        for (slot, b) in solutions.iter_mut().zip(sorted) {
-            *slot = b;
-        }
     }
 }
 

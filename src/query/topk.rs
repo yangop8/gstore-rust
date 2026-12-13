@@ -140,16 +140,28 @@ use super::*;
 
 /// Which of the `LIMIT` / `ORDER BY` / `ASK` optimizations an
 /// [`Evaluator`] may use ([`Evaluator::with_topk_options`]). All are on by
-/// default. Each returns exactly the rows the full evaluation returns, so
-/// switching one off only changes how much work a query does — the switch
-/// exists for testing and benchmarking.
+/// default. Each returns exactly the rows the full evaluation returns, in
+/// the same order, so switching one off only changes how much work a query
+/// does — the switch exists for testing and benchmarking.
+///
+/// Two of them also govern aggregate queries: `early_termination` lets a
+/// query whose only projection is `COUNT(*)` (no `GROUP BY`, `HAVING`,
+/// `ORDER BY` or trailing `VALUES`) take the count from the store or from
+/// the streamed WHERE solutions instead of materializing them, and
+/// `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep only the
+/// best OFFSET+LIMIT group rows. The other aggregate savings (counting ids
+/// instead of decoded terms, grouping on ids, computing each sort key once)
+/// change no answer and are not switchable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopKOptions {
     /// Stream the WHERE solutions and stop once they are enough: SELECT /
-    /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`.
+    /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`. Also: a
+    /// `COUNT(*)`-only SELECT reads the store's count of a single triple
+    /// pattern, or counts the streamed solutions of any other WHERE clause.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
-    /// bounded heap instead of sorting all of them.
+    /// bounded heap instead of sorting all of them — after `GROUP BY` too
+    /// (the best group rows), when the heap keeps few of them.
     pub bounded_heap: bool,
     /// `ORDER BY` linear expression + `LIMIT` over a tree-shaped BGP:
     /// enumerate the matches in key order (DP-B).
@@ -178,7 +190,9 @@ impl TopKOptions {
         bounded_heap: true,
         dpb: DpbMode::Auto,
     };
-    /// Every optimization off: always evaluate in full, then sort and cut.
+    /// Every optimization off: always evaluate in full, then sort and cut
+    /// (`COUNT(*)` counts the materialized solutions; every group row is
+    /// sorted).
     pub const NONE: TopKOptions = TopKOptions {
         early_termination: false,
         bounded_heap: false,
@@ -228,10 +242,12 @@ pub struct EvalStats {
     /// bushy plan's join produces.
     pub bgp_bindings: u64,
     /// Evaluations (SELECT, sub-SELECT, CONSTRUCT, ASK, EXISTS) that streamed
-    /// their WHERE solutions, able to stop early.
+    /// their WHERE solutions, able to stop early — and `COUNT(*)`-only
+    /// SELECTs that counted the streamed solutions without storing them
+    /// (one reading the store's count of a single pattern counts nowhere).
     pub streamed: u64,
     /// `ORDER BY` + `LIMIT` evaluations that kept the best solutions in a
-    /// bounded heap.
+    /// bounded heap — the best group rows, after `GROUP BY`, included.
     pub heap_topk: u64,
     /// `ORDER BY` + `LIMIT` evaluations answered by DP-B.
     pub dpb_topk: u64,
@@ -317,7 +333,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.stats.set(EvalStats::default());
     }
 
-    fn bump(&self, f: impl FnOnce(&mut EvalStats)) {
+    pub(super) fn bump(&self, f: impl FnOnce(&mut EvalStats)) {
         let mut s = self.stats.get();
         f(&mut s);
         self.stats.set(s);
