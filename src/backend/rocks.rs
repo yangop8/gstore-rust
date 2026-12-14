@@ -800,7 +800,8 @@ pub(crate) const SEEK_RUN: u64 = 32;
 const POOLED_CFS: [&str; 4] = [CF_SPO, CF_POS, CF_OSP, CF_STATS];
 /// The most idle iterators the pool keeps.
 const POOL_MAX_IDLE: usize = 64;
-/// A pooled scan retires the idle iterators created longer ago than this.
+/// A pooled scan retires the idle iterators created longer ago than this
+/// (the pool's `max_age`).
 const POOL_MAX_AGE: Duration = Duration::from_secs(1);
 /// The deleted or overwritten keys a pooled iterator skips in one step
 /// before it stops with an `Incomplete` status (and its scan resumes on a
@@ -839,16 +840,33 @@ struct PoolEntry {
 /// leased. Writers bump the generation after their write is applied:
 /// a scan that starts after the write returned sees the new generation
 /// and so a view that includes the write.
-#[derive(Default)]
 struct IterPool {
     generation: AtomicU64,
     idle: Mutex<Vec<PoolEntry>>,
+    /// A pooled scan retires the idle iterators created longer ago than
+    /// this: [`POOL_MAX_AGE`]. (Tests that count the leases of several
+    /// scans lift it, so a slow machine cannot retire an iterator between
+    /// two of them.)
+    max_age: Duration,
     /// Pooled iterators created, leases served from the pool, and scans
     /// resumed on a fresh iterator after an `Incomplete` status (tests
     /// read them; relaxed counters).
     created: AtomicU64,
     reused: AtomicU64,
     resumed: AtomicU64,
+}
+
+impl Default for IterPool {
+    fn default() -> IterPool {
+        IterPool {
+            generation: AtomicU64::new(0),
+            idle: Mutex::default(),
+            max_age: POOL_MAX_AGE,
+            created: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            resumed: AtomicU64::new(0),
+        }
+    }
 }
 
 impl IterPool {
@@ -858,8 +876,9 @@ impl IterPool {
 
     /// An idle iterator of column family `cf` of the current generation,
     /// if there is one. Idle iterators of an older generation, or created
-    /// more than [`POOL_MAX_AGE`] ago, are retired first (dropped once the
-    /// lock is released: dropping one may release table files).
+    /// more than `max_age` ([`POOL_MAX_AGE`]) ago, are retired first
+    /// (dropped once the lock is released: dropping one may release table
+    /// files).
     fn take(&self, cf: usize) -> Option<PoolEntry> {
         let now = Instant::now();
         let generation = self.generation.load(Ordering::SeqCst);
@@ -869,7 +888,7 @@ impl IterPool {
             let mut i = 0;
             while i < idle.len() {
                 let e = &idle[i];
-                if e.generation != generation || now.duration_since(e.born) > POOL_MAX_AGE {
+                if e.generation != generation || now.duration_since(e.born) > self.max_age {
                     retired.push(idle.swap_remove(i));
                 } else {
                     i += 1;
@@ -3821,15 +3840,24 @@ mod tests {
     /// Scans reuse an idle iterator of their column family; every write
     /// batch, removal, flush and metadata write moves the generation, so the
     /// next scan sees the change on a new iterator — never a stale view.
+    /// The pool's age limit is lifted: the counts below hold however long
+    /// the scans take (an iterator aged past `POOL_MAX_AGE` between two of
+    /// them, as on a stalled machine, is still reused).
     #[test]
     fn pooled_scans_reuse_iterators_and_see_every_write() {
         let dir = Dir::new("pool_reuse");
         let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        store.pool.max_age = Duration::MAX;
         for o in 0..10 {
             assert!(store.insert(IdTriple::new(1, 2, 100 + o)));
         }
         let (c0, r0, _) = store.pool_counts();
         assert_eq!(store.o_by_sp(1, 2), (100..110).collect::<Vec<_>>());
+        if let Some(old) = Instant::now().checked_sub(POOL_MAX_AGE * 2) {
+            for e in store.pool.lock().iter_mut() {
+                e.born = old;
+            }
+        }
         for _ in 0..5 {
             assert_eq!(store.o_by_sp(1, 2).len(), 10);
             assert_eq!(store.po_by_s(1).len(), 10);
