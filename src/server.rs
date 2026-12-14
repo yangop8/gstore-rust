@@ -64,8 +64,12 @@
 //!   [`HttpOptions::keep_alive_max`] requests and is closed after
 //!   [`HttpOptions::keep_alive_timeout`] idle (honouring a client's
 //!   `Connection: close`, HTTP/1.0 semantics and `Keep-Alive: timeout=, max=`).
-//!   An idle connection gives its worker up early when other connections are
-//!   waiting for one, and closes at once when a shutdown begins;
+//!   A kept-alive connection gives its worker up early — its response says
+//!   `Connection: close`, or an idle one closes after a last look for a
+//!   request on its way — only while the pool is saturated: more connections
+//!   wait for a worker than workers are idle to take them (a connection
+//!   briefly waiting for an idle worker closes nothing). It closes at once
+//!   when a shutdown begins;
 //! * **CORS**: with [`HttpOptions::cors`] (the default) `OPTIONS` preflights
 //!   are answered directly (as upstream does for `/file/upload` and
 //!   `/file/download`) and responses carry `Access-Control-Allow-Origin` —
@@ -998,8 +1002,85 @@ pub(crate) struct ConnEnv {
     /// The body caps, the body budget and the pre-body hook (see
     /// [`crate::preauth`]); a server's `serve_forever` installs its own.
     pub(crate) ingest: Arc<crate::preauth::Ingest>,
-    /// Connections accepted but not yet picked up by a worker.
-    waiting: Arc<AtomicUsize>,
+    /// The worker pool's occupancy: connections waiting for a worker and
+    /// workers idle (see [`PoolGauge`]).
+    pool: Arc<PoolGauge>,
+}
+
+/// The occupancy of a [`WorkerPool`] in one atomic word: the accepted
+/// connections waiting for a worker (high 32 bits) and the workers idle,
+/// waiting for a connection (low 32 bits). Every event is **one** atomic
+/// update of the word — a connection queued, or dropped unserved by a
+/// shutdown; a worker taking a connection (one fewer waiting *and* one fewer
+/// idle at once); a worker idle again once its connection ended, normally or
+/// by a panic; a worker exiting — so a reader always sees a pair of counts
+/// that held together.
+///
+/// The pool is **saturated** ([`saturated`](Self::saturated)) when more
+/// connections wait than workers are idle to take them. Only then does a
+/// kept-alive connection give its worker up (review http#15: it must not
+/// hold a worker while another connection waits for one in vain). A
+/// connection waits a moment for a worker on every accept, even while idle
+/// workers are about to take it: counting that wait alone as a reason to
+/// close kept-alive connections closed them under any connection churn —
+/// each close making a client reconnect, which closed more — and clients
+/// saw resets on requests they had already sent.
+pub(crate) struct PoolGauge(AtomicU64);
+
+impl PoolGauge {
+    /// One connection waiting, in the packed word.
+    const WAITING: u64 = 1 << 32;
+    /// One idle worker, in the packed word.
+    const IDLE: u64 = 1;
+
+    fn new() -> PoolGauge {
+        PoolGauge(AtomicU64::new(0))
+    }
+
+    /// A connection was queued for a worker.
+    fn queued(&self) {
+        self.0.fetch_add(Self::WAITING, Ordering::SeqCst);
+    }
+
+    /// A queued connection was dropped unserved (a shutdown began while the
+    /// queue was full).
+    fn unqueued(&self) {
+        self.0.fetch_sub(Self::WAITING, Ordering::SeqCst);
+    }
+
+    /// An idle worker took a queued connection.
+    fn taken(&self) {
+        let before = self
+            .0
+            .fetch_sub(Self::WAITING + Self::IDLE, Ordering::SeqCst);
+        debug_assert!(
+            before >> 32 > 0 && before & 0xFFFF_FFFF > 0,
+            "a worker took a connection the gauge did not count"
+        );
+    }
+
+    /// A worker is idle: just started, or done with its connection.
+    fn idle(&self) {
+        self.0.fetch_add(Self::IDLE, Ordering::SeqCst);
+    }
+
+    /// An idle worker exited (or never started).
+    fn retired(&self) {
+        self.0.fetch_sub(Self::IDLE, Ordering::SeqCst);
+    }
+
+    /// `(waiting, idle)`, read together.
+    fn counts(&self) -> (u32, u32) {
+        let word = self.0.load(Ordering::SeqCst);
+        ((word >> 32) as u32, word as u32)
+    }
+
+    /// Whether more connections wait for a worker than workers are idle to
+    /// take them.
+    fn saturated(&self) -> bool {
+        let (waiting, idle) = self.counts();
+        waiting > idle
+    }
 }
 
 /// Stack size of the connection worker threads. Request handling recurses
@@ -1024,7 +1105,7 @@ struct WorkerPool {
     /// `None` when not a single worker thread could be started — jobs then run
     /// inline on the accepting thread (degraded, but still serving).
     tx: Option<SyncSender<Job>>,
-    waiting: Arc<AtomicUsize>,
+    gauge: Arc<PoolGauge>,
     threads: WorkerThreads,
 }
 
@@ -1086,25 +1167,30 @@ impl WorkerThreads {
 pub(crate) const THREAD_JOIN_WAIT: Duration = Duration::from_secs(2);
 
 impl WorkerPool {
-    fn start(threads: usize, queue_len: usize, waiting: Arc<AtomicUsize>) -> WorkerPool {
+    /// Start `threads` workers (at least one), each counted idle in `gauge`
+    /// as it is started — before any connection can be queued — so a fresh
+    /// pool reads `(0, threads)` as soon as this returns.
+    fn start(threads: usize, queue_len: usize, gauge: Arc<PoolGauge>) -> WorkerPool {
         let (tx, rx) = mpsc::sync_channel::<Job>(queue_len);
         let rx = Arc::new(Mutex::new(rx));
         let mut handles = WorkerThreads::new();
         for i in 0..threads.max(1) {
             let rx = Arc::clone(&rx);
-            let waiting = Arc::clone(&waiting);
+            let worker_gauge = Arc::clone(&gauge);
             let exited = Arc::clone(&handles.exited);
+            gauge.idle();
             let spawned = thread::Builder::new()
                 .name(format!("gstore-http-{i}"))
                 .stack_size(WORKER_STACK_SIZE)
-                .spawn(move || worker_loop(&rx, &waiting, &exited));
-            if let Ok(t) = spawned {
-                handles.threads.push(t);
+                .spawn(move || worker_loop(&rx, &worker_gauge, &exited));
+            match spawned {
+                Ok(t) => handles.threads.push(t),
+                Err(_) => gauge.retired(),
             }
         }
         WorkerPool {
             tx: (!handles.threads.is_empty()).then_some(tx),
-            waiting,
+            gauge,
             threads: handles,
         }
     }
@@ -1125,7 +1211,7 @@ impl WorkerPool {
             job();
             return;
         };
-        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.gauge.queued();
         let mut job = job;
         loop {
             match tx.try_send(job) {
@@ -1135,7 +1221,7 @@ impl WorkerPool {
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                    self.waiting.fetch_sub(1, Ordering::SeqCst);
+                    self.gauge.unqueued();
                     return;
                 }
             }
@@ -1143,7 +1229,13 @@ impl WorkerPool {
     }
 }
 
-fn worker_loop(rx: &Mutex<Receiver<Job>>, waiting: &AtomicUsize, exited: &(Mutex<usize>, Condvar)) {
+/// A worker: serve queued connections until the pool is closed and its
+/// queue drained. It is counted in the pool's [`PoolGauge`] on every path:
+/// idle while it waits for a connection (counted by [`WorkerPool::start`]),
+/// taken with the connection it serves, idle again once that connection
+/// ended — normally, by an error, or by a panic of its handler — and gone
+/// when it exits, also by unwinding.
+fn worker_loop(rx: &Mutex<Receiver<Job>>, gauge: &PoolGauge, exited: &(Mutex<usize>, Condvar)) {
     /// Counts the worker's exit, also when it unwinds.
     struct Exit<'a>(&'a (Mutex<usize>, Condvar));
     impl Drop for Exit<'_> {
@@ -1152,17 +1244,35 @@ fn worker_loop(rx: &Mutex<Receiver<Job>>, waiting: &AtomicUsize, exited: &(Mutex
             self.0 .1.notify_all();
         }
     }
+    /// The worker's place among the idle ones: given up when it exits while
+    /// idle (dropped before `Exit`, so the gauge is final once every exit is
+    /// counted).
+    struct Idle<'a> {
+        gauge: &'a PoolGauge,
+        idle: bool,
+    }
+    impl Drop for Idle<'_> {
+        fn drop(&mut self) {
+            if self.idle {
+                self.gauge.retired();
+            }
+        }
+    }
     let _exit = Exit(exited);
+    let mut slot = Idle { gauge, idle: true };
     loop {
         let job = locked(rx).recv();
         let Ok(job) = job else {
             return; // the pool was closed and the queue is drained
         };
-        waiting.fetch_sub(1, Ordering::SeqCst);
+        gauge.taken();
+        slot.idle = false;
         // A panic is contained to this connection; the worker keeps serving.
         if catch_unwind(AssertUnwindSafe(job)).is_err() {
             crate::gs_error!("a connection handler panicked; the connection was dropped");
         }
+        gauge.idle();
+        slot.idle = true;
     }
 }
 
@@ -1184,14 +1294,14 @@ pub(crate) fn run_accept_loop(
     // Accept on a clone of the socket so the `Mutex` is not held while blocked.
     let sock = locked(listener).as_ref().and_then(|l| l.try_clone().ok());
     if let Some(sock) = sock {
-        let waiting = Arc::new(AtomicUsize::new(0));
+        let gauge = Arc::new(PoolGauge::new());
         let env = ConnEnv {
             life: Arc::clone(life),
             opts: Arc::new(opts.clone()),
             ingest: Arc::new(crate::preauth::Ingest::new(opts, None)),
-            waiting: Arc::clone(&waiting),
+            pool: Arc::clone(&gauge),
         };
-        let pool = WorkerPool::start(opts.threads, opts.queue_len, waiting);
+        let pool = WorkerPool::start(opts.threads, opts.queue_len, gauge);
         // When `accept` failures were last logged (at most once a second).
         let mut accept_error_logged: Option<std::time::Instant> = None;
         // The per-address cap, and when a refusal was last logged (at most
@@ -1261,13 +1371,18 @@ pub(crate) fn run_accept_loop(
 
 // --- per-connection loop: keep-alive, CORS, body cap -------------------------
 
-/// How often an idle kept-alive connection re-checks for a shutdown or for
-/// connections waiting for its worker.
+/// How often an idle kept-alive connection re-checks for a shutdown or for a
+/// saturated worker pool ([`PoolGauge::saturated`]).
 const IDLE_POLL: Duration = Duration::from_millis(100);
 
 /// How long an idle kept-alive connection looks for a request on its way
-/// before it yields its worker to a waiting connection (see
-/// [`wait_for_request`]).
+/// before it yields its worker to a saturated pool (see
+/// [`wait_for_request`]). The wait is a socket read timeout
+/// (`SO_RCVTIMEO`), which the kernel rounds up to its timer ticks: a 1 ms
+/// look measured about 8 ms (median) on a Linux socket pair. It stays a
+/// read rather than a `poll(2)` of the socket because under TLS a request
+/// may already be decrypted and buffered in the TLS layer, where a socket
+/// poll would not see it.
 const QUEUED_LOOK: Duration = Duration::from_millis(1);
 
 /// Longest accepted request line / header line, and most header lines.
@@ -1696,7 +1811,7 @@ pub(crate) fn serve_connection<S: Read + Write>(
             Some(g) => g,
             None => {
                 let Some(ctl) = ctl else { return };
-                if !wait_for_request(&mut reader, ctl, life, idle, &env.waiting) {
+                if wait_for_request(&mut reader, ctl, life, idle, &env.pool) != IdleEnd::Request {
                     return;
                 }
                 let g = life.enter();
@@ -1730,17 +1845,20 @@ pub(crate) fn serve_connection<S: Read + Write>(
         if let Some(m) = hint_max {
             max_requests = max_requests.min(m.max(1));
         }
-        // While connections wait for a worker this response closes the
-        // connection — and says so — giving the worker up, instead of
+        // While the worker pool is saturated — more connections wait for a
+        // worker than workers are idle to take them — this response closes
+        // the connection, and says so, giving the worker up instead of
         // promising keep-alive and closing the idle connection a moment
         // later, when the client may be sending its next request (review
-        // http#15). A next request already received is served first.
+        // http#15). A next request already received is served first. A
+        // connection merely waiting while idle workers are about to take it
+        // closes nothing (see `PoolGauge`).
         let keep = ctl.is_some()
             && !idle.is_zero()
             && served < max_requests
             && wants_keep_alive(&req, info.http10)
             && !life.stopping()
-            && (env.waiting.load(Ordering::SeqCst) == 0 || !reader.buffer().is_empty());
+            && (!env.pool.saturated() || !reader.buffer().is_empty());
         let meta = ConnMeta::new(
             keep,
             idle,
@@ -1851,37 +1969,55 @@ impl<S: Read> Read for Timed<'_, S> {
     }
 }
 
+/// How the idle wait of a kept-alive connection ([`wait_for_request`])
+/// ended: with [`Request`](Self::Request) the next request is served; with
+/// anything else the connection is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleEnd {
+    /// The next request has begun.
+    Request,
+    /// The client closed, the connection failed, or a shutdown began.
+    Closed,
+    /// The idle timeout passed.
+    TimedOut,
+    /// The worker pool was saturated and nothing was on its way: the
+    /// worker is yielded.
+    Yielded,
+}
+
 /// Wait (at most `idle`) for the next request on a kept-alive connection.
-/// `false` — close the connection — on EOF, timeout, a shutdown, or when other
-/// connections are waiting for a worker (an idle connection yields its
-/// worker) — but only after a last short look ([`QUEUED_LOOK`]) finds
-/// nothing on its way: a request already in the socket, in the TLS layer's
-/// decrypted buffer or partly received is served, not reset by the close
-/// (review http#15; the response before promised keep-alive only while no
-/// connection waited, see `serve_connection`). `true` once the next request
-/// has begun: its first byte is readable, or — under TLS — bytes of the
-/// record carrying it have reached the socket (its head deadline then covers
-/// the rest of that record).
+/// The connection is closed (anything but [`IdleEnd::Request`]) on EOF,
+/// timeout, a shutdown, or when the worker pool is saturated
+/// ([`PoolGauge::saturated`]: more connections wait for a worker than
+/// workers are idle; the idle connection yields its worker) — but only
+/// after a last short look ([`QUEUED_LOOK`]) finds nothing on its way: a
+/// request already in the socket, in the TLS layer's decrypted buffer or
+/// partly received is served, not reset by the close (review http#15; the
+/// response before promised keep-alive only while the pool was not
+/// saturated, see `serve_connection`). [`IdleEnd::Request`] once the next
+/// request has begun: its first byte is readable, or — under TLS — bytes of
+/// the record carrying it have reached the socket (its head deadline then
+/// covers the rest of that record).
 fn wait_for_request<S: Read>(
     reader: &mut BufReader<S>,
     ctl: &TcpStream,
     life: &Lifecycle,
     idle: Duration,
-    waiting: &AtomicUsize,
-) -> bool {
+    pool: &PoolGauge,
+) -> IdleEnd {
     if !reader.buffer().is_empty() {
-        return true; // a pipelined request is already buffered
+        return IdleEnd::Request; // a pipelined request is already buffered
     }
     let deadline = Instant::now() + idle;
     let arrived = socket_bytes();
     loop {
         if life.stopping() {
-            return false;
+            return IdleEnd::Closed;
         }
-        let queued = waiting.load(Ordering::SeqCst) > 0;
+        let queued = pool.saturated();
         let now = Instant::now();
         if now >= deadline {
-            return false;
+            return IdleEnd::TimedOut;
         }
         let poll = (deadline - now).min(if queued { QUEUED_LOOK } else { IDLE_POLL });
         let _ = ctl.set_read_timeout(Some(poll));
@@ -1892,7 +2028,8 @@ fn wait_for_request<S: Read>(
             hard: false,
         });
         match reader.fill_buf() {
-            Ok(buf) => return !buf.is_empty(),
+            Ok([]) => return IdleEnd::Closed,
+            Ok(_) => return IdleEnd::Request,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1902,13 +2039,14 @@ fn wait_for_request<S: Read>(
                 ) =>
             {
                 if socket_bytes() != arrived {
-                    return true; // part of a TLS record: the request has begun
+                    // Part of a TLS record: the request has begun.
+                    return IdleEnd::Request;
                 }
                 if queued {
-                    return false; // nothing on its way: yield the worker
+                    return IdleEnd::Yielded; // nothing on its way
                 }
             }
-            Err(_) => return false,
+            Err(_) => return IdleEnd::Closed,
         }
     }
 }
@@ -1926,13 +2064,147 @@ mod keep_alive_tests {
         (c, s)
     }
 
-    /// review http#15: with a connection queued for a worker, an idle
-    /// kept-alive connection is yielded only if nothing is on its way — a
-    /// request already in the socket is served.
+    /// A gauge reading `waiting` connections and `idle` workers.
+    fn gauge(waiting: u32, idle: u32) -> PoolGauge {
+        let g = PoolGauge::new();
+        for _ in 0..idle {
+            g.idle();
+        }
+        for _ in 0..waiting {
+            g.queued();
+        }
+        g
+    }
+
+    /// Each pool event is one update of both counts, and the pool is
+    /// saturated exactly when more connections wait than workers are idle.
     #[test]
-    fn a_queued_connection_does_not_drop_a_request_already_sent() {
+    fn the_gauge_counts_every_pool_event_and_saturates_past_the_idle_workers() {
+        let g = PoolGauge::new();
+        assert_eq!(g.counts(), (0, 0));
+        assert!(!g.saturated());
+        // Two workers start, idle.
+        g.idle();
+        g.idle();
+        assert_eq!(g.counts(), (0, 2));
+        // A connection is queued: it waits, but an idle worker is there to
+        // take it — not saturated.
+        g.queued();
+        assert_eq!(g.counts(), (1, 2));
+        assert!(!g.saturated());
+        // A worker takes it: one fewer waiting and one fewer idle at once.
+        g.taken();
+        assert_eq!(g.counts(), (0, 1));
+        g.queued();
+        g.taken();
+        assert_eq!(g.counts(), (0, 0));
+        assert!(!g.saturated(), "every worker is busy, but nobody waits");
+        // Now a connection waits with no idle worker: saturated.
+        g.queued();
+        assert_eq!(g.counts(), (1, 0));
+        assert!(g.saturated());
+        // A worker done with its connection is idle again: not saturated.
+        g.idle();
+        assert!(!g.saturated());
+        g.taken();
+        // A connection dropped unserved by a shutdown, a worker exiting.
+        g.queued();
+        g.unqueued();
+        g.idle();
+        g.retired();
+        assert_eq!(g.counts(), (0, 0));
+
+        for (waiting, idle, saturated) in [
+            (0, 0, false),
+            (1, 1, false),
+            (3, 3, false),
+            (2, 5, false),
+            (1, 0, true),
+            (4, 3, true),
+        ] {
+            assert_eq!(
+                gauge(waiting, idle).saturated(),
+                saturated,
+                "({waiting}, {idle})"
+            );
+        }
+        // Counts past 16 bits stay in their own half of the word.
+        let big = gauge(70_000, 70_001);
+        assert_eq!(big.counts(), (70_000, 70_001));
+        assert!(!big.saturated());
+        big.retired();
+        big.retired();
+        assert_eq!(big.counts(), (70_000, 69_999));
+        assert!(big.saturated());
+    }
+
+    /// The gauge follows a worker on every path: idle as soon as the pool is
+    /// started, taken with a connection, idle again after it — also after
+    /// its handler panicked — a connection dropped unserved by a shutdown,
+    /// and gone once the pool is closed and its worker exited. Every reading
+    /// is taken where it cannot race (inside a job, with the only worker
+    /// busy, or after the join).
+    #[test]
+    fn the_pool_gauge_follows_its_worker_on_every_path() {
+        let wake = TcpListener::bind("127.0.0.1:0").unwrap();
+        let life = Lifecycle::new(wake.local_addr().unwrap());
+        let gauge = Arc::new(PoolGauge::new());
+        let pool = WorkerPool::start(1, 1, Arc::clone(&gauge));
+        assert_eq!(gauge.counts(), (0, 1), "a started worker counts as idle");
+
+        let (seen_tx, seen) = mpsc::channel::<(u32, u32)>();
+        let (go, wait_go) = mpsc::channel::<()>();
+        // A connection the worker holds until released.
+        let (g, tx) = (Arc::clone(&gauge), seen_tx.clone());
+        pool.submit(
+            Box::new(move || {
+                tx.send(g.counts()).unwrap();
+                wait_go.recv().unwrap();
+            }),
+            &life,
+        );
+        let hang_guard = Duration::from_secs(60);
+        assert_eq!(seen.recv_timeout(hang_guard).unwrap(), (0, 0), "taken");
+        // A second one waits for the busy worker — saturated — and its
+        // handler panics once it is served.
+        pool.submit(Box::new(|| panic!("a handler panics")), &life);
+        assert_eq!(gauge.counts(), (1, 0));
+        assert!(gauge.saturated());
+        // During a shutdown, a connection finding the queue (one place)
+        // full is dropped unserved, and counted as waiting no more.
+        let stopping = Lifecycle::new(wake.local_addr().unwrap());
+        stopping.request_stop();
+        let (g, tx) = (Arc::clone(&gauge), seen_tx.clone());
+        pool.submit(Box::new(move || tx.send(g.counts()).unwrap()), &stopping);
+        assert_eq!(
+            gauge.counts(),
+            (1, 0),
+            "the dropped connection waits no more"
+        );
+        // Released: the worker serves the panicking connection, is idle
+        // again, and takes the next one.
+        go.send(()).unwrap();
+        let (g, tx) = (Arc::clone(&gauge), seen_tx);
+        pool.submit(Box::new(move || tx.send(g.counts()).unwrap()), &life);
+        assert_eq!(
+            seen.recv_timeout(hang_guard).unwrap(),
+            (0, 0),
+            "after the panic the worker was idle again and took this one"
+        );
+        // Closed: the worker drains the queue and exits.
+        let threads = pool.close();
+        assert_eq!(threads.join(hang_guard), 0);
+        assert!(seen.recv().is_err(), "the dropped connection never ran");
+        assert_eq!(gauge.counts(), (0, 0), "an exited worker is idle no more");
+    }
+
+    /// review http#15: with the pool saturated, an idle kept-alive
+    /// connection is yielded only if nothing is on its way — a request
+    /// already in the socket is served.
+    #[test]
+    fn a_saturated_pool_does_not_drop_a_request_already_sent() {
         let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
-        let waiting = AtomicUsize::new(1);
+        let saturated = gauge(1, 0);
         let (mut client, server) = pair();
         client.write_all(b"GET /status HTTP/1.1\r\n\r\n").unwrap();
         // The bytes are in the server's socket buffer (a blocking peek
@@ -1941,13 +2213,16 @@ mod keep_alive_tests {
         assert_eq!(server.peek(&mut one).unwrap(), 1);
         let ctl = server.try_clone().unwrap();
         let mut reader = BufReader::new(server);
-        assert!(wait_for_request(
-            &mut reader,
-            &ctl,
-            &life,
-            Duration::from_secs(60),
-            &waiting
-        ));
+        assert_eq!(
+            wait_for_request(
+                &mut reader,
+                &ctl,
+                &life,
+                Duration::from_secs(60),
+                &saturated
+            ),
+            IdleEnd::Request
+        );
         assert!(reader.buffer().starts_with(b"GET /status"));
 
         // Nothing on its way: yielded after the short look, not after the
@@ -1955,25 +2230,74 @@ mod keep_alive_tests {
         let (_quiet_client, quiet) = pair();
         let ctl = quiet.try_clone().unwrap();
         let mut reader = BufReader::new(quiet);
-        assert!(!wait_for_request(
-            &mut reader,
-            &ctl,
-            &life,
-            Duration::from_secs(60),
-            &waiting
-        ));
+        assert_eq!(
+            wait_for_request(
+                &mut reader,
+                &ctl,
+                &life,
+                Duration::from_secs(60),
+                &saturated
+            ),
+            IdleEnd::Yielded
+        );
     }
 
-    /// The response headers `serve_connection` writes for one request with
-    /// `waiting` connections queued for a worker.
-    fn response_with_waiting(waiting: usize) -> String {
+    /// An idle kept-alive connection yields its worker only to a saturated
+    /// pool: while an idle worker is there for every waiting connection it
+    /// waits out its idle timeout (or its client).
+    #[test]
+    fn an_idle_connection_yields_only_to_a_saturated_pool() {
+        let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
+        let (client, server) = pair();
+        let ctl = server.try_clone().unwrap();
+        let mut reader = BufReader::new(server);
+        for (waiting, idle) in [(0, 0), (1, 1), (2, 3)] {
+            assert_eq!(
+                wait_for_request(
+                    &mut reader,
+                    &ctl,
+                    &life,
+                    Duration::from_millis(30),
+                    &gauge(waiting, idle)
+                ),
+                IdleEnd::TimedOut,
+                "({waiting}, {idle})"
+            );
+        }
+        assert_eq!(
+            wait_for_request(
+                &mut reader,
+                &ctl,
+                &life,
+                Duration::from_secs(60),
+                &gauge(2, 1)
+            ),
+            IdleEnd::Yielded
+        );
+        drop(client);
+        assert_eq!(
+            wait_for_request(
+                &mut reader,
+                &ctl,
+                &life,
+                Duration::from_secs(60),
+                &gauge(1, 1)
+            ),
+            IdleEnd::Closed,
+            "the client closed"
+        );
+    }
+
+    /// The response headers `serve_connection` writes for one request while
+    /// the pool reads `waiting` connections and `idle` workers.
+    fn response_with(waiting: u32, idle: u32) -> String {
         let opts = HttpOptions::default();
         let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
         let env = ConnEnv {
             life: Arc::clone(&life),
             opts: Arc::new(opts.clone()),
             ingest: Arc::new(crate::preauth::Ingest::new(&opts, None)),
-            waiting: Arc::new(AtomicUsize::new(waiting)),
+            pool: Arc::new(gauge(waiting, idle)),
         };
         let (mut client, server) = pair();
         client
@@ -2012,16 +2336,29 @@ mod keep_alive_tests {
         String::from_utf8(head).unwrap()
     }
 
-    /// review http#15: while a connection waits for a worker, a response
-    /// does not promise keep-alive (the connection is closed after it, as
-    /// announced); otherwise it does.
+    /// review http#15, refined: a response promises keep-alive unless the
+    /// pool is saturated; then it says `Connection: close` (and the
+    /// connection closes after it). A connection waiting while a worker is
+    /// idle — every accepted connection does, for a moment — closes nothing:
+    /// that used to close kept-alive connections under any connection churn
+    /// (the IMDb benchmark's keep-alive clients saw resets).
     #[test]
-    fn a_response_promises_keep_alive_only_while_no_connection_waits() {
-        let idle = response_with_waiting(0);
-        assert!(idle.contains("Connection: keep-alive"), "{idle}");
-        let busy = response_with_waiting(1);
-        assert!(busy.contains("Connection: close"), "{busy}");
-        assert!(!busy.contains("Keep-Alive"), "{busy}");
+    fn a_response_promises_keep_alive_unless_the_pool_is_saturated() {
+        for (waiting, idle) in [(0, 0), (0, 4), (1, 1), (2, 5)] {
+            let head = response_with(waiting, idle);
+            assert!(
+                head.contains("Connection: keep-alive"),
+                "({waiting}, {idle}): {head}"
+            );
+        }
+        for (waiting, idle) in [(1, 0), (3, 2)] {
+            let head = response_with(waiting, idle);
+            assert!(
+                head.contains("Connection: close"),
+                "({waiting}, {idle}): {head}"
+            );
+            assert!(!head.contains("Keep-Alive"), "({waiting}, {idle}): {head}");
+        }
     }
 }
 
@@ -5476,6 +5813,71 @@ mod tests {
         assert!(rest.is_empty(), "the idle connection was closed");
     }
 
+    /// Kept-alive connections stay open under connection churn while the
+    /// pool has idle workers: every response promises keep-alive and every
+    /// request of a client is served on its one connection. (Each accepted
+    /// connection waits a moment for a worker; that wait used to make
+    /// responses close their connections, and with real clients the
+    /// reconnects fed more of it.) Sixteen workers: the two kept-alive
+    /// connections hold two, the one churning client has one connection
+    /// waiting at a time, and a worker is busy with an earlier churning
+    /// connection only from the moment it closes it until it counts itself
+    /// idle again — the pool saturates only if thirteen workers stall in
+    /// that gap at once, so it never does.
+    #[test]
+    fn keep_alive_survives_connection_churn_while_workers_are_idle() {
+        let opts = HttpOptions {
+            threads: 16,
+            ..HttpOptions::default()
+        };
+        let (srv, addr, serving) = start_with(opts);
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut n = 0usize;
+                while !stop.load(Ordering::SeqCst) || n < 20 {
+                    let mut c = TcpStream::connect(addr).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                    c.write_all(get_status("Connection: close\r\n").as_bytes())
+                        .unwrap();
+                    let mut resp = String::new();
+                    c.read_to_string(&mut resp).unwrap();
+                    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+                    n += 1;
+                }
+                n
+            })
+        };
+        let clients: Vec<_> = (0..2)
+            .map(|_| {
+                thread::spawn(move || {
+                    let s = TcpStream::connect(addr).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    for i in 0..40 {
+                        w.write_all(get_status("").as_bytes()).unwrap();
+                        let (head, body) = read_one(&mut r);
+                        assert!(head.starts_with("HTTP/1.1 200"), "request {i}: {head}");
+                        assert!(
+                            head.contains("Connection: keep-alive"),
+                            "request {i} closed its connection: {head}"
+                        );
+                        assert!(body.contains("\"triples\":2"), "{body}");
+                    }
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert!(churn.join().unwrap() >= 20);
+        srv.shutdown();
+        assert!(serving.join().unwrap().drained);
+    }
+
     #[test]
     fn a_dripping_client_cannot_hold_a_worker() {
         let opts = HttpOptions {
@@ -5849,6 +6251,68 @@ ZGtzXQmVjvGBU7z7pWjIgmq28fkDHI++7pR8xkxr79QUsCaT5YJgQoKL
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(body.contains("\"triples\":2"), "{body}");
         server.shutdown();
+    }
+
+    /// A connection whose TLS handshake fails gives its worker back like any
+    /// other: with a single worker, a kept-alive TLS connection served after
+    /// a failed handshake is promised keep-alive — the pool reads one busy
+    /// worker and nobody waiting, not saturated (a worker left uncounted
+    /// would fail the gauge's accounting when it takes the next connection).
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_a_failed_handshake_gives_its_worker_back() {
+        use std::io::Write as _;
+        let dir = tmp_dir("tls_fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, CERT_PEM).unwrap();
+        std::fs::write(&key, KEY_PEM).unwrap();
+        let config = load_tls_config(&cert, &key).unwrap();
+        let db = Database::build_from_str("tls_fail", DATA).unwrap();
+        let server = Arc::new(Server::bind(db, "127.0.0.1:0").unwrap().with_http_options(
+            HttpOptions {
+                threads: 1,
+                ..HttpOptions::default()
+            },
+        ));
+        let addr = server.local_addr().unwrap();
+        let s2 = Arc::clone(&server);
+        let serving = thread::spawn(move || s2.serve_forever_tls(config));
+
+        // Plain HTTP to the TLS port, then gone: the handshake fails and
+        // the connection ends.
+        let mut plain = TcpStream::connect(addr).unwrap();
+        plain.write_all(get_status("").as_bytes()).unwrap();
+        drop(plain);
+
+        let mut roots = rustls::RootCertStore::empty();
+        let cert_der = {
+            use rustls::pki_types::pem::PemObject;
+            rustls::pki_types::CertificateDer::from_pem_slice(CERT_PEM.as_bytes()).unwrap()
+        };
+        roots.add(cert_der).unwrap();
+        let provider = super::tls_crypto_provider();
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(client_config), name).unwrap();
+        let sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut tls = BufReader::new(rustls::StreamOwned::new(conn, sock));
+        for _ in 0..2 {
+            tls.get_mut().write_all(get_status("").as_bytes()).unwrap();
+            let (head, body) = read_one(&mut tls);
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert!(head.contains("Connection: keep-alive"), "{head}");
+            assert!(body.contains("\"triples\":2"), "{body}");
+        }
+        drop(tls);
+        server.shutdown();
+        assert!(serving.join().unwrap().drained);
     }
 
     /// `load_tls_config` reads the PEM with the reader of `rustls-pki-types`
