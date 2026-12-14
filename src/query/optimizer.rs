@@ -25,6 +25,27 @@
 //! exact candidate sets. The DP tables themselves are the *plan cache*: every
 //! sub-plan's optimal cost is memoised once and reused across all supersets.
 //!
+//! # Filter estimates
+//!
+//! A FILTER over a BGP is checked inside the BGP's joins as soon as its
+//! variables are bound (the evaluator's FILTER pushdown), so a selective
+//! FILTER can make another join order cheaper. The plan search then takes
+//! the pushed conjuncts that compare a variable with a constant as filter
+//! estimates (`optimize_estimated_until`): an equality (`=`, `sameTerm`, `IN` of `k` constants)
+//! keeps `k / NDV` of the rows that bind the variable, an open range (`<`,
+//! `<=`, `>`, `>=`) a third ([`RANGE_SELECTIVITY`]), `!=` all of them. Each
+//! step of a plan still costs its *unfiltered* output — the rows the join
+//! produces and the filter then checks — and passes only the estimated
+//! survivors (with the variable's distinct values cut to the filter's) on to
+//! the next step; a bushy plan's leaves are filtered the same way.
+//!
+//! Estimates are guesses, and a wrong one could swap an anchored start for a
+//! full scan of a large predicate. So the plan chosen with them is kept only
+//! when it scans in full — its first pattern, or every leaf of a bushy tree —
+//! at most [`ESTIMATE_SCAN_LIMIT`] times as many triples as the plan chosen
+//! without them; otherwise that plan is used. Each of the two searches has
+//! its own [`OPT_WORK_BUDGET`].
+//!
 //! # Bounded, cancellable search
 //!
 //! Beyond the DP's reach (more than 14 patterns) a greedy order is refined by
@@ -135,6 +156,104 @@ pub const MAX_2OPT_PATTERNS: usize = 256;
 
 /// Work units between two polls of the stop condition.
 pub const POLL_EVERY: u64 = 4096;
+
+/// The fraction of the rows binding a variable that an open range
+/// comparison with a constant (`?v < c`, `<=`, `>`, `>=`) is assumed to keep
+/// (see [Filter estimates](self#filter-estimates)).
+pub const RANGE_SELECTIVITY: f64 = 1.0 / 3.0;
+
+/// A plan chosen with filter estimates is used only when it scans in full at
+/// most this many times as many triples as the plan chosen without them
+/// (see [Filter estimates](self#filter-estimates)): the estimates cannot
+/// trade an anchored start for a scan of a large predicate.
+pub const ESTIMATE_SCAN_LIMIT: f64 = 4.0;
+
+/// What the FILTER conjuncts pushed into a BGP say about one variable (see
+/// [`FilterEstimates`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct VarFilter {
+    /// The fewest values an equality admits (`= c` and `sameTerm` one, `IN`
+    /// its list's length).
+    eq: Option<u32>,
+    /// How many open range comparisons with a constant it is under.
+    ranges: u32,
+}
+
+impl VarFilter {
+    /// The fraction of the rows binding the variable that pass, where it
+    /// takes `ndv` distinct values.
+    fn selectivity(self, ndv: f64) -> f64 {
+        let mut sel = match self.eq {
+            Some(k) => (f64::from(k) / ndv.max(1.0)).min(1.0),
+            None => 1.0,
+        };
+        for _ in 0..self.ranges.min(8) {
+            sel *= RANGE_SELECTIVITY;
+        }
+        sel
+    }
+
+    /// The distinct values the variable has left among the rows that pass.
+    fn filtered_ndv(self, ndv: f64) -> f64 {
+        let mut d = match self.eq {
+            Some(k) => ndv.min(f64::from(k)),
+            None => ndv,
+        };
+        for _ in 0..self.ranges.min(8) {
+            d *= RANGE_SELECTIVITY;
+        }
+        d.max(1.0)
+    }
+}
+
+/// The filter estimates of one BGP (see [Filter estimates](self#filter-estimates)):
+/// per variable, the FILTER conjuncts pushed into it that compare it with a
+/// constant. Part of the plan cache's key: a plan chosen with estimates is
+/// reused only for the same patterns under the same estimates (FILTERs of
+/// the same kinds, whatever their constants).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct FilterEstimates {
+    /// Sorted by variable, one entry each.
+    vars: Vec<(usize, VarFilter)>,
+}
+
+impl FilterEstimates {
+    fn entry(&mut self, v: usize) -> &mut VarFilter {
+        let at = match self.vars.binary_search_by_key(&v, |e| e.0) {
+            Ok(at) => at,
+            Err(at) => {
+                self.vars.insert(at, (v, VarFilter::default()));
+                at
+            }
+        };
+        &mut self.vars[at].1
+    }
+
+    /// Variable `v` equals one of `k` constants.
+    pub(crate) fn note_eq(&mut self, v: usize, k: u32) {
+        let f = self.entry(v);
+        f.eq = Some(f.eq.map_or(k, |e| e.min(k)));
+    }
+
+    /// Variable `v` is compared with a constant by `<`, `<=`, `>` or `>=`.
+    pub(crate) fn note_range(&mut self, v: usize) {
+        let f = self.entry(v);
+        f.ranges = f.ranges.saturating_add(1);
+    }
+
+    /// Whether no variable has an estimate (the plan is the one chosen
+    /// without filters).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
+    fn get(&self, v: usize) -> Option<VarFilter> {
+        self.vars
+            .binary_search_by_key(&v, |e| e.0)
+            .ok()
+            .map(|at| self.vars[at].1)
+    }
+}
 
 thread_local! {
     /// The plan-search work of this thread (see [`work_on_this_thread`]).
@@ -254,6 +373,82 @@ pub(crate) fn optimize_until(
     num_vars: usize,
     stop: &dyn Fn() -> bool,
 ) -> ExecPlan {
+    optimize_with(plans, store, candidates, num_vars, None, stop)
+}
+
+/// The plan to run when `estimates` (not empty) describe the FILTER
+/// conjuncts pushed into the BGP, given `base`, the plan [`optimize_until`]
+/// chooses without them (see [Filter estimates](self#filter-estimates)):
+/// the plan chosen with the estimates if it scans in full at most
+/// `scan_limit` ([`ESTIMATE_SCAN_LIMIT`]) times as many triples as `base`,
+/// else `base`. When `stop` answers `true` before or during that search,
+/// `base` (which the caller does not cache either).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_estimated_until(
+    plans: &[PatPlan],
+    store: &impl TripleSource,
+    candidates: &Candidates,
+    num_vars: usize,
+    estimates: &FilterEstimates,
+    scan_limit: f64,
+    base: ExecPlan,
+    stop: &dyn Fn() -> bool,
+) -> ExecPlan {
+    if estimates.is_empty() || plans.len() <= 1 || stop() {
+        return base;
+    }
+    let with = optimize_with(plans, store, candidates, num_vars, Some(estimates), stop);
+    if stop() {
+        return base;
+    }
+    let (scan_with, scan_base) = (
+        full_scan(&with, plans, store),
+        full_scan(&base, plans, store),
+    );
+    if scan_with <= scan_limit * scan_base {
+        with
+    } else {
+        base
+    }
+}
+
+/// The triples a plan scans in full, from an empty solution: its first
+/// pattern's (left-deep), or every leaf's (bushy) — the count of the index
+/// range each scans (contract C1).
+pub(crate) fn full_scan(plan: &ExecPlan, plans: &[PatPlan], store: &impl TripleSource) -> f64 {
+    match &plan.tree {
+        Some(tree) => {
+            let mut leaves = Vec::new();
+            tree_leaves(tree, &mut leaves);
+            leaves.iter().map(|&i| pattern_card(&plans[i], store)).sum()
+        }
+        None => plan
+            .order
+            .first()
+            .map_or(0.0, |&i| pattern_card(&plans[i], store)),
+    }
+}
+
+/// The leaves of `tree`, left to right.
+fn tree_leaves(tree: &JoinTree, out: &mut Vec<usize>) {
+    match tree {
+        JoinTree::Leaf(i) => out.push(*i),
+        JoinTree::Join(l, r) => {
+            tree_leaves(l, out);
+            tree_leaves(r, out);
+        }
+    }
+}
+
+/// [`optimize_until`], with filter estimates when `estimates` is `Some`.
+fn optimize_with(
+    plans: &[PatPlan],
+    store: &impl TripleSource,
+    candidates: &Candidates,
+    num_vars: usize,
+    estimates: Option<&FilterEstimates>,
+    stop: &dyn Fn() -> bool,
+) -> ExecPlan {
     let n = plans.len();
     if n <= 1 {
         return ExecPlan {
@@ -267,12 +462,12 @@ pub(crate) fn optimize_until(
     // plans for 15–30-pattern conjunctive queries) instead of using raw greedy.
     if n > LEFTDEEP_DP_LIMIT || num_vars > 64 {
         return ExecPlan {
-            order: greedy_2opt_until(plans, store, candidates, num_vars, stop),
+            order: greedy_2opt_with(plans, store, candidates, num_vars, estimates, stop),
             tree: None,
         };
     }
 
-    let model = CostModel::build(plans, store, candidates);
+    let model = CostModel::build_with(plans, store, candidates, estimates);
 
     // Optimal left-deep order (the executor's default path) and its cost.
     let (order, left_deep_cost) = dp_left_deep(n, &model);
@@ -308,10 +503,66 @@ struct CostModel {
     /// `subset_vars[mask]` — union of each pattern's join-variable bitmask over
     /// the patterns in `mask`.
     subset_vars: Vec<u64>,
+    /// With filter estimates: what they change.
+    filtered: Option<Filtered>,
+}
+
+/// The filter estimates' part of a [`CostModel`] (see
+/// [Filter estimates](self#filter-estimates)).
+struct Filtered {
+    /// `sel[i]` — per variable of pattern `i` with an estimate, the fraction
+    /// of the rows that pattern binds it in which pass its filters.
+    sel: Vec<Vec<(usize, f64)>>,
+    /// `ndv[i][v]` — the distinct values `v` has left in pattern `i` once
+    /// filtered (the plain NDV for a variable without an estimate).
+    ndv: Vec<HashMap<usize, f64>>,
+}
+
+impl Filtered {
+    fn build(ndv: &[HashMap<usize, f64>], estimates: &FilterEstimates) -> Filtered {
+        let mut sel = Vec::with_capacity(ndv.len());
+        let mut filtered = Vec::with_capacity(ndv.len());
+        for m in ndv {
+            let mut s = Vec::new();
+            let mut f = m.clone();
+            for (&v, d) in f.iter_mut() {
+                if let Some(e) = estimates.get(v) {
+                    s.push((v, e.selectivity(*d)));
+                    *d = e.filtered_ndv(*d);
+                }
+            }
+            s.sort_unstable_by_key(|e| e.0);
+            sel.push(s);
+            filtered.push(f);
+        }
+        Filtered { sel, ndv: filtered }
+    }
+
+    /// The fraction of pattern `i`'s rows passing the filters of its
+    /// variables in `vars` (a bitmask; all of them when `vars` is `!0`).
+    fn selectivity(&self, i: usize, vars: u64) -> f64 {
+        let mut sel = 1.0;
+        for &(v, s) in &self.sel[i] {
+            if v < 64 && vars & (1u64 << v) != 0 {
+                sel *= s;
+            }
+        }
+        sel
+    }
 }
 
 impl CostModel {
+    #[cfg(test)]
     fn build(plans: &[PatPlan], store: &impl TripleSource, candidates: &Candidates) -> CostModel {
+        CostModel::build_with(plans, store, candidates, None)
+    }
+
+    fn build_with(
+        plans: &[PatPlan],
+        store: &impl TripleSource,
+        candidates: &Candidates,
+        estimates: Option<&FilterEstimates>,
+    ) -> CostModel {
         let n = plans.len();
         let mut pvars = vec![0u64; n];
         let mut card = vec![1.0; n];
@@ -330,32 +581,82 @@ impl CostModel {
             let i = low.trailing_zeros() as usize;
             subset_vars[mask] = subset_vars[mask ^ low] | pvars[i];
         }
+        let filtered = estimates
+            .filter(|e| !e.is_empty())
+            .map(|e| Filtered::build(&ndv, e));
         CostModel {
             card,
             ndv,
             subset_vars,
+            filtered,
         }
+    }
+
+    /// The rows pattern `i` passes on when it is evaluated on its own (the
+    /// first step of a left-deep plan, a leaf of a bushy one): all it
+    /// matches, or with filter estimates those estimated to pass.
+    fn leaf_card(&self, i: usize) -> f64 {
+        match &self.filtered {
+            None => self.card[i],
+            Some(f) => (self.card[i] * f.selectivity(i, !0)).max(1.0),
+        }
+    }
+
+    /// Appending pattern `i` to a left-deep prefix `pm` of `card_pm` rows:
+    /// the rows the join produces (the step's cost) and the rows it passes
+    /// on. Without filter estimates both are [`join_card`](Self::join_card);
+    /// with them the prefix's variables have their filtered NDVs, and the
+    /// rows passed on are the estimated survivors of the filters on the
+    /// variables `i` binds first.
+    fn step(&self, pm: usize, i: usize, card_pm: f64) -> (f64, f64) {
+        let Some(f) = &self.filtered else {
+            let jc = self.join_card(pm, 1usize << i, card_pm, self.card[i]);
+            return (jc, jc);
+        };
+        let pattern = self.subset_vars[1usize << i];
+        let shared = self.subset_vars[pm] & pattern;
+        let jc = if shared == 0 {
+            card_pm * self.card[i] // disconnected ⇒ cross product
+        } else {
+            let mut denom = 1.0;
+            let mut bits = shared;
+            while bits != 0 {
+                let v = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let raw = self.ndv[i].get(&v).copied().unwrap_or(1.0);
+                denom *= ndv_in(&f.ndv, pm, v).max(raw).max(1.0);
+            }
+            (card_pm * self.card[i] / denom).max(1.0)
+        };
+        let fresh = pattern & !self.subset_vars[pm];
+        (jc, (jc * f.selectivity(i, fresh)).max(1.0))
+    }
+
+    /// Joining two sub-results over masks `a` and `b` (a bushy join): their
+    /// [`join_card`](Self::join_card), with the filtered NDVs when there
+    /// are filter estimates (each side's filters were applied below).
+    fn tree_join_card(&self, a: usize, b: usize, card_a: f64, card_b: f64) -> f64 {
+        let Some(f) = &self.filtered else {
+            return self.join_card(a, b, card_a, card_b);
+        };
+        let shared = self.subset_vars[a] & self.subset_vars[b];
+        if shared == 0 {
+            return card_a * card_b;
+        }
+        let mut denom = 1.0;
+        let mut bits = shared;
+        while bits != 0 {
+            let v = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            denom *= ndv_in(&f.ndv, a, v).max(ndv_in(&f.ndv, b, v)).max(1.0);
+        }
+        (card_a * card_b / denom).max(1.0)
     }
 
     /// Minimum NDV of variable `v` across the patterns in `mask` (the most
     /// selective pattern pins how many distinct values `v` can take).
     fn subset_ndv(&self, mask: usize, v: usize) -> f64 {
-        let mut best = f64::INFINITY;
-        let mut bits = mask;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if let Some(&d) = self.ndv[i].get(&v) {
-                if d < best {
-                    best = d;
-                }
-            }
-        }
-        if best.is_finite() {
-            best
-        } else {
-            1.0
-        }
+        ndv_in(&self.ndv, mask, v)
     }
 
     /// Estimated output cardinality of joining sub-results over masks `a` and `b`
@@ -376,6 +677,27 @@ impl CostModel {
     }
 }
 
+/// Minimum of `ndv[i][v]` over the patterns `i` in `mask` (1 when none of
+/// them has `v`).
+fn ndv_in(ndv: &[HashMap<usize, f64>], mask: usize, v: usize) -> f64 {
+    let mut best = f64::INFINITY;
+    let mut bits = mask;
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if let Some(&d) = ndv[i].get(&v) {
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    if best.is_finite() {
+        best
+    } else {
+        1.0
+    }
+}
+
 /// Left-deep DP: `dp[mask]` = (min cost, output card, last pattern, prev mask).
 /// Returns the optimal pattern order and the full-set cost.
 fn dp_left_deep(n: usize, model: &CostModel) -> (Vec<usize>, f64) {
@@ -388,7 +710,7 @@ fn dp_left_deep(n: usize, model: &CostModel) -> (Vec<usize>, f64) {
     for i in 0..n {
         let m = 1usize << i;
         cost[m] = model.card[i];
-        card[m] = model.card[i];
+        card[m] = model.leaf_card(i);
         last[m] = i;
     }
 
@@ -404,11 +726,14 @@ fn dp_left_deep(n: usize, model: &CostModel) -> (Vec<usize>, f64) {
             if !cost[pm].is_finite() {
                 continue;
             }
-            let jc = model.join_card(pm, 1usize << i, card[pm], model.card[i]);
+            // The step costs the rows the join produces and passes on
+            // those its filters are estimated to keep (all without filter
+            // estimates).
+            let (jc, out) = model.step(pm, i, card[pm]);
             let c = cost[pm] + jc;
             if c < cost[mask] {
                 cost[mask] = c;
-                card[mask] = jc;
+                card[mask] = out;
                 last[mask] = i;
                 prev[mask] = pm;
             }
@@ -438,7 +763,7 @@ fn dp_bushy(n: usize, model: &CostModel) -> (f64, JoinTree) {
     for i in 0..n {
         let m = 1usize << i;
         cost[m] = model.card[i];
-        card[m] = model.card[i];
+        card[m] = model.leaf_card(i);
         tree[m] = Some(JoinTree::Leaf(i));
     }
 
@@ -454,7 +779,7 @@ fn dp_bushy(n: usize, model: &CostModel) -> (f64, JoinTree) {
                 let l = sub;
                 let r = mask ^ sub;
                 if r != 0 && cost[l].is_finite() && cost[r].is_finite() {
-                    let jc = model.join_card(l, r, card[l], card[r]);
+                    let jc = model.tree_join_card(l, r, card[l], card[r]);
                     let c = cost[l] + cost[r] + jc;
                     if c < cost[mask] {
                         cost[mask] = c;
@@ -493,14 +818,27 @@ struct CostModelLite {
     ndv: Vec<HashMap<usize, f64>>,
     /// One past the largest variable index (sizes a [`Prefix`]).
     num_vars: usize,
+    /// With filter estimates: what they change (as in [`CostModel`]).
+    filtered: Option<Filtered>,
 }
 
 impl CostModelLite {
+    #[cfg(test)]
     fn build(
         plans: &[PatPlan],
         store: &impl TripleSource,
         candidates: &Candidates,
         num_vars: usize,
+    ) -> CostModelLite {
+        CostModelLite::build_with(plans, store, candidates, num_vars, None)
+    }
+
+    fn build_with(
+        plans: &[PatPlan],
+        store: &impl TripleSource,
+        candidates: &Candidates,
+        num_vars: usize,
+        estimates: Option<&FilterEstimates>,
     ) -> CostModelLite {
         let n = plans.len();
         let mut card = vec![1.0; n];
@@ -511,12 +849,31 @@ impl CostModelLite {
             vars[i] = plan_vars(plan);
             ndv[i] = build_ndv(plan, store, candidates);
         }
+        let filtered = estimates
+            .filter(|e| !e.is_empty())
+            .map(|e| Filtered::build(&ndv, e));
         CostModelLite {
             card,
             vars,
             ndv,
             num_vars,
+            filtered,
         }
+    }
+
+    /// The fraction of pattern `i`'s rows passing the filters of its
+    /// variables the prefix does not cover yet (1 without filter estimates).
+    fn fresh_selectivity(&self, i: usize, prefix: &Prefix) -> f64 {
+        let Some(f) = &self.filtered else {
+            return 1.0;
+        };
+        let mut sel = 1.0;
+        for &(v, s) in &f.sel[i] {
+            if !prefix.covers(v) {
+                sel *= s;
+            }
+        }
+        sel
     }
 
     /// Estimated total cost of evaluating the patterns in `order` as a left-deep
@@ -536,8 +893,13 @@ impl CostModelLite {
         };
         // Min finite NDV per already-covered variable across the placed prefix.
         prefix.reset();
-        let mut run_card = self.card[first];
-        let mut cost = run_card;
+        // The first step costs every triple it matches and passes on those
+        // its filters are estimated to keep (all without filter estimates).
+        let mut cost = self.card[first];
+        let mut run_card = match self.filtered {
+            None => cost,
+            Some(_) => (cost * self.fresh_selectivity(first, prefix)).max(1.0),
+        };
         self.absorb(first, prefix);
 
         for &i in rest {
@@ -557,16 +919,24 @@ impl CostModelLite {
                 run_card * self.card[i] // disconnected ⇒ cross product
             };
             cost += jc;
-            run_card = jc;
+            run_card = match self.filtered {
+                None => jc,
+                Some(_) => (jc * self.fresh_selectivity(i, prefix)).max(1.0),
+            };
             self.absorb(i, prefix);
         }
         cost
     }
 
-    /// Fold pattern `i`'s variables and NDVs into the running prefix statistics.
+    /// Fold pattern `i`'s variables and NDVs into the running prefix
+    /// statistics (with filter estimates, the NDVs left once filtered).
     fn absorb(&self, i: usize, prefix: &mut Prefix) {
+        let ndv = match &self.filtered {
+            None => &self.ndv[i],
+            Some(f) => &f.ndv[i],
+        };
         for &v in &self.vars[i] {
-            prefix.cover(v, self.ndv[i].get(&v).copied());
+            prefix.cover(v, ndv.get(&v).copied());
         }
     }
 }
@@ -652,6 +1022,7 @@ pub(crate) fn greedy_2opt(
 /// best order found so far (a pass cut short still applies the best swap it
 /// found). Above [`MAX_2OPT_PATTERNS`] patterns the greedy order is
 /// returned as is (review query#13).
+#[cfg(test)]
 pub(crate) fn greedy_2opt_until(
     plans: &[PatPlan],
     store: &impl TripleSource,
@@ -659,11 +1030,24 @@ pub(crate) fn greedy_2opt_until(
     num_vars: usize,
     stop: &dyn Fn() -> bool,
 ) -> Vec<usize> {
+    greedy_2opt_with(plans, store, candidates, num_vars, None, stop)
+}
+
+/// `greedy_2opt_until`, scoring the orders with filter estimates when
+/// `estimates` is `Some` (the greedy seed does not use them).
+fn greedy_2opt_with(
+    plans: &[PatPlan],
+    store: &impl TripleSource,
+    candidates: &Candidates,
+    num_vars: usize,
+    estimates: Option<&FilterEstimates>,
+    stop: &dyn Fn() -> bool,
+) -> Vec<usize> {
     let mut order = super::planner::plan(plans, store, candidates, num_vars);
     if order.len() < 3 || order.len() > MAX_2OPT_PATTERNS {
         return order; // nothing for a pairwise swap to improve, or too large
     }
-    let model = CostModelLite::build(plans, store, candidates, num_vars);
+    let model = CostModelLite::build_with(plans, store, candidates, num_vars, estimates);
     let mut prefix = Prefix::new(model.num_vars);
     let mut search = Search::new(stop);
     let n = order.len() as u64;
@@ -1218,5 +1602,197 @@ mod tests {
         assert!(!set_bushy_plans_on_this_thread(true));
         assert!(plan.tree.is_none());
         assert_eq!(bushy_plans_on_this_thread(), before + 1);
+    }
+
+    // ---- filter estimates ------------------------------------------------
+
+    #[test]
+    fn var_filters_estimate_survivors_and_distinct_values() {
+        let eq = VarFilter {
+            eq: Some(2),
+            ranges: 0,
+        };
+        assert_eq!(eq.selectivity(10.0), 0.2);
+        assert_eq!(eq.filtered_ndv(10.0), 2.0);
+        // More constants than values keeps every row.
+        assert_eq!(eq.selectivity(1.0), 1.0);
+        let range = VarFilter {
+            eq: None,
+            ranges: 2,
+        };
+        assert!((range.selectivity(90.0) - 1.0 / 9.0).abs() < 1e-12);
+        assert!((range.filtered_ndv(90.0) - 10.0).abs() < 1e-9);
+        assert_eq!(range.filtered_ndv(2.0), 1.0, "at least one value");
+        assert_eq!(VarFilter::default().selectivity(5.0), 1.0);
+        // Many ranges on one variable are capped.
+        let many = VarFilter {
+            eq: None,
+            ranges: u32::MAX,
+        };
+        assert!(many.selectivity(1e9) > 0.0);
+    }
+
+    #[test]
+    fn filter_estimates_keep_the_tightest_equality_in_one_form() {
+        let mut e = FilterEstimates::default();
+        assert!(e.is_empty());
+        e.note_eq(3, 5);
+        e.note_eq(3, 2);
+        e.note_eq(3, 4);
+        e.note_range(1);
+        e.note_range(3);
+        assert!(!e.is_empty());
+        assert_eq!(
+            e.get(3),
+            Some(VarFilter {
+                eq: Some(2),
+                ranges: 1
+            })
+        );
+        assert_eq!(
+            e.get(1),
+            Some(VarFilter {
+                eq: None,
+                ranges: 1
+            })
+        );
+        assert_eq!(e.get(0), None);
+        // Sorted by variable: the same estimates noted in another order
+        // are equal (one plan-cache key).
+        let mut f = FilterEstimates::default();
+        f.note_range(3);
+        f.note_range(1);
+        f.note_eq(3, 2);
+        assert_eq!(e, f);
+    }
+
+    /// `?f :genre ?g` (200 of 300 films, two genres) and `?f :year ?y`
+    /// (all 300 films, 30 years); variables `?f` 0, `?g` 1, `?y` 2.
+    fn genre_year() -> (TripleStore, Vec<PatPlan>) {
+        let mut s = TripleStore::new();
+        let mut t = Vec::new();
+        for f in 0..300u32 {
+            if f % 3 != 0 {
+                t.push(IdTriple::new(f, 0, 1000 + f % 2));
+            }
+            t.push(IdTriple::new(f, 1, 2000 + f % 30));
+        }
+        s.bulk_load(t);
+        let plans = vec![
+            pp(Slot::Var(0), Slot::Const(0), Slot::Var(1)),
+            pp(Slot::Var(0), Slot::Const(1), Slot::Var(2)),
+        ];
+        (s, plans)
+    }
+
+    #[test]
+    fn estimates_choose_a_filtered_start_within_the_scan_bound() {
+        let (s, plans) = genre_year();
+        let c = candidates::generate(&plans, &s);
+        let base = optimize(&plans, &s, &c, 3);
+        assert_eq!(base.order, vec![0, 1], "unfiltered: the 200 genres first");
+        let mut est = FilterEstimates::default();
+        est.note_eq(2, 1);
+        let run = |est: &FilterEstimates, limit: f64, stop: &dyn Fn() -> bool| {
+            optimize_estimated_until(&plans, &s, &c, 3, est, limit, base.clone(), stop)
+        };
+        // One year in 30: the 300 years first, ten films passed on.
+        let with = run(&est, ESTIMATE_SCAN_LIMIT, &|| false);
+        assert_eq!(with.order, vec![1, 0]);
+        assert!(with.tree.is_none());
+        assert_eq!(full_scan(&with, &plans, &s), 300.0);
+        assert_eq!(full_scan(&base, &plans, &s), 200.0);
+        // A bound the year scan exceeds (300 > 1.2 × 200): the base plan.
+        assert_eq!(run(&est, 1.2, &|| false).order, base.order);
+        // No estimate: the base plan, without a second search.
+        assert_eq!(
+            run(&FilterEstimates::default(), f64::INFINITY, &|| false).order,
+            base.order
+        );
+        // A stop before or during the second search: the base plan.
+        assert_eq!(run(&est, f64::INFINITY, &|| true).order, base.order);
+        let calls = Cell::new(0u32);
+        let late = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert_eq!(run(&est, f64::INFINITY, &late).order, base.order);
+        assert!(calls.get() >= 2, "asked again after the search");
+    }
+
+    #[test]
+    fn a_step_costs_its_unfiltered_output_and_the_bound_keeps_an_anchored_start() {
+        // The round-1 review's regression: `?m :director D` (three films)
+        // `. ?m :actor ?a . ?a :name ?n FILTER(?n = c)`, names unique. The
+        // equality keeps one name in 2,000, which made a scan of the names
+        // look like one row.
+        let mut s = TripleStore::new();
+        let mut t = Vec::new();
+        for f in 0..600u32 {
+            t.push(IdTriple::new(f, 0, 5000 + f / 3));
+            for k in 0..4 {
+                t.push(IdTriple::new(f, 1, 10_000 + (f * 4 + k) % 2000));
+            }
+        }
+        for a in 0..2000u32 {
+            t.push(IdTriple::new(10_000 + a, 2, 20_000 + a));
+        }
+        s.bulk_load(t);
+        let plans = vec![
+            pp(Slot::Var(0), Slot::Const(0), Slot::Const(5001)),
+            pp(Slot::Var(0), Slot::Const(1), Slot::Var(1)),
+            pp(Slot::Var(1), Slot::Const(2), Slot::Var(2)),
+        ];
+        let c = candidates::generate(&plans, &s);
+        let base = optimize(&plans, &s, &c, 3);
+        assert_eq!(base.order[0], 0);
+        let mut est = FilterEstimates::default();
+        est.note_eq(2, 1);
+        // Scanning the names costs the 2,000 rows the scan produces, not
+        // the one the filter passes on: every plan costs that much or more.
+        let model = CostModel::build_with(&plans, &s, &c, Some(&est));
+        let (_, cost) = dp_left_deep(3, &model);
+        assert!(cost >= 2000.0, "{cost}");
+        let run = |limit: f64| {
+            optimize_estimated_until(&plans, &s, &c, 3, &est, limit, base.clone(), &|| false)
+        };
+        // The estimates still prefer the scan (the anchored plan's steps
+        // are overestimated) — and the bound refuses it: 2,000 triples
+        // scanned in full against 3.
+        assert_eq!(run(f64::INFINITY).order[0], 2);
+        let plan = run(ESTIMATE_SCAN_LIMIT);
+        assert_eq!(plan.order, base.order, "the anchored start");
+        assert!(plan.tree.is_none());
+    }
+
+    #[test]
+    fn estimates_reach_the_large_bgp_search() {
+        // Beyond the DP: the greedy order refined by 2-opt takes the
+        // estimates too, and its order stays a permutation.
+        let n = LEFTDEEP_DP_LIMIT + 4;
+        let (s, plans) = star(n);
+        let c = candidates::generate(&plans, &s);
+        let mut est = FilterEstimates::default();
+        est.note_eq(n, 1);
+        let base = optimize(&plans, &s, &c, n + 1);
+        let plan = optimize_estimated_until(
+            &plans,
+            &s,
+            &c,
+            n + 1,
+            &est,
+            ESTIMATE_SCAN_LIMIT,
+            base,
+            &|| false,
+        );
+        let mut sorted = plan.order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+        assert_eq!(
+            plan.order[0],
+            n - 1,
+            "the filtered pattern first: {:?}",
+            plan.order
+        );
     }
 }

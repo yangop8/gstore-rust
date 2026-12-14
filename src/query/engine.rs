@@ -7,9 +7,13 @@
 //!    the whole conjunctive BGP empty).
 //! 2. (Optional) use the VS-tree to pre-compute candidate id sets for entity
 //!    variables — a sound superset filter pushed into the join.
-//! 3. Cost-based join ordering (see [`crate::query::optimizer`]).
-//! 4. Iteratively extend partial bindings by indexed lookups + unification.
-//! 5. Apply FILTER, ORDER BY, DISTINCT, OFFSET/LIMIT, and projection.
+//! 3. Cost-based join ordering (see [`crate::query::optimizer`]), with the
+//!    selectivity of the FILTER conjuncts pushed into the BGP.
+//! 4. Iteratively extend partial bindings by indexed lookups + unification,
+//!    checking the conjuncts of a FILTER over the BGP as soon as their
+//!    variables are bound (module `filter_push`).
+//! 5. Apply the remaining FILTERs, ORDER BY, DISTINCT, OFFSET/LIMIT, and
+//!    projection.
 //!
 //! # Advanced graph functions (gStore 1.4)
 //!
@@ -192,7 +196,7 @@ use super::candidates::{self, Candidates};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
-use super::optimizer::{self, ExecPlan, JoinMethod, JoinTree};
+use super::optimizer::{self, ExecPlan, FilterEstimates, JoinMethod, JoinTree};
 use super::results::{QueryResult, ResultSet};
 use super::value::{
     format_xsd_datetime_utc, is_decimal_lexical, is_integer_lexical, order_key,
@@ -231,6 +235,16 @@ mod sip;
 use sip::Restriction;
 #[doc(hidden)]
 pub use sip::{sip_mode_on_this_thread, SipMode, SipModeGuard};
+
+// FILTER pushdown: the conjuncts of a FILTER over a BGP checked inside its
+// joins as soon as their variables are bound, and their selectivity handed
+// to the optimizer. A child module so it can drive the private BGP
+// machinery.
+#[path = "filter_push.rs"]
+mod filter_push;
+#[doc(hidden)]
+pub use filter_push::{filter_pushdown_on_this_thread, FilterPushdown, FilterPushdownGuard};
+use filter_push::{BgpFilter, Schedule};
 
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -3486,7 +3500,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// OPTIONAL's right side and a group's operands the store counts exactly
     /// are evaluated restricted to the values the solutions before them bind
     /// (module `sip`, source `src/query/sip.rs`): the same solutions, in the
-    /// same order, for less work.
+    /// same order, for less work. The conjuncts of a FILTER over a BGP (or
+    /// over BINDs over one) are checked inside the BGP's joins as soon as
+    /// their variables are bound (module `filter_push`, source
+    /// `src/query/filter_push.rs`).
     fn eval_pattern(&self, gp: &GraphPattern, layout: &VarLayout) -> Vec<Binding> {
         match gp {
             GraphPattern::Empty => vec![vec![None; layout.len()]],
@@ -3496,21 +3513,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 left.extend(self.eval_pattern(b, layout));
                 left
             }
-            GraphPattern::Filter(filters, inner) => {
-                // When the filtered pattern is a plain BGP, push mandatory-substring
-                // constraints (CONTAINS/STRSTARTS/…) into candidate generation so
-                // the StringIndex can prune before the join. The exact filters below
-                // still run, so this is purely an acceleration.
-                let mut r = match inner.as_ref() {
-                    GraphPattern::Bgp(tps) => {
-                        let cons = self.filter_string_constraints(filters, layout);
-                        self.eval_bgp_constrained(tps, layout, &cons)
-                    }
-                    _ => self.eval_pattern(inner, layout),
-                };
-                self.retain_filtered(&mut r, filters, layout);
-                r
-            }
+            // Over a plain BGP, mandatory-substring constraints (CONTAINS/
+            // STRSTARTS/…) also prune candidates through the StringIndex
+            // before the join; the exact filters still run, so both are
+            // purely accelerations.
+            GraphPattern::Filter(filters, inner) => self.eval_filter(filters, inner, layout),
             GraphPattern::Join(_, _) => {
                 let mut conjuncts = Vec::new();
                 flatten_join(gp, &mut conjuncts);
@@ -3526,16 +3533,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphPattern::Extend(inner, var, expr) => {
                 let mut sols = self.eval_pattern(inner, layout);
-                let vi = layout.index[var];
-                for b in &mut sols {
-                    // Each solution is one of its own for `BNODE(str)`, also
-                    // when another one is equal to it.
-                    let _solution = self.ctx.solution_scope();
-                    // BIND error/unbound leaves the variable unbound (no row drop).
-                    if let Some(id) = self.eval_id(expr, b, layout) {
-                        b[vi] = Some(id);
-                    }
-                }
+                // Each solution is one of its own for `BNODE(str)`, also when
+                // another one is equal to it; a BIND error/unbound leaves the
+                // variable unbound (no row drop).
+                self.apply_bind(&mut sols, var, expr, layout);
                 sols
             }
             GraphPattern::Values(vars, rows) => self.eval_values(vars, rows, layout),
@@ -4242,35 +4243,68 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Run a prepared BGP ([`prepare_bgp`](Self::prepare_bgp)): its
     /// solutions, in the order of its plan.
     fn run_bgp(&self, prepared: PreparedBgp, layout: &VarLayout) -> Vec<Binding> {
+        self.run_bgp_with(prepared, layout, None)
+    }
+
+    /// [`run_bgp`](Self::run_bgp) checking the conjuncts `filter` pushes
+    /// into the BGP as soon as their variables are bound (module
+    /// `filter_push`): the solutions of the plain run they hold on, in the
+    /// same order. What `filter` leaves for the end is the caller's.
+    fn run_bgp_with(
+        &self,
+        prepared: PreparedBgp,
+        layout: &VarLayout,
+        filter: Option<&BgpFilter<'_>>,
+    ) -> Vec<Binding> {
         let (plans, candidates, plan) = match prepared {
             PreparedBgp::Empty => return Vec::new(),
-            PreparedBgp::Identity => return vec![vec![None; layout.len()]],
+            PreparedBgp::Identity => {
+                let identity = vec![None; layout.len()];
+                // Only a conjunct without variables can be pushed here.
+                if filter.is_some_and(|f| !self.all_pushed_hold(f, &identity, layout)) {
+                    return Vec::new();
+                }
+                return vec![identity];
+            }
             PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec),
         };
 
         // A mixed variable in predicate position (see `VarLayout::pred_alias`)
         // joins across id spaces: run the left-deep order with translation.
         // (The streaming executor in `topk` does the same, depth first.)
+        // Nothing is pushed into such a BGP (`filter_push` leaves a FILTER
+        // over it whole); were a conjunct pushed, it is checked here.
         let mixed = mixed_slots(&plans, layout);
         if !mixed.is_empty() {
-            return self.eval_mixed_pipeline(&plans, &plan.order, &candidates, layout, &mixed);
+            let mut rows =
+                self.eval_mixed_pipeline(&plans, &plan.order, &candidates, layout, &mixed);
+            if let Some(f) = filter.filter(|f| !f.is_inert()) {
+                rows.retain(|b| self.all_pushed_hold(f, b, layout));
+            }
+            return rows;
         }
 
+        let sched = filter
+            .filter(|f| !f.is_inert())
+            .map(|f| f.schedule(&plans, &plan, layout));
         if let Some(tree) = &plan.tree {
             // Bushy execution: build each side independently, then hash-join.
-            let (sols, _vars) = self.eval_join_tree(tree, &plans, &candidates, layout);
+            let (sols, _vars) =
+                self.eval_join_tree(tree, &plans, &candidates, layout, sched.as_ref());
             return sols;
         }
 
         // Left-deep pipeline: extend partial bindings one pattern at a time.
         let mut solutions: Vec<Binding> = vec![vec![None; layout.len()]];
-        for &pi in &plan.order {
+        for (k, &pi) in plan.order.iter().enumerate() {
             // Cooperative cancellation: bail between join patterns (short-circuit
             // to empty; the Result-returning caller turns this into Cancelled).
             if self.cancelled() {
                 return Vec::new();
             }
             let plan = &plans[pi];
+            // The pushed conjuncts this step binds the last variable of.
+            let checks = sched.as_ref().map_or(&[][..], |s| s.at_step(k));
             let mut next = Vec::new();
             for (i, binding) in solutions.iter().enumerate() {
                 // ... and once per batch of bindings within one pattern, so
@@ -4278,7 +4312,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 if i % 64 == 63 && self.cancelled() {
                     return Vec::new();
                 }
+                let from = next.len();
                 self.extend(binding, plan, &candidates, &mut next);
+                if let Some(sched) = &sched {
+                    // A stable compaction of this binding's extensions.
+                    self.retain_pushed(&mut next, from, sched, checks);
+                }
             }
             solutions = next;
             if solutions.is_empty() {
@@ -4316,6 +4355,29 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         str_constraints: &HashMap<usize, Vec<String>>,
         restricted: bool,
     ) -> PreparedBgp {
+        self.prepare_bgp_est(
+            tps,
+            layout,
+            str_constraints,
+            &FilterEstimates::default(),
+            restricted,
+        )
+    }
+
+    /// [`prepare_bgp_for`](Self::prepare_bgp_for) for a BGP into which a
+    /// FILTER is pushed (module `filter_push`): its plan is chosen with the
+    /// filter `estimates` (see the optimizer's filter estimates) and cached
+    /// under a key of the patterns and the estimates; the plan the patterns
+    /// get without estimates is still chosen first and cached under their
+    /// plain key, as before. With no estimates this is `prepare_bgp_for`.
+    fn prepare_bgp_est(
+        &self,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        str_constraints: &HashMap<usize, Vec<String>>,
+        estimates: &FilterEstimates,
+        restricted: bool,
+    ) -> PreparedBgp {
         // Compile patterns; a missing constant ⇒ the conjunction is empty.
         let mut plans = Vec::with_capacity(tps.len());
         for tp in tps {
@@ -4332,10 +4394,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `constant_star`), so it needs no plan search — nor the counts the
         // search asks for. Any other plan is memoised (gStore `plan_cache`).
         let star = plans.len() <= 3 && constant_star(&plans) && !plain_plans();
+        let plain_key = plans_key(&plans);
+        let key = if estimates.is_empty() {
+            plain_key
+        } else {
+            estimated_plans_key(plain_key, estimates)
+        };
         let cached = if star {
             None
         } else {
-            self.plan_cache.borrow().get(&plans_key(&plans)).cloned()
+            self.plan_cache.borrow().get(&key).cloned()
         };
         let fixed_plan = star || plans.len() == 1 || cached.is_some();
 
@@ -4371,16 +4439,45 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // The search of a large BGP is bounded and polls the cancel
             // check (review query#13); a plan it cut short is not cached —
             // the caller reports the cancel.
-            let plan =
-                optimizer::optimize_until(&plans, &counts, &candidates, layout.len(), &|| {
-                    self.cancelled()
-                });
-            if !self.cancelled() {
-                self.plan_cache
-                    .borrow_mut()
-                    .insert(plans_key(&plans), plan.clone());
+            let stop = || self.cancelled();
+            let cached_plain = self.plan_cache.borrow().get(&plain_key).cloned();
+            let plain = match cached_plain {
+                Some(plan) => plan,
+                None => {
+                    let plan = optimizer::optimize_until(
+                        &plans,
+                        &counts,
+                        &candidates,
+                        layout.len(),
+                        &stop,
+                    );
+                    if !self.cancelled() {
+                        self.plan_cache.borrow_mut().insert(plain_key, plan.clone());
+                    }
+                    plan
+                }
+            };
+            if estimates.is_empty() {
+                plain
+            } else {
+                // A second search with the filter estimates, kept within
+                // the scan bound (`FilterPushdown::Unbounded` drops it).
+                let limit = filter_push::estimate_scan_limit().unwrap_or(f64::INFINITY);
+                let plan = optimizer::optimize_estimated_until(
+                    &plans,
+                    &counts,
+                    &candidates,
+                    layout.len(),
+                    estimates,
+                    limit,
+                    plain,
+                    &stop,
+                );
+                if !self.cancelled() {
+                    self.plan_cache.borrow_mut().insert(key, plan.clone());
+                }
+                plan
             }
-            plan
         };
         PreparedBgp::Plan(topk::BgpPlan {
             plans,
@@ -4509,13 +4606,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Execute a binary-join tree: each `Leaf` scans its pattern from scratch and
     /// each `Join` hash-joins the two sub-results on their shared variables.
-    /// Returns the bindings and the set of variable indices they bind.
+    /// Returns the bindings and the set of variable indices they bind. The
+    /// FILTER conjuncts `sched` places at a node (module `filter_push`) are
+    /// checked on its rows before they are joined further.
     fn eval_join_tree(
         &self,
         tree: &JoinTree,
         plans: &[PatPlan],
         cands: &Candidates,
         layout: &VarLayout,
+        sched: Option<&Schedule<'_>>,
     ) -> (Vec<Binding>, Vec<usize>) {
         match tree {
             JoinTree::Leaf(i) => {
@@ -4523,16 +4623,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let empty = vec![None; layout.len()];
                 let mut out = Vec::new();
                 self.extend(&empty, plan, cands, &mut out);
+                if let Some(sched) = sched {
+                    self.retain_at_node(&mut out, sched, filter_push::tree_mask(tree));
+                }
                 (out, optimizer::plan_vars(plan))
             }
             JoinTree::Join(l, r) => {
-                let (lb, lv) = self.eval_join_tree(l, plans, cands, layout);
+                let (lb, lv) = self.eval_join_tree(l, plans, cands, layout, sched);
                 if lb.is_empty() {
                     return (Vec::new(), lv);
                 }
-                let (rb, rv) = self.eval_join_tree(r, plans, cands, layout);
-                let joined = join_sets(&lb, &lv, &rb, &rv);
+                let (rb, rv) = self.eval_join_tree(r, plans, cands, layout, sched);
+                let mut joined = join_sets(&lb, &lv, &rb, &rv);
                 self.note_bindings(joined.len());
+                if let Some(sched) = sched {
+                    self.retain_at_node(&mut joined, sched, filter_push::tree_mask(tree));
+                }
                 let mut vars = lv;
                 for v in rv {
                     if !vars.contains(&v) {
@@ -8636,6 +8742,19 @@ fn plans_key(plans: &[PatPlan]) -> u64 {
             }
         }
     }
+    h.finish()
+}
+
+/// The plan-cache key of compiled patterns of plain key `plain`
+/// ([`plans_key`]) whose plan is chosen with filter `estimates`: a hash of
+/// both under a tag of its own, apart from the plain keys, so such a plan
+/// is reused only for the same patterns under the same estimates.
+fn estimated_plans_key(plain: u64, estimates: &FilterEstimates) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    0xF1u8.hash(&mut h);
+    plain.hash(&mut h);
+    estimates.hash(&mut h);
     h.finish()
 }
 

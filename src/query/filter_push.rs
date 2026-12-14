@@ -1,0 +1,1041 @@
+//! FILTER pushdown: the conjuncts of a FILTER over a BGP checked inside the
+//! BGP's joins, as soon as their variables are bound — the same solutions,
+//! in the same order, for less work.
+//!
+//! A FILTER used to be applied after its BGP had been joined in full: a
+//! selective `FILTER(?y = 1994 && ?r >= 8)` over three patterns still paid
+//! for extending every partial solution by every pattern. Here the FILTER is
+//! split into its top-level `&&` conjuncts, and each conjunct that can move
+//! is checked on the partial solutions of the first join step that binds
+//! all its variables.
+//!
+//! # Which conjuncts move
+//!
+//! A conjunct is *pushed* when its value depends only on the variables it
+//! mentions ([`Evaluator::expr_pushable`]: variables, constants, `&&`,
+//! `||`, `!`, unary and arithmetic operators, comparisons, `IN`, XSD casts
+//! and the pure built-ins of `PURE_BUILTINS` — never `EXISTS`, an
+//! aggregate, `RAND`, `NOW`, `UUID`, `STRUUID`, `BNODE`, a graph built-in,
+//! a user function, `PFN` or an advanced graph function) and every variable
+//! it mentions is one the BGP's patterns bind. A BGP binds each of its
+//! variables in every solution, so once a partial solution binds a
+//! conjunct's variables, the conjunct has the value there it would have on
+//! every complete solution extending it: dropping the partial solution
+//! drops exactly the complete solutions the FILTER would drop, and the
+//! others keep their order (the joins emit the extensions of each partial
+//! solution in turn; the drop is a stable compaction).
+//!
+//! Nothing is pushed — the FILTER is evaluated after the BGP, exactly as
+//! before — when the BGP has a mixed predicate variable
+//! (`VarLayout::pred_alias`), when a conjunct that would stay behind is
+//! volatile (`expr_is_volatile`: evaluated on fewer solutions, a `RAND()`
+//! would give the survivors other values), or when pushdown is off
+//! ([`filter_pushdown_on_this_thread`]). The conjuncts that do not move
+//! stay at the end, per FILTER expression and in their order, each
+//! expression's remaining conjuncts all evaluated as `&&` evaluates them —
+//! on the solutions the pushed ones let through. So an error only such a
+//! conjunct raises (an `EXISTS` whose pattern holds a failing `SERVICE`) is
+//! no longer reported for a solution a pushed conjunct rejects, which
+//! `&&`'s semantics allow (false `&&` error is false).
+//!
+//! # Where they are checked
+//!
+//! * **Left-deep plan** (both executors): after the first step whose
+//!   patterns cover the conjunct's variables (a conjunct without variables:
+//!   after the first step) — the materializing pipeline compacts each
+//!   partial solution's new rows, the streaming executor checks a row
+//!   before going deeper.
+//! * **Bushy plan**: at every *lowest* node of the join tree covering the
+//!   conjunct — a node covers it when its leaves' patterns bind all its
+//!   variables, and a node is lowest when neither child covers it (a
+//!   conjunct of one variable that two leaves bind is checked at both
+//!   leaves). The materializing evaluator filters a node's rows before they
+//!   are joined further; the streaming executor checks the rows of its
+//!   streamed left operands and of the joins, and the materialized right
+//!   operands are filtered as the materializing evaluator does.
+//! * **FILTER over BIND** (`FILTER(...)` over `BIND(e AS ?k)` over a BGP,
+//!   or a chain of BINDs over one): the pushed-to-be conjuncts that do not
+//!   mention `?k` move below the BIND (and so into the BGP), when `e` is
+//!   pushable itself and no conjunct is volatile; the BIND then extends
+//!   only the solutions that pass them. The conjuncts mentioning `?k` stay
+//!   above it.
+//! * **Sideways information passing** (`sip`): a restricted BGP under a
+//!   FILTER gets the same pushdown, with the same plan as its full
+//!   evaluation.
+//!
+//! # Filter estimates
+//!
+//! The pushed conjuncts that compare a BGP variable with a constant (`=`,
+//! `sameTerm`, `IN`, `<`, `<=`, `>`, `>=`) are handed to the optimizer as
+//! [`FilterEstimates`] (see the optimizer's module docs: a step costs its
+//! unfiltered output and passes on the estimated survivors; a plan chosen
+//! with them is kept only within a bound on the triples it scans in full).
+//! They are part of the plan cache's key; the plan chosen without them is
+//! cached under the plain key as before, so a BGP with the same patterns
+//! elsewhere in the query reuses the same plan it would have reused before.
+//! Both executors, DP-B's solution positions and the restricted evaluation
+//! prepare the BGP with the same estimates, so they run the same plan.
+//!
+//! The estimates can change a BGP's plan, and so the order of its
+//! solutions — the one order change of this module. It happens only where
+//! all of these hold: the FILTER is directly over a BGP, or over a chain
+//! of BINDs of pushable expressions over one (not an OPTIONAL's own
+//! FILTER, its left-join condition), and none of its conjuncts is
+//! volatile; the BGP has at least two patterns, is not a constant star of
+//! up to three patterns and has no mixed predicate variable; a pushed
+//! conjunct compares a BGP variable with a constant as above; and the
+//! estimates pick another plan within the scan bound. The BGP's solutions
+//! are then the same, in another order — and so is what follows from
+//! their order: the order of the query's solutions where `ORDER BY` does
+//! not fix it (all of them without `ORDER BY`, ties with it), the rows a
+//! `LIMIT` / `OFFSET` slice keeps (also a sub-SELECT's), the order of
+//! `GROUP BY` groups and the values of `GROUP_CONCAT` and `SAMPLE`, each
+//! as valid under SPARQL as before.
+
+use super::topk::{Flow, Sink};
+use super::*;
+
+/// How FILTERs are pushed into BGPs on this thread
+/// ([`filter_pushdown_on_this_thread`]). A test and benchmark hook, not an
+/// API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPushdown {
+    /// Never: every FILTER runs after its pattern (the behaviour before).
+    Off,
+    /// Conjuncts pushed (into BGPs and below BINDs), no filter estimates:
+    /// every plan is the one chosen without FILTERs.
+    Push,
+    /// Pushed, with filter estimates within the scan bound (the default).
+    On,
+    /// Pushed, with filter estimates and no scan bound (a plan chosen with
+    /// the estimates is always kept).
+    Unbounded,
+}
+
+thread_local! {
+    /// See [`filter_pushdown_on_this_thread`].
+    static PUSHDOWN: std::cell::Cell<FilterPushdown> =
+        const { std::cell::Cell::new(FilterPushdown::On) };
+}
+
+/// Set the [`FilterPushdown`] of this thread until the returned guard is
+/// dropped (the previous mode is then restored). A test hook: the
+/// differential tests compare the modes.
+#[doc(hidden)]
+pub fn filter_pushdown_on_this_thread(mode: FilterPushdown) -> FilterPushdownGuard {
+    FilterPushdownGuard {
+        previous: PUSHDOWN.with(|m| m.replace(mode)),
+    }
+}
+
+/// Restores the previous [`FilterPushdown`] of this thread when dropped
+/// ([`filter_pushdown_on_this_thread`]).
+#[doc(hidden)]
+#[must_use = "the mode is restored when the guard is dropped"]
+pub struct FilterPushdownGuard {
+    previous: FilterPushdown,
+}
+
+impl Drop for FilterPushdownGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        let _ = PUSHDOWN.try_with(|m| m.set(previous));
+    }
+}
+
+/// The [`FilterPushdown`] of this thread.
+fn mode() -> FilterPushdown {
+    PUSHDOWN
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(FilterPushdown::On)
+}
+
+/// The bound on a plan chosen with filter estimates
+/// ([`ESTIMATE_SCAN_LIMIT`](optimizer::ESTIMATE_SCAN_LIMIT)); `None` under
+/// [`FilterPushdown::Unbounded`].
+pub(super) fn estimate_scan_limit() -> Option<f64> {
+    (mode() != FilterPushdown::Unbounded).then_some(optimizer::ESTIMATE_SCAN_LIMIT)
+}
+
+/// The built-ins whose value depends on their arguments only (sorted, for a
+/// binary search): no per-query or per-call state (`NOW`, `RAND`, `BNODE`,
+/// `UUID`, `STRUUID`) and no graph computation (the graph built-ins).
+const PURE_BUILTINS: &[&str] = &[
+    "ABS",
+    "BOUND",
+    "CEIL",
+    "COALESCE",
+    "CONCAT",
+    "CONTAINALL",
+    "CONTAINANY",
+    "CONTAINS",
+    "DATATYPE",
+    "DAY",
+    "ENCODE_FOR_URI",
+    "FLOOR",
+    "HOURS",
+    "IF",
+    "IRI",
+    "ISBLANK",
+    "ISIRI",
+    "ISLITERAL",
+    "ISNUMERIC",
+    "ISURI",
+    "LANG",
+    "LANGMATCHES",
+    "LCASE",
+    "MD5",
+    "MINUTES",
+    "MONTH",
+    "REGEX",
+    "REPLACE",
+    "ROUND",
+    "SAMETERM",
+    "SECONDS",
+    "SHA1",
+    "SHA256",
+    "SHA384",
+    "SHA512",
+    "SIMILARITY",
+    "STR",
+    "STRAFTER",
+    "STRBEFORE",
+    "STRDT",
+    "STRENDS",
+    "STRLANG",
+    "STRLEN",
+    "STRSTARTS",
+    "SUBSTR",
+    "TIMEZONE",
+    "TZ",
+    "UCASE",
+    "URI",
+    "YEAR",
+];
+
+/// The FILTER conjuncts of one pattern, by the FILTER expression they come
+/// from: each inner list is one expression's top-level `&&` operands, left
+/// to right (evaluating them all and requiring each to be true is
+/// evaluating the expression).
+type Groups<'f> = Vec<Vec<&'f Expr>>;
+
+/// The top-level `&&` operands of `e`, left to right.
+fn conjuncts<'f>(e: &'f Expr, out: &mut Vec<&'f Expr>) {
+    match e {
+        Expr::And(a, b) => {
+            conjuncts(a, out);
+            conjuncts(b, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// The conjuncts of the FILTER expressions `filters` (see [`Groups`]).
+fn groups_of(filters: &[Expr]) -> Groups<'_> {
+    filters
+        .iter()
+        .map(|f| {
+            let mut c = Vec::new();
+            conjuncts(f, &mut c);
+            c
+        })
+        .collect()
+}
+
+/// The variable indices `e` mentions (`None` when one is not in the
+/// layout).
+fn expr_var_indices(e: &Expr, layout: &VarLayout) -> Option<Vec<usize>> {
+    let mut names = Vec::new();
+    expr_vars(e, &mut names);
+    let mut vars = Vec::with_capacity(names.len());
+    for name in names {
+        let v = *layout.index.get(&name)?;
+        if !vars.contains(&v) {
+            vars.push(v);
+        }
+    }
+    Some(vars)
+}
+
+/// Whether `e` mentions variable `name` (outside nested patterns).
+fn mentions(e: &Expr, name: &str) -> bool {
+    let mut names = Vec::new();
+    expr_vars(e, &mut names);
+    names.iter().any(|n| n == name)
+}
+
+/// What the FILTER conjuncts left at the end of a BGP are.
+enum Rest<'f> {
+    /// The FILTER expressions as written (nothing was pushed).
+    Whole(&'f [Expr]),
+    /// Per FILTER expression, its conjuncts not pushed (see [`Groups`]).
+    Groups(Groups<'f>),
+}
+
+/// A FILTER over a BGP split for pushdown (see the [module docs](self)).
+pub(super) struct BgpFilter<'f> {
+    /// The pushed conjuncts, each with the variables it mentions.
+    pushed: Vec<(&'f Expr, Vec<usize>)>,
+    /// What is checked on the BGP's complete solutions.
+    rest: Rest<'f>,
+    /// The pushed conjuncts the optimizer can estimate.
+    pub(super) estimates: FilterEstimates,
+}
+
+impl BgpFilter<'_> {
+    /// Whether no conjunct is pushed.
+    pub(super) fn is_inert(&self) -> bool {
+        self.pushed.is_empty()
+    }
+
+    /// Where each pushed conjunct is checked under the plan `exec` of the
+    /// compiled patterns `plans` (see the [module docs](self)).
+    pub(super) fn schedule<'b>(
+        &'b self,
+        plans: &[PatPlan],
+        exec: &ExecPlan,
+        layout: &'b VarLayout,
+    ) -> Schedule<'b> {
+        let mut sched = Schedule {
+            filter: self,
+            layout,
+            steps: Vec::new(),
+            nodes: Vec::new(),
+        };
+        if self.pushed.is_empty() {
+            return sched;
+        }
+        match &exec.tree {
+            Some(tree) => {
+                for (c, (_, vars)) in self.pushed.iter().enumerate() {
+                    place_in_tree(tree, plans, vars, c, &mut sched.nodes);
+                }
+                sched.nodes.sort_unstable();
+            }
+            None => {
+                sched.steps = vec![Vec::new(); exec.order.len()];
+                let mut bound: Vec<usize> = Vec::new();
+                let mut placed = vec![false; self.pushed.len()];
+                for (k, &pi) in exec.order.iter().enumerate() {
+                    for v in optimizer::plan_vars(&plans[pi]) {
+                        if !bound.contains(&v) {
+                            bound.push(v);
+                        }
+                    }
+                    for (c, (_, vars)) in self.pushed.iter().enumerate() {
+                        if !placed[c] && vars.iter().all(|v| bound.contains(v)) {
+                            placed[c] = true;
+                            sched.steps[k].push(c);
+                        }
+                    }
+                }
+                // Every variable of a pushed conjunct is the BGP's: covered
+                // by the last step at the latest.
+                if let Some(last) = sched.steps.last_mut() {
+                    for (c, done) in placed.iter().enumerate() {
+                        if !done {
+                            last.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        sched
+    }
+}
+
+/// Record conjunct `c` (variables `vars`) at the lowest nodes of `tree`
+/// covering it (see the [module docs](self)), keyed by each node's leaf
+/// mask.
+fn place_in_tree(
+    tree: &JoinTree,
+    plans: &[PatPlan],
+    vars: &[usize],
+    c: usize,
+    out: &mut Vec<(u64, usize)>,
+) {
+    if let JoinTree::Join(l, r) = tree {
+        let (cl, cr) = (covers(l, plans, vars), covers(r, plans, vars));
+        if cl {
+            place_in_tree(l, plans, vars, c, out);
+        }
+        if cr {
+            place_in_tree(r, plans, vars, c, out);
+        }
+        if cl || cr {
+            return;
+        }
+    }
+    out.push((tree_mask(tree), c));
+}
+
+/// Whether the patterns of `tree`'s leaves bind every variable of `vars`.
+fn covers(tree: &JoinTree, plans: &[PatPlan], vars: &[usize]) -> bool {
+    let mut leaves = Vec::new();
+    tree_leaf_list(tree, &mut leaves);
+    vars.iter().all(|v| {
+        leaves
+            .iter()
+            .any(|&i| optimizer::plan_vars(&plans[i]).contains(v))
+    })
+}
+
+/// The leaves of `tree`, left to right.
+fn tree_leaf_list(tree: &JoinTree, out: &mut Vec<usize>) {
+    match tree {
+        JoinTree::Leaf(i) => out.push(*i),
+        JoinTree::Join(l, r) => {
+            tree_leaf_list(l, out);
+            tree_leaf_list(r, out);
+        }
+    }
+}
+
+/// The patterns under a join-tree node, as a bit mask (a bushy plan has at
+/// most a few patterns).
+pub(super) fn tree_mask(tree: &JoinTree) -> u64 {
+    match tree {
+        JoinTree::Leaf(i) => 1u64.checked_shl(*i as u32).unwrap_or(0),
+        JoinTree::Join(l, r) => tree_mask(l) | tree_mask(r),
+    }
+}
+
+/// Where the pushed conjuncts of a [`BgpFilter`] are checked under one plan
+/// ([`BgpFilter::schedule`]).
+pub(super) struct Schedule<'b> {
+    filter: &'b BgpFilter<'b>,
+    /// The layout of the solutions the conjuncts are checked on.
+    layout: &'b VarLayout,
+    /// Left-deep: per step of the order, the conjuncts checked on the rows
+    /// it produces.
+    steps: Vec<Vec<usize>>,
+    /// Bushy: `(node's leaf mask, conjunct)`, sorted.
+    nodes: Vec<(u64, usize)>,
+}
+
+impl Schedule<'_> {
+    /// The conjuncts checked after step `k` of a left-deep plan.
+    pub(super) fn at_step(&self, k: usize) -> &[usize] {
+        self.steps.get(k).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether any conjunct is checked at the bushy node of leaf mask
+    /// `mask`.
+    pub(super) fn checks_node(&self, mask: u64) -> bool {
+        let at = self.nodes.partition_point(|&(m, _)| m < mask);
+        self.nodes.get(at).is_some_and(|&(m, _)| m == mask)
+    }
+
+    /// The conjuncts checked at the bushy node of leaf mask `mask`.
+    fn at_node(&self, mask: u64) -> impl Iterator<Item = usize> + '_ {
+        let at = self.nodes.partition_point(|&(m, _)| m < mask);
+        self.nodes[at..]
+            .iter()
+            .take_while(move |&&(m, _)| m == mask)
+            .map(|&(_, c)| c)
+    }
+}
+
+/// Keep the rows of `rows[from..]` that `keep` accepts, in their order
+/// (the rows before `from` stay).
+fn retain_tail(rows: &mut Vec<Binding>, from: usize, mut keep: impl FnMut(&Binding) -> bool) {
+    let mut w = from;
+    for r in from..rows.len() {
+        if keep(&rows[r]) {
+            rows.swap(w, r);
+            w += 1;
+        }
+    }
+    rows.truncate(w);
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// Whether the value of `e` depends only on the values of the variables
+    /// it mentions, so it may be evaluated earlier, on fewer solutions,
+    /// without changing any result (see the [module docs](self)).
+    pub(super) fn expr_pushable(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(_) | Expr::Const(_) => true,
+            Expr::Or(a, b) | Expr::And(a, b) | Expr::Arith(_, a, b) | Expr::Compare(_, a, b) => {
+                self.expr_pushable(a) && self.expr_pushable(b)
+            }
+            Expr::Not(a) | Expr::Unary(_, a) => self.expr_pushable(a),
+            Expr::In { expr, list, .. } => {
+                self.expr_pushable(expr) && list.iter().all(|x| self.expr_pushable(x))
+            }
+            Expr::Builtin(name, args) => {
+                PURE_BUILTINS.binary_search(&name.as_str()).is_ok()
+                    && args.iter().all(|x| self.expr_pushable(x))
+            }
+            // XSD casts; any other IRI names a legacy graph built-in or a
+            // user function.
+            Expr::IriCall { iri, args } => {
+                rs_function_name(iri).is_none()
+                    && XsdCast::from_iri(iri).is_some()
+                    && args.iter().all(|x| self.expr_pushable(x))
+            }
+            Expr::Exists(..) | Expr::Aggregate { .. } | Expr::GraphFn { .. } | Expr::Pfn { .. } => {
+                false
+            }
+        }
+    }
+
+    /// The pushdown of FILTER `groups` over the BGP `tps` (see the
+    /// [module docs](self)); `whole`: the FILTER expressions `groups` were
+    /// taken from, when they are directly over the BGP.
+    fn bgp_filter<'f>(
+        &self,
+        whole: Option<&'f [Expr]>,
+        groups: Groups<'f>,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+    ) -> BgpFilter<'f> {
+        let inert = |groups: Groups<'f>| BgpFilter {
+            pushed: Vec::new(),
+            rest: match whole {
+                Some(filters) => Rest::Whole(filters),
+                None => Rest::Groups(groups),
+            },
+            estimates: FilterEstimates::default(),
+        };
+        let mode = mode();
+        if mode == FilterPushdown::Off {
+            return inert(groups);
+        }
+        // The BGP's variables; a mixed predicate variable runs the mixed
+        // pipeline, which checks nothing early.
+        let mut bgp_vars = Vec::new();
+        for tp in tps {
+            for (pt, pred) in [
+                (&tp.subject, false),
+                (&tp.predicate, true),
+                (&tp.object, false),
+            ] {
+                let Some(name) = pt.as_var() else { continue };
+                let Some(&v) = layout.index.get(name) else {
+                    continue;
+                };
+                if pred && layout.pred_alias.contains_key(&v) {
+                    return inert(groups);
+                }
+                if !bgp_vars.contains(&v) {
+                    bgp_vars.push(v);
+                }
+            }
+        }
+        let mut pushed = Vec::new();
+        let mut rest: Groups<'f> = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let mut stays = Vec::new();
+            for &c in group {
+                let vars = self
+                    .expr_pushable(c)
+                    .then(|| expr_var_indices(c, layout))
+                    .flatten()
+                    .filter(|vars| vars.iter().all(|v| bgp_vars.contains(v)));
+                match vars {
+                    Some(vars) => pushed.push((c, vars)),
+                    None => stays.push(c),
+                }
+            }
+            if !stays.is_empty() {
+                rest.push(stays);
+            }
+        }
+        // A volatile conjunct left behind would run on fewer solutions.
+        if pushed.is_empty() || rest.iter().flatten().any(|c| self.expr_is_volatile(c)) {
+            return inert(groups);
+        }
+        let mut estimates = FilterEstimates::default();
+        if mode != FilterPushdown::Push {
+            for (c, _) in &pushed {
+                note_estimate(c, layout, &mut estimates);
+            }
+        }
+        BgpFilter {
+            pushed,
+            rest: Rest::Groups(rest),
+            estimates,
+        }
+    }
+
+    /// Whether every conjunct `bf` pushes holds on `b`.
+    pub(super) fn all_pushed_hold(
+        &self,
+        bf: &BgpFilter<'_>,
+        b: &Binding,
+        layout: &VarLayout,
+    ) -> bool {
+        bf.pushed
+            .iter()
+            .all(|(c, _)| self.eval_ebv(c, b, layout) == Some(true))
+    }
+
+    /// Whether the conjuncts `which` of `sched` hold on `b`.
+    pub(super) fn pushed_hold(
+        &self,
+        sched: &Schedule<'_>,
+        which: impl IntoIterator<Item = usize>,
+        b: &Binding,
+    ) -> bool {
+        which
+            .into_iter()
+            .all(|c| self.eval_ebv(sched.filter.pushed[c].0, b, sched.layout) == Some(true))
+    }
+
+    /// Whether the conjuncts `sched` checks at the bushy node of leaf mask
+    /// `mask` hold on `b`.
+    pub(super) fn node_holds(&self, sched: &Schedule<'_>, mask: u64, b: &Binding) -> bool {
+        self.pushed_hold(sched, sched.at_node(mask), b)
+    }
+
+    /// Keep the rows of `rows[from..]` the conjuncts `which` of `sched`
+    /// hold on, in order — none once the query is cancelled (polled every
+    /// 1024 rows; the caller reports it).
+    pub(super) fn retain_pushed(
+        &self,
+        rows: &mut Vec<Binding>,
+        from: usize,
+        sched: &Schedule<'_>,
+        which: &[usize],
+    ) {
+        if which.is_empty() {
+            return;
+        }
+        let mut seen = 0usize;
+        let mut stopped = false;
+        retain_tail(rows, from, |b| {
+            seen += 1;
+            if stopped || (seen.is_multiple_of(1024) && self.cancelled()) {
+                stopped = true;
+                return false;
+            }
+            self.pushed_hold(sched, which.iter().copied(), b)
+        });
+    }
+
+    /// [`retain_pushed`](Self::retain_pushed) at the bushy node of leaf
+    /// mask `mask`.
+    pub(super) fn retain_at_node(&self, rows: &mut Vec<Binding>, sched: &Schedule<'_>, mask: u64) {
+        if !sched.checks_node(mask) {
+            return;
+        }
+        let which: Vec<usize> = sched.at_node(mask).collect();
+        self.retain_pushed(rows, 0, sched, &which);
+    }
+
+    /// Whether the conjuncts of FILTER `groups` hold on `b`: each
+    /// expression's conjuncts all evaluated (as `&&` evaluates them), the
+    /// expressions in turn until one fails.
+    fn groups_hold(&self, groups: &[Vec<&Expr>], b: &Binding, layout: &VarLayout) -> bool {
+        groups.iter().all(|group| {
+            let mut holds = true;
+            for c in group {
+                if self.eval_ebv(c, b, layout) != Some(true) {
+                    holds = false;
+                }
+            }
+            holds
+        })
+    }
+
+    /// Whether what `bf` leaves for the end holds on the complete solution
+    /// `b`.
+    pub(super) fn rest_holds(&self, bf: &BgpFilter<'_>, b: &Binding, layout: &VarLayout) -> bool {
+        match &bf.rest {
+            Rest::Whole(filters) => filters
+                .iter()
+                .all(|f| self.eval_ebv(f, b, layout) == Some(true)),
+            Rest::Groups(groups) => self.groups_hold(groups, b, layout),
+        }
+    }
+
+    /// Keep the solutions of `rows` FILTER `groups` holds on (cooperative
+    /// cancellation as [`retain_filtered`](Self::retain_filtered)).
+    fn retain_groups(&self, rows: &mut Vec<Binding>, groups: &[Vec<&Expr>], layout: &VarLayout) {
+        if groups.is_empty() {
+            return;
+        }
+        rows.retain(|b| !self.cancelled() && self.groups_hold(groups, b, layout));
+    }
+
+    /// Keep the complete solutions `rows` of a BGP what `bf` leaves for the
+    /// end holds on.
+    fn retain_rest(&self, rows: &mut Vec<Binding>, bf: &BgpFilter<'_>, layout: &VarLayout) {
+        match &bf.rest {
+            Rest::Whole(filters) => self.retain_filtered(rows, filters, layout),
+            Rest::Groups(groups) => self.retain_groups(rows, groups, layout),
+        }
+    }
+
+    /// BIND `expr AS var` on each solution of `rows` (the `Extend`
+    /// evaluation).
+    pub(super) fn apply_bind(
+        &self,
+        rows: &mut [Binding],
+        var: &str,
+        expr: &Expr,
+        layout: &VarLayout,
+    ) {
+        let vi = layout.index[var];
+        for b in rows {
+            self.bind_one(b, vi, expr, layout);
+        }
+    }
+
+    /// BIND `expr` into slot `vi` of one solution: each solution is one of
+    /// its own for `BNODE(str)`; an error or unbound value leaves the
+    /// variable unbound (no row drop).
+    pub(super) fn bind_one(&self, b: &mut Binding, vi: usize, expr: &Expr, layout: &VarLayout) {
+        let _solution = self.ctx.solution_scope();
+        if let Some(id) = self.eval_id(expr, b, layout) {
+            b[vi] = Some(id);
+        }
+    }
+
+    /// The FILTER `groups` over `BIND(expr AS var)` split into the
+    /// conjuncts that move below the BIND and those that stay above it
+    /// (see the [module docs](self)) — `None` when none moves.
+    fn below_bind<'f>(
+        &self,
+        groups: &Groups<'f>,
+        var: &str,
+        expr: &Expr,
+    ) -> Option<(Groups<'f>, Groups<'f>)> {
+        if mode() == FilterPushdown::Off
+            || !self.expr_pushable(expr)
+            || groups.iter().flatten().any(|c| self.expr_is_volatile(c))
+        {
+            return None;
+        }
+        let mut below = Vec::new();
+        let mut above = Vec::with_capacity(groups.len());
+        for group in groups {
+            let (down, up): (Vec<&Expr>, Vec<&Expr>) = group
+                .iter()
+                .partition(|c| self.expr_pushable(c) && !mentions(c, var));
+            if !down.is_empty() {
+                below.push(down);
+            }
+            if !up.is_empty() {
+                above.push(up);
+            }
+        }
+        (!below.is_empty()).then_some((below, above))
+    }
+
+    /// Prepare the BGP `tps` under the pushdown `bf` (its estimates), as the
+    /// full evaluation does; `restricted`: see
+    /// [`prepare_bgp_for`](Self::prepare_bgp_for).
+    pub(super) fn prepare_filtered_bgp(
+        &self,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        str_constraints: &HashMap<usize, Vec<String>>,
+        bf: &BgpFilter<'_>,
+        restricted: bool,
+    ) -> PreparedBgp {
+        self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, restricted)
+    }
+
+    /// The pushdown of the FILTER expressions `filters` directly over the
+    /// BGP `tps`, and the string constraints its full evaluation uses.
+    pub(super) fn direct_bgp_filter<'f>(
+        &self,
+        filters: &'f [Expr],
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+    ) -> (BgpFilter<'f>, HashMap<usize, Vec<String>>) {
+        let bf = self.bgp_filter(Some(filters), groups_of(filters), tps, layout);
+        let cons = self.filter_string_constraints(filters, layout);
+        (bf, cons)
+    }
+
+    /// `FILTER(filters)` over `inner`: its solutions, as
+    /// [`eval_pattern`](Self::eval_pattern) returns them (see the
+    /// [module docs](self)).
+    pub(super) fn eval_filter(
+        &self,
+        filters: &[Expr],
+        inner: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Vec<Binding> {
+        match inner {
+            GraphPattern::Bgp(tps) => {
+                // Mandatory-substring constraints (CONTAINS/STRSTARTS/…)
+                // prune candidates through the StringIndex before the join.
+                let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false);
+                let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
+                self.retain_rest(&mut rows, &bf, layout);
+                rows
+            }
+            GraphPattern::Extend(x, var, expr) => {
+                let groups = groups_of(filters);
+                match self.below_bind(&groups, var, expr) {
+                    Some((below, above)) => {
+                        let mut rows = self.eval_filtered_groups(below, x, layout);
+                        self.apply_bind(&mut rows, var, expr, layout);
+                        self.retain_groups(&mut rows, &above, layout);
+                        rows
+                    }
+                    None => {
+                        let mut rows = self.eval_pattern(inner, layout);
+                        self.retain_filtered(&mut rows, filters, layout);
+                        rows
+                    }
+                }
+            }
+            _ => {
+                let mut rows = self.eval_pattern(inner, layout);
+                self.retain_filtered(&mut rows, filters, layout);
+                rows
+            }
+        }
+    }
+
+    /// FILTER `groups` moved below a BIND, over `inner` (a BGP or another
+    /// BIND): its solutions, as `eval_pattern` of `inner` filtered by them.
+    /// No string constraints reach the BGP (as before, when the FILTER
+    /// stayed above the BIND).
+    fn eval_filtered_groups(
+        &self,
+        groups: Groups<'_>,
+        inner: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Vec<Binding> {
+        match inner {
+            GraphPattern::Bgp(tps) => {
+                let bf = self.bgp_filter(None, groups, tps, layout);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, false);
+                let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
+                self.retain_rest(&mut rows, &bf, layout);
+                rows
+            }
+            GraphPattern::Extend(x, var, expr) => match self.below_bind(&groups, var, expr) {
+                Some((below, above)) => {
+                    let mut rows = self.eval_filtered_groups(below, x, layout);
+                    self.apply_bind(&mut rows, var, expr, layout);
+                    self.retain_groups(&mut rows, &above, layout);
+                    rows
+                }
+                None => {
+                    let mut rows = self.eval_pattern(inner, layout);
+                    self.retain_groups(&mut rows, &groups, layout);
+                    rows
+                }
+            },
+            _ => {
+                let mut rows = self.eval_pattern(inner, layout);
+                self.retain_groups(&mut rows, &groups, layout);
+                rows
+            }
+        }
+    }
+
+    /// The streaming counterpart of [`eval_filter`](Self::eval_filter):
+    /// the solutions of `FILTER(filters)` over `inner`, in the same order.
+    pub(super) fn stream_filter(
+        &self,
+        filters: &[Expr],
+        inner: &GraphPattern,
+        layout: &VarLayout,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        match inner {
+            GraphPattern::Bgp(tps) => {
+                let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false);
+                self.stream_prepared_bgp(prepared, layout, Some(&bf), &mut |b| {
+                    if self.cancelled() {
+                        return ControlFlow::Break(());
+                    }
+                    if self.rest_holds(&bf, &b, layout) {
+                        sink(b)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+            }
+            GraphPattern::Extend(x, var, expr) => {
+                let groups = groups_of(filters);
+                match self.below_bind(&groups, var, expr) {
+                    Some((below, above)) => {
+                        self.stream_below_bind(below, above, x, var, expr, layout, sink)
+                    }
+                    None => self.stream_filter_plain(filters, inner, layout, sink),
+                }
+            }
+            _ => self.stream_filter_plain(filters, inner, layout, sink),
+        }
+    }
+
+    /// `FILTER(filters)` over `inner` streamed as before: `inner`'s
+    /// solutions, each checked.
+    fn stream_filter_plain(
+        &self,
+        filters: &[Expr],
+        inner: &GraphPattern,
+        layout: &VarLayout,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        self.stream_pattern(inner, layout, &mut |b| {
+            if self.cancelled() {
+                return ControlFlow::Break(());
+            }
+            if filters
+                .iter()
+                .all(|f| self.eval_ebv(f, &b, layout) == Some(true))
+            {
+                sink(b)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    }
+
+    /// Stream `BIND(expr AS var)` over `x` with the FILTER conjuncts
+    /// `below` moved below it and `above` checked after it.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_below_bind(
+        &self,
+        below: Groups<'_>,
+        above: Groups<'_>,
+        x: &GraphPattern,
+        var: &str,
+        expr: &Expr,
+        layout: &VarLayout,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        let vi = layout.index[var];
+        self.stream_filtered_groups(below, x, layout, &mut |mut b| {
+            self.bind_one(&mut b, vi, expr, layout);
+            if above.is_empty() {
+                return sink(b);
+            }
+            if self.cancelled() {
+                return ControlFlow::Break(());
+            }
+            if self.groups_hold(&above, &b, layout) {
+                sink(b)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    }
+
+    /// The streaming counterpart of
+    /// [`eval_filtered_groups`](Self::eval_filtered_groups).
+    fn stream_filtered_groups(
+        &self,
+        groups: Groups<'_>,
+        inner: &GraphPattern,
+        layout: &VarLayout,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        match inner {
+            GraphPattern::Bgp(tps) => {
+                let bf = self.bgp_filter(None, groups, tps, layout);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, false);
+                self.stream_prepared_bgp(prepared, layout, Some(&bf), &mut |b| {
+                    if self.cancelled() {
+                        return ControlFlow::Break(());
+                    }
+                    if self.rest_holds(&bf, &b, layout) {
+                        sink(b)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+            }
+            GraphPattern::Extend(x, var, expr) => match self.below_bind(&groups, var, expr) {
+                Some((below, above)) => {
+                    self.stream_below_bind(below, above, x, var, expr, layout, sink)
+                }
+                None => self.stream_groups_plain(&groups, inner, layout, sink),
+            },
+            _ => self.stream_groups_plain(&groups, inner, layout, sink),
+        }
+    }
+
+    /// `inner`'s solutions streamed, each checked against FILTER `groups`.
+    fn stream_groups_plain(
+        &self,
+        groups: &[Vec<&Expr>],
+        inner: &GraphPattern,
+        layout: &VarLayout,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        self.stream_pattern(inner, layout, &mut |b| {
+            if self.cancelled() {
+                return ControlFlow::Break(());
+            }
+            if self.groups_hold(groups, &b, layout) {
+                sink(b)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    }
+
+    /// `FILTER(filters)` directly over the BGP `tps`, restricted by `r`
+    /// (sideways information passing): the same pushdown and plan as its
+    /// full evaluation, the candidates cut by `r` afterwards.
+    pub(super) fn eval_filter_restricted(
+        &self,
+        filters: &[Expr],
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        r: &Restriction,
+    ) -> Vec<Binding> {
+        let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
+        let prepared = self.prepare_bgp_restricted(tps, layout, &cons, &bf.estimates, r);
+        let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
+        self.retain_rest(&mut rows, &bf, layout);
+        rows
+    }
+}
+
+/// Record what the pushed conjunct `c` says about one variable's value, if
+/// it compares the variable with a constant (see the [module docs](self)).
+fn note_estimate(c: &Expr, layout: &VarLayout, est: &mut FilterEstimates) {
+    let var = |e: &Expr| match e {
+        Expr::Var(name) => layout.index.get(name).copied(),
+        _ => None,
+    };
+    let is_const = |e: &Expr| matches!(e, Expr::Const(_));
+    match c {
+        Expr::Compare(op, a, b) => {
+            let v = match (var(a), var(b)) {
+                (Some(v), None) if is_const(b) => v,
+                (None, Some(v)) if is_const(a) => v,
+                _ => return,
+            };
+            match op {
+                CompareOp::Eq => est.note_eq(v, 1),
+                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => est.note_range(v),
+                CompareOp::Ne => {}
+            }
+        }
+        Expr::Builtin(name, args) if name == "SAMETERM" => {
+            if let [a, b] = args.as_slice() {
+                match (var(a), var(b)) {
+                    (Some(v), None) if is_const(b) => est.note_eq(v, 1),
+                    (None, Some(v)) if is_const(a) => est.note_eq(v, 1),
+                    _ => {}
+                }
+            }
+        }
+        Expr::In {
+            expr,
+            list,
+            negated: false,
+        } if !list.is_empty() && list.iter().all(is_const) => {
+            if let Some(v) = var(expr) {
+                est.note_eq(v, u32::try_from(list.len()).unwrap_or(u32::MAX));
+            }
+        }
+        _ => {}
+    }
+}

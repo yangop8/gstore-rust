@@ -26,7 +26,10 @@
 //!   subject/object, see `VarLayout::pred_alias`) runs its left-deep order
 //!   depth first with the same id translation as `eval_mixed_pipeline`.
 //! * **FILTER, BIND, UNION, `GRAPH`** — fully (`UNION` streams its left
-//!   branch, then its right one; `GRAPH ?g` each named graph in turn).
+//!   branch, then its right one; `GRAPH ?g` each named graph in turn; the
+//!   conjuncts of a FILTER over a BGP are checked inside it before going
+//!   deeper, as the materializing executor checks them, module
+//!   `filter_push`).
 //! * **OPTIONAL, MINUS** — the left side streams; the right side is
 //!   evaluated in full once, on the first left solution — except an
 //!   OPTIONAL property path whose end point the left side binds: it is
@@ -287,7 +290,7 @@ const GO: Flow = ControlFlow::Continue(());
 const STOP: Flow = ControlFlow::Break(());
 
 /// A consumer of streamed solutions.
-type Sink<'s> = dyn FnMut(Binding) -> Flow + 's;
+pub(super) type Sink<'s> = dyn FnMut(Binding) -> Flow + 's;
 
 /// A BGP ready to run ([`Evaluator::prepare_bgp`]).
 pub(super) enum PreparedBgp {
@@ -441,27 +444,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.stream_pattern(a, layout, sink)?;
                 self.stream_pattern(b, layout, sink)
             }
+            // The conjuncts of a FILTER over a BGP (or over BINDs over one)
+            // are checked inside the BGP, as the materializing executor
+            // does (`filter_push`).
             GraphPattern::Filter(filters, inner) => {
-                let mut keep = |b: Binding| -> Flow {
-                    if self.cancelled() {
-                        return STOP;
-                    }
-                    if filters
-                        .iter()
-                        .all(|f| self.eval_ebv(f, &b, layout) == Some(true))
-                    {
-                        sink(b)
-                    } else {
-                        GO
-                    }
-                };
-                match inner.as_ref() {
-                    GraphPattern::Bgp(tps) => {
-                        let cons = self.filter_string_constraints(filters, layout);
-                        self.stream_bgp(tps, layout, &cons, &mut keep)
-                    }
-                    _ => self.stream_pattern(inner, layout, &mut keep),
-                }
+                self.stream_filter(filters, inner, layout, sink)
             }
             GraphPattern::Join(_, _) => {
                 let mut conjuncts = Vec::new();
@@ -530,7 +517,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             // depth first from `l` (see `sip`).
                             let before = self.stats().bgp_bindings;
                             let mut found = Vec::new();
-                            self.stream_left_deep(plan, 0, l.clone(), &mut |m| {
+                            self.stream_left_deep(plan, None, 0, l.clone(), &mut |m| {
                                 found.push(m);
                                 GO
                             })?;
@@ -603,14 +590,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             GraphPattern::Extend(inner, var, expr) => {
                 let vi = layout.index[var];
                 self.stream_pattern(inner, layout, &mut |mut b| {
-                    // Each solution is one of its own for `BNODE(str)` (as
-                    // the materializing executor's `BIND`).
-                    let solution = self.ctx.solution_scope();
-                    // BIND error/unbound leaves the variable unbound (no row drop).
-                    if let Some(id) = self.eval_id(expr, &b, layout) {
-                        b[vi] = Some(id);
-                    }
-                    drop(solution);
+                    // As the materializing executor's `BIND`.
+                    self.bind_one(&mut b, vi, expr, layout);
                     sink(b)
                 })
             }
@@ -978,21 +959,62 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         str_constraints: &HashMap<usize, Vec<String>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
-        match self.prepare_bgp(tps, layout, str_constraints) {
+        self.stream_prepared_bgp(
+            self.prepare_bgp(tps, layout, str_constraints),
+            layout,
+            None,
+            sink,
+        )
+    }
+
+    /// Stream a prepared BGP as [`run_bgp_with`](Self::run_bgp_with) runs
+    /// it: the conjuncts `filter` pushes into it are checked as soon as
+    /// their variables are bound, before going deeper (`filter_push`).
+    pub(super) fn stream_prepared_bgp(
+        &self,
+        prepared: PreparedBgp,
+        layout: &VarLayout,
+        filter: Option<&BgpFilter<'_>>,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        match prepared {
             PreparedBgp::Empty => GO,
-            PreparedBgp::Identity => sink(vec![None; layout.len()]),
+            PreparedBgp::Identity => {
+                let identity = vec![None; layout.len()];
+                if filter.is_some_and(|f| !self.all_pushed_hold(f, &identity, layout)) {
+                    return GO;
+                }
+                sink(identity)
+            }
             PreparedBgp::Plan(p) => {
                 // A mixed variable in predicate position: the left-deep order
                 // with id translation, as `eval_bgp_constrained` runs it.
+                // Nothing is pushed into such a BGP.
                 let mixed = mixed_slots(&p.plans, layout);
                 if !mixed.is_empty() {
                     let mut caches = MixedCaches::default();
                     let start = vec![None; layout.len()];
+                    // (`filter_push` leaves a FILTER over such a BGP whole;
+                    // were a conjunct pushed, it is checked here.)
+                    if let Some(f) = filter.filter(|f| !f.is_inert()) {
+                        return self.stream_mixed(&p, &mixed, &mut caches, 0, start, &mut |b| {
+                            if self.all_pushed_hold(f, &b, layout) {
+                                sink(b)
+                            } else {
+                                GO
+                            }
+                        });
+                    }
                     return self.stream_mixed(&p, &mixed, &mut caches, 0, start, sink);
                 }
+                let sched = filter
+                    .filter(|f| !f.is_inert())
+                    .map(|f| f.schedule(&p.plans, &p.exec, layout));
                 match &p.exec.tree {
-                    Some(tree) => self.stream_join_tree(tree, &p, layout, sink),
-                    None => self.stream_left_deep(&p, 0, vec![None; layout.len()], sink),
+                    Some(tree) => self.stream_join_tree(tree, &p, sched.as_ref(), layout, sink),
+                    None => {
+                        self.stream_left_deep(&p, sched.as_ref(), 0, vec![None; layout.len()], sink)
+                    }
                 }
             }
         }
@@ -1032,10 +1054,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The left-deep pipeline, depth first: extend `binding` by the
-    /// `depth`-th pattern of the plan, one candidate at a time.
-    fn stream_left_deep(
+    /// `depth`-th pattern of the plan, one candidate at a time, checking
+    /// the FILTER conjuncts `sched` places after that step before going
+    /// deeper.
+    pub(super) fn stream_left_deep(
         &self,
         p: &BgpPlan,
+        sched: Option<&Schedule<'_>>,
         depth: usize,
         binding: Binding,
         sink: &mut Sink<'_>,
@@ -1051,6 +1076,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // turns a predicate scan into lookups (same triples, same order).
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
+        let checks = sched.map_or(&[][..], |s| s.at_step(depth));
+        // Rows a pushed conjunct drops do not reach the next step's
+        // cancellation check: they poll it themselves.
+        let mut dropped = 0usize;
         for (s, pr, o) in self.candidate_triples_in(&binding, plan, s_cands, o_cands) {
             if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
                 continue;
@@ -1061,7 +1090,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 && unify(&mut nb, &plan.o, o)
             {
                 self.note_bindings(1);
-                self.stream_left_deep(p, depth + 1, nb, sink)?;
+                if let Some(sched) = sched.filter(|_| !checks.is_empty()) {
+                    if !self.pushed_hold(sched, checks.iter().copied(), &nb) {
+                        dropped += 1;
+                        if dropped.is_multiple_of(1024) && self.cancelled() {
+                            return STOP;
+                        }
+                        continue;
+                    }
+                }
+                self.stream_left_deep(p, sched, depth + 1, nb, sink)?;
             }
         }
         GO
@@ -1069,13 +1107,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// A bushy plan (see [`eval_join_tree`](Self::eval_join_tree)): stream
     /// the left operand, probe the right one, materialized on first use.
+    /// The FILTER conjuncts `sched` places at a node are checked on its
+    /// rows before they go on (`filter_push`), as `eval_join_tree` does.
     fn stream_join_tree(
         &self,
         tree: &JoinTree,
         p: &BgpPlan,
+        sched: Option<&Schedule<'_>>,
         layout: &VarLayout,
         sink: &mut Sink<'_>,
     ) -> Flow {
+        let mask = filter_push::tree_mask(tree);
+        let checks = sched.filter(|s| s.checks_node(mask));
         match tree {
             JoinTree::Leaf(i) => {
                 if self.cancelled() {
@@ -1085,6 +1128,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let empty = vec![None; layout.len()];
                 let s_cands = slot_candidates(&plan.s, &p.cands);
                 let o_cands = slot_candidates(&plan.o, &p.cands);
+                // Rows a pushed conjunct drops poll the cancellation
+                // check themselves (the sink polls the others).
+                let mut dropped = 0usize;
                 for (s, pr, o) in self.candidate_triples_in(&empty, plan, s_cands, o_cands) {
                     if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
                         continue;
@@ -1095,6 +1141,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         && unify(&mut nb, &plan.o, o)
                     {
                         self.note_bindings(1);
+                        if let Some(sched) = checks {
+                            if !self.node_holds(sched, mask, &nb) {
+                                dropped += 1;
+                                if dropped.is_multiple_of(1024) && self.cancelled() {
+                                    return STOP;
+                                }
+                                continue;
+                            }
+                        }
                         sink(nb)?;
                     }
                 }
@@ -1107,16 +1162,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .filter(|v| lv.contains(v))
                     .collect();
                 let mut right: Option<Probe> = None;
-                self.stream_join_tree(l, p, layout, &mut |lb| {
+                // Joined rows a pushed conjunct drops poll the cancellation
+                // check themselves (the sink polls the others).
+                let mut dropped = 0usize;
+                self.stream_join_tree(l, p, sched, layout, &mut |lb| {
                     let probe = right.get_or_insert_with(|| {
                         Probe::new(
-                            self.eval_join_tree(r, &p.plans, &p.cands, layout).0,
+                            self.eval_join_tree(r, &p.plans, &p.cands, layout, sched).0,
                             &shared,
                         )
                     });
                     probe.for_each_compatible(&lb, &mut |m| {
                         self.note_bindings(1);
-                        sink(m)
+                        match checks {
+                            Some(sched) if !self.node_holds(sched, mask, &m) => {
+                                dropped += 1;
+                                if dropped.is_multiple_of(1024) && self.cancelled() {
+                                    return STOP;
+                                }
+                                GO
+                            }
+                            _ => sink(m),
+                        }
                     })
                 })
             }
@@ -1478,12 +1545,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         // Order as the full path: by the keys, ties by the position of the
         // match in the BGP's solution sequence.
-        let cons = if filters.is_empty() {
-            HashMap::new()
-        } else {
-            self.filter_string_constraints(filters, layout)
-        };
-        let PreparedBgp::Plan(bgp) = self.prepare_bgp(tps, layout, &cons) else {
+        // The plan the executors run: with the estimates of the FILTER
+        // conjuncts pushed into the BGP (`filter_push`).
+        let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
+        let PreparedBgp::Plan(bgp) = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false)
+        else {
             return Ok(None);
         };
         let Some(positions) = self.solution_positions(&bgp, &out, layout.len()) else {
@@ -2748,7 +2814,7 @@ mod tests {
                 join(join(leaf(3), leaf(2)), join(leaf(1), leaf(0))),
             ];
             for tree in trees {
-                let full = ev.eval_join_tree(&tree, &plans, &cands, &layout).0;
+                let full = ev.eval_join_tree(&tree, &plans, &cands, &layout, None).0;
                 let p = BgpPlan {
                     plans: copy_plans(&plans),
                     cands: cands.clone(),
@@ -2757,7 +2823,7 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                 };
-                let streamed = collect(|sink| ev.stream_join_tree(&tree, &p, &layout, sink));
+                let streamed = collect(|sink| ev.stream_join_tree(&tree, &p, None, &layout, sink));
                 assert_eq!(streamed, full, "{tree:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
                 assert!(pos.windows(2).all(|w| w[0] < w[1]), "{tree:?}");
@@ -2779,8 +2845,9 @@ mod tests {
                         tree: None,
                     },
                 };
-                let streamed =
-                    collect(|sink| ev.stream_left_deep(&p, 0, vec![None; layout.len()], sink));
+                let streamed = collect(|sink| {
+                    ev.stream_left_deep(&p, None, 0, vec![None; layout.len()], sink)
+                });
                 assert_eq!(streamed, full, "{order:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
                 assert!(pos.windows(2).all(|w| w[0] < w[1]), "{order:?}");
@@ -2854,9 +2921,9 @@ mod tests {
                     tree: None,
                 },
             };
-            let left_deep = collect(|sink| ev.stream_left_deep(&bp, 0, empty.clone(), sink));
+            let left_deep = collect(|sink| ev.stream_left_deep(&bp, None, 0, empty.clone(), sink));
             assert_eq!(left_deep, want, "left-deep, round {round}");
-            let tree = collect(|sink| ev.stream_join_tree(&leaf(0), &bp, &layout, sink));
+            let tree = collect(|sink| ev.stream_join_tree(&leaf(0), &bp, None, &layout, sink));
             assert_eq!(tree, want, "join-tree leaf, round {round}");
         }
     }

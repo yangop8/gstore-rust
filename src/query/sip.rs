@@ -38,7 +38,9 @@
 //! variables every solution before the operand binds are restricted, never
 //! a predicate variable (its ids are predicate-dictionary ids), and the
 //! sets hold dictionary ids only: a synthetic id (a VALUES or BIND term not
-//! in the dictionary) never matches a stored triple.
+//! in the dictionary) never matches a stored triple. A FILTER directly over
+//! a restricted BGP is pushed into it as in its full evaluation (module
+//! `filter_push`), whose plan it keeps.
 //!
 //! # Where it applies
 //!
@@ -472,15 +474,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 rows
             }
             GraphPattern::Filter(filters, inner) if self.filters_pass_restriction(filters) => {
-                let mut rows = match inner.as_ref() {
-                    GraphPattern::Bgp(tps) => {
-                        let cons = self.filter_string_constraints(filters, layout);
-                        self.eval_bgp_restricted(tps, layout, &cons, r)
+                match inner.as_ref() {
+                    // The FILTER pushed into the BGP as in its full
+                    // evaluation, with the same plan (`filter_push`).
+                    GraphPattern::Bgp(tps) => self.eval_filter_restricted(filters, tps, layout, r),
+                    // The restriction does not pass a BIND; the FILTER over
+                    // it is evaluated as in the full evaluation (which may
+                    // push some conjuncts below the BIND).
+                    GraphPattern::Extend(..) => self.eval_pattern(gp, layout),
+                    _ => {
+                        let mut rows = self.eval_restricted(inner, layout, r);
+                        self.retain_filtered(&mut rows, filters, layout);
+                        rows
                     }
-                    _ => self.eval_restricted(inner, layout, r),
-                };
-                self.retain_filtered(&mut rows, filters, layout);
-                rows
+                }
             }
             GraphPattern::Join(_, _) => {
                 let mut conjuncts = Vec::new();
@@ -536,27 +543,30 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         str_constraints: &HashMap<usize, Vec<String>>,
         r: &Restriction,
     ) -> Vec<Binding> {
+        let none = FilterEstimates::default();
         self.run_bgp(
-            self.prepare_bgp_restricted(tps, layout, str_constraints, r),
+            self.prepare_bgp_restricted(tps, layout, str_constraints, &none, r),
             layout,
         )
     }
 
-    /// [`prepare_bgp`](Self::prepare_bgp), then `r`'s sets added to the
-    /// candidate sets of the variables in a subject or object position:
-    /// the plan is the full evaluation's, the candidates only cut its
-    /// solutions to a subsequence. A BGP with a mixed predicate variable is
-    /// left unrestricted. A plan that cannot depend on the candidate sets
-    /// is prepared without the VS-tree refinement
-    /// ([`prepare_bgp_for`](Self::prepare_bgp_for)).
+    /// [`prepare_bgp`](Self::prepare_bgp) (with the filter `estimates` of
+    /// a FILTER pushed into the BGP, as its full evaluation has them), then
+    /// `r`'s sets added to the candidate sets of the variables in a subject
+    /// or object position: the plan is the full evaluation's, the
+    /// candidates only cut its solutions to a subsequence. A BGP with a
+    /// mixed predicate variable is left unrestricted. A plan that cannot
+    /// depend on the candidate sets is prepared without the VS-tree
+    /// refinement ([`prepare_bgp_for`](Self::prepare_bgp_for)).
     pub(super) fn prepare_bgp_restricted(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
         str_constraints: &HashMap<usize, Vec<String>>,
+        estimates: &FilterEstimates,
         r: &Restriction,
     ) -> PreparedBgp {
-        let mut prepared = self.prepare_bgp_for(tps, layout, str_constraints, true);
+        let mut prepared = self.prepare_bgp_est(tps, layout, str_constraints, estimates, true);
         if let PreparedBgp::Plan(p) = &mut prepared {
             if !mixed_slots(&p.plans, layout).is_empty() {
                 return prepared;
