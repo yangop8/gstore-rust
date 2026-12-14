@@ -449,6 +449,7 @@ What the seven packages of the query-performance campaign after the IMDb benchma
 
 - Pre-existing: a plain-HTTP request sent to the TLS port holds its worker until `read_timeout` (the `400` written through `rustls` waits for the unfinished handshake); marking the socket's reads failed while the error response is written would end it at once.
 - A large `gadd` costs more per statement than a small one in both modes (2-million-triple synthetic database: 4× the statements, 5–6× the time; not profiled); `gsub` scales linearly.
+- A connection waiting for a worker whose response is closing its connection (counted leaving) waits until that response is written, however long it takes, while an idle kept-alive connection could have yielded at once (at the price of one more closed connection). Yielding ahead of a long response would need an estimate of the time it has left.
 
 ### K.6 Sideways information passing (perf-sip-join)
 

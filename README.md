@@ -832,14 +832,17 @@ in [`docs/DEPLOY.md`](docs/DEPLOY.md#secure-defaults-and-upstream-compat-switche
   line, header or chunk line are answered `400` and the connection closed.
   No known upstream client sends any of them.
 * **Keep-alive under load.** While the worker pool is saturated — more
-  connections wait for a worker than workers are idle to take them — a
-  response says `Connection: close` and the connection closes after it,
-  and an idle kept-alive connection yields its worker after a short look
-  for a request already on its way (a 1 ms socket read timeout, which
-  Linux rounds up to a few ms) if the pool is still saturated then — one
-  idle connection per waiting one: a yielding connection counts its
-  worker idle at once. A connection waiting while idle workers are about
-  to take it closes nothing.
+  connections wait for a worker than workers are idle or leaving (their
+  connection closing) to take them — a response says `Connection: close`
+  and the connection closes after it, and an idle kept-alive connection
+  yields its worker after a short look for a request already on its way
+  (a 1 ms socket read timeout, which Linux rounds up to a few ms) if the
+  pool is still saturated then. One connection closes per waiting one: a
+  connection closing for a waiting one counts its worker leaving at once,
+  and so does a response closing its connection anyway (the client's
+  `Connection: close`, the request limit). A waiting connection may then
+  wait for that response to be written. A connection waiting while idle
+  workers are about to take it closes nothing.
 * **Status codes** (REST and the single-database server, the same on every
   endpoint): `400` a syntax or evaluation error; `409` a lock another
   process holds (a database directory or a paged file) or a transaction

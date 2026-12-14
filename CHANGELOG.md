@@ -165,17 +165,26 @@ perf-layout-scan change no row order at all.
   keep-alive unless the client asked for `Connection: close` / HTTP/1.0
   semantics, the request limit is reached, keep-alive is off, a shutdown
   began, or — with no further request already buffered — more connections
-  wait for a worker than workers are idle (`waiting > idle`); an idle
-  kept-alive connection closes early only when it finds `waiting > idle`,
-  its last short look (a 1 ms socket read timeout, which Linux rounds up
-  to its timer ticks) finds nothing on its way, and the pool is still
-  saturated after that look — the connection then counts its worker idle
-  in the same atomic update, so one waiting connection makes one idle
-  connection yield (integration review: deciding on the reading taken
-  before the look made nearly every idle kept-alive connection yield to a
-  single waiting one, 29 of 32 in a reviewer's test). The pool counts
-  both in one atomic word, on every path (errors, failed TLS handshakes,
-  handler panics, worker exit).
+  wait for a worker than workers are idle or leaving (`waiting > idle +
+  leaving`; a worker is leaving from the moment its connection decided to
+  close until it is idle again); an idle kept-alive connection closes
+  early only when it finds the pool saturated, its last short look (a 1
+  ms socket read timeout, which Linux rounds up to its timer ticks) finds
+  nothing on its way, and the pool is still saturated after that look.
+  Either close counts its worker leaving in the same atomic update that
+  finds the pool saturated, and so does a response closing its connection
+  anyway (the client's `Connection: close`, the request limit, …) when it
+  finds the pool saturated: one waiting connection makes one connection
+  close (integration review: deciding on a plain reading of the counts
+  made nearly every idle kept-alive connection yield to a single waiting
+  one, 29 of 32 in a reviewer's test, and every response decided while
+  one connection waited said `Connection: close`). A waiting connection
+  may then wait for a leaving connection's response to be written, where
+  closing an idle kept-alive connection as well would have served it at
+  once. The pool counts all three in one atomic word, on every path
+  (errors, failed TLS handshakes, handler panics, worker exit); for the
+  word's fields a pool starts at most 1 048 575 workers (`thread_num`)
+  with a queue of at most 8 388 608 connections (`queue_size`).
 - **Errors of skipped evaluations are no longer reported.** The
   materializing evaluator no longer evaluates the right side of an
   `OPTIONAL` whose left side has no solution (including one nested in
@@ -536,9 +545,12 @@ pooled iterator per lazy RocksDB walk, resumed over deletion runs
 cancelled scan with FILTER pushdown on and off (`tests/stream_scan.rs`);
 the transaction begin stamps (`begin_stamps_strictly_increase_whatever_the_clock`,
 `begin_takes_the_stamp_after_the_servers_latest_begin`). From the
-integration review: one yield per waiting connection
+integration review: one close per waiting connection
 (`one_waiting_connection_makes_one_idle_connection_yield`,
-`an_idle_connection_does_not_yield_to_a_pool_saturated_no_more`); a
+`an_idle_connection_does_not_yield_to_a_pool_saturated_no_more`,
+`one_waiting_connection_makes_one_response_close`,
+`an_idle_connection_does_not_yield_beside_a_closing_response`,
+`a_leaving_worker_is_idle_again_once_its_connection_ended`); a
 saturated on-disk count adjusted in a transaction does not order a group
 (`a_saturated_disk_count_a_transaction_adjusts_does_not_order_a_group`);
 the hooks' guards stay on their thread
