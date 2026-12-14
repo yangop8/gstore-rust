@@ -44,7 +44,9 @@
 //! when it scans in full — its first pattern, or every leaf of a bushy tree —
 //! at most [`ESTIMATE_SCAN_LIMIT`] times as many triples as the plan chosen
 //! without them; otherwise that plan is used. Each of the two searches has
-//! its own [`OPT_WORK_BUDGET`].
+//! its own [`OPT_WORK_BUDGET`]; within the DP's reach both read one cost
+//! model (the statistics are gathered once), and for two patterns the
+//! second is skipped when the other order would scan beyond the bound.
 //!
 //! # Bounded, cancellable search
 //!
@@ -66,7 +68,11 @@ use std::collections::HashMap;
 use crate::store::TripleSource;
 
 use super::candidates::Candidates;
-use super::engine::{PatPlan, Slot};
+use super::engine::{FxBuildHasher, PatPlan, Slot};
+
+/// `v` → the distinct values variable `v` takes in one pattern (its NDV).
+/// The keys are the BGP's own variable slots, so a fast hasher serves.
+type Ndv = HashMap<usize, f64, FxBuildHasher>;
 
 /// A physical join tree. A `Leaf` scans one triple pattern from scratch; a
 /// `Join` hash-joins the results of two independent sub-trees (a *binary* join).
@@ -376,13 +382,18 @@ pub(crate) fn optimize_until(
     optimize_with(plans, store, candidates, num_vars, None, stop)
 }
 
-/// The plan to run when `estimates` (not empty) describe the FILTER
-/// conjuncts pushed into the BGP, given `base`, the plan [`optimize_until`]
-/// chooses without them (see [Filter estimates](self#filter-estimates)):
-/// the plan chosen with the estimates if it scans in full at most
-/// `scan_limit` ([`ESTIMATE_SCAN_LIMIT`]) times as many triples as `base`,
-/// else `base`. When `stop` answers `true` before or during that search,
-/// `base` (which the caller does not cache either).
+/// The plan chosen without filter estimates and the plan to run when
+/// `estimates` describe the FILTER conjuncts pushed into the BGP (see
+/// [Filter estimates](self#filter-estimates)). The first is `base` when the
+/// caller has it (from its plan cache), else [`optimize_until`]'s. The
+/// second is the plan chosen with the estimates if it scans in full at most
+/// `scan_limit` ([`ESTIMATE_SCAN_LIMIT`]) times as many triples as the
+/// first, else the first; also the first when `estimates` is empty, or when
+/// `stop` answers `true` before or during that search (the caller then
+/// caches neither). Within the DP's reach both searches read one cost
+/// model, built once. With two patterns, when the other order would scan
+/// more than the bound allows, the second search is skipped: its plan
+/// could only be the first.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_estimated_until(
     plans: &[PatPlan],
@@ -391,41 +402,71 @@ pub(crate) fn optimize_estimated_until(
     num_vars: usize,
     estimates: &FilterEstimates,
     scan_limit: f64,
-    base: ExecPlan,
+    base: Option<ExecPlan>,
     stop: &dyn Fn() -> bool,
-) -> ExecPlan {
-    if estimates.is_empty() || plans.len() <= 1 || stop() {
-        return base;
+) -> (ExecPlan, ExecPlan) {
+    let n = plans.len();
+    if n <= 1 || n > LEFTDEEP_DP_LIMIT || num_vars > 64 {
+        // The greedy search (or none): no model to share.
+        let base =
+            base.unwrap_or_else(|| optimize_with(plans, store, candidates, num_vars, None, stop));
+        if estimates.is_empty() || n <= 1 || stop() {
+            return (base.clone(), base);
+        }
+        let with = optimize_with(plans, store, candidates, num_vars, Some(estimates), stop);
+        if stop() {
+            return (base.clone(), base);
+        }
+        let card = |i: usize| pattern_card(&plans[i], store);
+        let run = if scanned(&with, card) <= scan_limit * scanned(&base, card) {
+            with
+        } else {
+            base.clone()
+        };
+        return (base, run);
     }
-    let with = optimize_with(plans, store, candidates, num_vars, Some(estimates), stop);
+    let mut model = CostModel::build_with(plans, store, candidates, None);
+    let base = base.unwrap_or_else(|| dp_plan(n, &model));
+    if estimates.is_empty() || stop() {
+        return (base.clone(), base);
+    }
+    if n == 2 && base.tree.is_none() {
+        let (first, other) = (base.order[0], base.order[1]);
+        if model.card[other] > scan_limit * model.card[first] {
+            return (base.clone(), base);
+        }
+    }
+    model.filtered = Some(Filtered::build(&model.ndv, estimates));
+    let with = dp_plan(n, &model);
     if stop() {
-        return base;
+        return (base.clone(), base);
     }
-    let (scan_with, scan_base) = (
-        full_scan(&with, plans, store),
-        full_scan(&base, plans, store),
-    );
-    if scan_with <= scan_limit * scan_base {
+    let card = |i: usize| model.card[i];
+    let run = if scanned(&with, card) <= scan_limit * scanned(&base, card) {
         with
     } else {
-        base
-    }
+        base.clone()
+    };
+    (base, run)
+}
+
+/// The triples `plan` scans in full (see [`scanned`]), counted in `store`.
+#[cfg(test)]
+pub(crate) fn full_scan(plan: &ExecPlan, plans: &[PatPlan], store: &impl TripleSource) -> f64 {
+    scanned(plan, |i| pattern_card(&plans[i], store))
 }
 
 /// The triples a plan scans in full, from an empty solution: its first
-/// pattern's (left-deep), or every leaf's (bushy) — the count of the index
-/// range each scans (contract C1).
-pub(crate) fn full_scan(plan: &ExecPlan, plans: &[PatPlan], store: &impl TripleSource) -> f64 {
+/// pattern's (left-deep), or every leaf's (bushy) — `card(i)`, the count of
+/// the index range pattern `i` scans (contract C1).
+fn scanned(plan: &ExecPlan, card: impl Fn(usize) -> f64) -> f64 {
     match &plan.tree {
         Some(tree) => {
             let mut leaves = Vec::new();
             tree_leaves(tree, &mut leaves);
-            leaves.iter().map(|&i| pattern_card(&plans[i], store)).sum()
+            leaves.into_iter().map(card).sum()
         }
-        None => plan
-            .order
-            .first()
-            .map_or(0.0, |&i| pattern_card(&plans[i], store)),
+        None => plan.order.first().map_or(0.0, |&i| card(i)),
     }
 }
 
@@ -468,16 +509,21 @@ fn optimize_with(
     }
 
     let model = CostModel::build_with(plans, store, candidates, estimates);
+    dp_plan(n, &model)
+}
 
+/// The plan of the exact DP over `model` (`n` patterns): the optimal
+/// left-deep order, plus a bushy tree when one is strictly cheaper.
+fn dp_plan(n: usize, model: &CostModel) -> ExecPlan {
     // Optimal left-deep order (the executor's default path) and its cost.
-    let (order, left_deep_cost) = dp_left_deep(n, &model);
+    let (order, left_deep_cost) = dp_left_deep(n, model);
     count_work((n as u64) << n);
 
     // Bushy DP: only worthwhile for ≥4 patterns and within the 3ⁿ budget. Use a
     // binary-join tree only when it is genuinely bushy *and* strictly cheaper.
     let bushy_allowed = BUSHY_ALLOWED.try_with(Cell::get).unwrap_or(true);
     let tree = if bushy_allowed && (4..=BUSHY_DP_LIMIT).contains(&n) {
-        let (cost_bushy, tree) = dp_bushy(n, &model);
+        let (cost_bushy, tree) = dp_bushy(n, model);
         count_work(3u64.pow(n as u32));
         if !tree.is_left_deep() && cost_bushy < left_deep_cost {
             let _ = BUSHY_CHOSEN.try_with(|c| c.set(c.get() + 1));
@@ -499,7 +545,7 @@ struct CostModel {
     /// `card[i]` — estimated number of triples matching pattern `i`.
     card: Vec<f64>,
     /// `ndv[i][v]` — distinct values variable `v` takes in pattern `i`.
-    ndv: Vec<HashMap<usize, f64>>,
+    ndv: Vec<Ndv>,
     /// `subset_vars[mask]` — union of each pattern's join-variable bitmask over
     /// the patterns in `mask`.
     subset_vars: Vec<u64>,
@@ -515,11 +561,11 @@ struct Filtered {
     sel: Vec<Vec<(usize, f64)>>,
     /// `ndv[i][v]` — the distinct values `v` has left in pattern `i` once
     /// filtered (the plain NDV for a variable without an estimate).
-    ndv: Vec<HashMap<usize, f64>>,
+    ndv: Vec<Ndv>,
 }
 
 impl Filtered {
-    fn build(ndv: &[HashMap<usize, f64>], estimates: &FilterEstimates) -> Filtered {
+    fn build(ndv: &[Ndv], estimates: &FilterEstimates) -> Filtered {
         let mut sel = Vec::with_capacity(ndv.len());
         let mut filtered = Vec::with_capacity(ndv.len());
         for m in ndv {
@@ -566,7 +612,7 @@ impl CostModel {
         let n = plans.len();
         let mut pvars = vec![0u64; n];
         let mut card = vec![1.0; n];
-        let mut ndv = vec![HashMap::new(); n];
+        let mut ndv = vec![Ndv::default(); n];
         for (i, plan) in plans.iter().enumerate() {
             for v in plan_vars(plan) {
                 pvars[i] |= 1u64 << v;
@@ -679,7 +725,7 @@ impl CostModel {
 
 /// Minimum of `ndv[i][v]` over the patterns `i` in `mask` (1 when none of
 /// them has `v`).
-fn ndv_in(ndv: &[HashMap<usize, f64>], mask: usize, v: usize) -> f64 {
+fn ndv_in(ndv: &[Ndv], mask: usize, v: usize) -> f64 {
     let mut best = f64::INFINITY;
     let mut bits = mask;
     while bits != 0 {
@@ -815,7 +861,7 @@ struct CostModelLite {
     /// `vars[i]` — the distinct variable indices appearing in pattern `i`.
     vars: Vec<Vec<usize>>,
     /// `ndv[i][v]` — distinct values variable `v` takes in pattern `i`.
-    ndv: Vec<HashMap<usize, f64>>,
+    ndv: Vec<Ndv>,
     /// One past the largest variable index (sizes a [`Prefix`]).
     num_vars: usize,
     /// With filter estimates: what they change (as in [`CostModel`]).
@@ -843,7 +889,7 @@ impl CostModelLite {
         let n = plans.len();
         let mut card = vec![1.0; n];
         let mut vars = vec![Vec::new(); n];
-        let mut ndv = vec![HashMap::new(); n];
+        let mut ndv = vec![Ndv::default(); n];
         for (i, plan) in plans.iter().enumerate() {
             card[i] = pattern_card(plan, store);
             vars[i] = plan_vars(plan);
@@ -1121,9 +1167,9 @@ fn pattern_card(plan: &PatPlan, store: &impl TripleSource) -> f64 {
 
 /// Per-variable NDV (number of distinct values) for one pattern, from predicate
 /// statistics and tightened by the exact candidate sets.
-fn build_ndv(plan: &PatPlan, store: &impl TripleSource, cand: &Candidates) -> HashMap<usize, f64> {
+fn build_ndv(plan: &PatPlan, store: &impl TripleSource, cand: &Candidates) -> Ndv {
     use Slot::{Const, Var};
-    let mut m: HashMap<usize, f64> = HashMap::new();
+    let mut m = Ndv::default();
     let mut put = |v: usize, d: usize| {
         let mut d = (d as f64).max(1.0);
         if let Some(c) = cand.get(&v) {
@@ -1694,7 +1740,7 @@ mod tests {
         let mut est = FilterEstimates::default();
         est.note_eq(2, 1);
         let run = |est: &FilterEstimates, limit: f64, stop: &dyn Fn() -> bool| {
-            optimize_estimated_until(&plans, &s, &c, 3, est, limit, base.clone(), stop)
+            optimize_estimated_until(&plans, &s, &c, 3, est, limit, Some(base.clone()), stop).1
         };
         // One year in 30: the 300 years first, ten films passed on.
         let with = run(&est, ESTIMATE_SCAN_LIMIT, &|| false);
@@ -1753,8 +1799,10 @@ mod tests {
         let model = CostModel::build_with(&plans, &s, &c, Some(&est));
         let (_, cost) = dp_left_deep(3, &model);
         assert!(cost >= 2000.0, "{cost}");
+        let never = || false;
         let run = |limit: f64| {
-            optimize_estimated_until(&plans, &s, &c, 3, &est, limit, base.clone(), &|| false)
+            let base = Some(base.clone());
+            optimize_estimated_until(&plans, &s, &c, 3, &est, limit, base, &never).1
         };
         // The estimates still prefer the scan (the anchored plan's steps
         // are overestimated) — and the bound refuses it: 2,000 triples
@@ -1782,9 +1830,10 @@ mod tests {
             n + 1,
             &est,
             ESTIMATE_SCAN_LIMIT,
-            base,
+            Some(base),
             &|| false,
-        );
+        )
+        .1;
         let mut sorted = plan.order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..n).collect::<Vec<_>>());
@@ -1794,5 +1843,127 @@ mod tests {
             "the filtered pattern first: {:?}",
             plan.order
         );
+    }
+
+    /// The two searches of `optimize_estimated_until` as separate calls,
+    /// each building its own cost model (the plan it must equal).
+    fn two_searches(
+        plans: &[PatPlan],
+        s: &TripleStore,
+        c: &Candidates,
+        num_vars: usize,
+        est: &FilterEstimates,
+        limit: f64,
+    ) -> (ExecPlan, ExecPlan) {
+        let base = optimize_with(plans, s, c, num_vars, None, &|| false);
+        if est.is_empty() || plans.len() <= 1 {
+            return (base.clone(), base);
+        }
+        let with = optimize_with(plans, s, c, num_vars, Some(est), &|| false);
+        let run = if full_scan(&with, plans, s) <= limit * full_scan(&base, plans, s) {
+            with
+        } else {
+            base.clone()
+        };
+        (base, run)
+    }
+
+    /// Both plans of a pair, comparable.
+    #[allow(clippy::type_complexity)]
+    fn both(p: &(ExecPlan, ExecPlan)) -> [(Vec<usize>, Option<JoinTree>); 2] {
+        [
+            (p.0.order.clone(), p.0.tree.clone()),
+            (p.1.order.clone(), p.1.tree.clone()),
+        ]
+    }
+
+    #[test]
+    fn one_cost_model_chooses_the_plans_of_two_searches() {
+        // Random BGPs of 1 to 7 patterns over 4 predicates of skewed sizes,
+        // random estimates and bounds: sharing one model between the two
+        // searches, and skipping the second one for two patterns, change
+        // neither plan; with the plain plan given or searched.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |m: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % u64::from(m)) as u32
+        };
+        let mut st = TripleStore::new();
+        let mut t = Vec::new();
+        for p in 0..4u32 {
+            for _ in 0..(20 + 150 * p) {
+                t.push(IdTriple::new(next(60), p, 100 + next(30 * (p + 1))));
+            }
+        }
+        st.bulk_load(t);
+        let (mut skipped, mut changed, mut bushy) = (0, 0, 0);
+        for round in 0..400 {
+            let n = 1 + next(7) as usize;
+            let slot = |v: u32, next: &mut dyn FnMut(u32) -> u32| {
+                if next(5) == 0 {
+                    Slot::Const(next(60))
+                } else {
+                    Slot::Var(v as usize)
+                }
+            };
+            let mut plans = Vec::new();
+            for _ in 0..n {
+                let (sv, ov) = (next(5), next(5));
+                let sp = slot(sv, &mut next);
+                let op = slot(ov, &mut next);
+                plans.push(pp(sp, Slot::Const(next(4)), op));
+            }
+            let c = candidates::generate(&plans, &st);
+            let mut est = FilterEstimates::default();
+            for v in 0..5 {
+                match next(4) {
+                    0 => est.note_eq(v, 1 + next(3)),
+                    1 => est.note_range(v),
+                    _ => {}
+                }
+            }
+            for limit in [1.0, ESTIMATE_SCAN_LIMIT, 50.0, f64::INFINITY] {
+                let want = two_searches(&plans, &st, &c, 5, &est, limit);
+                let [plain, run] = both(&want);
+                changed += usize::from(plain != run);
+                bushy += usize::from(run.1.is_some());
+                let got =
+                    optimize_estimated_until(&plans, &st, &c, 5, &est, limit, None, &|| false);
+                assert_eq!(both(&got), both(&want), "round {round}, limit {limit}");
+                let given = optimize_estimated_until(
+                    &plans,
+                    &st,
+                    &c,
+                    5,
+                    &est,
+                    limit,
+                    Some(want.0.clone()),
+                    &|| false,
+                );
+                assert_eq!(
+                    both(&given),
+                    both(&want),
+                    "round {round}, limit {limit}, plain given"
+                );
+                if n == 2
+                    && !est.is_empty()
+                    && full_scan(
+                        &ExecPlan {
+                            order: vec![want.0.order[1], want.0.order[0]],
+                            tree: None,
+                        },
+                        &plans,
+                        &st,
+                    ) > limit * full_scan(&want.0, &plans, &st)
+                {
+                    skipped += 1;
+                }
+            }
+        }
+        assert!(skipped > 0, "a two-pattern search skipped");
+        assert!(changed > 0, "an estimate changed a plan");
+        assert!(bushy > 0, "a bushy plan");
     }
 }

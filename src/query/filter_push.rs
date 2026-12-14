@@ -253,23 +253,21 @@ fn groups_of(filters: &[Expr]) -> Groups<'_> {
 /// The variable indices `e` mentions (`None` when one is not in the
 /// layout).
 fn expr_var_indices(e: &Expr, layout: &VarLayout) -> Option<Vec<usize>> {
-    let mut names = Vec::new();
-    expr_vars(e, &mut names);
-    let mut vars = Vec::with_capacity(names.len());
-    for name in names {
-        let v = *layout.index.get(&name)?;
-        if !vars.contains(&v) {
-            vars.push(v);
-        }
-    }
-    Some(vars)
+    let mut vars = Vec::new();
+    let mut known = true;
+    each_expr_var(e, &mut |name| match layout.index.get(name) {
+        Some(&v) if !vars.contains(&v) => vars.push(v),
+        Some(_) => {}
+        None => known = false,
+    });
+    known.then_some(vars)
 }
 
 /// Whether `e` mentions variable `name` (outside nested patterns).
 fn mentions(e: &Expr, name: &str) -> bool {
-    let mut names = Vec::new();
-    expr_vars(e, &mut names);
-    names.iter().any(|n| n == name)
+    let mut found = false;
+    each_expr_var(e, &mut |n| found |= n == name);
+    found
 }
 
 /// What the FILTER conjuncts left at the end of a BGP are.

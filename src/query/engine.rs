@@ -758,8 +758,9 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     extras: Rc<std::cell::RefCell<Extras>>,
     /// Cost-based plan cache (gStore `plan_cache`): structurally-identical BGPs —
     /// e.g. a BGP repeated across sub-SELECTs — reuse the DP-optimized plan
-    /// instead of re-running plan enumeration. Keyed by the compiled patterns.
-    plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan>>,
+    /// instead of re-running plan enumeration. Keyed by the compiled patterns
+    /// (a hash already, so the table's own hasher only needs to be fast).
+    plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan, FxBuildHasher>>,
     /// Lazily-built full adjacency view (literal objects as nodes), shared
     /// across rows so the legacy graph built-ins that need it (`rs:WCC`,
     /// `rs:BFSCOUNT`, …) pay the O(E) build cost once per query rather than
@@ -1164,7 +1165,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             vs_policy: None,
             named: None,
             extras: Rc::new(std::cell::RefCell::new(Extras::default())),
-            plan_cache: std::cell::RefCell::new(HashMap::new()),
+            plan_cache: std::cell::RefCell::new(HashMap::default()),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::new(FunctionRegistry::new()),
             cancel: None,
@@ -3691,7 +3692,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             vs_policy: self.vs_policy,
             named: Some(named),
             extras: Rc::clone(&self.extras),
-            plan_cache: std::cell::RefCell::new(HashMap::new()),
+            plan_cache: std::cell::RefCell::new(HashMap::default()),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::clone(&self.functions),
             cancel: self.cancel.clone(), // cancellation propagates into GRAPH blocks
@@ -4448,41 +4449,37 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // check (review query#13); a plan it cut short is not cached —
             // the caller reports the cancel.
             let stop = || self.cancelled();
-            let cached_plain = self.plan_cache.borrow().get(&plain_key).cloned();
-            let plain = match cached_plain {
-                Some(plan) => plan,
-                None => {
-                    let plan = optimizer::optimize_until(
-                        &plans,
-                        &counts,
-                        &candidates,
-                        layout.len(),
-                        &stop,
-                    );
-                    if !self.cancelled() {
-                        self.plan_cache.borrow_mut().insert(plain_key, plan.clone());
-                    }
-                    plan
-                }
-            };
             if estimates.is_empty() {
-                plain
+                let plan =
+                    optimizer::optimize_until(&plans, &counts, &candidates, layout.len(), &stop);
+                if !self.cancelled() {
+                    self.plan_cache.borrow_mut().insert(key, plan.clone());
+                }
+                plan
             } else {
-                // A second search with the filter estimates, kept within
-                // the scan bound (`FilterPushdown::Unbounded` drops it).
+                // The plan chosen without the estimates (cached under the
+                // plain key), and a second search with them kept within the
+                // scan bound (`FilterPushdown::Unbounded` drops it); one
+                // cost model serves both.
+                let cached_plain = self.plan_cache.borrow().get(&plain_key).cloned();
+                let searched = cached_plain.is_none();
                 let limit = filter_push::estimate_scan_limit().unwrap_or(f64::INFINITY);
-                let plan = optimizer::optimize_estimated_until(
+                let (plain, plan) = optimizer::optimize_estimated_until(
                     &plans,
                     &counts,
                     &candidates,
                     layout.len(),
                     estimates,
                     limit,
-                    plain,
+                    cached_plain,
                     &stop,
                 );
                 if !self.cancelled() {
-                    self.plan_cache.borrow_mut().insert(key, plan.clone());
+                    let mut cache = self.plan_cache.borrow_mut();
+                    if searched {
+                        cache.insert(plain_key, plain);
+                    }
+                    cache.insert(key, plan.clone());
                 }
                 plan
             }
@@ -7619,30 +7616,36 @@ fn upstream_projection_len(q: &SelectQuery) -> usize {
 
 /// The variables an expression mentions (not those of nested patterns).
 fn expr_vars(e: &Expr, out: &mut Vec<String>) {
+    each_expr_var(e, &mut |v| out.push(v.to_owned()));
+}
+
+/// Calls `f` with each variable [`expr_vars`] collects, in its order,
+/// without copying the names.
+fn each_expr_var(e: &Expr, f: &mut dyn FnMut(&str)) {
     match e {
-        Expr::Var(v) => out.push(v.clone()),
+        Expr::Var(v) => f(v),
         Expr::Const(_) | Expr::Exists(_, _) | Expr::Pfn { .. } => {}
         Expr::Or(a, b) | Expr::And(a, b) | Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
-            expr_vars(a, out);
-            expr_vars(b, out);
+            each_expr_var(a, f);
+            each_expr_var(b, f);
         }
-        Expr::Not(a) | Expr::Unary(_, a) => expr_vars(a, out),
+        Expr::Not(a) | Expr::Unary(_, a) => each_expr_var(a, f),
         Expr::Builtin(_, args) | Expr::IriCall { args, .. } => {
-            args.iter().for_each(|a| expr_vars(a, out))
+            args.iter().for_each(|a| each_expr_var(a, f))
         }
         Expr::In { expr, list, .. } => {
-            expr_vars(expr, out);
-            list.iter().for_each(|a| expr_vars(a, out));
+            each_expr_var(expr, f);
+            list.iter().for_each(|a| each_expr_var(a, f));
         }
         Expr::Aggregate { arg, .. } => {
             if let Some(a) = arg {
-                expr_vars(a, out);
+                each_expr_var(a, f);
             }
         }
         Expr::GraphFn { args, .. } => {
             for a in args {
                 if let GArg::Node(VarOrIri::Var(v)) = a {
-                    out.push(v.clone());
+                    f(v);
                 }
             }
         }
