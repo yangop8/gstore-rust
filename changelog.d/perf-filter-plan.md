@@ -65,9 +65,15 @@
     without them; otherwise that plan runs (round-1 review fix: estimates
     alone traded the anchored start of a shape like the kit's x01 for a
     full scan of the names). Each of the two searches has its own
-    `OPT_WORK_BUDGET`; a cancel between them returns the first plan,
-    uncached. The estimates are part of the plan-cache key; the plan chosen
-    without them is still cached under the patterns' plain key.
+    `OPT_WORK_BUDGET`; within the exact DP's reach (up to 14 patterns) both
+    read one cost model, built once, and with two patterns the second is
+    skipped when the other order would scan beyond the bound (its plan
+    could only be the first). A cancel before or during the second search
+    returns the first plan and caches neither. The estimates are part of
+    the plan-cache key; the plan chosen without them is still cached under
+    the patterns' plain key. The per-pattern NDV maps and the per-query
+    plan cache hash with FxHash (their keys are variable slots and plan
+    hashes; no plan depends on a map's order).
   - Accepted cost: a shape like the kit's x06, `?p :birthYear ?b ; :name ?n
     FILTER(?n = "…")`, would profit from starting with the names, but that
     scan is more than 4× the base plan's start, so it keeps the base plan.
@@ -96,6 +102,17 @@
     of one variable see more values than they remember verdicts for (and
     steps of more than one 4,096-row batch), the hook's restore, and that
     nothing is pushed past a volatile conjunct or into a mixed BGP.
+    Round-2 review additions: fourteen terms that compare equal, share a
+    lexical form, or neither (integers written two ways, a decimal, NaN,
+    `xsd:string`, plain and tagged literals, an IRI, an unknown datatype)
+    under 19 filters and five shapes (the remembered verdicts belong to
+    one term); a BGP whose estimates choose another plan next to the same
+    patterns unfiltered, either first, both executors (the unfiltered ones
+    keep the plain plan's order: fails when the estimated plan is cached
+    under the plain key); `ORDER BY` + `LIMIT`/`OFFSET`/`DISTINCT` with
+    many ties under every mode, full sort vs bounded heap vs DP-B (fails
+    when DP-B ranks ties by the plain plan); and a FILTER inside a `NOT
+    EXISTS` pattern checked inside its BGP (bindings counted).
   - `tests/dt_filter_plan_layouts.rs`: 15 queries on memory, snapshot,
     disk Materialize/Stream and RocksDB, each also inside an open
     transaction and after its rollback; and the error behaviour change on
@@ -109,7 +126,10 @@
     the estimates' canonical form, a filtered start chosen within the scan
     bound and refused beyond it, a stop between the searches, the x01 shape
     (a step costs its unfiltered output; the bound keeps the anchored
-    start), and the estimates in the greedy/2-opt search of a large BGP.
+    start), the estimates in the greedy/2-opt search of a large BGP, and
+    (round-2 review) one cost model shared by both searches against two
+    separate searches over 400 random BGPs and four bounds (the same two
+    plans; fails when the two-pattern skip is not exact).
   - Hidden test hook: `gstore::query::engine::filter_pushdown_on_this_thread`
     (`FilterPushdown::{Off, Push, On, Unbounded}`; `On` is the default).
 
@@ -186,13 +206,78 @@ measured predates only that commit's doc-example edit).
   either way: neither the compiler nor the earlier packages explain the
   branch's differences.
 
+Round-2 review (one session, 4 CPUs, load 1–4; "base 1.89" the kit's
+baseline `f585d65` built with 1.89.0, "base" `261fa0a` and "head"
+`39f2faa` (this branch with the shared cost model; the later commits
+touch no source), both built with 1.99.1):
+
+- `devcheck.py BIN --all --warm 3` on the snapshot, the three in a row:
+  38 OK on each. Warm medians base 1.89 / base / head, ms: q06 448 / 468
+  / 117, q08 825 / 869 / 146, q17 857 / 871 / 180, q18 327 / 323 / 207,
+  x01 79.4 / 80.2 / 80.9, x06 348 / 348 / 358; every other query within
+  10 % or 3 ms of base except q11 (6716 → 7087, no FILTER; re-measured
+  alternately with 5 warm runs: 7003 / 6942 base, 7020 / 6974 head, i.e.
+  noise). Peak RSS 8677 / 8687 / 8725 MiB.
+- `devcheck.py BIN q06 q08 q17 q18 x01 x06 --mode stream --warm 5`, base
+  and head alternating twice: q06 784 / 787 → 124 / 123, q08 1390 / 1423
+  → 81.6 / 85.1, q17 1592 / 1612 → 146 / 141, q18 1145 / 1130 → 252 /
+  250, x01 19.9 / 19.6 → 19.0 / 19.2, x06 510 / 501 → 551 / 520 (+4–8 %;
+  x06 keeps the base plan and its equality is checked at that plan's
+  last step, where the base checks it; the first table's session had
+  566 → 572).
+- Scratch shapes (`--sparql`, kit predicates, constants abstracted
+  here), snapshot, warm 7, base and head alternating twice, ms:
+  - `?m ont:startYear <n> FILTER EXISTS { ?m ont:director ?d . ?d
+    ont:birthYear ?b FILTER(?b > <n>) }`: 34.4 / 34.7 → 38.1 / 37.2
+    (before the shared cost model, another session: 35.7 / 36.1 → 46.1
+    / 44.2); the `NOT EXISTS` form 52.5 / 52.3 → 58.7 / 51.4 (before:
+    54.1 → 61.2); with a third pattern `?d ont:name ?n` 48.3 / 43.3 →
+    52.5 / 52.4 (before: 45.8 → 54.3); `FILTER EXISTS { ?m ont:genre ?g .
+    ?m ont:averageRating ?r FILTER(?r >= <x>) }` 29.8 / 24.8 → 33.3 / 32.4
+    (before: 27.4 → 32.3). On disk Stream (warm 5): 78.8 / 74.6 → 84.2 /
+    80.6, 114 / 115 → 127 / 124, 104 / 96.2 → 119 / 116, 63.3 / 60.8 →
+    77.9 / 72.6.
+  - Instructions (callgrind, `gquery` on a synthetic 126,000-triple
+    database, 3,500 outer solutions), in the EXISTS evaluation: the first
+    shape 98.3 M base, 148.2 M before, 114.2 M head; the last 85.0 M,
+    125.3 M, 107.2 M. The rest of the difference is the pushdown's
+    per-call bookkeeping (splitting the FILTER, the schedule, the
+    verdict memo; small allocations) and, for two patterns of similar
+    size, the second plan search.
+  - `?m ont:director ?d . ?m ont:writer ?d . ?m ont:primaryTitle ?t
+    FILTER(STRSTARTS(STR(?m), "…"))` (true for every title): 543 / 538 →
+    612 / 600; on disk Stream 1198 / 1199 → 1567 / 1538 (see "Requests/Not
+    yet").
+  - `FILTER(?v > 0 && ?r >= 0 && ?y > 0)` over `ont:numVotes`,
+    `ont:averageRating`, `ont:startYear`: 510 / 508 → 414 / 390; `FILTER(?y
+    = <n> && ?r > <x>) LIMIT 5`: 147 / 145 → 59.8 / 57.9; `BIND(?v * ?r AS
+    ?k) FILTER(?k > <n> && ?r > 0)`: 931 / 849 → 814 / 797; a late
+    `REGEX` and a two-variable `?d - ?b > 0`: the same.
+
 ## Requests/Not yet
 - Not pushed (by design, for a later round): a FILTER that is an
   OPTIONAL's own condition (the parser makes `OPTIONAL { … FILTER(…) }` —
   also `OPTIONAL { { … FILTER(…) } }` — the left-join condition), a FILTER
   over a group that is not a BGP or BINDs over one (OPTIONAL, UNION, …: it
-  runs after the group as before), conjuncts inside `||`, and the BGPs
-  inside `EXISTS` (evaluated per outer solution).
+  runs after the group as before), conjuncts inside `||`, and an
+  `EXISTS` conjunct itself (it stays at the end; a FILTER inside an
+  EXISTS's own pattern is pushed into that pattern's BGPs like any
+  other).
+- Residual cost on two shapes (round-2 review, numbers under "Measured
+  numbers"): a correlated `EXISTS` whose pattern is a FILTER over a BGP of
+  two or more patterns is planned again for every outer solution (as in
+  the base: each solution substitutes other constants, a new plan-cache
+  key), and the pushdown's bookkeeping and the second plan search add
+  about 7–20 % there (half of what they added before the shared cost
+  model); a plan cache keyed by the shape with its constants abstracted
+  would remove both. And a conjunct with no estimate is checked at the
+  first step that binds its variables even when that step has more rows
+  than the end: an always-true `STRSTARTS(STR(?m), "…")` over the first
+  pattern's subject of a three-pattern join (too many values to remember
+  verdicts for) is evaluated on every row of that step, +12 % on the
+  snapshot and +29 % on disk Stream, where the term's string is read from
+  disk. Placing such a conjunct by the plan's estimated row counts
+  (predicate migration) is for a later round.
 - The estimates are coarse: `k / NDV` for an equality and a third per open
   range, with no histograms; a range over a variable with few values may
   be over- or underestimated. The scan bound limits what a wrong estimate
