@@ -12,12 +12,436 @@ gconsole, zip, logging and packaging) was developed from the Phase 1 head
 and merged after them; Phase 4 (reasoning rules and PFN functions) was
 developed from the Phases 0–3 head and merged after Phase 5; Phase 6 (scale
 and performance) was developed on the merged Phases 0–5. A review-fix
-campaign then fixed the findings of a code review of the Phase 6 tree, and
-the dependency security updates after it come first below, followed by the
-campaign, Phase 6 and the CI notes. Then the
+campaign then fixed the findings of a code review of the Phase 6 tree,
+dependency security updates followed it, and a follow-up to an IMDb
+benchmark then made the slow query and server paths it found faster. That
+follow-up comes first below, followed by the dependency security updates,
+the campaign, Phase 6 and the CI notes. Then the
 integration sections record what joining the earlier phases changed, newest
 first, and the remaining ones each phase, newest first (Phase 5, then
 Phase 4, …).
+
+### Query performance (IMDb benchmark follow-up)
+
+A benchmark of the release candidate on IMDb data (the kit and the data
+are outside the repository — the data is licensed for non-commercial use
+only, so nothing taken from it appears here; queries are named by the
+kit's ids) found slow query shapes and server behaviour on every layout. Seven
+packages fixed them in parallel worktrees (perf-server-cli, perf-vs-seed,
+perf-agg, perf-stream-scan, perf-layout-scan, perf-sip-join,
+perf-filter-plan) and an integration step joined them. **Answers are
+unchanged** on every layout and with the Top-K options on or off. The
+behaviour changes come first; every way the order of solutions can change
+is listed with its exact conditions. perf-agg, perf-stream-scan and
+perf-layout-scan change no row order at all.
+
+#### Behaviour changes
+
+- **Solution order — the complete list.** A query without `ORDER BY` (or
+  the ties of one with it) may list the same solutions in another, equally
+  valid order — and a `LIMIT` / `OFFSET` over it select another slice,
+  `GROUP BY` groups come in another order, `GROUP_CONCAT` / `SAMPLE` give
+  another valid value — only in these cases:
+  1. **A VS-tree seed declined as large** (`VsPolicy::Auto`, the default;
+     contract below): a subject variable without a candidate set whose
+     store bound exceeds `vs_policy::SEED_LIMIT` (2¹⁶ entities) gets no
+     set, so the planner's distinct-value estimate of it is the statistic,
+     not `min(statistic, seed size)`. All of these must hold: the BGP is
+     planned by the cost-based search (not a constant star, not a plan
+     cached for an earlier structurally equal BGP of the query); the plan
+     reads the variable's set (not a *single* decline); the seed would
+     have lowered one of its distinct-value statistics enough to make the
+     search choose another plan; and the seed is declined — always on an
+     in-memory tree (snapshot, Materialize from a snapshot, a rebuilt
+     RocksDB tree), but on an out-of-core tree (`vstree.kv`: the on-disk
+     layout in Stream and Materialize mode) only inside an `ASK` /
+     `EXISTS` pattern or when the seed's listing costs more than the BGP's
+     cheapest start (below). On the kit this is one query of 38 (q09, a
+     `LIMIT 10` star, on the snapshot and on disk).
+  2. **The greedy planner's frontier ties** (a fix): for BGPs planned
+     greedily (more than 14 patterns, or more than 64 variables in the
+     query) equal-score frontier variables were taken in a per-`HashSet`
+     random order, so the plan could differ from run to run and between
+     the two executors. Ties now go to the lowest variable index of the
+     query's layout (`planner::neighbors_in` returns a `BTreeSet`). Only
+     such BGPs with tied scores change, and their earlier order was itself
+     not reproducible.
+  3. **Filter estimates** (`src/query/filter_push.rs`, optimizer "Filter
+     estimates"): a FILTER's comparisons with constants steer the join
+     order of the BGP under it when all of these hold: the FILTER is
+     directly over a BGP, or over a chain of BINDs of pushable expressions
+     over one (not an `OPTIONAL`'s own FILTER, its left-join condition), and
+     none of its conjuncts is volatile; the BGP has at least two patterns,
+     is not a constant star of up to three patterns and has no mixed
+     predicate variable; a top-level `&&` conjunct compares a BGP variable
+     with a constant by `=`, `sameTerm`, `IN` (constants only), `<`, `<=`,
+     `>` or `>=`; and the plan chosen with that estimate differs from the
+     one chosen without it and scans in full at most 4× as many triples
+     (`optimizer::ESTIMATE_SCAN_LIMIT`). Pushdown on its own changes no
+     order.
+  4. **A skipped OPTIONAL right side and the plan cache**
+     (`src/query/sip.rs`): the right side of an `OPTIONAL` whose left side
+     has no solution is no longer evaluated (next items); if it holds a BGP
+     of two or more patterns that is not a constant star of up to three, a
+     later BGP of the query with the same compiled patterns (the plan
+     cache's key) but other FILTER substring constraints (`CONTAINS`,
+     `STRSTARTS`, `STRENDS`, plain `REGEX`) then plans for itself instead
+     of reusing the plan cached for the skipped one. (The streaming
+     executor already behaved this way.)
+  5. **`gadd` in Stream mode** (next items): a batch that mixes
+     default-graph triples and named-graph quads may give a term new to
+     the store another id than a Materialize-mode `gadd` would, so a later
+     query over those terms may list its solutions in another order.
+     Batches of only default-graph triples, or only quads, number terms
+     identically in both modes.
+- **The `vs_policy` contract is amended** (`src/query/vs_policy.rs`, which
+  states every condition): `Auto` still computes `Tree`'s set wherever both
+  compute one, but declines the *seeds* (a first set for a variable whose
+  edges all have variable neighbours) that cannot pay off:
+  - *declined (single)*: the plan cannot read the variable's set — it
+    occurs in one pattern only (exact DP search: up to 14 patterns and 64
+    query variables), or on the greedy planner in one subject/object slot
+    while another variable occupies two or more — **and no FILTER conjunct
+    pushed into the BGP compares it with constants by equality** (`= c`,
+    `sameTerm`, `IN`: the estimate `k / NDV` reads the candidate-capped
+    distinct-value estimate in whichever pattern the variable occurs;
+    integration of perf-vs-seed with perf-filter-plan). The plan, the
+    solutions and their order are `Tree`'s; only work is saved
+    (`optimizer::plan_reads_candidates` states the rule next to the
+    planners);
+  - *declined (large)*: the store's bound on the seed — the least, over
+    the query's predicate bits, of the distinct subjects (out-edges) or
+    objects (in-edges) summed over the predicates behind the bit, exact
+    statistics, no list read — exceeds `SEED_LIMIT`. **On an out-of-core
+    tree** (integration decision on perf-vs-seed) such a seed is a
+    posting-list listing whose price the same exact counts give (the
+    cheapest bit class's lists, then per further class the cheaper of its
+    lists and the lookups of at most `min(entries, bound)` members — the
+    choice the listing itself makes); it is kept (*listed*, `Tree`'s set,
+    so `Tree`'s plan and order) when that price is at most the cheapest
+    start any plan of the BGP has without it — a full scan of one pattern
+    plus one lookup per scanned triple, `card × (1 + 64)`, least over the
+    patterns — and declined otherwise, and always inside the pattern of an
+    `ASK` or `EXISTS` (a walk that stops at its first solution, which no
+    count bounds from below; both executors alike; plans prepared there are
+    cached under a key of their own wherever that changes a decision). An
+    in-memory tree always declines it, as reviewed.
+
+  Every decision depends only on the query, the store's exact counts and
+  the tree's kind, and is the same in both executors. `VsStats` gains
+  `declined_single` and `declined_large` (counted in `total()`) and
+  `VsStats::declined()`; `GSTORE_VS_POLICY=tree` keeps the earlier seeding.
+  New `#[doc(hidden)]` hook `vs_policy::scoped_seed_limit`.
+- **`gadd` and `gsub` open an on-disk database in Stream mode by default.**
+  The open loads neither the dictionary nor the default graph and does not
+  rebuild a stale `vstree.kv`; the change is written to the store by id.
+  `GSTORE_DISK_QUERY_MODE=memory` selects Materialize mode (the earlier
+  default); a value that is not understood is logged and ignored, leaving
+  Stream. Snapshot and RocksDB databases, `gbuild` and `gquery` are
+  unchanged. In either mode the VS-tree is marked stale only when the
+  default graph changes; after a Stream-mode run that changed it, the next
+  Materialize-mode open (or a Stream-mode open with `vstree_on_open`)
+  rebuilds it — but a Stream-mode run no longer rebuilds a tree that was
+  already stale as a side effect of its open. Order: item 5 above. New
+  `gstore::db::default_open_options_preferring(mode)`.
+- **A statement the on-disk store cannot hold stops `gadd` at that
+  statement** (a consequence of the Stream default): a term longer than the
+  disk layout's 2038-byte B+ tree key limit fails the run with exit status
+  1 and `inserted N triple(s), then failed: … exceeds the 2038-byte key
+  limit`, keeping and saving the N statements before it. In Materialize
+  mode the insert went on past it and `gadd` reported `inserted M
+  triple(s) but saving failed` with an unspecified part of the statements
+  on disk. `gsub` is unaffected.
+- **Keep-alive is given up only to a saturated worker pool** (`gserver`,
+  the single-database `Server`, `/api`). A kept-alive connection used to
+  give its worker up whenever any accepted connection was waiting for a
+  worker — and every accepted connection waits a moment, even while idle
+  workers are about to take it — so under connection churn kept-alive
+  connections were closed far too often and clients saw `BrokenPipe` /
+  connection resets on requests already sent. Now a response promises
+  keep-alive unless the client asked for `Connection: close` / HTTP/1.0
+  semantics, the request limit is reached, keep-alive is off, a shutdown
+  began, or — with no further request already buffered — more connections
+  wait for a worker than workers are idle (`waiting > idle`); an idle
+  kept-alive connection closes early only when it finds `waiting > idle`
+  and its last short look (a 1 ms socket read timeout, which Linux rounds
+  up to its timer ticks) finds nothing on its way. The pool counts both in
+  one atomic word, on every path (errors, failed TLS handshakes, handler
+  panics, worker exit).
+- **Errors of skipped evaluations are no longer reported.** The
+  materializing evaluator no longer evaluates the right side of an
+  `OPTIONAL` whose left side has no solution (including one nested in
+  another `OPTIONAL`'s right side whose left solutions are all
+  incompatible with the outer left side), as the streaming executor
+  already did; and a FILTER conjunct that cannot be checked inside the
+  BGP's joins (an `EXISTS`, or one mentioning a variable the BGP does not
+  bind) runs only on the solutions the pushed conjuncts let through
+  (`false && error` is `false`), by either executor. An error only such a
+  right side or conjunct would raise (a failing or denied `SERVICE`, an
+  exceeded property-path budget) is therefore not reported for those
+  solutions.
+- **`ASK { ?s ?p ?o }` and `EXISTS { ?a ?b ?c }` answer from the triple
+  count** (early termination on, the default): a single pattern of three
+  distinct variables (after `EXISTS` substituted the outer solution) holds
+  exactly when the dataset it is matched against — the default graph, a
+  named graph inside `GRAPH`, an update's `WITH` / `USING` dataset, an open
+  transaction's view — has a triple. `TopKOptions::NONE` still evaluates
+  it.
+- **Cancellation preempts a single scan.** The cancel flag
+  (`Evaluator::with_cancel`, `query_timeout`, `/cancel`) is polled inside a
+  pattern's scan after every 1024th triple it reads (and every 1024th row a
+  pushed FILTER conjunct drops), so `?s ?p ?o` stops mid-scan. A backend
+  may still read one piece at once: the on-disk store one predicate's list
+  or a run of small predicates, RocksDB the rest of the store once a full
+  scan runs past its first seeks.
+- **Fix: a transaction's begin time strictly increases per server.** The
+  `<begin>` of the transaction log's `<begin>_<tid>` id was the begin
+  millisecond, and ids restart at 1 with every load: a commit, an unload, a
+  load and a begin within one millisecond gave the earlier load's
+  transaction 1 and the new one the same id, so a client retrying the old
+  commit ended the new transaction (an intermittent failure of
+  `tests/txn_lifecycle.rs`; a probe of 200 such cycles saw 2). The begin
+  time is now `max(now, the server's latest begin time + 1)`.
+
+#### API and compatibility
+
+- `TripleSource` gains six provided lazy scans — `for_each_po_by_s`,
+  `for_each_o_by_sp`, `for_each_ps_by_o`, `for_each_s_by_po`,
+  `for_each_so_by_p`, `for_each_triple` — taking an `IdVisitor` /
+  `PairVisitor` / `TripleVisitor` (`FnMut(..) -> ControlFlow<()>`) and
+  returning `Break` exactly when the visitor broke; an override must visit
+  exactly the list method's entries in its order. Overridden by
+  `TripleStore`, `Backend`, the transaction overlay, `DiskSource`,
+  `DiskTriples` and `RocksStore`; other implementations need no change.
+  New `DiskStore::try_for_each_triple`.
+- `CacheStats` on an out-of-core dictionary: `key_entries`, `key_bytes`,
+  `key_budget` and `evictions` cover both key caches (no field added or
+  removed). `EvalStats::streamed` also counts a streamed count-only SELECT;
+  `EvalStats::heap_topk` also counts the group-row heap;
+  `EvalStats::join_probe_rows` also counts the right solutions each
+  streamed lookup hands out.
+- Hidden test hooks: `vs_policy::scoped_seed_limit`,
+  `engine::sip_mode_on_this_thread` (`SipMode::{Off, Auto, Always}`),
+  `engine::filter_pushdown_on_this_thread` (`FilterPushdown::{Off, Push,
+  On, Unbounded}`).
+- Fixed: `RUSTDOCFLAGS='-D warnings' cargo doc -p gstore --features
+  rocksdb` failed on four links in the `backend` / `backend::rocks` module
+  docs (a crate-private link, redundant explicit targets, the module
+  documented twice).
+- `examples/agg_bench.rs`: a synthetic aggregate micro benchmark.
+
+#### Measured numbers
+
+All with the IMDb kit's `devcheck.py` (one server per run, query cache
+off, warm medians in ms; every answer checked against the kit's expected
+answers — all OK, 38/38 in every `--all` run) on a shared 4-vCPU machine
+whose load (1–15, from other jobs; recorded with every run) makes a
+difference below about 10 % noise unless repeated. Unless a figure says
+otherwise, *base* is f585d65 built with rustc 1.99.1 (the packages'
+compiler; the kit's rustc 1.89 baseline is within run-to-run noise of it)
+and *branch* the package, built the same way, each package against its
+own base before integration.
+
+**Per package**, what changed and what it measured:
+
+- **Lazy scans** (perf-stream-scan): the executors read each pattern's
+  triples through new lazy scans and hand them on one at a time, so `ASK`,
+  `EXISTS` and `LIMIT` stop reading where their solutions stop
+  (`SELECT * WHERE { ?s ?p ?o } LIMIT 1` reads one triple in memory and on
+  RocksDB; on the on-disk store one predicate's list, or a run of small
+  predicates of at most 2048 triples together). A streamed full scan holds
+  at most one predicate's pairs (on disk) or none (in memory) instead of a
+  copy of every triple. The scans visit exactly the lists the executors
+  read before, in the same order. Warm 5, base 1.89 → branch, snapshot /
+  on-disk Stream / RocksDB / disk Materialize: a01 (`ASK { ?s ?p ?o }`) 174
+  / 960 / 4743 / 232 → 0.120 / 0.132 / 0.178 / 0.176; a03 (`FILTER EXISTS
+  { ?a ?b ?c }`) 7592 / 44748 / 156465 / 9762 → 0.199 / 0.442 / 0.252 /
+  0.416; a04 (`?s ?p ?o` `LIMIT 1`) 193 / 916 / 4725 / 213 → 0.116 / 36.9 /
+  0.143 / 0.235; server peak RSS on Stream 694 → 59 MiB.
+- **RocksDB and Stream scan overheads** (perf-layout-scan): prefix scans of
+  the `spo`, `pos`, `osp` and `stats` column families lease pooled
+  iterators instead of creating one each (skip limit 256 per step, resumed
+  on a bounded iterator after `Incomplete`; every write, flush, ingestion
+  and close empties the pool; a failed read drops its iterator; at most 64
+  idle, retired after one second); the lazy scans' SPO seeks lease one
+  pooled iterator per walk (integration). The Stream-mode dictionary
+  remembers keys its trees do not hold in a bounded absent-key cache, valid
+  only at the pager write generation it was read at, so a value a query
+  computes per row and turns into an id no longer costs a B+ tree descent
+  per row; the term → id fifth of `dict_cache_mb` is split three to one
+  between found and absent keys (total unchanged). RocksDB (`--rocks`, warm
+  3, load 1.0): q06 2684 → 1437, q08 3200 → 1869, q14 1537 → 943, q17 4732
+  → 2818, q18 2406 → 1159, x02 2227 → 1109, x06 1406 → 711, x07 423 → 209;
+  on-disk Stream (warm 5, two pairs) q08 1486 / 1477 → 1305 / 1331, and two
+  review shapes binding a computed key per row 3787 → 1608 and 1105 → 731.
+- **Fewer useless VS-tree seeds** (perf-vs-seed; the declines above):
+  snapshot `--all` (warm 3, round-2 review; base 1.89 / base / branch) q09
+  53.0 / 55.2 / 1.45, q16 191 / 207 / 1.50, a02 118 / 118 / 0.60, a05 55.0
+  / 56.9 / 1.89, x01 93.3 / 92.3 / 0.84, q10 223 / 255 / 86.1, q12 453 /
+  472 / 278, q07 256 / 273 / 191, q18 396 / 362 / 232; every other query
+  0.75–1.02 × base but x02 and x07 (trade-offs). With the integration's
+  out-of-core listing rule (head built with rustc 1.99.1 against the kit's
+  1.89 baseline, `devcheck BIN q07 q09 q16 q17 x01 x02 x07 a02 --warm 5`,
+  alternating per layout, load 2–4; on-disk Stream / disk Materialize /
+  snapshot):
+
+  | query | Stream base → head | Materialize base → head | snapshot base → head |
+  |---|---|---|---|
+  | q07 | 409 → 338 | 177 → 146 | 230 → 119 |
+  | q09 | 7.11 → 1.19 | 26.0 → 0.728 | 48.9 → 0.712 |
+  | q16 | 204 → 0.951 | 133 → 0.621 | 166 → 0.653 |
+  | q17 | 1647 → 131 | 711 → 110 | 830 → 61.3 |
+  | x01 | 19.0 → 1.24 | 76.3 → 0.665 | 78.9 → 0.627 |
+  | x02 | 5.39 → 4.32 | 8.01 → 6.42 | 45.9 → 108 |
+  | x07 | 1.07 → 1.06 | 1.37 → 1.18 | 33.6 → 41.7 |
+  | a02 | 3.05 → 0.179 | 20.3 → 0.128 | 108 → 0.142 |
+
+  (q07 and q17 also gain from the other packages.) The packaged rule alone
+  had cost on-disk Stream x02 10.4 → 550 and x07 5.69 → 209, disk
+  Materialize x02 10.1 → 159 and x07 1.69 → 43.4; the listing rule keeps
+  those at base.
+- **Aggregation** (perf-agg, new `src/query/aggregate.rs`): a SELECT whose
+  only results are counts no longer materializes its solutions
+  (`COUNT(*)` over one pattern `?s <p> ?o` or `?s ?p ?o` reads the store's
+  exact count; `COUNT(DISTINCT ?v)` keeps a bitmap of ids); `COUNT` counts
+  ids instead of decoding terms; `GROUP BY` numbers the solutions by group
+  in one pass; `ORDER BY` ranks a bare variable's key once per distinct id;
+  `ORDER BY … LIMIT` after `GROUP BY` keeps the best `OFFSET + LIMIT` group
+  rows in a bounded heap with lazily computed keys (conditions in the
+  evaluator's module docs). Snapshot `--all` (warm 3, load 1.0–1.1; x10
+  from the review session with the bitmaps): q11 7921 → 819, q12 444 →
+  0.136, q13 704 → 233, q14 395 → 259, x05 514 → 168, x09 7752 → 2223, x10
+  7230 → 1096; server peak RSS after `--all` 8681 → 6160 MiB. On-disk
+  Stream (warm 3): q11 12223 → 747, q13 2446 → 134, x05 1919 → 87.6, x09
+  12908 → 3955, x10 8084 → 1859; peak RSS 5449 → 1084 MiB.
+- **Sideways information passing** (perf-sip-join, new
+  `src/query/sip.rs`): an `OPTIONAL`'s right side, and a group's conjuncts
+  the store counts exactly, are evaluated restricted to the values the
+  solutions before them bind — as candidate sets added after the plan is
+  chosen, so plans, the plan cache and solution order stay those of the
+  full evaluation; a payoff rule restricts a counted operand only when
+  fewer than half its count of solutions pass into it. The streaming
+  executor looks an `OPTIONAL`'s BGP right side up per left solution with
+  one plan, switching to one full evaluation when the lookups have cost
+  about that much. A restricted all-variable pattern looks each candidate
+  up instead of scanning the store. The hash join builds its table on the
+  smaller side (output order unchanged). Snapshot (round-2 review, warm
+  5): q02 318 → 1.02, q04 997 → 3.96, q05 3673 → 3.69, q10 221 → 93.1, x08
+  12855 → 0.151, x11 2173 → 0.152, x12 314 → 0.210, x13 311 → 0.423; peak
+  RSS 5273 → 2796 MiB. On-disk Stream (warm 3): q05 4441 → 3.35, x08 14770
+  → 0.214, x11 3114 → 0.178; peak RSS 2834 → 334 MiB.
+- **FILTER pushdown** (perf-filter-plan, new `src/query/filter_push.rs`): a
+  FILTER over a BGP (or over BINDs over one) is split into its top-level
+  `&&` conjuncts; a pure conjunct whose variables the BGP binds is checked
+  at the first join step (or lowest bushy node) that binds them, a
+  one-variable conjunct remembering its verdict per value (up to 4096
+  values); the rest stay at the end in their order. Filter estimates steer
+  the join order within the scan bound (order item 3). Round-2 review,
+  base = the sip-join head built with rustc 1.99.1: snapshot `--all` (warm
+  3) q06 468 → 117, q08 869 → 146, q17 871 → 180, q18 323 → 207; on-disk
+  Stream (warm 5, two alternating pairs) q06 784 / 787 → 124 / 123, q08
+  1390 / 1423 → 81.6 / 85.1, q17 1592 / 1612 → 146 / 141, q18 1145 / 1130
+  → 252 / 250.
+- **Keep-alive** (perf-server-cli): `ka_sweep.py` (on-disk Stream,
+  `thread_num` 30; 1, 2, 4, 8 and 16 kept-alive clients of 500 point
+  queries in bursts of 20 with 100 ms mean pauses, beside 2 clients opening
+  a `Connection: close` connection per request; two passes, implementer
+  and reviewer): forced closes before the keep-alive request limit 26–53 %
+  → 0, and 1–82 `BrokenPipe` errors per pass → 0; requests per second +1–5
+  %; p99 1.3–4.7 ms (base 3.1–7.8 ms). With a saturated pool (8 workers;
+  4, 8, 16, 24 clients) forced closes 33–54 % → 0 %, 9.5 %, 34.6 %, 51.3 %
+  — never more than base, as the rule yields only where base's did.
+- **`gadd` / `gsub`** (perf-server-cli; `bench.py update`, the kit's
+  100 000-triple batch on a copy of the 3049 MiB on-disk database, load
+  1–3): default `gadd` 21.8–23.4 s and 2092 MiB peak RSS → 16.3–16.7 s and
+  59 MiB; `gsub` 29.6–32.8 s and 2249 MiB → 18.7–19.5 s and 53–54 MiB. A
+  400 000-triple batch: Stream `gadd` 71.8 s / 91 MiB, `gsub` 86.4 s / 62
+  MiB, against Materialize 77.8 s / 2092 MiB and 89.8 s / 2288 MiB.
+
+#### Accepted trade-offs
+
+- **Two large populations that barely overlap, joined on the subject, on
+  an in-memory tree** (perf-vs-seed, as reviewed; the kit's x02 and x07):
+  the declined seeds leave a full scan of one population. Snapshot (warm
+  3, round-2 review, base 1.89 → branch) x02 47.8 → 158 (3.3×), x07 36.5 →
+  50.6 (1.4×); in the integration's measurement 45.9 → 108 and 33.6 →
+  41.7. The out-of-core tree keeps base's time (table above); RocksDB has
+  no tree after open and is not affected.
+- **A full scan run to the end on the on-disk store in Stream mode**
+  (perf-stream-scan) goes one predicate at a time, for bounded memory:
+  `ASK { ?s ?p ?o FILTER(?s = ?o) }` (warm 2) 59062 → 63693 ms (1.08×),
+  peak RSS 816 → 315 MiB. A `LIMIT 1` over all triples reads (and sorts)
+  the first predicate's POS range there: a04 916 → 33–37 ms, not below a
+  millisecond. On RocksDB a lazy `so_by_p` scan that runs to the end pays
+  up to one seek per 256 triples (at most 64) before reading the POS
+  range: a synthetic store with 3000 such scans of a 2100-triple predicate
+  1249 / 1263 → 1357 / 1332 ms (+7 %), bounded by that budget.
+- **RocksDB and the Stream absent-key cache** (perf-layout-scan): the q02
+  shape (one long pooled POS scan and a few hundred short scans; q02, x12,
+  x13, warm 9, three alternating pairs) 5–9 % slower (q02 298 / 286 / 273
+  → 296 / 309 / 297), the difference gone with glibc's mmap threshold
+  fixed for both builds — allocator behaviour, cause not established. End
+  RSS of RocksDB runs was 27–51 MiB higher in one session (level in the
+  final one; cause not established). On-disk Stream, a different absent
+  key per row (the cache's worst case, a review shape): 7446 / 7363 → 7494
+  / 7632 ms (+1–4 %). Between writes an idle pooled iterator pins the
+  table files it reads for up to a second (disk space after compaction;
+  `docs/DEPLOY.md`).
+- **Sideways information passing** (perf-sip-join): a huge left side with
+  an uncounted `OPTIONAL` right side, which is always restricted, +3 %
+  (`COUNT(*)` over directors with an `OPTIONAL` rating, 873 → 903 ms); an
+  `OPTIONAL` right side about as large as its left side reaches the
+  streamed lookups' budget late and then runs in full, +31 % on the
+  snapshot (12.5 → 16.4 ms) and +28 % on-disk Stream (21.0 → 26.8 ms) — by
+  design at most about twice the right side's work.
+- **FILTER pushdown's residual** (perf-filter-plan; deferred as
+  `docs/REFACTOR_BACKLOG.md` K.7 — the integration found no cheap fix that
+  keeps every plan identical): a correlated `EXISTS` whose pattern is a
+  FILTER over a BGP of two or more patterns is planned again for every
+  outer solution, as in the base, and the pushdown's bookkeeping and the
+  second plan search add 7–20 % there. Snapshot, warm 7, two alternating
+  pairs: 34.4 / 34.7 → 38.1 / 37.2 ms; the `NOT EXISTS` form 52.5 / 52.3 →
+  58.7 / 51.4; with a third pattern 48.3 / 43.3 → 52.5 / 52.4; a rating
+  form 29.8 / 24.8 → 33.3 / 32.4; on-disk Stream (warm 5) 78.8 / 74.6 →
+  84.2 / 80.6, 114 / 115 → 127 / 124, 104 / 96.2 → 119 / 116, 63.3 / 60.8
+  → 77.9 / 72.6. Instructions in the `EXISTS` evaluation (callgrind,
+  synthetic 126 000 triples, 3500 outer solutions) 98.3 M → 114.2 M and
+  85.0 M → 107.2 M. A conjunct with no estimate is checked at the first
+  step that binds its variables even when that step has more rows than the
+  end: an always-true `STRSTARTS(STR(?m), "…")` over a three-pattern join,
+  +12 % on the snapshot (543 / 538 → 612 / 600 ms) and +29 % on-disk Stream
+  (1198 / 1199 → 1567 / 1538), where the string is read from disk; a
+  `FILTER(STRLEN(?t) > 0)` over millions of titles +2 % (633 / 620 → 638 /
+  642). x06 keeps its base plan (the scan bound), its equality checked at
+  that plan's last step: on-disk Stream 510 / 501 → 551 / 520 (+4–8 %) in
+  one session, 566 → 572 in another.
+
+#### Tests
+
+`tests/gadd_gsub_stream_mode.rs`, `tests/dt_vs_seed.rs`,
+`tests/dt_aggregate.rs`, `tests/stream_scan.rs`,
+`tests/rocksdb_pooled_scans.rs` (feature `rocksdb`),
+`tests/stream_absent_terms.rs`, `tests/dt_sip_join.rs`,
+`tests/dt_sip_join_layouts.rs`, `tests/dt_sip_join_work.rs`,
+`tests/dt_filter_plan.rs`, `tests/dt_filter_plan_layouts.rs`,
+`tests/dt_filter_plan_work.rs`; unit tests in `src/server.rs`
+(`keep_alive_tests`), `src/query/vs_policy_tests.rs`,
+`src/query/aggregate_tests.rs`, `src/query/planner.rs`,
+`src/query/optimizer.rs`, `src/backend/rocks.rs`, `src/dict/cache.rs` and
+`src/kvstore/disk_dict.rs`; new probes in
+`tests/executor_differential.rs`. From the integration: Tree-vs-Auto plan
+equality under random pushed FILTER estimates on every planner
+(`pushed_filter_estimates_keep_the_plan_on_every_planner`); the
+out-of-core listing rule (`a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off`,
+`an_existence_check_caches_its_plans_apart_on_a_disk_tree`,
+`disk_listings_above_the_limit_keep_the_trees_sets_and_plans`, and the
+listed / anchored / `ASK` forms in `dt_vs_seed`); one pooled iterator per
+lazy RocksDB walk, resumed over deletion runs
+(`lazy_walks_seek_on_one_pooled_iterator_and_resume_deletion_runs`); the
+cancelled scan with FILTER pushdown on and off (`tests/stream_scan.rs`);
+the transaction begin stamps (`begin_stamps_strictly_increase_whatever_the_clock`,
+`reloads_never_give_two_transactions_one_begin_time`). Every one of these
+fails with the change it guards removed (checked by mutation).
 
 ### Dependency security updates (after the review-fix campaign)
 

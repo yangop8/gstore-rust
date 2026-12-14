@@ -1,6 +1,22 @@
 # changelog.d — change fragments
 
-**Status: folded.** The review-fix campaign's fragments — one per work
+**Status: folded.** The IMDb benchmark follow-up's fragments — one per
+package of its query-performance campaign (`perf-server-cli.md`,
+`perf-vs-seed.md`, `perf-agg.md`, `perf-stream-scan.md`,
+`perf-layout-scan.md`, `perf-sip-join.md`, `perf-filter-plan.md`) — were
+folded by its integration and removed:
+
+- `CHANGELOG.md`: the "Query performance (IMDb benchmark follow-up)"
+  section at the top of "Unreleased" (behaviour changes with every order
+  change and its conditions, API and compatibility, measured numbers,
+  accepted trade-offs, tests);
+- `README.md`, `docs/DEPLOY.md` (server and CLI behaviour, upgrade notes),
+  `docs/DESIGN.md` §10, `docs/CPP_PARITY.md` and
+  `docs/STORAGE_BACKEND.md`: the notes addressed to them;
+- `docs/REFACTOR_BACKLOG.md`: part K — what the packages and the
+  integration deferred.
+
+Before that, the review-fix campaign's fragments — one per work
 package of its five rounds (37 packages) plus each round's integration
 record (`r1-integration.md` … `r5-integration.md`), 42 in all — were folded
 by the campaign's closing step and removed:
@@ -33,7 +49,7 @@ plus their merge and review records, and the CI toolchain-pin note — were
 folded by the closing package (R4-CLOSURE) into `CHANGELOG.md` (the
 "Phase 6" section of "Unreleased", and its "CI notes"), `README.md`,
 `docs/BENCHMARKS.md`, `docs/GAP_PLAN.md` §9 and the other `docs/*.md`, and
-removed. The full text of both sets of fragments stays in the git history
+removed. The full text of every set of fragments stays in the git history
 of this directory. The directory is empty until work runs in parallel
 again; the convention below is kept for that.
 
@@ -44,7 +60,8 @@ none of them edited the shared documents (`README.md`, `CHANGELOG.md`,
 closing package folded every fragment into those documents and removed the
 fragments. The review-fix campaign's packages did the same, naming each
 fragment after the package key (`changelog.d/r1-http-surface.md`); a round's
-integration wrote `changelog.d/r<N>-integration.md`.
+integration wrote `changelog.d/r<N>-integration.md`. The IMDb follow-up's
+packages wrote `changelog.d/perf-<key>.md`.
 
 A fragment has exactly these sections, in this order (contract C10):
 

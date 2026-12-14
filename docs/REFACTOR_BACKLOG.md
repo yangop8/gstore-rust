@@ -259,7 +259,7 @@ The three refuted findings (db#23, gapi#16, tests-b#6) are listed in J.16; they 
 - **analytics#7** — PPR keeps upstream's per-source O(n) work (`upper` / `lower` over all vertices and the `if_stop` scan each round), and its forward push allocates two n-sized flags per round. (r2-analytics)
 - **gap-gfun-fuzz#3** — maximumKplex's `Searcher` matrices are still n² per ego network (about 2.1 n² bytes, about 136 MiB at the 8,192-vertex limit); a concurrency limit on maximumKplex calls or a configurable vertex cap would bound the total further. (r2-analytics)
 - **analytics#5** — Jaro stays O(|a|·|b|) per row (upstream's window is about |b| wide; a length cap would change upstream answers). The legacy `rs:SIMILARITY` string mode (`jaro_similarity` in `src/query/engine.rs`) has the same cost and does not poll the cancel flag. (r2-analytics)
-- **analytics#6** — `CsrGraph::build` (generic, `iter_all`) still materializes every triple; it is left for callers without a predicate list (`ConcurrentDb`'s CSR provider in `src/concurrent.rs`, `src/pfn/graph.rs`'s test). An on-disk or RocksDB store's `so_by_p` returns the whole predicate's `(s, o)` list, literal pairs included, before they are dropped: filtering inside the scan needs a streaming `TripleSource` method (e.g. `for_each_so_by_p`) implemented by `DiskTriples`, `DiskSource` and `RocksStore`. In Stream mode those reads also go through `DiskTriples`' 32 MB list cache (oldest first out): each predicate list of 2,048 pairs or more that fits is copied into it, so one CSR build can push hot lists out; the streaming method would bypass it. (r2-index-cancel)
+- **analytics#6** — `CsrGraph::build` (generic, `iter_all`) still materializes every triple; it is left for callers without a predicate list (`ConcurrentDb`'s CSR provider in `src/concurrent.rs`, `src/pfn/graph.rs`'s test). An on-disk or RocksDB store's `so_by_p` returns the whole predicate's `(s, o)` list, literal pairs included, before they are dropped: filtering inside the scan needs a streaming `TripleSource` method (e.g. `for_each_so_by_p`) implemented by `DiskTriples`, `DiskSource` and `RocksStore`. In Stream mode those reads also go through `DiskTriples`' 32 MB list cache (oldest first out): each predicate list of 2,048 pairs or more that fits is copied into it, so one CSR build can push hot lists out; the streaming method would bypass it. (r2-index-cancel) Update (IMDb follow-up, perf-stream-scan): the streaming method exists now (`for_each_so_by_p`, overridden by `DiskTriples` and `RocksStore`); `CsrGraph::build` does not use it yet, and `DiskTriples`' lazy `so_by_p` still goes through the list cache like the list method (see K.3).
 - **db#5** — the incremental substring-index refresh walks the whole dictionary once (one identity check per term) and keeps an O(1) copy-on-write clone of the in-memory dictionary as its comparison base, so the first write after a refresh copies the interner's index arrays (pointers, not strings). A dictionary change log (ids interned or freed since a mark) in `src/dict/mod.rs` would make it O(change) and drop the clone. Freed terms' postings stay until the next full rebuild (harmless: the FILTER checks every candidate). (r2-index-cancel)
 - **ext#1** — PFN per-call overhead outside fuel: every call still builds a `Store`, a `Linker` with 28 host functions and an instance (a trivial call of a generated one-page module: 24.7 µs in the test profile, charged 8,197 units, about its time at the measured 3–4 ns per unit); a complete module declaring no memory is charged one unit plus its data section for the same fixed work, so a million trivial calls cost seconds of CPU the per-query budget does not count. Bounded by `pfn::call::MAX_COMBINATIONS` (1,000,000) and, in wall-clock time, by `[server] query_timeout`. Follow-ups: build the linker / an `InstancePre` once per (engine, module); a configurable combination cap. (r4-ext-docs)
 - **ext#7** (partial; D2) — textual rules still run naive (not semi-naive) fixpoint evaluation: every round re-derives everything (rounds × O(join); the join itself is a hash join now). They stay unpersisted by design (library API); compiling them to the `reasonManage` / `INSERT … WHERE` path and persisting them is the refactor the review suggests. (r4-ext-docs)
@@ -413,6 +413,61 @@ Operation layer and duplicates:
 | db#23 | the overlay stress test in `tests/dt_overlay.rs` asserts a 200 ms commit-latency bound | the bound is a specification requirement (`docs/PHASE6_PLAN.md`) and times only `DiskTriples::commit`; not an unreasonable wall-clock assertion |
 | gapi#16 | the upstream access log does mkdir / exists / open per line under one mutex | true, but a separate reproduction measured about 7 µs per line; the mutex saturates only at about 130k lines/s, far above the server's `/api` throughput |
 | tests-b#6 | no SIGKILL test of acknowledged HTTP transaction commits | the failure scenario is already covered by `dt_http_durability::api_check_point_on_saves_every_write(_disk)` |
+
+## K. IMDb benchmark follow-up (query performance): deferred items ★按需 —— ⚠️ open
+
+What the seven packages of the query-performance campaign after the IMDb benchmark (perf-server-cli, perf-vs-seed, perf-agg, perf-stream-scan, perf-layout-scan, perf-sip-join, perf-filter-plan) and their integration left open, each with its package. The landed work and its numbers are in `CHANGELOG.md`, "Query performance (IMDb benchmark follow-up)".
+
+### K.1 VS-tree seeds (perf-vs-seed, integration)
+
+- **Overlap estimate for a large seed on an in-memory tree** — a seed the store bounds above `SEED_LIMIT` is declined on an in-memory tree, which costs the shape of two large, barely overlapping populations (`?x :p ?a . ?x :q ?b`; kit x02 / x07 on the snapshot, accepted, numbers in the CHANGELOG). Probing a deterministic strided sample of the cheapest bit class's members (`VsTree::probe`) to estimate the seed's real size, and seeding after all when it is small, would remove it; it needs a cheap class-sampling call in the `TripleSource` API (`subs_by_p` / `objs_by_p` return whole lists). The out-of-core tree already lists such a seed when its exact price is within the BGP's cheapest start (integration decision).
+- The out-of-core listing rule treats only `ASK` / `EXISTS` as existence checks; a `LIMIT` without `ORDER BY` (a walk that also stops early) is priced like a full evaluation.
+
+### K.2 Aggregation (perf-agg)
+
+- `COUNT(*)` over a big `OPTIONAL` (kit x03, ~1.1× on the snapshot) still enumerates the OPTIONAL's per-solution lookups; counting it as the left count times the right multiplicities would be a new special case.
+- `GROUP BY` (q11, x09) still materializes the WHERE solutions before grouping; a streaming `GROUP BY` would remove that.
+- The 2³¹ guard on the on-disk per-predicate count (a saturating `u32`) has no test with that many triples.
+- Pre-existing, seen in review: a stateful user function used both as a SELECT expression and as an `ORDER BY … LIMIT` key is called in another order by the streaming heap than by the full evaluation; `SELECT (COUNT(?p) AS ?p)` over a predicate variable (an alias SPARQL forbids) renders the count with the predicate column's flag.
+
+### K.3 Lazy scans (perf-stream-scan)
+
+- `CsrGraph::build` over the lazy scans (analytics#6).
+- A `DiskSource` / `DiskStore` lazy `so_by_p` that stops inside one predicate's POS range: each predicate is read and sorted whole (the `(s, o)` order needs the whole range); `SELECT * WHERE { ?s ?p ?o } LIMIT 1` on Stream still reads and sorts the first predicate.
+- RocksDB's lazy walks rely on the `x|p|s` counter keys matching the SPO index (as `so_by_p_seek` already did): a damaged stats column family could make the first subjects' walk differ from the POS scan or `iter_all`.
+
+### K.4 RocksDB and Stream scan overheads (perf-layout-scan)
+
+- The iterator pool's `created` / `reused` / `resumed` counters are test-only; exposing them (server stats) is an API addition.
+- To re-check on a quiet machine: RocksDB q02 / x12 / x13 were 5–9 % slower than the base in three alternating pairs and level with glibc's mmap threshold fixed for both builds (allocator behaviour around the pooled iterators' pinned blocks is the likeliest cause, not established); the end-of-run RSS on RocksDB was 27–51 MiB higher in two of four comparisons.
+- The absent-key cache's doorkeepers (3 × 8 KiB) are outside the `dict_cache_mb` budget.
+- Stream q17 and most of q08 are page-cache misses on SPO leaves (`try_o_by_sp` → `read_page_shared`) under the default 16 MiB `disk_cache_mb`: a larger page cache or a leaf prefetch for runs of `o_by_sp` probes.
+- `raw_iter`'s other callers (dictionary, journal, named graphs, metadata, whole-column-family scans) still create a fresh iterator per scan, as before.
+
+### K.5 Servers and tools (perf-server-cli)
+
+- Pre-existing: a plain-HTTP request sent to the TLS port holds its worker until `read_timeout` (the `400` written through `rustls` waits for the unfinished handshake); marking the socket's reads failed while the error response is written would end it at once.
+- Under a saturated pool several idle kept-alive connections may notice the same saturation within one look and all yield; counting a yielding connection as about to be idle would avoid it.
+- A large `gadd` costs more per statement than a small one in both modes (2-million-triple synthetic database: 4× the statements, 5–6× the time; not profiled); `gsub` scales linearly.
+
+### K.6 Sideways information passing (perf-sip-join)
+
+- An `OPTIONAL` right side the store does not count exactly (a two-pattern BGP) is always restricted, even under a huge left side (scratch shape: +3 %).
+- Cluster stores: an exactly counted `?s ?p ?o` operand and a streamed lookup whose first pattern is all variables ask for `triple_count` (one call per shard, uncached per query), and every counted `?s <p> ?o` operand asks for `count_so_by_p`, which `ShardedStore` / `Checked` answer with the trait default (the merged list's length); an override from `pred_card` would make it cheap.
+- The streamed lookups' budget can miss either way (candidate sets shrinking the full evaluation's first step; steps after the second not counted): a left side just large enough to reach it costs up to about twice the right side's full evaluation (scratch shape: +31 % snapshot, +28 % Stream). A counted left BGP would let the size be known up front.
+- The streaming executor's group decides the payoff rule by the smallest conjunct evaluated before a counted one, which need not bind its variables (results unchanged).
+- The streamed `MINUS` right side and non-BGP streamed `OPTIONAL` right sides are evaluated in full on the first left solution; sub-SELECT and `GRAPH` are never restricted.
+
+### K.7 FILTER pushdown and filter estimates (perf-filter-plan)
+
+- Not pushed: an `OPTIONAL`'s own FILTER (its left-join condition), a FILTER over a group that is not a BGP or BINDs over one, conjuncts inside `||`, and an `EXISTS` conjunct itself.
+- A correlated `EXISTS` / `NOT EXISTS` whose pattern is a FILTER over a BGP of two or more patterns is planned again for every outer solution (as in the base), and the pushdown's per-call bookkeeping and the second plan search add 7–20 % there; a plan cache keyed by the shape with its constants abstracted would remove both (integration: no cheap plan-identical fix found; numbers in the CHANGELOG).
+- A conjunct with no estimate is checked at the first step that binds its variables even when that step has more rows than the end (+12 % snapshot, +29 % Stream for an always-true `STRSTARTS(STR(?m), …)`): placing such conjuncts by the plan's estimated row counts (predicate migration).
+- The estimates are coarse (`k / NDV`, a third per open range, no histograms); a finer scan bound (by the base plan's later steps' cost) could let x06's shape start with the names; a candidate-aware cardinality would let a `CONTAINS` constraint steer the join order (q18); verdicts are remembered only for conjuncts of one variable.
+
+### K.8 Transactions (integration)
+
+- A transaction's `<begin>` stamp now strictly increases within a server process (`next_begin_stamp`); across processes it still relies on the wall clock: a restart within the millisecond of an earlier process's begin (or after the clock stepped back) could give a new transaction the `<begin>_<tid>` id of an earlier process's transaction of the same number. Seeding the stamp from the transaction log at startup would close it.
 
 ## 已做的小重构/clean-code(已直接落地,记录备查)
 

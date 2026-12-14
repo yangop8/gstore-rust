@@ -234,6 +234,12 @@ sudo systemctl restart gserver
   loaded database: size `LimitNOFILE` above the number of RocksDB databases
   loaded at once × `rocksdb_max_open_files`, plus the connection limit
   (`thread_num`, `queue_size`).
+* Worker pool (`thread_num`): a kept-alive connection holds its worker
+  until the pool is saturated (more connections wait than workers are idle
+  to take them); then responses say `Connection: close` and idle
+  kept-alive connections yield. Size `thread_num` above the number of
+  clients expected to keep connections alive at once (connection pools),
+  so they keep them.
 * Hardening (`systemd-analyze security gserver` rates the unit about 1.2,
   "OK"): the server writes only below `/var/lib/gstore`
   (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/gstore`) — the PFN
@@ -756,7 +762,13 @@ that the environment variables `GSTORE_DISK_QUERY_MODE`,
 `GSTORE_ROCKS_BLOCK_CACHE_MB` override their `conf.ini` keys whenever a
 database is opened (a variable left in a service's environment wins over the
 file); `gserver` logs the effective values at startup. The tools without a
-`conf.ini` (`gadd`, `gsub`, `gquery`, …) follow the variables only.
+`conf.ini` (`gadd`, `gsub`, `gquery`, …) follow the variables only. `gadd`
+and `gsub` open an on-disk database in **Stream** mode unless
+`GSTORE_DISK_QUERY_MODE` names a mode (`GSTORE_DISK_QUERY_MODE=memory`
+selects Materialize, their earlier default; a value that is not understood
+is logged and ignored, leaving Stream); `gquery` and the other tools keep
+the built-in default (Materialize). Snapshot and RocksDB databases open as
+before.
 
 **Inline comments.** A `#` or `;` starts an inline comment only when it
 stands as a word of its own — whitespace before it, whitespace or the end
@@ -849,7 +861,11 @@ see [systemd](#systemd)). `gserver` installs them at startup and again on
 RocksDB database also keeps four old info logs and bounds its write-ahead
 logs to 256 MiB; a `check_point` save of it is a commit point (an fsync of
 RocksDB's write-ahead log), and its memtables are flushed by `gcompact`, a
-backup and close. `[system] id_reclaim`
+backup and close. Its prefix scans reuse pooled iterators: between writes
+an idle pooled iterator pins the RocksDB version it was created on, so
+table files that compaction replaced can stay on disk until the next write,
+flush, close, or a scan more than one second after that iterator's
+creation — allow for that in the database's disk space. `[system] id_reclaim`
 (`on`, the default) reuses the ids of deleted terms; with it on, a new
 on-disk database is created in `kvstore.kv` version 2, which binaries older
 than Phase 6 refuse (`id_reclaim=off` keeps creating version 1).
@@ -863,7 +879,13 @@ examples copied); existing installations keep their `conf.ini`. `gbuild`
 reads `./conf/conf.ini` when it exists (`default_layout`, `id_reclaim`, the
 build and RocksDB keys); `gquery`,
 `gadd`, `gsub` and the other tools that open a database follow the
-environment only. Environment variables win over the file:
+environment only — `gadd` and `gsub` in Stream mode by default (see
+[Configuration and logs](#configuration-and-logs)): their open loads
+neither the dictionary nor the default graph and does not rebuild a stale
+`vstree.kv` (the next Materialize-mode open does, or a Stream-mode open
+with `vstree_on_open`), and a `gadd` stopped by a statement the on-disk
+store cannot hold (a term over the 2038-byte key limit) keeps and saves
+the statements before it. Environment variables win over the file:
 `GSTORE_DISK_QUERY_MODE=stream|memory`, `GSTORE_DISK_CACHE_MB`,
 `GSTORE_VSTREE_ON_OPEN`, `GSTORE_ID_RECLAIM=on|off` and
 `GSTORE_ROCKS_BLOCK_CACHE_MB` (a plain number of MiB, the block cache a
@@ -1259,6 +1281,17 @@ Behaviour an upgraded server or script may notice (the
   Likewise a database built from RDF/XML, JSON-LD or RDFa with relative
   references under a base (`../x`, `//host/x`, `?q`) keeps the IRIs the
   older readers resolved wrongly until it is rebuilt.
+* **`gadd` / `gsub` in Stream mode.** On an on-disk database they now open
+  in Stream mode by default (a few MiB of memory instead of the
+  Materialize working set; `GSTORE_DISK_QUERY_MODE=memory` restores the
+  earlier mode). A `gadd` batch that mixes default-graph triples and
+  named-graph quads may give a new term another id than in Materialize
+  mode, so a later query without `ORDER BY` over those terms may list its
+  solutions in another, equally valid order; a statement the store cannot
+  hold now stops `gadd` at that statement, keeping what came before: see
+  [Configuration and logs](#configuration-and-logs).
+* **Keep-alive.** Kept-alive connections are closed only while the worker
+  pool is saturated (see [systemd](#systemd), `thread_num`).
 * **`gbuild` exit status `3`** (built, statements skipped) and **`gserver`
   exit status `2`** (invalid arguments): see [Command-line
   tools](#command-line-tools).

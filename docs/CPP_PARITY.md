@@ -30,7 +30,7 @@
 | SITree/IVArray/ISArray分化 | ⚠️ | IVArray:`kvstore/ivarray.rs`(按整数键、定宽稠密)是磁盘布局`id2*`数组在用的结构;ISArray:`kvstore/isarray.rs`是「库」代码——只被导出,没有调用者;其余索引仍用单一通用BTree(按用途分化的块管理器属纯微优化,合理推迟) |
 | **删除+下溢合并/再平衡** | ✅ | `BTree::delete`:借位(redistribute,叶/内部节点经父分隔键旋转)+ 合并(merge,回收页入free-list)+ 根收缩(空叶清树、单孩内部节点降级);投影大小精确校验,节点永不溢页。`DiskStore::delete_triple` 三索引(SPO/POS/OSP)同步删除并递减计数 |
 | 流式磁盘查询 + out-of-core字典 | ✅ | `TripleSource` trait抽象访问模式,内存/磁盘统一;`Evaluator<S>`+优化器/候选/planner泛型化。`DiskStore::query` 三元组索引按需经页缓存流式读取(不全量物化);**字典也留盘**(`kvstore/disk_dict.rs`:str→id/id→str按需走页缓存B+树,查询常量解析与结果物化均不全量载词典)。Phase 6:接入`Database`(Stream模式,`Backend::Disk(DiskTriples)`,读错误按语句上报,写按id、事务进overlay);字典有界缓存(`TermCache`/`KeyCache`),结果按排序批量解析(相当于上游`trySequenceAccess`)。Stream是可选模式,默认Materialize仍载入工作集(GAP_PLAN §9.3) |
-| VS-tree候选过滤 | ✅ | 上游1.4不用VS-tree(见signature行);较早的gStore每条查询先遍历VS-tree取候选再join。本版保留VS-tree(944位签名逐位对齐)作为候选集的可靠超集过滤器。Phase 6:删除不再使树失效(签名只会少位,存储条目仍是超集;`Database::vs_shrink_debt()`计数,`rebuild_index()`收紧);插入经`VsTree::union_into`按O(树高)更新;内存树对小候选集逐个probe;**VS-tree策略**(`VsPolicy::Auto`默认、`Tree`、`Off`,环境变量`GSTORE_VS_POLICY`):在与store一致的树上得到与遍历整棵树完全相同的候选集(计划、答案、顺序都不变),但跳过不可能剔除候选的细化,对out-of-core树(`vstree.kv`)从store精确算出,查询不再读它的页;RocksDB库打开时不再建树 |
+| VS-tree候选过滤 | ✅ | 上游1.4不用VS-tree(见signature行);较早的gStore每条查询先遍历VS-tree取候选再join。本版保留VS-tree(944位签名逐位对齐)作为候选集的可靠超集过滤器。Phase 6:删除不再使树失效(签名只会少位,存储条目仍是超集;`Database::vs_shrink_debt()`计数,`rebuild_index()`收紧);插入经`VsTree::union_into`按O(树高)更新;内存树对小候选集逐个probe;**VS-tree策略**(`VsPolicy::Auto`默认、`Tree`、`Off`,环境变量`GSTORE_VS_POLICY`):在与store一致的树上,凡两者都计算候选集的地方,得到与遍历整棵树完全相同的候选集,但跳过不可能剔除候选的细化,对out-of-core树(`vstree.kv`)从store精确算出,查询不再读它的页;`Auto`拒绝不划算的种子——计划读不到的(*declined (single)*,计划、答案、顺序都不变)与store上界超过`SEED_LIMIT`=2¹⁶的(*declined (large)*,答案不变,计划与无`ORDER BY`的顺序可能不同;out-of-core树上列举代价不超过BGP最便宜的起点时照样列举,`ASK`/`EXISTS`里除外),确切条件见`src/query/vs_policy.rs`;RocksDB库打开时不再建树 |
 | 批量建库 | ✅ | `gbuild --disk` / `--rocksdb`(及`/api build`、REST `/build`的`layout=disk\|rocksdb`)是外部排序+自底向上写页镜像(RocksDB:SST ingest),有内存预算、多个源可并行解析、分阶段崩溃安全安装;id与内存构建相同。见`docs/STORAGE_BACKEND.md`"批量构建" |
 | WAL/崩溃一致性 | ✅ | `flush`为原子提交:头页+脏页先写带CRC+commit标记的`<file>.wal`并fsync,再落主文件fsync,再清日志;`open`时重放完整committed日志(redo)、丢弃残缺日志。脏页只经提交落盘(evict优先清干净页,全脏则先提交) |
 
@@ -115,7 +115,7 @@
 > - **RDF输入格式补齐**:`src/parser/{jsonld,rdfa}.rs`(零依赖、手写、common-subset,与既有hand-rolled parser风格一致)。`parser::parse_file_by_ext` 统一按扩展名分派(gbuild/gadd/gsub 共用);http_api `/upload` 与 `parse_rdf` 也支持。至此输入格式:N-Triples/N-Quads/Turtle/TriG/RDF-XML/**JSON-LD**/**RDFa**(仅RDFa相对官方仍属子集)。
 > - **服务化HTTP**:`/upload`(上传RDF入库)、`/export` 下载头、内置**Web控制台**(`GET /`·`/console`,`http_api`+`server` 均可)、**任务注册表 + `/tasklist` + `/cancel`**。
 > - **事务**:四级命名隔离(`IsolationLevel`:ReadUncommitted/ReadCommitted/RepeatableRead/Serializable,`concurrent.rs`);**增量备份/恢复**(`Database::backup_incremental`/`restore_incremental`,基于update.log checkpoint)。〔更正(gap-doc-claims#3、#4、#5):四级隔离只在「库」类型`ConcurrentDb`里(`ReadUncommitted`等同`ReadCommitted`),服务器是单写者、三种`isolevel`实际都可串行化;增量备份复制的是redo日志(`enable_redo_log*`),不是update.log,也只有库API〕
-> - **查询取消**:引擎级协作式取消(`Evaluator::with_cancel` + `Database::query_cancellable`,在pattern/phase边界检查,`GStoreError::Cancelled`);已接入http_api `/sparql`。**注**〔已被下文"HTTP多线程化"取代〕:内置HTTP服务是单线程、整请求持state锁,故它自身无法在一条查询运行中投递并发`/cancel`——取消对"自驱线程的库使用者"及未来多线程前端有效(见 `Database::query_cancellable` 文档)。
+> - **查询取消**:引擎级协作式取消(`Evaluator::with_cancel` + `Database::query_cancellable`,在pattern/phase边界检查,单个pattern的扫描里也每读1024个三元组检查一次,`GStoreError::Cancelled`);已接入http_api `/sparql`。**注**〔已被下文"HTTP多线程化"取代〕:内置HTTP服务是单线程、整请求持state锁,故它自身无法在一条查询运行中投递并发`/cancel`——取消对"自驱线程的库使用者"及未来多线程前端有效(见 `Database::query_cancellable` 文档)。
 > - 测试:默认 **803全过**;`--features rocksdb` **650全过**;clippy `--all-targets` 双feature零告警。图函数经`gquery`真端到端冒烟(SSSPLEN/TRIANGLECOUNTING/CLOSENESS/PPR/JACCARD…)。
 >
 > **仍属刻意偏离(不补)**:gRPC线格式、多语言客户端SDK(5种)、.so动态编译UDF(改用安全Rust函数注册表)、发行工程(Docker/RPM/DEB/loongarch)。**仍为深度/子集项**:RDFa/JSON-LD的完整1.1语义(现为common-subset)、gzip/异步/回调HTTP(手写DEFLATE性价比低,留feature)、内置HTTP服务多线程化(使在途查询的HTTP `/cancel` 可投递)。
@@ -144,7 +144,7 @@
 >
 > 更新(Phase 6,**规模与性能**,`docs/PHASE6_PLAN.md`):本阶段对标的是上游的规模表现,对照表中改动的行:
 > - **ID回收**("ID freelist复用"行):此前本doc写"gStore删除三元组时保留字典项",与上游源码不符——上游在非事务删除后把度数降为0的实体、字面量、谓词的id放回`BlockInfo`空闲链。本版现在所有布局都释放这些id,最低id优先复用(上游LIFO),事务删除在提交时释放;`gcompact --reclaim`补收孤儿词。细节见`docs/STORAGE_BACKEND.md`"id回收"。
-> - **VS-tree**("VS-tree候选过滤"行):上游1.4不用VS-tree;本版保留,并让磁盘库在默认策略下由store精确算出与树相同的候选集,不再读`vstree.kv`。
+> - **VS-tree**("VS-tree候选过滤"行):上游1.4不用VS-tree;本版保留,并让磁盘库在默认策略下由store精确算出与树相同的候选集(拒绝的种子除外),不再读`vstree.kv`。
 > - **存储与载入**(db行、"分页文件+页缓存+B+树"行、"流式磁盘查询"行):磁盘库Stream模式打开时不物化store;页缓存CLOCK+共享写时复制页;逻辑写原子;格式注册表(`kvstore.kv` V1/V2,`FREE_IDS`);批量建库。
 > - **并发**("并发"行):读共享/写独占的服务器,写时复制快照,`DiskReadView`。
 > - **与上游lubm10M同量级**(计划§2 G7):univ 82(11,135,159个三元组,`bench/results/phase6-final-lubm82.json`)对上游gStore 0.5.0在lubm10M上的数字(`formal_experiment.tex`:23 µs/三元组、264 B/三元组,q1≈Q2 144 ms,q13≈Q14 223 ms):快照布局 / 磁盘布局(默认Materialize模式)建库6.27 / 4.45 µs/三元组,库大小83.2 / 126.2 B/三元组,Q2 85.26 / 71.19 ms,Q14 141.28 / 165.29 ms,每项都不高于上游。注意:生成器不同(LUBM-like而非UBA)、硬件不同、上游测试框架每条查询约23 ms的下限,本版数字是进程内的热中位数(5个进程各5次的中位数取最小)。Stream模式(可选)的Q14为876.09 ms,是上游的3.93倍。
