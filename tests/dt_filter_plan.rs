@@ -25,7 +25,9 @@
 //! FILTERs, empty patterns, GRAPH ?g filters, numeric ranges, IN lists,
 //! errors, ORDER BY / LIMIT / Top-K shapes); bushy plans have a test of
 //! their own, and so have plans the estimates change (over a larger
-//! dataset, where they do — and list the rows in another order). The work
+//! dataset, where they do — and list the rows in another order) and
+//! conjuncts of one variable over more values than they remember verdicts
+//! for (a batch of 4096 rows, too, in the materializing pipeline). The work
 //! pushdown saves is checked in
 //! `tests/dt_filter_plan_work.rs`, the storage layouts in
 //! `tests/dt_filter_plan_layouts.rs`.
@@ -861,6 +863,51 @@ fn bushy_plans_check_the_conjuncts_at_their_lowest_nodes() {
                 );
             }
         }
+    }
+}
+
+// ---- many values -------------------------------------------------------------
+
+/// 6000 items, each with a value of its own (integer, or a plain literal
+/// for one in eleven), a class out of seven and, for half of them, a
+/// partner item: a conjunct of one variable sees more values than it
+/// remembers verdicts for.
+fn many_values() -> Data {
+    let mut t: Vec<T3> = Vec::new();
+    for i in 0..6000 {
+        let s = iri(&format!("i{i}"));
+        let v = if i % 11 == 0 {
+            lit(&format!("v{i}"))
+        } else {
+            int(i)
+        };
+        t.push((s.clone(), iri("v"), v));
+        t.push((s.clone(), iri("class"), iri(&format!("c{}", i % 7))));
+        if i % 2 == 0 {
+            t.push((s, iri("partner"), iri(&format!("i{}", (i * 7) % 6000))));
+        }
+    }
+    Data::new(&t, &[])
+}
+
+#[test]
+fn conjuncts_over_more_values_than_they_remember_give_the_same_rows() {
+    let data = many_values();
+    let shapes = [
+        "SELECT * WHERE { ?s :v ?n . ?s :class ?c FILTER(?n >= 100 && ?c != :c3) }",
+        "SELECT * WHERE { ?s :class ?c . ?s :v ?n FILTER(?n < 50 || ?n > 5900) }",
+        // errors on the plain literals: false, also when remembered
+        "SELECT * WHERE { ?s :v ?n . ?s :class ?c FILTER(xsd:integer(?n) > 10 && ?c = :c1) }",
+        "SELECT * WHERE { ?s :v ?n . ?s :class ?c FILTER(!(?n > 10) && ?c IN (:c1, :c2)) }",
+        "SELECT * WHERE { ?s :partner ?t . ?t :v ?n . ?s :v ?m FILTER(?n > ?m && ?m >= 3000) }",
+        "SELECT * WHERE { ?s :partner ?t . ?t :class ?c . ?s :v ?m FILTER(?c = :c2 && STRLEN(STR(?m)) = 4) }",
+        "SELECT ?c (COUNT(*) AS ?k) WHERE { ?s :v ?n . ?s :class ?c FILTER(?n > 4000) } GROUP BY ?c",
+        "SELECT * WHERE { ?s :v ?n . ?s :class ?c FILTER(?n > 4000) } ORDER BY ?c LIMIT 7",
+        "SELECT * WHERE { ?s :v ?n . ?s :class ?c FILTER(?n > 4000) } LIMIT 5000",
+    ];
+    for shape in shapes {
+        let q = format!("{PREFIX}{shape}");
+        assert!(data.check(&q, VsPolicy::Auto), "does not parse: {q}");
     }
 }
 

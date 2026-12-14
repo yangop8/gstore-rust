@@ -3,7 +3,7 @@
 //! in the same order, for less work.
 //!
 //! A FILTER used to be applied after its BGP had been joined in full: a
-//! selective `FILTER(?y = 1994 && ?r >= 8)` over three patterns still paid
+//! selective `FILTER(?y = 1975 && ?r >= 7)` over three patterns still paid
 //! for extending every partial solution by every pattern. Here the FILTER is
 //! split into its top-level `&&` conjuncts, and each conjunct that can move
 //! is checked on the partial solutions of the first join step that binds
@@ -42,9 +42,9 @@
 //!
 //! * **Left-deep plan** (both executors): after the first step whose
 //!   patterns cover the conjunct's variables (a conjunct without variables:
-//!   after the first step) — the materializing pipeline compacts each
-//!   partial solution's new rows, the streaming executor checks a row
-//!   before going deeper.
+//!   after the first step) — the materializing pipeline compacts the
+//!   step's new rows a batch at a time, in order, the streaming executor
+//!   checks a row before going deeper.
 //! * **Bushy plan**: at every *lowest* node of the join tree covering the
 //!   conjunct — a node covers it when its leaves' patterns bind all its
 //!   variables, and a node is lowest when neither child covers it (a
@@ -62,6 +62,11 @@
 //! * **Sideways information passing** (`sip`): a restricted BGP under a
 //!   FILTER gets the same pushdown, with the same plan as its full
 //!   evaluation.
+//!
+//! A pushed conjunct of one variable remembers its verdict per value of
+//! the variable, for up to 4096 values (`Verdicts`): over millions of
+//! partial solutions with a few hundred distinct years, `?y >= 1975` is
+//! evaluated once per year.
 //!
 //! # Filter estimates
 //!
@@ -91,6 +96,8 @@
 //! `LIMIT` / `OFFSET` slice keeps (also a sub-SELECT's), the order of
 //! `GROUP BY` groups and the values of `GROUP_CONCAT` and `SAMPLE`, each
 //! as valid under SPARQL as before.
+
+use std::cell::RefCell;
 
 use super::topk::{Flow, Sink};
 use super::*;
@@ -297,11 +304,20 @@ impl BgpFilter<'_> {
         exec: &ExecPlan,
         layout: &'b VarLayout,
     ) -> Schedule<'b> {
+        let verdicts = self
+            .pushed
+            .iter()
+            .map(|(_, vars)| match vars.as_slice() {
+                &[v] => Verdicts::By(v, HashMap::default()),
+                _ => Verdicts::None,
+            })
+            .collect();
         let mut sched = Schedule {
             filter: self,
             layout,
             steps: Vec::new(),
             nodes: Vec::new(),
+            verdicts: RefCell::new(verdicts),
         };
         if self.pushed.is_empty() {
             return sched;
@@ -412,6 +428,32 @@ pub(super) struct Schedule<'b> {
     steps: Vec<Vec<usize>>,
     /// Bushy: `(node's leaf mask, conjunct)`, sorted.
     nodes: Vec<(u64, usize)>,
+    /// Per pushed conjunct, its verdicts by value when it mentions one
+    /// variable (see [`Verdicts`]).
+    verdicts: RefCell<Vec<Verdicts>>,
+}
+
+/// How many new rows of a left-deep step the materializing pipeline
+/// collects before it checks them against the step's pushed conjuncts.
+pub(super) const CHECK_BATCH: usize = 4096;
+
+/// The most values a conjunct of one variable remembers its verdict for.
+const VERDICTS_MAX: usize = 4096;
+
+/// The verdicts of a pushed conjunct of one variable, by the variable's
+/// value. A pushed conjunct is pure (see [`Evaluator::expr_pushable`]), so
+/// its verdict on a solution depends only on that value: a selective
+/// `FILTER(?y >= 1975)` over millions of partial solutions with a few
+/// hundred years evaluates the comparison once per year. Once the
+/// variable has shown more than [`VERDICTS_MAX`] values, the conjunct is
+/// evaluated on each solution again (most values are then seen once).
+enum Verdicts {
+    /// A conjunct of no variable, or of more than one.
+    None,
+    /// The verdicts so far, by the slot of the variable.
+    By(usize, HashMap<u32, bool, FxBuildHasher>),
+    /// Too many values: evaluated each time.
+    Off,
 }
 
 impl Schedule<'_> {
@@ -579,9 +621,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         which: impl IntoIterator<Item = usize>,
         b: &Binding,
     ) -> bool {
-        which
-            .into_iter()
-            .all(|c| self.eval_ebv(sched.filter.pushed[c].0, b, sched.layout) == Some(true))
+        which.into_iter().all(|c| self.pushed_holds(sched, c, b))
+    }
+
+    /// Whether pushed conjunct `c` of `sched` holds on `b`, from its
+    /// remembered verdict when it has one ([`Verdicts`]).
+    fn pushed_holds(&self, sched: &Schedule<'_>, c: usize, b: &Binding) -> bool {
+        let key = match &sched.verdicts.borrow()[c] {
+            Verdicts::By(v, seen) => match b.get(*v).copied().flatten() {
+                Some(id) => match seen.get(&id) {
+                    Some(&holds) => return holds,
+                    None => Some(id),
+                },
+                None => None,
+            },
+            Verdicts::None | Verdicts::Off => None,
+        };
+        let holds = self.eval_ebv(sched.filter.pushed[c].0, b, sched.layout) == Some(true);
+        if let Some(id) = key {
+            let mut verdicts = sched.verdicts.borrow_mut();
+            if let Verdicts::By(_, seen) = &mut verdicts[c] {
+                if seen.len() < VERDICTS_MAX {
+                    seen.insert(id, holds);
+                } else {
+                    verdicts[c] = Verdicts::Off;
+                }
+            }
+        }
+        holds
     }
 
     /// Whether the conjuncts `sched` checks at the bushy node of leaf mask
