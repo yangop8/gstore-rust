@@ -4,7 +4,8 @@
 //! reads a page of the tree. The seeds it declines leave a variable without
 //! a set: one of a single pattern (*declined single*) never changes the plan
 //! or a row — on every planner: the exact DPs and the greedy one, for BGPs
-//! of up to 20 patterns and queries of more than 64 variables — and one the
+//! of up to 20 patterns and queries of more than 64 variables, also under
+//! the filter estimates of pushed FILTER conjuncts — and one the
 //! store bounds above the seed limit (*declined large*) never changes an
 //! answer. After deletes (the tree then holds stale bits) an in-memory tree
 //! still gives equal sets and an out-of-core one gives subsets of `Tree`'s
@@ -192,9 +193,25 @@ fn prepared_under(
     layout: &VarLayout,
     policy: VsPolicy,
 ) -> (Option<(Candidates, Plan)>, VsStats) {
+    let none = FilterEstimates::default();
+    prepared_est_under(d, store, tree, tps, layout, &none, policy)
+}
+
+/// [`prepared_under`] for a BGP into which FILTER conjuncts with the filter
+/// `estimates` are pushed (`prepare_bgp_est`, as module `filter_push`
+/// calls it).
+fn prepared_est_under(
+    d: &Dictionary,
+    store: &TripleStore,
+    tree: &VsTree,
+    tps: &[TriplePattern],
+    layout: &VarLayout,
+    estimates: &FilterEstimates,
+    policy: VsPolicy,
+) -> (Option<(Candidates, Plan)>, VsStats) {
     let ev = Evaluator::with_vstree(d, store, tree).with_vs_policy(policy);
     reset_vs_stats();
-    let prepared = match ev.prepare_bgp(tps, layout, &HashMap::new()) {
+    let prepared = match ev.prepare_bgp_est(tps, layout, &HashMap::new(), estimates, false) {
         PreparedBgp::Plan(p) => Some((p.cands, (p.exec.order, p.exec.tree))),
         _ => None,
     };
@@ -657,6 +674,172 @@ fn one_pattern_declines_keep_the_plan_and_the_rows_on_every_planner() {
     }
 }
 
+/// Random filter estimates for the node variables of a [`wide_bgp`] in
+/// `layout`, with the FILTER text that pushes conjuncts of those kinds
+/// (`= c`, `IN (…)`, a range comparison) into `SELECT * WHERE { tps }`.
+fn random_filters(rng: &mut Rng, layout: &VarLayout) -> (FilterEstimates, Vec<String>) {
+    let mut est = FilterEstimates::default();
+    let mut text = Vec::new();
+    for v in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let Some(&i) = layout.index.get(v) else {
+            continue;
+        };
+        match rng.below(6) {
+            0 => {
+                est.note_eq(i, 1);
+                text.push(format!("?{v} = {}", entity(rng.below(ENTITIES))));
+            }
+            1 => {
+                let list: Vec<String> = (0..2 + rng.below(3))
+                    .map(|_| entity(rng.below(ENTITIES)).to_string())
+                    .collect();
+                est.note_eq(i, list.len() as u32);
+                text.push(format!("?{v} IN ({})", list.join(", ")));
+            }
+            2 => {
+                est.note_range(i);
+                text.push(format!("?{v} > {}", literal(rng.below(LITERALS))));
+            }
+            _ => {}
+        }
+    }
+    (est, text)
+}
+
+/// The rows of `query` under `policy`, in solution order.
+fn query_rows_under(
+    d: &Dictionary,
+    store: &TripleStore,
+    tree: &VsTree,
+    query: &str,
+    policy: VsPolicy,
+) -> Vec<Vec<Option<String>>> {
+    let q = crate::parser::sparql::parse(query).unwrap();
+    let ev = Evaluator::with_vstree(d, store, tree).with_vs_policy(policy);
+    match ev.evaluate(&q).unwrap() {
+        QueryResult::Select(rs) => rs.rows,
+        other => panic!("not a SELECT result: {other:?}"),
+    }
+}
+
+/// Integration of perf/vs-seed with perf/filter-plan: a FILTER conjunct
+/// pushed into a BGP gives the optimizer filter estimates, and an equality
+/// estimate's selectivity `k / NDV` reads the variable's distinct-value
+/// estimate — which its candidate set caps — even where the variable
+/// occurs in one pattern. So `Auto` declines no seed of a variable with an
+/// equality estimate as single (`plan_reads_candidates`), and with random
+/// estimates of every kind the plan stays `Tree`'s on every planner, its
+/// sets `Tree`'s wherever computed, and the rows of whole queries with
+/// those FILTERs `Tree`'s in order under both executors. Fails with the
+/// equality rule removed (an estimated plan differs).
+#[test]
+fn pushed_filter_estimates_keep_the_plan_on_every_planner() {
+    let _no_large = scoped_seed_limit(u64::MAX);
+    for seed in 81..=83u64 {
+        let (d, store) = graph(seed);
+        let tmp = TempDir::new("estimates");
+        let mem = VsTree::build(entries(&store));
+        let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+        let mut rng = Rng(seed * 7919 + 3);
+        // Seeds kept only because of an equality estimate, per planner;
+        // one-pattern declines under estimates.
+        let mut kept: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut declined = 0;
+        for i in 0..120 {
+            let tps = wide_bgp(&mut rng, 20);
+            for layout in [bgp_layout(&tps), wide_layout(&tps)] {
+                let (est, _) = random_filters(&mut rng, &layout);
+                let unfiltered = SeedOccurrences::new(&tps, &layout, &FilterEstimates::default());
+                for (kind, tree) in [("memory", &mem), ("disk", &disk)] {
+                    let what = format!(
+                        "seed {seed} bgp {i} ({kind}, {} vars): {} {est:?}",
+                        layout.len(),
+                        select_text(&tps)
+                    );
+                    let (want, st_tree) =
+                        prepared_est_under(&d, &store, tree, &tps, &layout, &est, VsPolicy::Tree);
+                    let (got, st) =
+                        prepared_est_under(&d, &store, tree, &tps, &layout, &est, VsPolicy::Auto);
+                    assert_eq!(st.declined_large, 0, "{what}");
+                    assert_eq!(st.total(), st_tree.total(), "{what}");
+                    assert_same_where_computed(
+                        &got.as_ref().map(|g| g.0.clone()),
+                        &want.as_ref().map(|w| w.0.clone()),
+                        st,
+                        &what,
+                    );
+                    assert_eq!(
+                        got.as_ref().map(|g| &g.1),
+                        want.as_ref().map(|w| &w.1),
+                        "the plan differs: {what}"
+                    );
+                    declined += st.declined_single;
+                    if let Some((sets, _)) = &got {
+                        let planner = planner_of(tps.len(), &layout);
+                        for &v in sets.keys() {
+                            if est.has_equality(v)
+                                && !unfiltered.plan_reads(v)
+                                && candidates_from_pass1(&d, &store, &tps, &layout, v).is_none()
+                            {
+                                *kept.entry(planner).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if tps.len() <= 6 && i % 2 == 0 {
+                // Whole queries with those FILTERs, both executors, rows in
+                // order.
+                let layout = bgp_layout(&tps);
+                let (_, filters) = random_filters(&mut rng, &layout);
+                if filters.is_empty() {
+                    continue;
+                }
+                let text = select_text(&tps);
+                let query = format!(
+                    "{} FILTER({}) }}",
+                    text.strip_suffix(" }").unwrap(),
+                    filters.join(" && ")
+                );
+                for tree in [&mem, &disk] {
+                    for streaming in [false, true] {
+                        let prev = force_streaming_on_this_thread(streaming);
+                        let want = query_rows_under(&d, &store, tree, &query, VsPolicy::Tree);
+                        let got = query_rows_under(&d, &store, tree, &query, VsPolicy::Auto);
+                        force_streaming_on_this_thread(prev);
+                        assert_eq!(got, want, "{query} streaming {streaming}");
+                    }
+                }
+            }
+        }
+        for planner in ["dp", "greedy"] {
+            assert!(
+                kept.get(planner).copied().unwrap_or(0) > 0,
+                "seed {seed}: no seed kept for an equality estimate on the {planner} planner: \
+                 {kept:?}"
+            );
+        }
+        assert!(declined > 0, "seed {seed}: no one-pattern decline");
+    }
+}
+
+/// The set pass 1 (`candidates::generate`) gives variable `v` of `tps`.
+fn candidates_from_pass1(
+    d: &Dictionary,
+    store: &TripleStore,
+    tps: &[TriplePattern],
+    layout: &VarLayout,
+    v: usize,
+) -> Option<Vec<u32>> {
+    let tree = VsTree::build(Vec::new());
+    let ev = Evaluator::with_vstree(d, store, &tree);
+    let plans: Option<Vec<PatPlan>> = tps
+        .iter()
+        .map(|tp| ev.compile_pattern(tp, layout))
+        .collect();
+    candidates::generate(&plans?, store).remove(&v)
+}
+
 /// The greedy planner reads the sets of its nodes: a variable of one
 /// subject/object slot is not one while another variable has two — but when
 /// none has two, every variable is a node, and its seed is not declined as
@@ -885,7 +1068,7 @@ fn a_seed_is_declined_exactly_above_the_limit() {
             .map(|tp| ev.compile_pattern(tp, &layout).unwrap())
             .collect();
         let pass1 = candidates::generate(&plans, &store);
-        let occurrences = SeedOccurrences::new(&tps, &layout);
+        let occurrences = SeedOccurrences::new(&tps, &layout, &FilterEstimates::default());
         let subjects: BTreeSet<&str> = tps
             .iter()
             .filter_map(|tp| match &tp.subject {

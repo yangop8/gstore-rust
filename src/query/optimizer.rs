@@ -253,6 +253,13 @@ impl FilterEstimates {
         self.vars.is_empty()
     }
 
+    /// Whether variable `v` has an equality estimate: its selectivity
+    /// `k / NDV` reads `v`'s distinct-value estimate, which a candidate set
+    /// caps — wherever `v` occurs (see [`plan_reads_candidates`]).
+    pub(crate) fn has_equality(&self, v: usize) -> bool {
+        self.get(v).is_some_and(|f| f.eq.is_some())
+    }
+
     fn get(&self, v: usize) -> Option<VarFilter> {
         self.vars
             .binary_search_by_key(&v, |e| e.0)
@@ -552,6 +559,9 @@ pub(crate) struct Occurrence {
     /// The subject and object slots it occupies (`?x p ?x`: two in one
     /// pattern) — its degree in the greedy planner's query graph.
     pub(crate) slots: usize,
+    /// A FILTER conjunct pushed into the BGP compares it with constants by
+    /// equality ([`FilterEstimates::has_equality`]).
+    pub(crate) filter_eq: bool,
 }
 
 /// Whether the plan [`optimize_until`] chooses for a BGP of `n` patterns,
@@ -569,7 +579,13 @@ pub(crate) struct Occurrence {
 ///   only — the variables of two or more subject/object slots, or every
 ///   subject/object variable when no variable has two — and its 2-opt
 ///   refinement, like the DPs, the estimates of variables two patterns
-///   share.
+///   share;
+/// * with [filter estimates](self#filter-estimates) (either search), an
+///   equality estimate's selectivity `k / NDV` reads the variable's
+///   distinct-value estimate in every pattern it occurs in, so a set read
+///   for a variable of one pattern too (`var.filter_eq`). A range
+///   estimate's selectivity is a constant; the NDV it leaves is read only
+///   where two patterns share the variable, as above.
 ///
 /// Keep in step with the planners: a set read anywhere else must make
 /// this `true`.
@@ -581,6 +597,8 @@ pub(crate) fn plan_reads_candidates(
 ) -> bool {
     if n <= 1 {
         false
+    } else if var.filter_eq {
+        true
     } else if exact_search(n, num_vars) {
         var.patterns >= 2
     } else {

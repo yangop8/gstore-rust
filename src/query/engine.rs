@@ -339,12 +339,20 @@ struct SeedOccurrences {
 }
 
 impl SeedOccurrences {
-    fn new(tps: &[TriplePattern], layout: &VarLayout) -> SeedOccurrences {
-        let empty = optimizer::Occurrence {
-            patterns: 0,
-            slots: 0,
-        };
-        let mut vars = vec![empty; layout.len()];
+    /// The occurrences in `tps`, whose plan is chosen with the filter
+    /// `estimates` of the FILTER conjuncts pushed into it (none: empty).
+    fn new(
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        estimates: &FilterEstimates,
+    ) -> SeedOccurrences {
+        let mut vars: Vec<optimizer::Occurrence> = (0..layout.len())
+            .map(|v| optimizer::Occurrence {
+                patterns: 0,
+                slots: 0,
+                filter_eq: estimates.has_equality(v),
+            })
+            .collect();
         for tp in tps {
             // The subject/object slots `compile_node_slot` gives this
             // variable (a mixed variable's predicate slot is another one).
@@ -4507,7 +4515,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut candidates =
             candidates::generate_noting(&plans, &counts, &mut |edge, len| counts.note(edge, len));
         if !(restricted && fixed_plan) {
-            self.refine_candidates_with_vstree(&mut candidates, tps, layout);
+            self.refine_candidates_with_vstree(&mut candidates, tps, layout, estimates);
         }
         // StringIndex: mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/
         // plain REGEX) prune or seed candidate sets — a sound superset, so only
@@ -4786,11 +4794,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// the [`VsPolicy`]: `Auto` computes the very sets `Tree` computes, more
     /// cheaply where that is provably exact, and declines the seeds that
     /// cannot pay off (see [`vs_policy`]); `Off` leaves the sets alone.
+    /// `estimates` are the filter estimates the BGP's plan is chosen with
+    /// (an equality estimate reads a variable's set wherever it occurs).
     fn refine_candidates_with_vstree(
         &self,
         candidates: &mut Candidates,
         tps: &[TriplePattern],
         layout: &VarLayout,
+        estimates: &FilterEstimates,
     ) {
         let Some(vstree) = self.vstree else {
             return;
@@ -4882,8 +4893,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // one pattern has the bits, so the set filters
                         // nothing) ...
                         debug_assert!(cut.is_empty());
-                        let occurrences =
-                            occurrences.get_or_insert_with(|| SeedOccurrences::new(tps, layout));
+                        let occurrences = occurrences
+                            .get_or_insert_with(|| SeedOccurrences::new(tps, layout, estimates));
                         if !occurrences.plan_reads(vidx) {
                             vs_policy::count(|s| s.declined_single += 1);
                             continue;

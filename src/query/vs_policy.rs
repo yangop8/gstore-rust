@@ -36,10 +36,15 @@
 //!       greedy one (more than 14 patterns, or more than 64 variables in the
 //!       query), in one subject/object slot while another variable occupies
 //!       two or more. (Only subject/object slots count: a mixed variable's
-//!       predicate position binds another, hidden slot.) A seed would admit
-//!       every value that pattern's scan gives the variable (each has the
-//!       edge, so its signature has the bit), so the solutions **and the
-//!       plan** are those of `Tree`: nothing changes but the work;
+//!       predicate position binds another, hidden slot.) Never for a
+//!       variable that a FILTER conjunct pushed into the BGP compares with
+//!       constants by equality (`= c`, `sameTerm`, `IN (…)`): the plan is
+//!       then chosen with that conjunct's estimate `k / NDV`, which reads
+//!       the variable's distinct-value estimate — capped by a set — in
+//!       whichever pattern it occurs. A seed would admit every value that
+//!       pattern's scan gives the variable (each has the edge, so its
+//!       signature has the bit), so the solutions **and the plan** are
+//!       those of `Tree`: nothing changes but the work;
 //!     - *declined (large)*: its seed could hold more than [`SEED_LIMIT`]
 //!       entities — the least, over its query's predicate bits, of the
 //!       store's distinct subjects (out-edges) or objects (in-edges) summed
@@ -282,9 +287,10 @@ pub struct VsStats {
     /// Tree walked to give a variable without candidates its first set.
     pub seeded: u64,
     /// No first set given (by [`VsPolicy::Auto`]): the plan cannot read
-    /// the variable's set (it occurs in one pattern only; see the
-    /// [module docs](self) for the greedy planner), so a set could change
-    /// neither the plan nor the solutions.
+    /// the variable's set (it occurs in one pattern only and no pushed
+    /// FILTER equality estimates it; see the [module docs](self) for the
+    /// greedy planner), so a set could change neither the plan nor the
+    /// solutions.
     pub declined_single: u64,
     /// No first set given (by [`VsPolicy::Auto`]): the store's bound on the
     /// seed exceeds [`SEED_LIMIT`].
