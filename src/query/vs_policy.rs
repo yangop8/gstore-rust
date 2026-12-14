@@ -48,7 +48,22 @@
 //!     - *declined (large)*: its seed could hold more than [`SEED_LIMIT`]
 //!       entities — the least, over its query's predicate bits, of the
 //!       store's distinct subjects (out-edges) or objects (in-edges) summed
-//!       over the predicates behind the bit, an upper bound on the seed. The
+//!       over the predicates behind the bit, an upper bound on the seed —
+//!       and, on an out-of-core tree, the seed's listing cannot pay off. An
+//!       out-of-core seed is a listing (above) whose price the store's exact
+//!       counts give: the cheapest bit class's posting lists, then per
+//!       further class the cheaper of its lists and the lookups of at most
+//!       `min(that class's entries, bound)` members (the choice the listing
+//!       itself makes). It is kept (*listed*, `Tree`'s set) when that price
+//!       is at most the cheapest start any plan of the BGP has without it —
+//!       a full scan of one pattern plus one lookup per scanned triple,
+//!       `card × (1 + 64)`, least over the BGP's patterns: then the listing
+//!       at most doubles that start, while it spares the scans a seed cuts
+//!       (two large populations that barely overlap, `?x :p ?a . ?x :q ?b`,
+//!       below). Except where only existence matters (the pattern of an
+//!       `ASK` or `EXISTS`): a walk there stops at its first solution, so
+//!       no count bounds its cost from below, and the seed is declined. An
+//!       in-memory tree's seed above the limit is always declined. The
 //!       answers are those of `Tree`, but a seed feeds the planner's
 //!       estimates for the variable (its distinct values become
 //!       `min(statistic, seed size)`; the greedy planner also sizes and
@@ -68,9 +83,14 @@
 //!       two populations above the limit that barely overlap (`?x :p ?a .
 //!       ?x :q ?b` where few subjects have both predicates): the seed would
 //!       have cut the first scan to the overlap, without it the BGP scans
-//!       one population in full (the same answers, more time). Probing a
-//!       deterministic sample of the cheapest bit's entities could tell
-//!       that shape apart (not done);
+//!       one population in full (the same answers, more time). On an
+//!       out-of-core tree that shape, with no other start, is listed as
+//!       above; an in-memory tree, and an existence check on either, still
+//!       pays it. Probing a deterministic sample of the cheapest bit's
+//!       entities could tell that shape apart there too (not done). The
+//!       plan cache keeps the plans of an existence check apart from those
+//!       of the same patterns outside one wherever that changes a decision
+//!       (`Auto` on an out-of-core tree);
 //!   - everything else (an in-memory tree's probes and walks) as `Tree`.
 //!
 //!   Wherever both compute a set (every variable but the declined ones), on
@@ -101,9 +121,10 @@
 //! [`scoped_vs_policy`] override of the current thread, the process default
 //! ([`set_default_vs_policy`]), and the environment variable
 //! `GSTORE_VS_POLICY=auto|tree|off` (read once). Every decision depends only
-//! on the query, the store's exact counts and the tree's kind, never on time,
-//! so it is deterministic — and the same in both executors, which prepare a
-//! BGP the same way; [`vs_stats`] counts them per thread.
+//! on the query (including whether only existence matters), the store's
+//! exact counts and the tree's kind, never on time, so it is deterministic
+//! — and the same in both executors, which prepare a BGP the same way;
+//! [`vs_stats`] counts them per thread.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -278,7 +299,9 @@ pub struct VsStats {
     pub skipped: u64,
     /// Candidate set tested against the store (out-of-core tree).
     pub store_checked: u64,
-    /// First set taken from the store's posting lists (out-of-core tree).
+    /// First set taken from the store's posting lists (out-of-core tree;
+    /// above [`SEED_LIMIT`] only where the listing pays off, see the
+    /// [module docs](self)).
     pub listed: u64,
     /// Candidate set probed entry by entry in an in-memory tree.
     pub probed: u64,
@@ -293,7 +316,8 @@ pub struct VsStats {
     /// solutions.
     pub declined_single: u64,
     /// No first set given (by [`VsPolicy::Auto`]): the store's bound on the
-    /// seed exceeds [`SEED_LIMIT`].
+    /// seed exceeds [`SEED_LIMIT`] — and on an out-of-core tree its listing
+    /// costs more than the BGP's cheapest start, or only existence matters.
     pub declined_large: u64,
     /// Tree present but not consulted because of [`VsPolicy::Off`].
     pub off: u64,

@@ -407,6 +407,33 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     });
 }
 
+/// The cost, in posting-list entries, of testing `members` entities for
+/// `class` by looking each up (`retain_with_classes`): one `po_by_s` of
+/// `out_degree` entries per member for an out-direction class (one covers
+/// every such class), one `count_s_by_po` per member and predicate of an
+/// in-direction one.
+fn class_lookups(class: &BitClass, members: u64, out_degree: u64) -> u64 {
+    match class.dir {
+        EdgeDir::Out => members.saturating_mul(LOOKUP_COST + out_degree),
+        EdgeDir::In => members.saturating_mul(LOOKUP_COST * class.preds.len() as u64),
+    }
+}
+
+/// The least work a plan of the BGP `plans` starts with: a full scan of one
+/// pattern (the index range it reads, contract C1) and one lookup per
+/// triple scanned for the next step — `card × (1 + LOOKUP_COST)`, least over
+/// the patterns. What `Auto` weighs an out-of-core seed's listing against
+/// (`refine_candidates_with_vstree`): a listing within it at most doubles
+/// that start, and spares the scan of a variable whose populations barely
+/// overlap.
+fn cheapest_start(plans: &[PatPlan], counts: &impl TripleSource) -> u64 {
+    plans
+        .iter()
+        .map(|p| (optimizer::pattern_card(p, counts) as u64).saturating_mul(1 + LOOKUP_COST))
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
 /// Whether to merge a bit class's posting lists (`true`) rather than look
 /// the candidates up, given the two estimated costs (both give the same set).
 fn prefer_lists(lists: u64, lookups: u64) -> bool {
@@ -953,6 +980,13 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// whatever its number of routes. Shared with `GRAPH` sub-evaluators;
     /// a sub-`SELECT` decides for itself (see [`PathSetMode`]).
     path_sets: Rc<std::cell::Cell<bool>>,
+    /// Whether only the existence of the solutions being computed matters
+    /// (the pattern of an `ASK` or an `EXISTS`, sub-`SELECT`s included):
+    /// a walk then stops at its first solution, so `VsPolicy::Auto` lists
+    /// no seed above the limit from an out-of-core tree (see
+    /// `refine_candidates_with_vstree`). Shared with `GRAPH`
+    /// sub-evaluators.
+    existence_only: Rc<std::cell::Cell<bool>>,
 }
 
 /// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
@@ -1280,6 +1314,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: PATH_MAX_DUPLICATES,
             path_duplicates: Rc::default(),
             path_sets: Rc::default(),
+            existence_only: Rc::default(),
         }
     }
 
@@ -3311,6 +3346,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
+    /// While the returned guard lives, only the existence of the solutions
+    /// this evaluator computes matters ([`existence_only`](Self::existence_only));
+    /// dropping it restores the previous state.
+    fn existence_scope(&self) -> PathSetMode {
+        PathSetMode {
+            prev: self.existence_only.replace(true),
+            cell: Rc::clone(&self.existence_only),
+        }
+    }
+
     /// Whether the solutions of SELECT `q` only matter as distinct rows, so
     /// its property paths may hand each pair out once: `DISTINCT` without
     /// aggregation or projected graph function, and no function anywhere in
@@ -3812,6 +3857,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: self.path_max_duplicates,
             path_duplicates: Rc::clone(&self.path_duplicates),
             path_sets: Rc::clone(&self.path_sets),
+            existence_only: Rc::clone(&self.existence_only),
         }
     }
 
@@ -4495,7 +4541,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `constant_star`), so it needs no plan search — nor the counts the
         // search asks for. Any other plan is memoised (gStore `plan_cache`).
         let star = plans.len() <= 3 && constant_star(&plans) && !plain_plans();
-        let plain_key = plans_key(&plans);
+        let mut plain_key = plans_key(&plans);
+        if self.existence_decides_seeds() {
+            // `Auto` lists seeds from an out-of-core tree outside existence
+            // checks only: a plan chosen inside one is cached apart.
+            plain_key = existence_plans_key(plain_key);
+        }
         let key = if estimates.is_empty() {
             plain_key
         } else {
@@ -4515,7 +4566,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut candidates =
             candidates::generate_noting(&plans, &counts, &mut |edge, len| counts.note(edge, len));
         if !(restricted && fixed_plan) {
-            self.refine_candidates_with_vstree(&mut candidates, tps, layout, estimates);
+            self.refine_candidates_with_vstree(
+                &mut candidates,
+                tps,
+                layout,
+                estimates,
+                &plans,
+                &counts,
+            );
         }
         // StringIndex: mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/
         // plain REGEX) prune or seed candidate sets — a sound superset, so only
@@ -4787,6 +4845,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         out
     }
 
+    /// Whether being inside an existence check changes `Auto`'s seed
+    /// decisions here: `Auto` on an out-of-core tree (see
+    /// `refine_candidates_with_vstree`). Its plans are then cached apart.
+    fn existence_decides_seeds(&self) -> bool {
+        self.existence_only.get()
+            && self.vstree.is_some_and(|t| !t.can_probe())
+            && self.vs_policy.unwrap_or_else(vs_policy::current_vs_policy) == VsPolicy::Auto
+    }
+
     /// Intersect the VS-tree's signature candidates into the exact candidate
     /// sets (both are sound supersets, so the intersection stays sound and only
     /// tightens), or seed a variable without a set with them. Applies to
@@ -4795,13 +4862,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// cheaply where that is provably exact, and declines the seeds that
     /// cannot pay off (see [`vs_policy`]); `Off` leaves the sets alone.
     /// `estimates` are the filter estimates the BGP's plan is chosen with
-    /// (an equality estimate reads a variable's set wherever it occurs).
+    /// (an equality estimate reads a variable's set wherever it occurs);
+    /// `plans` are its compiled patterns, `counts` the memo of the counts
+    /// its plan search asks for (an out-of-core seed above the limit is
+    /// priced with them).
     fn refine_candidates_with_vstree(
         &self,
         candidates: &mut Candidates,
         tps: &[TriplePattern],
         layout: &VarLayout,
         estimates: &FilterEstimates,
+        plans: &[PatPlan],
+        counts: &CountMemo<'_, S>,
     ) {
         let Some(vstree) = self.vstree else {
             return;
@@ -4899,8 +4971,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             vs_policy::count(|s| s.declined_single += 1);
                             continue;
                         }
-                        // ... or the store's bound on its size is too large.
-                        if self.seed_bound(&sig) > vs_policy::seed_limit() {
+                        // ... or the store's bound on its size is too large
+                        // — unless the tree is out of core, where the seed is
+                        // a listing the store's exact counts price, and that
+                        // price is no more than the cheapest start of the
+                        // BGP without it (outside existence checks, whose
+                        // walk stops at the first solution).
+                        let bound = self.seed_bound(&sig);
+                        if bound > vs_policy::seed_limit()
+                            && (vstree.can_probe()
+                                || self.existence_only.get()
+                                || self.listing_price(&sig, bound) > cheapest_start(plans, counts))
+                        {
                             vs_policy::count(|s| s.declined_large += 1);
                             continue;
                         }
@@ -5068,6 +5150,33 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         set
     }
 
+    /// What [`entities_with_predicate_bits`](Self::entities_with_predicate_bits)
+    /// costs for `bits`, in posting-list entries, from the exact counts it
+    /// runs on, for a seed the store bounds by `bound`: the cheapest class's
+    /// lists, then per further class the cheaper of its lists and the
+    /// lookups of the members left ([`retain_with_classes`](Self::retain_with_classes)),
+    /// with at most `min(first class's entries, bound)` members. An upper
+    /// bound: members only drop, and the out-direction lookups are shared.
+    fn listing_price(&self, bits: &Signature, bound: u64) -> u64 {
+        let Some(classes) = self.predicate_bit_classes(bits) else {
+            return 0;
+        };
+        let Some((first, rest)) = classes.split_first() else {
+            return 0;
+        };
+        let members = first.card.min(bound);
+        let out_degree = self.out_degree();
+        rest.iter().fold(first.card, |price, class| {
+            price.saturating_add(class.card.min(class_lookups(class, members, out_degree)))
+        })
+    }
+
+    /// The store's average out-degree: the entries one `po_by_s` reads.
+    fn out_degree(&self) -> u64 {
+        let subjects = (self.store.distinct_subjects() as u64).max(1);
+        self.store.triple_count() / subjects
+    }
+
     /// Keep the entity candidates whose signature holds every bit of
     /// `residual` — predicate bits only (see
     /// [`Signature::predicate_bits`]): an entity's signature holds the bit of
@@ -5096,20 +5205,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn retain_with_classes(&self, set: &mut Vec<u32>, classes: &[BitClass]) {
         // Out-direction bits still to be tested by looking members up.
         let mut out_bits = Signature::new();
-        // Average out-degree, for the cost of one `po_by_s`.
-        let subjects = (self.store.distinct_subjects() as u64).max(1);
-        let out_degree = self.store.triple_count() / subjects;
+        let out_degree = self.out_degree();
         for class in classes {
             if set.is_empty() {
                 return;
             }
-            let n = set.len() as u64;
-            let lookups = match class.dir {
-                // One `po_by_s` per member covers every out-direction class.
-                EdgeDir::Out => n.saturating_mul(LOOKUP_COST + out_degree),
-                // One `count_s_by_po` per member and predicate of the class.
-                EdgeDir::In => n.saturating_mul(LOOKUP_COST * class.preds.len() as u64),
-            };
+            let lookups = class_lookups(class, set.len() as u64, out_degree);
             if prefer_lists(class.card, lookups) {
                 let members = self.bit_class_members(class);
                 retain_sorted(set, &members);
@@ -8396,8 +8497,9 @@ type CountedPairs = Vec<((u32, u32), u64)>;
 type PathPairs = Rc<CountedPairs>;
 
 /// While it lives, the solutions an evaluator computes hand each property
-/// path pair out once ([`Evaluator::path_set_mode`]); dropping it restores
-/// the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
+/// path pair out once ([`Evaluator::path_set_mode`]), or only their
+/// existence matters ([`Evaluator::existence_scope`]); dropping it restores
+/// the previous state of that flag (a sub-`SELECT` inside an `EXISTS`, say).
 struct PathSetMode {
     cell: Rc<std::cell::Cell<bool>>,
     prev: bool,
@@ -8870,6 +8972,18 @@ fn plans_key(plans: &[PatPlan]) -> u64 {
             }
         }
     }
+    h.finish()
+}
+
+/// The plan-cache key of compiled patterns of plain key `plain` prepared
+/// inside an existence check where that changes `Auto`'s seeds
+/// ([`Evaluator::existence_decides_seeds`]): a hash under a tag of its own,
+/// so such a plan is never reused outside one (nor the other way round).
+fn existence_plans_key(plain: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    0xE5u8.hash(&mut h);
+    plain.hash(&mut h);
     h.finish()
 }
 

@@ -7,7 +7,8 @@
 //! of up to 20 patterns and queries of more than 64 variables, also under
 //! the filter estimates of pushed FILTER conjuncts — and one the
 //! store bounds above the seed limit (*declined large*) never changes an
-//! answer. After deletes (the tree then holds stale bits) an in-memory tree
+//! answer; an out-of-core tree lists such a seed (`Tree`'s set) where the
+//! listing pays off, outside existence checks. After deletes (the tree then holds stale bits) an in-memory tree
 //! still gives equal sets and an out-of-core one gives subsets of `Tree`'s
 //! that still hold every answer.
 //!
@@ -1043,7 +1044,9 @@ fn predicate_signature(d: &Dictionary, tps: &[TriplePattern], v: &str) -> Signat
 /// `seed_bound` is the brute-force bound, never below the seed `Tree`
 /// computes on a consistent tree, and `Auto` declines a seed exactly when
 /// it exceeds the limit: at the bound it seeds (the same set as `Tree`),
-/// one below it declines — and the answers stay `Tree`'s.
+/// one below it declines — and the answers stay `Tree`'s. On an
+/// out-of-core tree one below the limit is listed after all (`Tree`'s set)
+/// exactly when its listing price is within the BGP's cheapest start.
 #[test]
 fn a_seed_is_declined_exactly_above_the_limit() {
     let (d, store) = graph(51);
@@ -1051,7 +1054,7 @@ fn a_seed_is_declined_exactly_above_the_limit() {
     let mem = VsTree::build(entries(&store));
     let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
     let mut rng = Rng(5151);
-    let (mut seeded, mut declined) = (0, 0);
+    let (mut seeded, mut declined, mut priced) = (0, 0, 0);
     for i in 0..150 {
         let tps = wide_bgp(&mut rng, 6);
         let layout = bgp_layout(&tps);
@@ -1085,6 +1088,9 @@ fn a_seed_is_declined_exactly_above_the_limit() {
             let bound = ev.seed_bound(&sig);
             assert_eq!(bound, brute_force_bound(&d, &store, &sig), "bgp {i} ?{v}");
             assert!(bound >= tree_sets[&vidx].len() as u64, "bgp {i} ?{v}");
+            // An out-of-core tree lists a seed above the limit after all
+            // when the listing costs no more than the cheapest start.
+            let pays_off = ev.listing_price(&sig, bound) <= cheapest_start(&plans, &store);
             for tree in [&mem, &disk] {
                 let at = {
                     let _limit = scoped_seed_limit(bound);
@@ -1100,6 +1106,15 @@ fn a_seed_is_declined_exactly_above_the_limit() {
                     let _limit = scoped_seed_limit(bound - 1);
                     let (below, st) =
                         prepared_under(&d, &store, tree, &tps, &layout, VsPolicy::Auto);
+                    if std::ptr::eq(tree, &disk) && pays_off {
+                        assert_eq!(
+                            below.unwrap().0.get(&vidx),
+                            tree_sets.get(&vidx),
+                            "bgp {i} ?{v}: listed"
+                        );
+                        priced += 1;
+                        continue;
+                    }
                     assert!(!below.unwrap().0.contains_key(&vidx), "bgp {i} ?{v}");
                     assert!(st.declined_large > 0, "bgp {i} ?{v}");
                     assert_eq!(
@@ -1114,8 +1129,211 @@ fn a_seed_is_declined_exactly_above_the_limit() {
         }
     }
     assert!(
-        seeded > 20 && declined > 20,
-        "{seeded} seeded, {declined} declined"
+        seeded > 20 && declined > 20 && priced > 5,
+        "{seeded} seeded, {declined} declined, {priced} listed above the limit"
+    );
+}
+
+/// The store of the two shapes `Auto` treats apart on an out-of-core tree:
+/// `A` and `B` give two populations of subjects that barely overlap (200
+/// and 120, 20 shared); `K` links every subject of `A` to one of 50 films
+/// `m`, two of which have the genre `G` (`<c>`).
+fn two_populations() -> (Dictionary, TripleStore) {
+    let mut d = Dictionary::new();
+    let x: Vec<u32> = (0..300).map(|i| d.intern_term(&entity(i))).collect();
+    let m: Vec<u32> = (0..50).map(|i| d.intern_term(&entity(1000 + i))).collect();
+    let c = d.intern_term(&entity(2000));
+    let l = d.intern_term(&literal(0));
+    let [a, b, k, g] = [1, 2, 3, 4].map(|i| d.intern_predicate(&predicate(i).dict_key()));
+    let mut triples = Vec::new();
+    for (i, &s) in x.iter().enumerate() {
+        if i < 200 {
+            triples.push(IdTriple::new(s, a, l));
+            triples.push(IdTriple::new(s, k, m[i % 50]));
+        }
+        if i >= 180 {
+            triples.push(IdTriple::new(s, b, l));
+        }
+    }
+    triples.push(IdTriple::new(m[0], g, c));
+    triples.push(IdTriple::new(m[1], g, c));
+    let mut store = TripleStore::new();
+    store.bulk_load(triples);
+    (d, store)
+}
+
+/// Integration decision on perf/vs-seed (trigger): on an out-of-core tree
+/// a seed above the limit is a listing, kept where its exact price is
+/// within the BGP's cheapest start: `?x A ?a . ?x B ?b` (two populations,
+/// no other start) is listed — `Tree`'s set, plan and rows in order under
+/// both executors; with an anchored start (`?m G <c>`, two triples) it is
+/// declined; inside `ASK` (a walk that stops at the first solution) it is
+/// declined; an in-memory tree declines it as reviewed. Fails with the
+/// listing rule removed (declined) or applied to every tree or to `ASK`.
+#[test]
+fn a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off() {
+    let (d, store) = two_populations();
+    let tmp = TempDir::new("populations");
+    let mem = VsTree::build(entries(&store));
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let _limit = scoped_seed_limit(10);
+    let pat = |s: &str, p: usize, o: PatternTerm| TriplePattern {
+        subject: PatternTerm::Var(s.into()),
+        predicate: PatternTerm::Term(predicate(p)),
+        object: o,
+    };
+    let var = |v: &str| PatternTerm::Var(v.into());
+    let populations = vec![pat("x", 1, var("a")), pat("x", 2, var("b"))];
+    let anchored = vec![
+        pat("x", 1, var("a")),
+        pat("x", 3, var("m")),
+        pat("m", 4, PatternTerm::Term(entity(2000))),
+    ];
+    for (tps, disk_lists) in [(&populations, true), (&anchored, false)] {
+        let layout = bgp_layout(tps);
+        let x = layout.index["x"];
+        for (kind, tree) in [("memory", &mem), ("disk", &disk)] {
+            let what = format!("{kind}: {}", select_text(tps));
+            let (want, _) = prepared_under(&d, &store, tree, tps, &layout, VsPolicy::Tree);
+            let (got, st) = prepared_under(&d, &store, tree, tps, &layout, VsPolicy::Auto);
+            let (want, got) = (want.unwrap(), got.unwrap());
+            if kind == "disk" && disk_lists {
+                assert_eq!((st.listed, st.declined_large), (1, 0), "{what}");
+                assert_eq!(got.0.get(&x), want.0.get(&x), "{what}");
+                assert_eq!(got.0.get(&x).map(Vec::len), Some(20), "{what}");
+                assert_eq!(got.1, want.1, "the plan differs: {what}");
+            } else {
+                assert_eq!(st.declined_large, 1, "{what}");
+                assert!(!got.0.contains_key(&x), "{what}");
+            }
+            for streaming in [false, true] {
+                let prev = force_streaming_on_this_thread(streaming);
+                let tree_rows = rows_under(&d, &store, tree, tps, VsPolicy::Tree);
+                let auto_rows = rows_under(&d, &store, tree, tps, VsPolicy::Auto);
+                force_streaming_on_this_thread(prev);
+                if kind == "disk" && disk_lists {
+                    assert_eq!(auto_rows, tree_rows, "{what} streaming {streaming}");
+                } else {
+                    assert_eq!(sorted(auto_rows), sorted(tree_rows), "{what}");
+                }
+            }
+        }
+    }
+    // Inside ASK: declined on the out-of-core tree too, by both executors.
+    let ask = crate::parser::sparql::parse(&format!(
+        "ASK {{ ?x {} ?a . ?x {} ?b }}",
+        predicate(1),
+        predicate(2)
+    ))
+    .unwrap();
+    for streaming in [false, true] {
+        let prev = force_streaming_on_this_thread(streaming);
+        let ev = Evaluator::with_vstree(&d, &store, &disk).with_vs_policy(VsPolicy::Auto);
+        reset_vs_stats();
+        let answer = ev.evaluate(&ask).unwrap();
+        let st = vs_stats();
+        force_streaming_on_this_thread(prev);
+        assert!(matches!(answer, QueryResult::Ask(true)), "{answer:?}");
+        assert_eq!(
+            (st.listed, st.declined_large),
+            (0, 1),
+            "ASK, streaming {streaming}"
+        );
+    }
+}
+
+/// The plans of a BGP prepared inside an existence check are cached apart
+/// from the plans of the same patterns outside one where that changes
+/// `Auto`'s seeds (an out-of-core tree): the listing outside is not served
+/// the plan chosen without it. Elsewhere the cache is shared. Fails with
+/// the key salt removed.
+#[test]
+fn an_existence_check_caches_its_plans_apart_on_a_disk_tree() {
+    let (d, store) = two_populations();
+    let tmp = TempDir::new("existence");
+    let mem = VsTree::build(entries(&store));
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let _limit = scoped_seed_limit(10);
+    let var = |v: &str| PatternTerm::Var(v.into());
+    let tps: Vec<TriplePattern> = [(1, "a"), (2, "b")]
+        .map(|(p, o)| TriplePattern {
+            subject: var("x"),
+            predicate: PatternTerm::Term(predicate(p)),
+            object: var(o),
+        })
+        .to_vec();
+    let layout = bgp_layout(&tps);
+    for (kind, tree, cached) in [("disk", &disk, 2), ("memory", &mem, 1)] {
+        for existence_first in [true, false] {
+            let ev = Evaluator::with_vstree(&d, &store, tree).with_vs_policy(VsPolicy::Auto);
+            let none = HashMap::new();
+            let mut decided = Vec::new();
+            for inside in [existence_first, !existence_first] {
+                let _scope = inside.then(|| ev.existence_scope());
+                reset_vs_stats();
+                assert!(matches!(
+                    ev.prepare_bgp(&tps, &layout, &none),
+                    PreparedBgp::Plan(_)
+                ));
+                decided.push((inside, vs_stats().listed));
+            }
+            let what = format!("{kind}, existence first: {existence_first}");
+            assert_eq!(ev.plan_cache.borrow().len(), cached, "{what}");
+            for (inside, listed) in decided {
+                let want = u64::from(kind == "disk" && !inside);
+                assert_eq!(listed, want, "{what}, inside: {inside}");
+            }
+        }
+    }
+}
+
+/// With every seed above the limit (limit 0), random BGPs on an
+/// out-of-core tree: every seed `Auto` lists is `Tree`'s, and where none is
+/// declined the plan and the rows in order are `Tree`'s too — the listing
+/// restores the plans of the policy before the large decline existed.
+#[test]
+fn disk_listings_above_the_limit_keep_the_trees_sets_and_plans() {
+    let _limit = scoped_seed_limit(0);
+    let (d, store) = graph(91);
+    let tmp = TempDir::new("listings");
+    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let mut rng = Rng(9191);
+    let (mut listed, mut declined, mut equal_plans) = (0, 0, 0);
+    for i in 0..300 {
+        let tps = wide_bgp(&mut rng, 8);
+        let layout = bgp_layout(&tps);
+        let what = format!("bgp {i}: {}", select_text(&tps));
+        let (want, _) = prepared_under(&d, &store, &disk, &tps, &layout, VsPolicy::Tree);
+        let (got, st) = prepared_under(&d, &store, &disk, &tps, &layout, VsPolicy::Auto);
+        assert_same_where_computed(
+            &got.as_ref().map(|g| g.0.clone()),
+            &want.as_ref().map(|w| w.0.clone()),
+            st,
+            &what,
+        );
+        listed += st.listed;
+        declined += st.declined_large;
+        if st.declined() == 0 {
+            assert_eq!(
+                got.as_ref().map(|g| &g.1),
+                want.as_ref().map(|w| &w.1),
+                "the plan differs: {what}"
+            );
+            if st.listed > 0 && tps.len() <= 6 {
+                for streaming in [false, true] {
+                    let prev = force_streaming_on_this_thread(streaming);
+                    let want = rows_under(&d, &store, &disk, &tps, VsPolicy::Tree);
+                    let got = rows_under(&d, &store, &disk, &tps, VsPolicy::Auto);
+                    force_streaming_on_this_thread(prev);
+                    assert_eq!(got, want, "{what} streaming {streaming}");
+                }
+                equal_plans += 1;
+            }
+        }
+    }
+    assert!(
+        listed > 20 && declined > 20 && equal_plans > 10,
+        "{listed} listed, {declined} declined, {equal_plans} compared in order"
     );
 }
 

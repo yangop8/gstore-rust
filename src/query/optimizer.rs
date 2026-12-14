@@ -1218,7 +1218,7 @@ pub(crate) fn plan_vars(plan: &PatPlan) -> Vec<usize> {
 /// Estimated number of triples matching a pattern's constants — the size of the
 /// index range the executor would scan for it (counted, not materialized:
 /// contract C1).
-fn pattern_card(plan: &PatPlan, store: &impl TripleSource) -> f64 {
+pub(crate) fn pattern_card(plan: &PatPlan, store: &impl TripleSource) -> f64 {
     use Slot::{Const, Var};
     let c = match (plan.s, plan.p, plan.o) {
         (Const(_), Const(_), Const(_)) => 1u64,

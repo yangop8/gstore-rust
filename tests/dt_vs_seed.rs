@@ -3,8 +3,9 @@
 //!
 //! - Triggers (they fail with the declines removed): a variable of one
 //!   pattern is neither walked (in-memory tree) nor listed (out-of-core
-//!   tree); a seed the store bounds above `SEED_LIMIT` is not computed,
-//!   one bounded at it is.
+//!   tree); a seed the store bounds above `SEED_LIMIT` is not walked, one
+//!   bounded at it is; above it an out-of-core tree lists it only where the
+//!   listing pays off and outside `ASK` / `EXISTS`.
 //! - The battery: kit-shaped queries over a synthetic film graph (variable
 //!   stars, anchored stars, OPTIONAL, UNION, FILTER, FILTER EXISTS, ASK,
 //!   COUNT, GROUP BY, LIMIT / OFFSET, ORDER BY), adversarial shapes around
@@ -867,11 +868,15 @@ fn auto_seeds_no_one_pattern_variable() {
 /// `SEED_LIMIT`'s value, as this file assumes it (see the next test).
 const LIMIT: usize = 1 << 16;
 
-/// A seed the store bounds above `SEED_LIMIT` is not computed (not walked,
-/// not listed); one bounded at the limit is. `?x` of `?x p ?a . ?x q ?b`
-/// is bounded by the distinct subjects of `q` (`LIMIT`), of
-/// `?x p ?a . ?x r ?b` by those of `r` (`LIMIT + 1`). Fails with the large
-/// decline removed.
+/// A seed the store bounds above `SEED_LIMIT` is not walked from an
+/// in-memory tree; one bounded at the limit is. `?x` of
+/// `?x p ?a . ?x q ?b` is bounded by the distinct subjects of `q`
+/// (`LIMIT`), of `?x p ?a . ?x r ?b` by those of `r` (`LIMIT + 1`). On an
+/// out-of-core tree a seed above the limit is a listing, kept where its
+/// price is within the BGP's cheapest start: `?x p ?a . ?x r ?b` has no
+/// other start (listed), the same with `<s5> k ?a` (one triple) has one
+/// (declined), and inside `ASK` it is declined. Fails with the large
+/// decline removed, or with the listing rule removed or applied to `ASK`.
 #[test]
 fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
     assert_eq!(LIMIT as u64, SEED_LIMIT);
@@ -886,6 +891,7 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
             text.push_str(&format!("{s} <http://ex/q> \"v\" .\n"));
         }
     }
+    text.push_str("<http://ex/s5> <http://ex/k> \"v\" .\n");
     let nt = tmp.0.join("large.nt");
     fs::write(&nt, &text).unwrap();
     let mut mem = Database::build_from_str("large", &text).unwrap();
@@ -897,6 +903,9 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
     let stream = open_disk(&dir, DiskQueryMode::Stream);
     let at = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/q> ?b }";
     let above = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b }";
+    let anchored = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b . \
+                    <http://ex/s5> <http://ex/k> ?a }";
+    let ask = "ASK { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b }";
     let count = |n: usize| {
         vec![vec![Some(format!(
             "\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
@@ -911,14 +920,31 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
             1,
             "{name}: bounded at the limit, seeded"
         );
-        let (rows, st) = run(&mut db, above, Run::Auto, TopKOptions::ALL);
-        assert_eq!(rows, count(LIMIT + 1), "{name}");
-        assert_eq!(
-            st.seeded + st.listed,
-            0,
-            "{name}: bounded above the limit, declined"
-        );
-        assert_eq!(st.tree_reads(), 0, "{name}");
+        let disk = name == "stream";
+        for options in [TopKOptions::ALL, TopKOptions::NONE] {
+            let (rows, st) = run(&mut db, above, Run::Auto, options);
+            assert_eq!(rows, count(LIMIT + 1), "{name}");
+            assert_eq!(
+                (st.seeded + st.listed, st.declined_large),
+                if disk { (1, 0) } else { (0, 1) },
+                "{name}: bounded above the limit; listed from the store if out of core"
+            );
+            assert_eq!(st.tree_reads(), 0, "{name}");
+            let (rows, st) = run(&mut db, anchored, Run::Auto, options);
+            assert_eq!(rows, count(LIMIT + 1), "{name}");
+            assert_eq!(
+                (st.seeded + st.listed, st.declined_large),
+                (0, 1),
+                "{name}: an anchored start, declined"
+            );
+            let (rows, st) = run(&mut db, ask, Run::Auto, options);
+            assert_eq!(rows, vec![vec![Some("true".to_string())]], "{name}");
+            assert_eq!(
+                (st.seeded + st.listed, st.declined_large),
+                (0, 1),
+                "{name}: an existence check, declined"
+            );
+        }
         let (rows, st) = run(&mut db, above, Run::Tree, TopKOptions::ALL);
         assert_eq!(rows, count(LIMIT + 1), "{name}");
         assert_eq!(st.seeded, 1, "{name}");
