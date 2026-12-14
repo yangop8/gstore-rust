@@ -8939,6 +8939,41 @@ mod tests {
         assert_eq!(next_begin_stamp(&mut last, 7), u128::MAX, "saturates");
     }
 
+    /// `/begin` takes its begin time from the server's latest one
+    /// ([`next_begin_stamp`] at the call site): with that set far ahead of
+    /// the clock, two begins get it + 1 and + 2, and it follows them.
+    /// Deterministic, unlike txn_lifecycle's reload test, which sees a begin
+    /// time taken from the clock alone only when a whole commit / unload /
+    /// load / begin cycle falls within one millisecond. Fails with the call
+    /// site reading the clock alone.
+    #[test]
+    fn begin_takes_the_stamp_after_the_servers_latest_begin() {
+        let (server, addr) = start("begin_stamp");
+        let root = basic("root", "root");
+        let post = |target: &str| -> (u16, String) {
+            split_status_body(&raw_request(&addr, "POST", target, Some(&root), ""))
+        };
+        assert_eq!(post("/build?db_name=b").0, 200);
+        let ahead = u128::from(unix_millis()) + 1_000_000_000;
+        locked(&server.inner.state).last_begun = ahead;
+        for n in 1..=2u128 {
+            let (status, body) = post("/begin?db_name=b");
+            assert_eq!(status, 200, "{body}");
+            let tid: u64 = body
+                .split("\"TID\":\"")
+                .nth(1)
+                .and_then(|x| x.split('"').next())
+                .and_then(|t| t.parse().ok())
+                .expect("TID in begin response");
+            {
+                let st = locked(&server.inner.state);
+                assert_eq!(st.txns[&("b".to_string(), tid)].begun, ahead + n, "{n}");
+                assert_eq!(st.last_begun, ahead + n, "{n}");
+            }
+            assert_eq!(post(&format!("/rollback?tid={tid}")).0, 200);
+        }
+    }
+
     /// review design#3: the status-mapping table — one classification for
     /// every protocol layer. A statement error and a lifecycle failure get
     /// the status of their kind; an unclassified one keeps the endpoint's
