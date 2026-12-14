@@ -163,11 +163,16 @@ perf-layout-scan change no row order at all.
   semantics, the request limit is reached, keep-alive is off, a shutdown
   began, or — with no further request already buffered — more connections
   wait for a worker than workers are idle (`waiting > idle`); an idle
-  kept-alive connection closes early only when it finds `waiting > idle`
-  and its last short look (a 1 ms socket read timeout, which Linux rounds
-  up to its timer ticks) finds nothing on its way. The pool counts both in
-  one atomic word, on every path (errors, failed TLS handshakes, handler
-  panics, worker exit).
+  kept-alive connection closes early only when it finds `waiting > idle`,
+  its last short look (a 1 ms socket read timeout, which Linux rounds up
+  to its timer ticks) finds nothing on its way, and the pool is still
+  saturated after that look — the connection then counts its worker idle
+  in the same atomic update, so one waiting connection makes one idle
+  connection yield (integration review: deciding on the reading taken
+  before the look made nearly every idle kept-alive connection yield to a
+  single waiting one, 29 of 32 in a reviewer's test). The pool counts
+  both in one atomic word, on every path (errors, failed TLS handshakes,
+  handler panics, worker exit).
 - **Errors of skipped evaluations are no longer reported.** The
   materializing evaluator no longer evaluates the right side of an
   `OPTIONAL` whose left side has no solution (including one nested in

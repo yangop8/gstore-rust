@@ -68,8 +68,9 @@
 //!   `Connection: close`, or an idle one closes after a last look for a
 //!   request on its way — only while the pool is saturated: more connections
 //!   wait for a worker than workers are idle to take them (a connection
-//!   briefly waiting for an idle worker closes nothing). It closes at once
-//!   when a shutdown begins;
+//!   briefly waiting for an idle worker closes nothing). An idle one that
+//!   yields counts its worker idle at once, so one waiting connection makes
+//!   one idle connection yield. It closes at once when a shutdown begins;
 //! * **CORS**: with [`HttpOptions::cors`] (the default) `OPTIONS` preflights
 //!   are answered directly (as upstream does for `/file/upload` and
 //!   `/file/download`) and responses carry `Access-Control-Allow-Origin` —
@@ -1025,6 +1026,12 @@ pub(crate) struct ConnEnv {
 /// close kept-alive connections closed them under any connection churn —
 /// each close making a client reconnect, which closed more — and clients
 /// saw resets on requests they had already sent.
+///
+/// An idle kept-alive connection that gives its worker up counts that
+/// worker idle at once, in the same atomic update that finds the pool
+/// still saturated ([`claim_yield`](Self::claim_yield)): so one waiting
+/// connection makes one idle connection yield, not every one that looked
+/// while it waited.
 pub(crate) struct PoolGauge(AtomicU64);
 
 impl PoolGauge {
@@ -1081,6 +1088,44 @@ impl PoolGauge {
         let (waiting, idle) = self.counts();
         waiting > idle
     }
+
+    /// For an idle kept-alive connection about to give its worker up: if
+    /// the pool is saturated, count that worker idle now — the connection
+    /// closes at once, and the worker is idle again as soon as it has — and
+    /// return `true`; otherwise (no longer saturated: an earlier yield or a
+    /// worker done with its connection is taking the waiting one) change
+    /// nothing and return `false`. Reading and counting are one atomic
+    /// update, so as many connections yield as are needed. The worker loop
+    /// then does not count the worker idle a second time when the
+    /// connection has ended (`YIELD_COUNTED`).
+    fn claim_yield(&self) -> bool {
+        let mut word = self.0.load(Ordering::SeqCst);
+        loop {
+            let (waiting, idle) = ((word >> 32) as u32, word as u32);
+            if waiting <= idle {
+                return false;
+            }
+            // `idle < waiting`, so the low half cannot overflow.
+            match self.0.compare_exchange_weak(
+                word,
+                word + Self::IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(now) => word = now,
+            }
+        }
+        YIELD_COUNTED.with(|c| c.set(true));
+        true
+    }
+}
+
+thread_local! {
+    /// Set on a worker thread when the connection it serves gave its worker
+    /// up and counted it idle already ([`PoolGauge::claim_yield`]); the
+    /// worker loop clears it, and then does not count the worker idle again.
+    static YIELD_COUNTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Stack size of the connection worker threads. Request handling recurses
@@ -1233,8 +1278,9 @@ impl WorkerPool {
 /// queue drained. It is counted in the pool's [`PoolGauge`] on every path:
 /// idle while it waits for a connection (counted by [`WorkerPool::start`]),
 /// taken with the connection it serves, idle again once that connection
-/// ended — normally, by an error, or by a panic of its handler — and gone
-/// when it exits, also by unwinding.
+/// ended — normally, by an error, or by a panic of its handler; or already
+/// when its idle kept-alive connection yielded ([`PoolGauge::claim_yield`])
+/// — and gone when it exits, also by unwinding.
 fn worker_loop(rx: &Mutex<Receiver<Job>>, gauge: &PoolGauge, exited: &(Mutex<usize>, Condvar)) {
     /// Counts the worker's exit, also when it unwinds.
     struct Exit<'a>(&'a (Mutex<usize>, Condvar));
@@ -1267,11 +1313,15 @@ fn worker_loop(rx: &Mutex<Receiver<Job>>, gauge: &PoolGauge, exited: &(Mutex<usi
         };
         gauge.taken();
         slot.idle = false;
+        YIELD_COUNTED.with(|c| c.set(false));
         // A panic is contained to this connection; the worker keeps serving.
         if catch_unwind(AssertUnwindSafe(job)).is_err() {
             crate::gs_error!("a connection handler panicked; the connection was dropped");
         }
-        gauge.idle();
+        // A connection that yielded its worker counted it idle already.
+        if !YIELD_COUNTED.with(|c| c.replace(false)) {
+            gauge.idle();
+        }
         slot.idle = true;
     }
 }
@@ -1981,7 +2031,8 @@ enum IdleEnd {
     /// The idle timeout passed.
     TimedOut,
     /// The worker pool was saturated and nothing was on its way: the
-    /// worker is yielded.
+    /// worker is yielded (and already counted idle,
+    /// [`PoolGauge::claim_yield`]).
     Yielded,
 }
 
@@ -1994,10 +2045,13 @@ enum IdleEnd {
 /// request already in the socket, in the TLS layer's decrypted buffer or
 /// partly received is served, not reset by the close (review http#15; the
 /// response before promised keep-alive only while the pool was not
-/// saturated, see `serve_connection`). [`IdleEnd::Request`] once the next
-/// request has begun: its first byte is readable, or — under TLS — bytes of
-/// the record carrying it have reached the socket (its head deadline then
-/// covers the rest of that record).
+/// saturated, see `serve_connection`) — and the pool is still saturated
+/// after that look: the yield is decided and its worker counted idle in
+/// one atomic update ([`PoolGauge::claim_yield`]), so the connections that
+/// looked while one connection waited do not all yield for it.
+/// [`IdleEnd::Request`] once the next request has begun: its first byte is
+/// readable, or — under TLS — bytes of the record carrying it have reached
+/// the socket (its head deadline then covers the rest of that record).
 fn wait_for_request<S: Read>(
     reader: &mut BufReader<S>,
     ctl: &TcpStream,
@@ -2042,8 +2096,10 @@ fn wait_for_request<S: Read>(
                     // Part of a TLS record: the request has begun.
                     return IdleEnd::Request;
                 }
-                if queued {
-                    return IdleEnd::Yielded; // nothing on its way
+                // Nothing on its way: yield, if the pool still needs the
+                // worker (else look again, the gauge read afresh).
+                if queued && pool.claim_yield() {
+                    return IdleEnd::Yielded;
                 }
             }
             Err(_) => return IdleEnd::Closed,
@@ -2286,6 +2342,97 @@ mod keep_alive_tests {
             IdleEnd::Closed,
             "the client closed"
         );
+    }
+
+    /// An idle kept-alive connection's socket as its looks find it: nothing
+    /// on its way while no worker is idle, closed by its client once one is
+    /// — so a connection that does not yield ends without waiting out its
+    /// idle time, and the tests below depend on no clock.
+    struct ClosedOnceAWorkerIsIdle<'a>(&'a PoolGauge);
+
+    impl Read for ClosedOnceAWorkerIsIdle<'_> {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.counts().1 {
+                0 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    /// review (perf integration): one connection waiting for a worker makes
+    /// exactly one idle kept-alive connection yield, however many looked
+    /// while it waited: the first to yield counts its worker idle in the
+    /// same atomic update that found the pool saturated, so the others find
+    /// it saturated no more (and here then see their client close). (Each
+    /// used to yield on the reading taken before its look: a waiting
+    /// connection closed nearly every idle one.) Fails with the yield
+    /// decided on the reading before the look: all of them yield.
+    #[test]
+    fn one_waiting_connection_makes_one_idle_connection_yield() {
+        const IDLE: usize = 8;
+        let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
+        let gauge = gauge(1, 0);
+        let ends: Vec<IdleEnd> = thread::scope(|scope| {
+            let waits: Vec<_> = (0..IDLE)
+                .map(|_| {
+                    let (life, gauge) = (&life, &gauge);
+                    scope.spawn(move || {
+                        let (_client, ctl) = pair();
+                        let mut reader = BufReader::new(ClosedOnceAWorkerIsIdle(gauge));
+                        // The idle time is a safety net, never reached.
+                        wait_for_request(&mut reader, &ctl, life, Duration::from_secs(60), gauge)
+                    })
+                })
+                .collect();
+            waits.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let yielded = ends.iter().filter(|&&e| e == IdleEnd::Yielded).count();
+        assert_eq!(yielded, 1, "{ends:?}");
+        assert!(
+            ends.iter()
+                .all(|&e| e == IdleEnd::Yielded || e == IdleEnd::Closed),
+            "{ends:?}"
+        );
+        assert_eq!(gauge.counts(), (1, 1), "the yielded worker counts idle");
+    }
+
+    /// A socket whose first look frees a worker (as another connection's
+    /// yield or a finished request does meanwhile) and finds nothing; the
+    /// client closes the connection after that.
+    struct FreesAWorker<'a> {
+        gauge: &'a PoolGauge,
+        freed: bool,
+    }
+
+    impl Read for FreesAWorker<'_> {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.freed, true) {
+                return Ok(0);
+            }
+            self.gauge.idle();
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    /// An idle connection that found the pool saturated before its look
+    /// does not yield when the pool is no longer saturated after it (a
+    /// worker became idle meanwhile): it waits on, here until its client
+    /// closes. Fails with the yield decided on the reading before the look.
+    #[test]
+    fn an_idle_connection_does_not_yield_to_a_pool_saturated_no_more() {
+        let life = Lifecycle::new("127.0.0.1:9".parse().unwrap());
+        let gauge = gauge(1, 0);
+        let (_client, ctl) = pair();
+        let mut reader = BufReader::new(FreesAWorker {
+            gauge: &gauge,
+            freed: false,
+        });
+        assert_eq!(
+            // The idle time is a safety net, never reached.
+            wait_for_request(&mut reader, &ctl, &life, Duration::from_secs(60), &gauge),
+            IdleEnd::Closed
+        );
+        assert_eq!(gauge.counts(), (1, 1), "nothing was claimed");
     }
 
     /// The response headers `serve_connection` writes for one request while

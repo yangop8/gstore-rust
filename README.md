@@ -836,8 +836,10 @@ in [`docs/DEPLOY.md`](docs/DEPLOY.md#secure-defaults-and-upstream-compat-switche
   response says `Connection: close` and the connection closes after it,
   and an idle kept-alive connection yields its worker after a short look
   for a request already on its way (a 1 ms socket read timeout, which
-  Linux rounds up to a few ms). A connection waiting while idle workers
-  are about to take it closes nothing.
+  Linux rounds up to a few ms) if the pool is still saturated then — one
+  idle connection per waiting one: a yielding connection counts its
+  worker idle at once. A connection waiting while idle workers are about
+  to take it closes nothing.
 * **Status codes** (REST and the single-database server, the same on every
   endpoint): `400` a syntax or evaluation error; `409` a lock another
   process holds (a database directory or a paged file) or a transaction

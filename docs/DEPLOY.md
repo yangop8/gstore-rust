@@ -237,9 +237,9 @@ sudo systemctl restart gserver
 * Worker pool (`thread_num`): a kept-alive connection holds its worker
   until the pool is saturated (more connections wait than workers are idle
   to take them); then responses say `Connection: close` and idle
-  kept-alive connections yield. Size `thread_num` above the number of
-  clients expected to keep connections alive at once (connection pools),
-  so they keep them.
+  kept-alive connections yield, one per waiting connection. Size
+  `thread_num` above the number of clients expected to keep connections
+  alive at once (connection pools), so they keep them.
 * Hardening (`systemd-analyze security gserver` rates the unit about 1.2,
   "OK"): the server writes only below `/var/lib/gstore`
   (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/gstore`) — the PFN

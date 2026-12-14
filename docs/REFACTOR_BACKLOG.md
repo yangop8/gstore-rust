@@ -448,7 +448,6 @@ What the seven packages of the query-performance campaign after the IMDb benchma
 ### K.5 Servers and tools (perf-server-cli)
 
 - Pre-existing: a plain-HTTP request sent to the TLS port holds its worker until `read_timeout` (the `400` written through `rustls` waits for the unfinished handshake); marking the socket's reads failed while the error response is written would end it at once.
-- Under a saturated pool several idle kept-alive connections may notice the same saturation within one look and all yield; counting a yielding connection as about to be idle would avoid it.
 - A large `gadd` costs more per statement than a small one in both modes (2-million-triple synthetic database: 4× the statements, 5–6× the time; not profiled); `gsub` scales linearly.
 
 ### K.6 Sideways information passing (perf-sip-join)
