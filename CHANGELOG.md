@@ -242,6 +242,35 @@ compiler; the kit's rustc 1.89 baseline is within run-to-run noise of it)
 and *branch* the package, built the same way, each package against its
 own base before integration.
 
+**The integrated tree** against the kit's baseline, same compiler: the
+release head built with `cargo +1.89 build --release --locked -p gstore
+--features rocksdb` against the kit's `bin-baseline` (f585d65, rustc 1.89,
+`--features rocksdb`), one session, load 1.0–1.1, alternating: snapshot
+`--all --warm 3` twice each, the on-disk database in Stream and in
+Materialize mode and RocksDB `--all --warm 1` once each; 38/38 OK in every
+run. Sum of the 38 warm medians, base → head, and the server's peak RSS:
+
+| layout | sum of warm medians | peak RSS | queries ≥ 2× faster | ≥ 10× |
+|---|---:|---:|---:|---:|
+| snapshot | 51.8 s → 4.67 s | 8719 → 3874 MiB | 28 | 20 |
+| on-disk, Stream | 102.8 s → 7.93 s | 5453 → 639 MiB | 27 | 20 |
+| on-disk, Materialize | 49.9 s → 4.97 s | 7796 → 2977 MiB | 26 | 17 |
+| RocksDB | 207.7 s → 12.4 s | 7203 → 2521 MiB | 24 | 17 |
+
+For example (snapshot, base → head): q05 3519 → 1.89, q11 6501 → 601,
+q12 390 → 0.201, q17 828 → 57.2, a03 6898 → 0.180, x08 11466 → 0.254,
+x09 6541 → 1686, x10 6753 → 897 ms; RocksDB q06 2477 → 150, q17 4343 →
+181, a01 3176 → 0.141, a03 132078 → 0.243 ms. Slower than base by more
+than 10 %: snapshot x02 and x07 (trade-offs below) and, in the one-run
+samples, on-disk x02 / x07 and sub-millisecond point queries — level on
+re-measurement (warm 9 and 30, alternating) but for the on-disk x02 / x07
+and x06 (trade-offs below). The RocksDB set of the layout-scan ×
+stream-scan merge, re-measured on its own (`a01 a02 a04 a05 q06 q08 q17
+x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
+→ 0.121, a05 46.9 → 0.438, q06 2518 → 157, q08 2932 → 135, q17 4362 →
+181, x11 5033 → 0.245 ms. Every query and layout: `docs/BENCHMARKS.md`
+§10.
+
 **Per package**, what changed and what it measured:
 
 - **Lazy scans** (perf-stream-scan): the executors read each pattern's
@@ -296,10 +325,12 @@ own base before integration.
   | x07 | 1.07 → 1.06 | 1.37 → 1.18 | 33.6 → 41.7 |
   | a02 | 3.05 → 0.179 | 20.3 → 0.128 | 108 → 0.142 |
 
-  (q07 and q17 also gain from the other packages.) The packaged rule alone
-  had cost on-disk Stream x02 10.4 → 550 and x07 5.69 → 209, disk
-  Materialize x02 10.1 → 159 and x07 1.69 → 43.4; the listing rule keeps
-  those at base.
+  (q07 and q17 also gain from the other packages; this head was built with
+  rustc 1.99.1 — for the same-compiler numbers see above and the
+  trade-offs.) The packaged rule alone had cost on-disk Stream x02 10.4 →
+  550 and x07 5.69 → 209, disk Materialize x02 10.1 → 159 and x07 1.69 →
+  43.4; the listing rule brings them back to within about a millisecond of
+  base.
 - **Aggregation** (perf-agg, new `src/query/aggregate.rs`): a SELECT whose
   only results are counts no longer materializes its solutions
   (`COUNT(*)` over one pattern `?s <p> ?o` or `?s ?p ?o` reads the store's
@@ -365,8 +396,15 @@ own base before integration.
   the declined seeds leave a full scan of one population. Snapshot (warm
   3, round-2 review, base 1.89 → branch) x02 47.8 → 158 (3.3×), x07 36.5 →
   50.6 (1.4×); in the integration's measurement 45.9 → 108 and 33.6 →
-  41.7. The out-of-core tree keeps base's time (table above); RocksDB has
-  no tree after open and is not affected.
+  41.7. The out-of-core tree lists such a seed instead, but stays a little
+  above base there (same compiler, warm 9, two alternating pairs): Stream
+  x02 7.78 / 7.82 → 8.07 / 9.13 ms, x07 0.961 / 0.995 → 1.20 / 1.31 ms;
+  Materialize x02 14.1 / 14.6 → 15.1 / 16.5 ms, x07 1.50 / 1.43 → 1.76 /
+  1.65 ms. With `GSTORE_VS_POLICY=off` the head is level or faster (Stream
+  x02 307 / 297 → 280 / 278, x07 105 / 105 → 104 / 102 ms), so the 0.3–1.4
+  ms lie in the listed seed's path; the cause is not established
+  (`docs/REFACTOR_BACKLOG.md` K.1). RocksDB has no tree after open and is
+  not affected.
 - **A full scan run to the end on the on-disk store in Stream mode**
   (perf-stream-scan) goes one predicate at a time, for bounded memory:
   `ASK { ?s ?p ?o FILTER(?s = ?o) }` (warm 2) 59062 → 63693 ms (1.08×),
@@ -414,7 +452,9 @@ own base before integration.
   `FILTER(STRLEN(?t) > 0)` over millions of titles +2 % (633 / 620 → 638 /
   642). x06 keeps its base plan (the scan bound), its equality checked at
   that plan's last step: on-disk Stream 510 / 501 → 551 / 520 (+4–8 %) in
-  one session, 566 → 572 in another.
+  one session, 566 → 572 in another; the integrated tree against the kit's
+  baseline (same compiler, warm 9, two alternating pairs) Stream 461 / 451
+  → 494 / 478 ms, Materialize 272 / 271 → 284 / 286 ms (+5–7 %).
 
 #### Tests
 

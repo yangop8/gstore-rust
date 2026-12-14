@@ -15,6 +15,8 @@ folded by its integration and removed:
   `docs/STORAGE_BACKEND.md`: the notes addressed to them;
 - `docs/REFACTOR_BACKLOG.md`: part K — what the packages and the
   integration deferred.
+- `docs/BENCHMARKS.md` §10: the integrated tree measured against the IMDb
+  kit's baseline (every query on every layout).
 
 Before that, the review-fix campaign's fragments — one per work
 package of its five rounds (37 packages) plus each round's integration
