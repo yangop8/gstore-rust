@@ -28,7 +28,7 @@
 //!   the requested slots are decoded (an unrequested neighbour's overflow chain
 //!   is never read, so its damage cannot fail the batch).
 //!
-//! Both caches are bounded by bytes and evict with CLOCK, so a long-running
+//! The caches are bounded by bytes and evict with CLOCK, so a long-running
 //! reader stays within its budget however many terms it touches; strings are
 //! handed out as `Arc<str>` (nothing is leaked).
 //!
@@ -51,9 +51,10 @@
 //! is written before any triple that uses it, and one whose triple never
 //! comes (a rolled-back transaction, a crash) is a harmless orphan. Every new
 //! term bumps the [`generation`](DiskTermSource::generation); since an intern
-//! only *adds* a key and an id, nothing cached changes meaning, so both
-//! caches are updated in place (the new term goes in) instead of being
-//! emptied.
+//! only *adds* a key and an id, nothing cached changes meaning, so the
+//! term and key caches are updated in place (the new term goes in) instead
+//! of being emptied; the absent-key cache forgets every absence, as after
+//! any page write (above).
 //!
 //! ## Freeing (R4, `FREE_IDS`)
 //! [`free`](DiskTermSource::free) removes a term — its `*2id` entry and its
@@ -63,7 +64,8 @@
 //! space's `FREE_COUNT_*` root, or, for the space's highest id, by lowering
 //! the count root — and every free id that becomes the highest with it (the
 //! trim cascade). A free changes what an id and a key mean, so it moves both
-//! the generation and the caches' epoch (emptying both caches). A file
+//! the generation and the caches' epoch (emptying the term and key caches;
+//! its page writes empty the absent-key cache). A file
 //! without the feature (every pre-Phase-6 file) keeps reclamation off: `free`
 //! answers `Ok(false)` and writes nothing; `gcompact --enable-reclaim`
 //! upgrades it. The caller (`DiskTriples::free_ids`, under the writer gate)
@@ -287,8 +289,10 @@ pub struct DiskDict {
     /// every term interned through this backend.
     generation: AtomicU64,
     /// The caches' epoch: moves only when a cached key or id may have
-    /// changed meaning (a freed id, R4), which empties both caches. An intern
-    /// only adds, so it leaves this alone and updates the caches in place.
+    /// changed meaning (a freed id, R4), which empties the term and key
+    /// caches. An intern only adds, so it leaves this alone and updates them
+    /// in place. (The absent-key cache follows the pager's write generation
+    /// instead.)
     cache_epoch: AtomicU64,
     /// Whether [`intern`](DiskTermSource::intern) may write new terms (see
     /// [`writable`](Self::writable)); a read-only backend answers existing
@@ -787,9 +791,10 @@ impl DiskTermSource for DiskDict {
                     }
                     if freed {
                         self.reload_roots(&guard, space);
-                        // An id and a key changed meaning: both caches are
-                        // emptied. The epoch moves under the write lock, so
-                        // every read of the old pages took the old epoch.
+                        // An id and a key changed meaning: the term and key
+                        // caches are emptied. The epoch moves under the write
+                        // lock, so every read of the old pages took the old
+                        // epoch.
                         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
                         self.generation.fetch_add(1, Ordering::AcqRel);
                     }
@@ -1353,5 +1358,62 @@ mod tests {
         assert_eq!(dd.lookup(Space::Literal, "\"computed\"").unwrap(), None);
         assert_eq!(dd.absent.len(), 1);
         drop(dd);
+    }
+
+    /// Review (adversarial): readers look up keys while another backend on
+    /// the same pager interns them one by one (so this backend's key cache
+    /// never learns them from an intern of its own), each reader also
+    /// caching the absence of the keys not interned yet. A key whose intern
+    /// had returned before a look-up started is always found: no absence
+    /// cached at an earlier write generation answers after the write.
+    #[test]
+    fn absences_cached_by_racing_readers_never_hide_an_interned_key() {
+        use std::sync::atomic::AtomicU32;
+        const KEYS: u32 = 300;
+        let (_files, ds, reader) = reclaiming("absent_stress");
+        let writer = DiskDict::open_shared(ds.shared_pager()).unwrap().writable();
+        let key = |i: u32| format!("\"computed {i}\"");
+        let done = AtomicU32::new(0);
+        let (done, reader, key) = (&done, &reader, &key);
+        let found = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..3u64)
+                .map(|t| {
+                    scope.spawn(move || {
+                        let mut r = t.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                        let mut found = 0u32;
+                        loop {
+                            let d = done.load(Ordering::Acquire);
+                            r ^= r << 13;
+                            r ^= r >> 7;
+                            r ^= r << 17;
+                            // Mostly keys around the writer's position.
+                            let i = (d + (r % 8) as u32).saturating_sub(4) % KEYS;
+                            let got = reader.lookup(Space::Literal, &key(i)).unwrap();
+                            if i < d {
+                                assert!(got.is_some(), "key {i} interned before the look-up");
+                                found += 1;
+                            }
+                            if d == KEYS {
+                                return found;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for i in 0..KEYS {
+                writer.intern(Space::Literal, &key(i)).unwrap();
+                done.store(i + 1, Ordering::Release);
+            }
+            readers.into_iter().map(|h| h.join().unwrap()).sum::<u32>()
+        });
+        assert!(found > 0);
+        // Every key is found now, and the absences cached on the way were
+        // looked up and stored (not just refused) at some point.
+        for i in 0..KEYS {
+            assert!(reader.lookup(Space::Literal, &key(i)).unwrap().is_some());
+        }
+        let (hits, misses, _, _) = reader.absent_key_counters();
+        assert!(hits + misses > 0);
+        drop((writer, ds));
     }
 }
