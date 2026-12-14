@@ -40,7 +40,9 @@ use std::sync::Arc;
 
 use gstore::kvstore::{DiskSource, DiskStore};
 use gstore::model::id::{EntityLiteralId, PredId};
-use gstore::query::engine::force_streaming_on_this_thread;
+use gstore::query::engine::{
+    filter_pushdown_on_this_thread, force_streaming_on_this_thread, FilterPushdown,
+};
 use gstore::query::{DpbMode, Evaluator, QueryResult, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
@@ -1153,23 +1155,64 @@ fn forty_thousand() -> Database {
 #[test]
 fn a_cancelled_scan_of_every_triple_stops_at_the_next_poll() {
     let db = forty_thousand();
-    // `(query, setting, triples read)`: the flag rises at the 1500th
-    // triple; a scan stops at its next poll, after the 2048th — not at the
-    // end of the 40000. The streaming executor also polls at every
-    // solution a FILTER rejects: that one stops at the 1500th.
+    // `(query, setting, FILTER pushdown, triples read)`: the flag rises at
+    // the 1500th triple; a scan stops at its next poll, after the 2048th —
+    // not at the end of the 40000. A FILTER pushed into the BGP (the
+    // default) is checked inside the scan, which polls after every 1024th
+    // triple (and every 1024th row the FILTER drops): it stops there too.
+    // Run after the pattern (pushdown off), the streaming executor's FILTER
+    // polls at every solution it rejects: that one stops at the 1500th.
     let cases = [
-        ("SELECT * WHERE { ?s ?p ?o }", SETTINGS[0], 2048),
-        ("SELECT * WHERE { ?s ?p ?o }", SETTINGS[1], 2048),
-        ("SELECT * WHERE { ?s ?p ?o } LIMIT 39000", SETTINGS[2], 2048),
-        ("ASK { ?s ?p ?o FILTER(?s = ?o) }", SETTINGS[0], 2048),
-        ("ASK { ?s ?p ?o FILTER(?s = ?o) }", SETTINGS[2], 1500),
+        (
+            "SELECT * WHERE { ?s ?p ?o }",
+            SETTINGS[0],
+            FilterPushdown::On,
+            2048,
+        ),
+        (
+            "SELECT * WHERE { ?s ?p ?o }",
+            SETTINGS[1],
+            FilterPushdown::On,
+            2048,
+        ),
+        (
+            "SELECT * WHERE { ?s ?p ?o } LIMIT 39000",
+            SETTINGS[2],
+            FilterPushdown::On,
+            2048,
+        ),
+        (
+            "ASK { ?s ?p ?o FILTER(?s = ?o) }",
+            SETTINGS[0],
+            FilterPushdown::On,
+            2048,
+        ),
+        (
+            "ASK { ?s ?p ?o FILTER(?s = ?o) }",
+            SETTINGS[2],
+            FilterPushdown::On,
+            2048,
+        ),
+        (
+            "ASK { ?s ?p ?o FILTER(?s = ?o) }",
+            SETTINGS[0],
+            FilterPushdown::Off,
+            2048,
+        ),
+        (
+            "ASK { ?s ?p ?o FILTER(?s = ?o) }",
+            SETTINGS[2],
+            FilterPushdown::Off,
+            1500,
+        ),
     ];
-    for (q, setting, read) in cases {
+    for (q, setting, pushdown, read) in cases {
         let mut st = Probe::new(db.store(), true);
         st.trip = 1500;
         let parsed = gstore::parser::sparql::parse(q).unwrap();
         let out = {
             let _unforce = Unforce;
+            let _pushdown = filter_pushdown_on_this_thread(pushdown);
             force_streaming_on_this_thread(setting.forced);
             Evaluator::new(db.dict(), &st)
                 .with_topk_options(setting.options)
@@ -1178,13 +1221,13 @@ fn a_cancelled_scan_of_every_triple_stops_at_the_next_poll() {
         };
         assert!(
             matches!(out, Err(GStoreError::Cancelled)),
-            "[{}] {q}: {out:?}",
+            "[{}] {q} ({pushdown:?}): {out:?}",
             setting.name
         );
         assert_eq!(
             st.handed.get(),
             read,
-            "[{}] {q}: triples read",
+            "[{}] {q} ({pushdown:?}): triples read",
             setting.name
         );
     }

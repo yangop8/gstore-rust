@@ -81,7 +81,11 @@ type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 /// [`TripleStore`] does with slice arithmetic, an on-disk store can count a key
 /// prefix — but an override must return **exactly** what the default returns,
 /// so that the cost model, and with it every plan and solution order, never
-/// changes. On a read error (reported through
+/// changes. The query engine also orders a group's conjuncts by these counts
+/// ([`count_so_by_p`](Self::count_so_by_p), and
+/// [`triple_count`](Self::triple_count) for `?s ?p ?o`, which must equal
+/// [`iter_all`](Self::iter_all)'s length) in place of their evaluated
+/// sizes. On a read error (reported through
 /// [`read_scope::note_read_error`]) the `has_*` methods answer `true`: an id is
 /// never treated as unused when in doubt.
 ///

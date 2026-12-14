@@ -7,9 +7,13 @@
 //!    the whole conjunctive BGP empty).
 //! 2. (Optional) use the VS-tree to pre-compute candidate id sets for entity
 //!    variables — a sound superset filter pushed into the join.
-//! 3. Cost-based join ordering (see [`crate::query::optimizer`]).
-//! 4. Iteratively extend partial bindings by indexed lookups + unification.
-//! 5. Apply FILTER, ORDER BY, DISTINCT, OFFSET/LIMIT, and projection.
+//! 3. Cost-based join ordering (see [`crate::query::optimizer`]), with the
+//!    selectivity of the FILTER conjuncts pushed into the BGP.
+//! 4. Iteratively extend partial bindings by indexed lookups + unification,
+//!    checking the conjuncts of a FILTER over the BGP as soon as their
+//!    variables are bound (module `filter_push`).
+//! 5. Apply the remaining FILTERs, ORDER BY, DISTINCT, OFFSET/LIMIT, and
+//!    projection.
 //!
 //! # Advanced graph functions (gStore 1.4)
 //!
@@ -208,7 +212,7 @@ use super::candidates::{self, Candidates};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
-use super::optimizer::{self, ExecPlan, JoinMethod, JoinTree};
+use super::optimizer::{self, ExecPlan, FilterEstimates, JoinMethod, JoinTree};
 use super::results::{QueryResult, ResultSet};
 use super::value::{
     format_xsd_datetime_utc, is_decimal_lexical, is_integer_lexical, order_key,
@@ -244,6 +248,26 @@ pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
 #[path = "probe.rs"]
 mod probe;
 use probe::RowIndex;
+
+// Sideways information passing: an OPTIONAL's right side and a group's
+// counted operands evaluated restricted to the values the solutions before
+// them bind, in the order of their full evaluation. A child module so it
+// can drive the private BGP machinery.
+#[path = "sip.rs"]
+mod sip;
+use sip::Restriction;
+#[doc(hidden)]
+pub use sip::{sip_mode_on_this_thread, SipMode, SipModeGuard};
+
+// FILTER pushdown: the conjuncts of a FILTER over a BGP checked inside its
+// joins as soon as their variables are bound, and their selectivity handed
+// to the optimizer. A child module so it can drive the private BGP
+// machinery.
+#[path = "filter_push.rs"]
+mod filter_push;
+#[doc(hidden)]
+pub use filter_push::{filter_pushdown_on_this_thread, FilterPushdown, FilterPushdownGuard};
+use filter_push::{BgpFilter, Schedule};
 
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -817,8 +841,9 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     extras: Rc<std::cell::RefCell<Extras>>,
     /// Cost-based plan cache (gStore `plan_cache`): structurally-identical BGPs —
     /// e.g. a BGP repeated across sub-SELECTs — reuse the DP-optimized plan
-    /// instead of re-running plan enumeration. Keyed by the compiled patterns.
-    plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan>>,
+    /// instead of re-running plan enumeration. Keyed by the compiled patterns
+    /// (a hash already, so the table's own hasher only needs to be fast).
+    plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan, FxBuildHasher>>,
     /// Lazily-built full adjacency view (literal objects as nodes), shared
     /// across rows so the legacy graph built-ins that need it (`rs:WCC`,
     /// `rs:BFSCOUNT`, …) pay the O(E) build cost once per query rather than
@@ -1223,7 +1248,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             vs_policy: None,
             named: None,
             extras: Rc::new(std::cell::RefCell::new(Extras::default())),
-            plan_cache: std::cell::RefCell::new(HashMap::new()),
+            plan_cache: std::cell::RefCell::new(HashMap::default()),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::new(FunctionRegistry::new()),
             cancel: None,
@@ -3553,10 +3578,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Evaluate a graph pattern to its full set of solution bindings.
     ///
-    /// Each pattern is evaluated independently and combined: a `Bgp` runs as one
+    /// Patterns are evaluated bottom-up and combined: a `Bgp` runs as one
     /// index-pushed unit, a `Union` concatenates branches, and a `Join` is
     /// reordered (most selective first) and combined with hash joins — which
-    /// avoids the cartesian blow-up of naive left-to-right evaluation.
+    /// avoids the cartesian blow-up of naive left-to-right evaluation. An
+    /// OPTIONAL's right side and a group's operands the store counts exactly
+    /// are evaluated restricted to the values the solutions before them bind
+    /// (module `sip`, source `src/query/sip.rs`): the same solutions, in the
+    /// same order, for less work. The conjuncts of a FILTER over a BGP (or
+    /// over BINDs over one) are checked inside the BGP's joins as soon as
+    /// their variables are bound (module `filter_push`, source
+    /// `src/query/filter_push.rs`).
     fn eval_pattern(&self, gp: &GraphPattern, layout: &VarLayout) -> Vec<Binding> {
         match gp {
             GraphPattern::Empty => vec![vec![None; layout.len()]],
@@ -3566,32 +3598,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 left.extend(self.eval_pattern(b, layout));
                 left
             }
-            GraphPattern::Filter(filters, inner) => {
-                // When the filtered pattern is a plain BGP, push mandatory-substring
-                // constraints (CONTAINS/STRSTARTS/…) into candidate generation so
-                // the StringIndex can prune before the join. The exact filters below
-                // still run, so this is purely an acceleration.
-                let mut r = match inner.as_ref() {
-                    GraphPattern::Bgp(tps) => {
-                        let cons = self.filter_string_constraints(filters, layout);
-                        self.eval_bgp_constrained(tps, layout, &cons)
-                    }
-                    _ => self.eval_pattern(inner, layout),
-                };
-                r.retain(|b| {
-                    // Cooperative cancellation between rows: once requested, drop
-                    // remaining rows instead of evaluating (possibly expensive)
-                    // filters; the Result-returning caller turns the truncated
-                    // result into GStoreError::Cancelled via check_cancel().
-                    if self.cancelled() {
-                        return false;
-                    }
-                    filters
-                        .iter()
-                        .all(|f| self.eval_ebv(f, b, layout) == Some(true))
-                });
-                r
-            }
+            // Over a plain BGP, mandatory-substring constraints (CONTAINS/
+            // STRSTARTS/…) also prune candidates through the StringIndex
+            // before the join; the exact filters still run, so both are
+            // purely accelerations.
+            GraphPattern::Filter(filters, inner) => self.eval_filter(filters, inner, layout),
             GraphPattern::Join(_, _) => {
                 let mut conjuncts = Vec::new();
                 flatten_join(gp, &mut conjuncts);
@@ -3599,40 +3610,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphPattern::LeftJoin(a, b, filters) => {
                 let left = self.eval_pattern(a, layout);
-                // A property path of the right side whose end point the
-                // left side binds is walked from each left solution's value
-                // (round-3 review of sparqlconf#9): evaluated on its own it
-                // ran from every node of the graph.
-                let avars = pattern_vars(a, layout);
-                if let Some(group) = self.bound_right(b, &avars, layout) {
-                    if left.is_empty() {
-                        return left;
-                    }
-                    let probes = self.path_join_probes(&group, &avars, layout);
-                    return self.eval_left_join_bound(left, &probes, filters, layout);
-                }
-                let right = self.eval_pattern(b, layout);
-                self.eval_left_join(left, b, right, filters, layout)
+                self.eval_optional(left, a, b, filters, layout)
             }
             GraphPattern::Minus(a, b) => {
                 let left = self.eval_pattern(a, layout);
-                let right = self.eval_pattern(b, layout);
-                let lvars = pattern_vars(a, layout);
-                let rvars = pattern_vars(b, layout);
-                eval_minus(left, &lvars, right, &rvars)
+                self.eval_minus_of(left, a, b, layout)
             }
             GraphPattern::Extend(inner, var, expr) => {
                 let mut sols = self.eval_pattern(inner, layout);
-                let vi = layout.index[var];
-                for b in &mut sols {
-                    // Each solution is one of its own for `BNODE(str)`, also
-                    // when another one is equal to it.
-                    let _solution = self.ctx.solution_scope();
-                    // BIND error/unbound leaves the variable unbound (no row drop).
-                    if let Some(id) = self.eval_id(expr, b, layout) {
-                        b[vi] = Some(id);
-                    }
-                }
+                // Each solution is one of its own for `BNODE(str)`, also when
+                // another one is equal to it; a BIND error/unbound leaves the
+                // variable unbound (no row drop).
+                self.apply_bind(&mut sols, var, expr, layout);
                 sols
             }
             GraphPattern::Values(vars, rows) => self.eval_values(vars, rows, layout),
@@ -3787,7 +3776,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             vs_policy: self.vs_policy,
             named: Some(named),
             extras: Rc::clone(&self.extras),
-            plan_cache: std::cell::RefCell::new(HashMap::new()),
+            plan_cache: std::cell::RefCell::new(HashMap::default()),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::clone(&self.functions),
             cancel: self.cancel.clone(), // cancellation propagates into GRAPH blocks
@@ -3875,9 +3864,77 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
+    /// Keep the solutions of `rows` every filter of `filters` holds on.
+    fn retain_filtered(&self, rows: &mut Vec<Binding>, filters: &[Expr], layout: &VarLayout) {
+        rows.retain(|b| {
+            // Cooperative cancellation between rows: once requested, drop
+            // remaining rows instead of evaluating (possibly expensive)
+            // filters; the Result-returning caller turns the truncated
+            // result into GStoreError::Cancelled via check_cancel().
+            if self.cancelled() {
+                return false;
+            }
+            filters
+                .iter()
+                .all(|f| self.eval_ebv(f, b, layout) == Some(true))
+        });
+    }
+
+    /// OPTIONAL: the solutions `left` of `a` left-joined with the solutions
+    /// of `b` under `filters` (see [`eval_left_join`](Self::eval_left_join)).
+    ///
+    /// A property path of the right side whose end point the left side binds
+    /// is walked from each left solution's value (round-3 review of
+    /// sparqlconf#9): evaluated on its own it ran from every node of the
+    /// graph. Any other right side is evaluated restricted to the values
+    /// every left solution gives the variables it shares, when that pays
+    /// (`sip`): it then holds every right solution compatible with a left
+    /// one, in its own order, so the output is the same. Without a left
+    /// solution no right side is evaluated (as the streaming executor does).
+    fn eval_optional(
+        &self,
+        left: Vec<Binding>,
+        a: &GraphPattern,
+        b: &GraphPattern,
+        filters: &[Expr],
+        layout: &VarLayout,
+    ) -> Vec<Binding> {
+        let avars = pattern_vars(a, layout);
+        if let Some(group) = self.bound_right(b, &avars, layout) {
+            if left.is_empty() {
+                return left;
+            }
+            let probes = self.path_join_probes(&group, &avars, layout);
+            return self.eval_left_join_bound(left, &probes, filters, layout);
+        }
+        if left.is_empty() && sip::active() {
+            return left;
+        }
+        let right = self.eval_optional_right(&left, b, layout);
+        self.eval_left_join(left, b, right, filters, layout)
+    }
+
+    /// MINUS: the solutions `left` of `a` without those that have a
+    /// compatible solution of `b` (see [`eval_minus`]).
+    fn eval_minus_of(
+        &self,
+        left: Vec<Binding>,
+        a: &GraphPattern,
+        b: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Vec<Binding> {
+        let right = self.eval_pattern(b, layout);
+        let lvars = pattern_vars(a, layout);
+        let rvars = pattern_vars(b, layout);
+        eval_minus(left, &lvars, right, &rvars)
+    }
+
     /// OPTIONAL (left outer join). For each left solution, keep all compatible
     /// right solutions (after applying the OPTIONAL's inner FILTERs to the
-    /// merged binding); if none, keep the left solution unextended.
+    /// merged binding); if none, keep the left solution unextended. `right`
+    /// may lack right solutions no left solution is compatible with (a
+    /// restricted evaluation, see [`eval_optional`](Self::eval_optional)):
+    /// the output is the same.
     ///
     /// A hash join: the right solutions are indexed on the variables the
     /// right pattern shares with what the left solutions bind ([`RowIndex`],
@@ -4048,41 +4105,50 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Evaluate a conjunction of patterns, joining smallest/connected first.
     fn eval_join(&self, conjuncts: &[&GraphPattern], layout: &VarLayout) -> Vec<Binding> {
+        self.eval_join_restricted(conjuncts, layout, None)
+    }
+
+    /// [`eval_join`](Self::eval_join), its solutions cut to those `outer`
+    /// admits where that pays (see [`eval_restricted`](Self::eval_restricted);
+    /// `None`: no restriction from outside the group).
+    ///
+    /// The conjuncts are joined in the order [`join_plan`](Self::join_plan)
+    /// gives — the smallest first, then the smallest connected one, sizes
+    /// being the solution counts of the full evaluations (a lightweight join
+    /// optimizer). A conjunct the store counts exactly is evaluated only at
+    /// its turn, restricted to the values the solutions joined so far (and
+    /// `outer`) give its variables when that pays (`sip`): it then holds
+    /// every solution those can join with, in its own order, so the joins
+    /// give what they give with its full evaluation.
+    fn eval_join_restricted(
+        &self,
+        conjuncts: &[&GraphPattern],
+        layout: &VarLayout,
+        outer: Option<&Restriction>,
+    ) -> Vec<Binding> {
         // A property path whose end point another conjunct binds runs from
         // the bound values instead of from every node (review sparqlconf#9).
         if let Some(group) = PathJoin::new(conjuncts, layout) {
             return self.eval_path_join(&group, layout);
         }
-        // Evaluate each conjunct independently, recording its variable set.
-        let mut parts: Vec<Option<(Vec<Binding>, Vec<usize>)>> = conjuncts
-            .iter()
-            .map(|c| Some((self.eval_pattern(c, layout), pattern_vars(c, layout))))
-            .collect();
-
-        // Start from the smallest result, then greedily join in a connected,
-        // smallest-first order (a lightweight join optimizer).
-        let meta: Vec<(usize, &[usize])> = parts
-            .iter()
-            .map(|p| {
-                p.as_ref()
-                    .map(|(b, v)| (b.len(), v.as_slice()))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let order = greedy_join_order(&meta);
-        let mut order = order.into_iter();
-        let (mut acc, mut acc_vars) = order
-            .next()
-            .and_then(|i| parts[i].take())
-            .unwrap_or_default();
-        for pick in order {
+        let mut plan = self.join_plan(conjuncts, layout);
+        let mut acc: Vec<Binding> = Vec::new();
+        let mut acc_vars: Vec<usize> = Vec::new();
+        for (k, &pick) in plan.order.iter().enumerate() {
             // Cooperative cancellation between the joins (review robust#5).
-            if self.cancelled() {
+            if k > 0 && self.cancelled() {
                 return Vec::new();
             }
-            let (rb, rv) = parts[pick].take().unwrap_or_default();
-            acc = join_sets(&acc, &acc_vars, &rb, &rv);
-            for v in rv {
+            let sources: &[&[Binding]] = if k == 0 { &[] } else { &[&acc] };
+            let part = plan.parts[pick].take();
+            let vars = &plan.vars[pick];
+            let rows = self.join_part_rows(part, conjuncts[pick], vars, sources, outer, layout);
+            acc = if k == 0 {
+                rows
+            } else {
+                join_sets(&acc, &acc_vars, &rows, vars)
+            };
+            for &v in vars {
                 if !acc_vars.contains(&v) {
                     acc_vars.push(v);
                 }
@@ -4256,36 +4322,77 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         str_constraints: &HashMap<usize, Vec<String>>,
     ) -> Vec<Binding> {
-        let (plans, candidates, plan) = match self.prepare_bgp(tps, layout, str_constraints) {
+        self.run_bgp(self.prepare_bgp(tps, layout, str_constraints), layout)
+    }
+
+    /// Run a prepared BGP ([`prepare_bgp`](Self::prepare_bgp)): its
+    /// solutions, in the order of its plan.
+    fn run_bgp(&self, prepared: PreparedBgp, layout: &VarLayout) -> Vec<Binding> {
+        self.run_bgp_with(prepared, layout, None)
+    }
+
+    /// [`run_bgp`](Self::run_bgp) checking the conjuncts `filter` pushes
+    /// into the BGP as soon as their variables are bound (module
+    /// `filter_push`): the solutions of the plain run they hold on, in the
+    /// same order. What `filter` leaves for the end is the caller's.
+    fn run_bgp_with(
+        &self,
+        prepared: PreparedBgp,
+        layout: &VarLayout,
+        filter: Option<&BgpFilter<'_>>,
+    ) -> Vec<Binding> {
+        let (plans, candidates, plan) = match prepared {
             PreparedBgp::Empty => return Vec::new(),
-            PreparedBgp::Identity => return vec![vec![None; layout.len()]],
+            PreparedBgp::Identity => {
+                let identity = vec![None; layout.len()];
+                // Only a conjunct without variables can be pushed here.
+                if filter.is_some_and(|f| !self.all_pushed_hold(f, &identity, layout)) {
+                    return Vec::new();
+                }
+                return vec![identity];
+            }
             PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec),
         };
 
         // A mixed variable in predicate position (see `VarLayout::pred_alias`)
         // joins across id spaces: run the left-deep order with translation.
         // (The streaming executor in `topk` does the same, depth first.)
+        // Nothing is pushed into such a BGP (`filter_push` leaves a FILTER
+        // over it whole); were a conjunct pushed, it is checked here.
         let mixed = mixed_slots(&plans, layout);
         if !mixed.is_empty() {
-            return self.eval_mixed_pipeline(&plans, &plan.order, &candidates, layout, &mixed);
+            let mut rows =
+                self.eval_mixed_pipeline(&plans, &plan.order, &candidates, layout, &mixed);
+            if let Some(f) = filter.filter(|f| !f.is_inert()) {
+                rows.retain(|b| self.all_pushed_hold(f, b, layout));
+            }
+            return rows;
         }
 
+        let sched = filter
+            .filter(|f| !f.is_inert())
+            .map(|f| f.schedule(&plans, &plan, layout));
         if let Some(tree) = &plan.tree {
             // Bushy execution: build each side independently, then hash-join.
-            let (sols, _vars) = self.eval_join_tree(tree, &plans, &candidates, layout);
+            let (sols, _vars) =
+                self.eval_join_tree(tree, &plans, &candidates, layout, sched.as_ref());
             return sols;
         }
 
         // Left-deep pipeline: extend partial bindings one pattern at a time.
         let mut solutions: Vec<Binding> = vec![vec![None; layout.len()]];
-        for &pi in &plan.order {
+        for (k, &pi) in plan.order.iter().enumerate() {
             // Cooperative cancellation: bail between join patterns (short-circuit
             // to empty; the Result-returning caller turns this into Cancelled).
             if self.cancelled() {
                 return Vec::new();
             }
             let plan = &plans[pi];
+            // The pushed conjuncts this step binds the last variable of.
+            let checks = sched.as_ref().map_or(&[][..], |s| s.at_step(k));
             let mut next = Vec::new();
+            // The first of the rows not yet checked against `checks`.
+            let mut unchecked = 0;
             for (i, binding) in solutions.iter().enumerate() {
                 // ... and once per batch of bindings within one pattern, so
                 // one huge step (a cross product) stops too (review robust#5).
@@ -4293,6 +4400,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     return Vec::new();
                 }
                 self.extend(binding, plan, &candidates, &mut next);
+                if let Some(sched) = sched.as_ref().filter(|_| !checks.is_empty()) {
+                    if next.len() - unchecked >= filter_push::CHECK_BATCH {
+                        // A stable compaction of the new rows, a batch at a
+                        // time: few rows wait unchecked.
+                        self.retain_pushed(&mut next, unchecked, sched, checks);
+                        unchecked = next.len();
+                    }
+                }
+            }
+            if let Some(sched) = &sched {
+                self.retain_pushed(&mut next, unchecked, sched, checks);
             }
             solutions = next;
             if solutions.is_empty() {
@@ -4312,6 +4430,47 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         str_constraints: &HashMap<usize, Vec<String>>,
     ) -> PreparedBgp {
+        self.prepare_bgp_for(tps, layout, str_constraints, false)
+    }
+
+    /// [`prepare_bgp`](Self::prepare_bgp); for a BGP whose solutions will be
+    /// `restricted` (cut by candidate sets added afterwards, see
+    /// `sip::Evaluator::prepare_bgp_restricted`), the VS-tree refinement is
+    /// skipped when the plan cannot depend on the candidate sets — one
+    /// pattern, a constant star, or a plan already in the plan cache. The
+    /// refinement only drops values no solution has (the tree holds a
+    /// superset of each entity's signature), so without it the same plan
+    /// yields the same solutions in the same order.
+    fn prepare_bgp_for(
+        &self,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        str_constraints: &HashMap<usize, Vec<String>>,
+        restricted: bool,
+    ) -> PreparedBgp {
+        self.prepare_bgp_est(
+            tps,
+            layout,
+            str_constraints,
+            &FilterEstimates::default(),
+            restricted,
+        )
+    }
+
+    /// [`prepare_bgp_for`](Self::prepare_bgp_for) for a BGP into which a
+    /// FILTER is pushed (module `filter_push`): its plan is chosen with the
+    /// filter `estimates` (see the optimizer's filter estimates) and cached
+    /// under a key of the patterns and the estimates; the plan the patterns
+    /// get without estimates is still chosen first and cached under their
+    /// plain key, as before. With no estimates this is `prepare_bgp_for`.
+    fn prepare_bgp_est(
+        &self,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        str_constraints: &HashMap<usize, Vec<String>>,
+        estimates: &FilterEstimates,
+        restricted: bool,
+    ) -> PreparedBgp {
         // Compile patterns; a missing constant ⇒ the conjunction is empty.
         let mut plans = Vec::with_capacity(tps.len());
         for tp in tps {
@@ -4323,6 +4482,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if plans.is_empty() {
             return PreparedBgp::Identity;
         }
+        // A star of constant edges: its solutions are the variable's
+        // candidates in ascending order whatever the join order (see
+        // `constant_star`), so it needs no plan search — nor the counts the
+        // search asks for. Any other plan is memoised (gStore `plan_cache`).
+        let star = plans.len() <= 3 && constant_star(&plans) && !plain_plans();
+        let plain_key = plans_key(&plans);
+        let key = if estimates.is_empty() {
+            plain_key
+        } else {
+            estimated_plans_key(plain_key, estimates)
+        };
+        let cached = if star {
+            None
+        } else {
+            self.plan_cache.borrow().get(&key).cloned()
+        };
+        let fixed_plan = star || plans.len() == 1 || cached.is_some();
 
         // Exact per-variable candidate sets from constant edges (gStore's
         // FilterPlan/CompleteCandidate), optionally refined by the VS-tree.
@@ -4330,7 +4506,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let counts = CountMemo::new(self.store);
         let mut candidates =
             candidates::generate_noting(&plans, &counts, &mut |edge, len| counts.note(edge, len));
-        self.refine_candidates_with_vstree(&mut candidates, tps, layout);
+        if !(restricted && fixed_plan) {
+            self.refine_candidates_with_vstree(&mut candidates, tps, layout);
+        }
         // StringIndex: mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/
         // plain REGEX) prune or seed candidate sets — a sound superset, so only
         // the join shrinks (the exact FILTER still verifies each row).
@@ -4343,36 +4521,51 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // Cost-based plan: optimal left-deep order, plus a binary-join (bushy)
         // tree when one is strictly cheaper. Memoised so a structurally-identical
         // BGP reuses the enumeration (gStore `plan_cache`).
-        let plan = if plans.len() <= 3 && constant_star(&plans) && !plain_plans() {
-            // A star of constant edges: its solutions are the variable's
-            // candidates in ascending order whatever the join order (see
-            // `constant_star`), so it needs no plan search — nor the counts
-            // the search asks for.
+        let plan = if star {
             ExecPlan {
                 order: (0..plans.len()).collect(),
                 tree: None,
             }
+        } else if let Some(plan) = cached {
+            plan
         } else {
-            let key = plans_key(&plans);
-            let cached = self.plan_cache.borrow().get(&key).cloned();
-            match cached {
-                Some(plan) => plan,
-                None => {
-                    // The search of a large BGP is bounded and polls the
-                    // cancel check (review query#13); a plan it cut short
-                    // is not cached — the caller reports the cancel.
-                    let plan = optimizer::optimize_until(
-                        &plans,
-                        &counts,
-                        &candidates,
-                        layout.len(),
-                        &|| self.cancelled(),
-                    );
-                    if !self.cancelled() {
-                        self.plan_cache.borrow_mut().insert(key, plan.clone());
-                    }
-                    plan
+            // The search of a large BGP is bounded and polls the cancel
+            // check (review query#13); a plan it cut short is not cached —
+            // the caller reports the cancel.
+            let stop = || self.cancelled();
+            if estimates.is_empty() {
+                let plan =
+                    optimizer::optimize_until(&plans, &counts, &candidates, layout.len(), &stop);
+                if !self.cancelled() {
+                    self.plan_cache.borrow_mut().insert(key, plan.clone());
                 }
+                plan
+            } else {
+                // The plan chosen without the estimates (cached under the
+                // plain key), and a second search with them kept within the
+                // scan bound (`FilterPushdown::Unbounded` drops it); one
+                // cost model serves both.
+                let cached_plain = self.plan_cache.borrow().get(&plain_key).cloned();
+                let searched = cached_plain.is_none();
+                let limit = filter_push::estimate_scan_limit().unwrap_or(f64::INFINITY);
+                let (plain, plan) = optimizer::optimize_estimated_until(
+                    &plans,
+                    &counts,
+                    &candidates,
+                    layout.len(),
+                    estimates,
+                    limit,
+                    cached_plain,
+                    &stop,
+                );
+                if !self.cancelled() {
+                    let mut cache = self.plan_cache.borrow_mut();
+                    if searched {
+                        cache.insert(plain_key, plain);
+                    }
+                    cache.insert(key, plan.clone());
+                }
+                plan
             }
         };
         PreparedBgp::Plan(topk::BgpPlan {
@@ -4502,13 +4695,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Execute a binary-join tree: each `Leaf` scans its pattern from scratch and
     /// each `Join` hash-joins the two sub-results on their shared variables.
-    /// Returns the bindings and the set of variable indices they bind.
+    /// Returns the bindings and the set of variable indices they bind. The
+    /// FILTER conjuncts `sched` places at a node (module `filter_push`) are
+    /// checked on its rows before they are joined further.
     fn eval_join_tree(
         &self,
         tree: &JoinTree,
         plans: &[PatPlan],
         cands: &Candidates,
         layout: &VarLayout,
+        sched: Option<&Schedule<'_>>,
     ) -> (Vec<Binding>, Vec<usize>) {
         match tree {
             JoinTree::Leaf(i) => {
@@ -4516,16 +4712,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let empty = vec![None; layout.len()];
                 let mut out = Vec::new();
                 self.extend(&empty, plan, cands, &mut out);
+                if let Some(sched) = sched {
+                    self.retain_at_node(&mut out, sched, filter_push::tree_mask(tree));
+                }
                 (out, optimizer::plan_vars(plan))
             }
             JoinTree::Join(l, r) => {
-                let (lb, lv) = self.eval_join_tree(l, plans, cands, layout);
+                let (lb, lv) = self.eval_join_tree(l, plans, cands, layout, sched);
                 if lb.is_empty() {
                     return (Vec::new(), lv);
                 }
-                let (rb, rv) = self.eval_join_tree(r, plans, cands, layout);
-                let joined = join_sets(&lb, &lv, &rb, &rv);
+                let (rb, rv) = self.eval_join_tree(r, plans, cands, layout, sched);
+                let mut joined = join_sets(&lb, &lv, &rb, &rv);
                 self.note_bindings(joined.len());
+                if let Some(sched) = sched {
+                    self.retain_at_node(&mut joined, sched, filter_push::tree_mask(tree));
+                }
                 let mut vars = lv;
                 for v in rv {
                     if !vars.contains(&v) {
@@ -5014,17 +5216,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// `o_cands` (`None` = unconstrained): a predicate scan (`? p ?`) whose
     /// subject or object variable has a candidate set much smaller than the
     /// predicate is answered by looking each candidate up instead of
-    /// scanning the predicate. Exactly the scanned triples that pass the
+    /// scanning the predicate, and so is the all-variable scan (`? ? ?`)
+    /// against the whole store. Exactly the scanned triples that pass the
     /// candidate filter are handed out (possibly with others the caller then
-    /// drops), in the same `(s, o)` order, so solutions and their order are
-    /// unchanged.
+    /// drops), in the same order (`(s, o)` for a predicate scan, `(p, s, o)`
+    /// for the whole store), so solutions and their order are unchanged.
     ///
     /// The store is read through its lazy scans
     /// ([`TripleSource::for_each_triple`] and the other `for_each_*`), so a
     /// caller that stops early (the streaming executor of `ASK`, `EXISTS`,
     /// `LIMIT`) reads only as far as it went; and the cancel flag is polled
-    /// after every [`SCAN_POLL`]-th triple handed out, so even one unbounded
-    /// scan stops soon after a cancel (`Break`; the caller reports it).
+    /// after every [`SCAN_POLL`]-th triple handed out (and every
+    /// [`SCAN_POLL`]-th candidate a restricted all-variable scan looks up),
+    /// so even one unbounded scan stops soon after a cancel (`Break`; the
+    /// caller reports it).
     pub(super) fn scan_candidates(
         &self,
         binding: &Binding,
@@ -5103,6 +5308,42 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 return ControlFlow::Continue(());
             }
+        }
+        if matches!(known, (None, None, None)) && (s_cands.is_some() || o_cands.is_some()) {
+            // `?s ?p ?o` with few subject (or object) candidates — a
+            // restricted all-variable pattern such as `OPTIONAL { ?m ?p ?o }`:
+            // each candidate's triples, sorted back into `iter_all`'s
+            // `(p, s, o)` order, instead of reading every triple of the store
+            // and filtering them (round-1 review of sip-join: 260 ms and
+            // 317 MiB for one candidate on 27.7 M triples). Without candidates
+            // the store's `triple_count` is not asked for: on a cluster it is
+            // a call to every shard.
+            let total = usize::try_from(self.store.triple_count()).unwrap_or(usize::MAX);
+            let small = |c: &[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < total;
+            let mut out = Vec::new();
+            if let Some(subjects) = s_cands.filter(|c| small(c)) {
+                for (i, &s) in subjects.iter().enumerate() {
+                    if (i + 1).is_multiple_of(SCAN_POLL) && self.cancelled() {
+                        // Reported by the caller's `check_cancel`.
+                        return ControlFlow::Break(());
+                    }
+                    out.extend(self.store.po_by_s(s).into_iter().map(|(p, o)| (s, p, o)));
+                }
+            } else if let Some(objects) = o_cands.filter(|c| small(c)) {
+                for (i, &o) in objects.iter().enumerate() {
+                    if (i + 1).is_multiple_of(SCAN_POLL) && self.cancelled() {
+                        return ControlFlow::Break(());
+                    }
+                    out.extend(self.store.ps_by_o(o).into_iter().map(|(p, s)| (s, p, o)));
+                }
+            } else {
+                return self.scan_triples(binding, plan, f);
+            }
+            out.sort_unstable_by_key(|&(s, p, o)| (p, s, o));
+            for (s, p, o) in out {
+                f(s, p, o)?;
+            }
+            return ControlFlow::Continue(());
         }
         self.scan_triples(binding, plan, f)
     }
@@ -7481,30 +7722,36 @@ fn upstream_projection_len(q: &SelectQuery) -> usize {
 
 /// The variables an expression mentions (not those of nested patterns).
 fn expr_vars(e: &Expr, out: &mut Vec<String>) {
+    each_expr_var(e, &mut |v| out.push(v.to_owned()));
+}
+
+/// Calls `f` with each variable [`expr_vars`] collects, in its order,
+/// without copying the names.
+fn each_expr_var(e: &Expr, f: &mut dyn FnMut(&str)) {
     match e {
-        Expr::Var(v) => out.push(v.clone()),
+        Expr::Var(v) => f(v),
         Expr::Const(_) | Expr::Exists(_, _) | Expr::Pfn { .. } => {}
         Expr::Or(a, b) | Expr::And(a, b) | Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
-            expr_vars(a, out);
-            expr_vars(b, out);
+            each_expr_var(a, f);
+            each_expr_var(b, f);
         }
-        Expr::Not(a) | Expr::Unary(_, a) => expr_vars(a, out),
+        Expr::Not(a) | Expr::Unary(_, a) => each_expr_var(a, f),
         Expr::Builtin(_, args) | Expr::IriCall { args, .. } => {
-            args.iter().for_each(|a| expr_vars(a, out))
+            args.iter().for_each(|a| each_expr_var(a, f))
         }
         Expr::In { expr, list, .. } => {
-            expr_vars(expr, out);
-            list.iter().for_each(|a| expr_vars(a, out));
+            each_expr_var(expr, f);
+            list.iter().for_each(|a| each_expr_var(a, f));
         }
         Expr::Aggregate { arg, .. } => {
             if let Some(a) = arg {
-                expr_vars(a, out);
+                each_expr_var(a, f);
             }
         }
         Expr::GraphFn { args, .. } => {
             for a in args {
                 if let GArg::Node(VarOrIri::Var(v)) = a {
-                    out.push(v.clone());
+                    f(v);
                 }
             }
         }
@@ -7907,8 +8154,11 @@ fn apply_row_modifiers(q: &SelectQuery, mut rows: Vec<Vec<Option<u32>>>) -> Vec<
 /// each one's `(solution count, variables)`: the smallest first, then
 /// repeatedly the smallest one connected to what is joined so far (any
 /// smallest one when none is connected); ties go to the conjunct the
-/// `swap_remove`-based selection meets first. The streaming join (`topk`)
-/// uses the same order, so both produce the solutions in the same order.
+/// `swap_remove`-based selection meets first. The counts are those of the
+/// full evaluations — for a conjunct the store counts exactly, the store's
+/// count, without evaluating it (`Evaluator::join_plan`). The streaming
+/// join (`topk`) uses the same order, so both produce the solutions in the
+/// same order.
 fn greedy_join_order(parts: &[(usize, &[usize])]) -> Vec<usize> {
     let mut rest: Vec<usize> = (0..parts.len()).collect();
     let mut order = Vec::with_capacity(parts.len());
@@ -8454,13 +8704,20 @@ impl std::hash::Hasher for FxHasher {
 pub(crate) type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 
 /// Hash join on the shared-variable key (gStore `multi_join`): build a hash
-/// table on the right side, then probe it once per left row.
+/// table on the smaller side, then probe it with the other one.
 ///
 /// The output is left-major, right-minor — each left row in order, joined with
-/// its matching right rows in their original order — whatever the hasher.
+/// its matching right rows in their original order — whatever the hasher and
+/// whichever side the table is built on. A key of up to
+/// [`INLINE_KEY_VARS`] shared variables is a fixed array (no allocation per
+/// row).
 fn join_sets_hash(left: &[Binding], right: &[Binding], shared: &[usize]) -> Vec<Binding> {
     join_sets_hash_with::<FxBuildHasher>(left, right, shared)
 }
+
+/// The most shared variables a hash-join key holds inline
+/// ([`join_sets_hash`]).
+const INLINE_KEY_VARS: usize = 4;
 
 /// [`join_sets_hash`] with the key table hashed by `H`.
 fn join_sets_hash_with<H: std::hash::BuildHasher + Default>(
@@ -8468,23 +8725,94 @@ fn join_sets_hash_with<H: std::hash::BuildHasher + Default>(
     right: &[Binding],
     shared: &[usize],
 ) -> Vec<Binding> {
-    let key_of = |b: &Binding| -> Vec<Option<u32>> { shared.iter().map(|&i| b[i]).collect() };
-    let mut index: HashMap<Vec<Option<u32>>, Vec<&Binding>, H> = HashMap::default();
-    for r in right {
-        index.entry(key_of(r)).or_default().push(r);
-    }
-    let mut out = Vec::new();
-    // One probe key buffer, reused for every left row.
-    let mut key: Vec<Option<u32>> = Vec::with_capacity(shared.len());
-    for l in left {
-        key.clear();
-        key.extend(shared.iter().map(|&i| l[i]));
-        if let Some(matches) = index.get(key.as_slice()) {
-            for r in matches {
-                if let Some(m) = merge_bindings(l, r) {
-                    out.push(m);
-                }
+    if shared.len() <= INLINE_KEY_VARS {
+        hash_join_keyed::<H, _>(left, right, |b: &Binding| {
+            let mut key = [None; INLINE_KEY_VARS];
+            for (k, &i) in key.iter_mut().zip(shared) {
+                *k = b[i];
             }
+            key
+        })
+    } else {
+        hash_join_keyed::<H, _>(left, right, |b: &Binding| {
+            shared.iter().map(|&i| b[i]).collect::<Vec<Option<u32>>>()
+        })
+    }
+}
+
+/// The hash join of [`join_sets_hash`] over the key `key_of` gives a row.
+///
+/// The rows of each key are chained in a table built on the smaller side:
+/// keyed on the left rows, every right row is appended to its key's chain
+/// (in right order) and each left row then walks its key's chain; keyed on
+/// the right rows, each left row walks the chain of its own key. Either way
+/// each left row meets its matching right rows in their order.
+fn hash_join_keyed<H, K>(
+    left: &[Binding],
+    right: &[Binding],
+    key_of: impl Fn(&Binding) -> K,
+) -> Vec<Binding>
+where
+    H: std::hash::BuildHasher + Default,
+    K: std::hash::Hash + Eq,
+{
+    /// The end of a chain.
+    const END: usize = usize::MAX;
+    let mut groups: HashMap<K, usize, H> = HashMap::default();
+    // Per group: its first and last right row; per right row: the next one.
+    let mut first: Vec<usize> = Vec::new();
+    let mut last: Vec<usize> = Vec::new();
+    let mut next: Vec<usize> = vec![END; right.len()];
+    let mut append = |g: usize, ri: usize, first: &mut Vec<usize>, last: &mut Vec<usize>| {
+        if first[g] == END {
+            first[g] = ri;
+        } else {
+            next[last[g]] = ri;
+        }
+        last[g] = ri;
+    };
+    // The group of each left row (`END`: no right row can match it).
+    let left_groups: Vec<usize> = if left.len() <= right.len() {
+        let groups_of_left: Vec<usize> = left
+            .iter()
+            .map(|l| {
+                let n = groups.len();
+                let g = *groups.entry(key_of(l)).or_insert(n);
+                if g == n {
+                    first.push(END);
+                    last.push(END);
+                }
+                g
+            })
+            .collect();
+        for (ri, r) in right.iter().enumerate() {
+            if let Some(&g) = groups.get(&key_of(r)) {
+                append(g, ri, &mut first, &mut last);
+            }
+        }
+        groups_of_left
+    } else {
+        for (ri, r) in right.iter().enumerate() {
+            let n = groups.len();
+            let g = *groups.entry(key_of(r)).or_insert(n);
+            if g == n {
+                first.push(END);
+                last.push(END);
+            }
+            append(g, ri, &mut first, &mut last);
+        }
+        left.iter()
+            .map(|l| groups.get(&key_of(l)).copied().unwrap_or(END))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (l, &g) in left.iter().zip(&left_groups) {
+        let mut ri = if g == END { END } else { first[g] };
+        while ri != END {
+            if let Some(m) = merge_bindings(l, &right[ri]) {
+                out.push(m);
+            }
+            ri = next[ri];
         }
     }
     out
@@ -8531,6 +8859,19 @@ fn plans_key(plans: &[PatPlan]) -> u64 {
             }
         }
     }
+    h.finish()
+}
+
+/// The plan-cache key of compiled patterns of plain key `plain`
+/// ([`plans_key`]) whose plan is chosen with filter `estimates`: a hash of
+/// both under a tag of its own, apart from the plain keys, so such a plan
+/// is reused only for the same patterns under the same estimates.
+fn estimated_plans_key(plain: u64, estimates: &FilterEstimates) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    0xF1u8.hash(&mut h);
+    plain.hash(&mut h);
+    estimates.hash(&mut h);
     h.finish()
 }
 
@@ -9958,6 +10299,112 @@ mod join_method_tests {
                 }
             }
             assert_eq!(fast, slow, "round {round}");
+        }
+    }
+
+    #[test]
+    fn all_variable_candidate_lookups_equal_the_filtered_scan() {
+        // A `?s ?p ?o` pattern with few subject (or object) candidates — a
+        // restricted all-variable pattern (round-1 review of sip-join) —
+        // looks each candidate up: the same solutions, in the same
+        // `(p, s, o)` order, as scanning the whole store and filtering.
+        let mut state = 0x5EED_u64;
+        let mut next = move |n: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % u64::from(n)) as u32
+        };
+        let mut store = TripleStore::new();
+        store.bulk_load((0..6000).map(|_| IdTriple::new(next(400), next(5), next(450))));
+        let dict = Dictionary::new();
+        let ev = Evaluator::new(&dict, &store);
+        for round in 0..48 {
+            let plan = PatPlan {
+                s: Slot::Var(0),
+                p: Slot::Var(1),
+                o: Slot::Var(if round % 8 == 0 { 0 } else { 2 }),
+            };
+            let mut set = |n: u32, range: u32| -> Vec<u32> {
+                let mut v: Vec<u32> = (0..n).map(|_| next(range)).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let mut cands = Candidates::default();
+            match round % 4 {
+                0 => {
+                    cands.insert(0, set(12, 450));
+                }
+                1 => {
+                    cands.insert(2, set(9, 450));
+                }
+                2 => {
+                    cands.insert(0, set(30, 450));
+                    cands.insert(2, set(300, 450));
+                }
+                _ => {
+                    // Too many candidates to look up: the scan.
+                    cands.insert(0, set(4000, 450));
+                }
+            }
+            let binding: Binding = vec![None; 3];
+            let mut fast = Vec::new();
+            ev.extend(&binding, &plan, &cands, &mut fast);
+            let mut slow = Vec::new();
+            for (s, pr, o) in ev.candidate_triples(&binding, &plan) {
+                if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {
+                    continue;
+                }
+                let mut nb = binding.clone();
+                if unify(&mut nb, &plan.s, s)
+                    && unify(&mut nb, &plan.p, pr)
+                    && unify(&mut nb, &plan.o, o)
+                {
+                    slow.push(nb);
+                }
+            }
+            assert!(round % 8 == 0 || !slow.is_empty(), "round {round}");
+            assert_eq!(fast, slow, "round {round}");
+        }
+    }
+
+    #[test]
+    fn hash_join_builds_on_either_side_in_the_same_order() {
+        // The table is built on the smaller side, the key is inline for up
+        // to `INLINE_KEY_VARS` shared variables: every combination gives
+        // the nested loop's left-major, right-minor rows, whatever the
+        // hasher — with repeated keys on both sides and unbound slots.
+        let mut state = 0x9ABC_u64;
+        let mut next = move |n: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % u64::from(n)) as u32
+        };
+        for (nl, nr) in [(40, 500), (500, 40), (250, 250), (0, 30), (30, 0)] {
+            for k in [1usize, 2, INLINE_KEY_VARS, INLINE_KEY_VARS + 1] {
+                let shared: Vec<usize> = (0..k).collect();
+                // Each side binds a variable of its own (slot 6 or 7).
+                let mut row = |own: usize| -> Binding {
+                    let mut r = vec![None; 8];
+                    for slot in r.iter_mut().take(k) {
+                        *slot = (next(10) != 0).then(|| next(3));
+                    }
+                    r[own] = Some(next(1000));
+                    r
+                };
+                let left: Vec<Binding> = (0..nl).map(|_| row(6)).collect();
+                let right: Vec<Binding> = (0..nr).map(|_| row(7)).collect();
+                let fx = join_sets_hash(&left, &right, &shared);
+                let sip = join_sets_hash_with::<std::collections::hash_map::RandomState>(
+                    &left, &right, &shared,
+                );
+                let nested = join_sets_nested(&left, &right, &shared);
+                assert_eq!(fx, nested, "{nl} x {nr} on {k}");
+                assert_eq!(sip, nested, "{nl} x {nr} on {k}");
+                assert_eq!(fx.is_empty(), nl == 0 || nr == 0, "{nl} x {nr} on {k}");
+            }
         }
     }
 
