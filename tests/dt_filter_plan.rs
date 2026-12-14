@@ -39,7 +39,7 @@ use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
 use gstore::query::engine::{
     filter_pushdown_on_this_thread, force_streaming_on_this_thread, sip_mode_on_this_thread,
-    FilterPushdown, SipMode, TopKOptions,
+    DpbMode, FilterPushdown, SipMode, TopKOptions,
 };
 use gstore::query::optimizer;
 use gstore::query::{Evaluator, QueryResult, VsPolicy};
@@ -911,6 +911,206 @@ fn conjuncts_over_more_values_than_they_remember_give_the_same_rows() {
     }
 }
 
+// ---- equal values, other terms ---------------------------------------------------
+
+/// 420 items, each with a value out of fourteen terms that compare equal,
+/// share a lexical form, or neither — integers written two ways, a
+/// decimal, a double NaN, `xsd:string`, plain and language-tagged literals
+/// of the same text, an IRI — a class out of five and, for one item in
+/// three, a partner: a remembered verdict belongs to one term, not to its
+/// value or its text.
+fn variants() -> Data {
+    let xsd = |t: &str| format!("http://www.w3.org/2001/XMLSchema#{t}");
+    let terms = [
+        int(5),
+        Term::typed_literal("05", xsd("integer")),
+        Term::typed_literal("5.0", xsd("decimal")),
+        Term::typed_literal("5", xsd("string")),
+        lit("5"),
+        Term::Literal {
+            value: "5".into(),
+            datatype: None,
+            lang: Some("en".into()),
+        },
+        iri("5"),
+        int(4),
+        int(6),
+        Term::typed_literal("-0", xsd("integer")),
+        Term::typed_literal("NaN", xsd("double")),
+        lit("abc"),
+        Term::typed_literal("x", "http://ex/unknown"),
+        Term::typed_literal("1e1", xsd("double")),
+    ];
+    let mut t: Vec<T3> = Vec::new();
+    for i in 0..420 {
+        let s = iri(&format!("i{i}"));
+        t.push((s.clone(), iri("v"), terms[(i * 7) % terms.len()].clone()));
+        t.push((s.clone(), iri("class"), iri(&format!("c{}", i % 5))));
+        if i % 3 == 0 {
+            t.push((s, iri("partner"), iri(&format!("i{}", (i * 11) % 420))));
+        }
+    }
+    Data::new(&t, &[])
+}
+
+#[test]
+fn equal_values_of_other_terms_keep_their_own_verdicts() {
+    let data = variants();
+    let filters = [
+        "?v = 5",
+        "?v = \"5\"",
+        "?v = 5.0e0",
+        "sameTerm(?v, 5)",
+        "sameTerm(?v, \"5\")",
+        "?v IN (5, \"5\", :5)",
+        "?v NOT IN (5, \"abc\")",
+        "?v > 4",
+        "?v <= \"5\"",
+        "!(?v < 5)",
+        "?v != ?v",
+        "STR(?v) = \"5\"",
+        "isNumeric(?v) && ?v != 5",
+        "LANG(?v) = \"en\" || isIRI(?v)",
+        "DATATYPE(?v) = xsd:decimal",
+        "xsd:integer(?v) = 5",
+        "xsd:double(?v) > 4.5",
+        "LANGMATCHES(LANG(?v), \"*\")",
+        "COALESCE(xsd:integer(?v), 9) = 9",
+    ];
+    for f in filters {
+        for shape in [
+            format!("SELECT * WHERE {{ ?s :v ?v . ?s :class ?c FILTER({f}) }}"),
+            format!("SELECT * WHERE {{ ?s :class ?c . ?s :v ?v FILTER({f} && ?c != :c2) }}"),
+            format!(
+                "SELECT * WHERE {{ ?s :partner ?t . ?t :v ?v . ?s :v ?w \
+                 FILTER({f}) FILTER(?w != ?v || ?s = ?t) }}"
+            ),
+            format!("SELECT ?v (COUNT(*) AS ?n) WHERE {{ ?s :v ?v . ?s :class ?c FILTER({f}) }} GROUP BY ?v ORDER BY ?v"),
+            format!("SELECT * WHERE {{ ?s :v ?v . ?s :class ?c FILTER({f}) }} ORDER BY ?v ?s LIMIT 9"),
+        ] {
+            let q = format!("{PREFIX}{shape}");
+            assert!(data.check(&q, VsPolicy::Auto), "does not parse: {q}");
+        }
+    }
+}
+
+// ---- the plan cache --------------------------------------------------------------
+
+#[test]
+fn the_same_patterns_unfiltered_keep_the_plain_plan() {
+    // A BGP with a FILTER whose estimates choose another plan, and the same
+    // patterns without it in one query: the estimated plan has a cache key
+    // of its own, so the unfiltered patterns run the plan (and list the
+    // rows in the order) they run without the FILTER around — whichever of
+    // the two is evaluated first.
+    let data = films();
+    let plain = "?f :genre ?g . ?f :actor ?a . ?a :name ?n";
+    let alone = format!("{PREFIX}SELECT * WHERE {{ {plain} }}");
+    let how = |push, streaming| Run {
+        push,
+        sip: SipMode::Off,
+        streaming,
+        tree: None,
+    };
+    let rows = |q: &str, push, streaming| match data.run(q, how(push, streaming)) {
+        Ok(QueryResult::Select(rs)) => rs.rows,
+        other => panic!("{q}: {other:?}"),
+    };
+    let want = rows(&alone, FilterPushdown::Off, false);
+    assert!(want.len() > 100);
+    let filtered = format!("{plain} FILTER(?n = \"N3\")");
+    let alone_filtered = format!("{PREFIX}SELECT * WHERE {{ {filtered} }}");
+    assert_ne!(
+        rows(&alone_filtered, FilterPushdown::On, false),
+        rows(&alone_filtered, FilterPushdown::Off, false),
+        "the estimates choose another plan (another order)"
+    );
+    for streaming in [false, true] {
+        for push in [
+            FilterPushdown::Off,
+            FilterPushdown::On,
+            FilterPushdown::Unbounded,
+        ] {
+            let first =
+                format!("{PREFIX}SELECT * WHERE {{ {{ {filtered} }} UNION {{ {plain} }} }}");
+            let got = rows(&first, push, streaming);
+            assert_eq!(
+                got[got.len() - want.len()..],
+                want[..],
+                "{push:?}, streaming {streaming}: the filtered BGP first"
+            );
+            let last = format!("{PREFIX}SELECT * WHERE {{ {{ {plain} }} UNION {{ {filtered} }} }}");
+            assert_eq!(
+                rows(&last, push, streaming)[..want.len()],
+                want[..],
+                "{push:?}, streaming {streaming}: the filtered BGP last"
+            );
+            assert!(data.check(&first, VsPolicy::Auto));
+            assert!(data.check(&last, VsPolicy::Auto));
+        }
+    }
+}
+
+// ---- Top-K ---------------------------------------------------------------------
+
+#[test]
+fn the_heap_and_dpb_break_ties_by_the_plan_the_executors_run() {
+    // `ORDER BY` + `LIMIT` over a filtered tree-shaped BGP: the bounded
+    // heap orders ties by the streamed sequence, DP-B by each match's
+    // position in the BGP's solution sequence, the full sort by the
+    // materialized sequence — all three under the plan the estimates
+    // choose. Many ties, so a different plan would keep other rows.
+    let data = films();
+    let shapes = [
+        "SELECT ?f ?a ?r WHERE { ?f :rating ?r . ?f :actor ?a . ?a :name ?n FILTER(?n IN (\"N3\", \"N4\")) } ORDER BY ?r LIMIT 5",
+        "SELECT ?f ?a ?r WHERE { ?f :rating ?r . ?f :actor ?a . ?a :name ?n FILTER(?n = \"N3\") } ORDER BY DESC(?r) LIMIT 3",
+        "SELECT * WHERE { ?f :genre ?g . ?f :rating ?r . ?f :actor ?a . ?a :name ?n FILTER(?n IN (\"N3\", \"N7\", \"N9\") && ?r > 1) } ORDER BY ?r LIMIT 4 OFFSET 2",
+        "SELECT DISTINCT ?f ?r WHERE { ?f :rating ?r . ?f :actor ?a . ?a :name ?n FILTER(?n IN (\"N3\", \"N4\")) } ORDER BY ?r LIMIT 4",
+        "SELECT * WHERE { ?f :genre ?g . ?f :rating ?r . ?f :year ?y FILTER(?y = \"Y7\") } ORDER BY ?r LIMIT 3",
+    ];
+    let run = |q: &str, push, topk: TopKOptions| -> (Vec<Vec<Option<String>>>, u64) {
+        let query = parse(q).unwrap();
+        let _push = filter_pushdown_on_this_thread(push);
+        let ev = Evaluator::new(&data.dict, &data.store).with_topk_options(topk);
+        match ev.evaluate(&query) {
+            Ok(QueryResult::Select(rs)) => (rs.rows, ev.stats().dpb_topk),
+            other => panic!("{q}: {other:?}"),
+        }
+    };
+    let heap = TopKOptions {
+        early_termination: true,
+        bounded_heap: true,
+        dpb: DpbMode::Off,
+    };
+    let dpb = TopKOptions {
+        dpb: DpbMode::Always,
+        ..heap
+    };
+    let mut changed = 0;
+    for shape in shapes {
+        let q = format!("{PREFIX}{shape}");
+        let reference = run(&q, FilterPushdown::Off, TopKOptions::NONE).0;
+        for push in [
+            FilterPushdown::Off,
+            FilterPushdown::Push,
+            FilterPushdown::On,
+            FilterPushdown::Unbounded,
+        ] {
+            let full = run(&q, push, TopKOptions::NONE).0;
+            if matches!(push, FilterPushdown::Off | FilterPushdown::Push) {
+                assert_eq!(full, reference, "{push:?}: {q}");
+            } else if full != reference {
+                changed += 1;
+            }
+            assert_eq!(run(&q, push, heap).0, full, "{push:?}, the heap: {q}");
+            let (rows, dpb_runs) = run(&q, push, dpb);
+            assert!(dpb_runs > 0, "{push:?}: DP-B answers {q}");
+            assert_eq!(rows, full, "{push:?}, DP-B: {q}");
+        }
+    }
+    assert!(changed >= 2, "the estimates keep other ties: {changed}");
+}
+
 // ---- the hook ----------------------------------------------------------------
 
 #[test]
@@ -984,5 +1184,37 @@ fn nothing_is_pushed_past_a_volatile_conjunct_or_into_a_mixed_bgp() {
             work(q, FilterPushdown::Push) < work(q, FilterPushdown::Off),
             "{q}"
         );
+    }
+}
+
+#[test]
+fn a_filter_inside_an_exists_pattern_is_pushed_into_its_bgp() {
+    // An EXISTS conjunct stays at the end of the outer BGP; its own
+    // pattern, a FILTER over a BGP, is evaluated per outer solution with
+    // that FILTER pushed into it like any other: here no film has an actor
+    // before `a0`, so each film's two actors fail at the first step and
+    // their names are never looked up.
+    let data = films();
+    let q = format!(
+        "{PREFIX}SELECT ?f WHERE {{ ?f :director ?d FILTER NOT EXISTS \
+         {{ ?f :actor ?a . ?a :name ?n FILTER(STR(?a) < \"http://ex/a\") }} }}"
+    );
+    let query = parse(&q).unwrap();
+    for options in [TopKOptions::NONE, TopKOptions::ALL] {
+        let run = |push| {
+            let _push = filter_pushdown_on_this_thread(push);
+            let ev = Evaluator::new(&data.dict, &data.store).with_topk_options(options);
+            let QueryResult::Select(rs) = ev.evaluate(&query).unwrap() else {
+                panic!("not a SELECT");
+            };
+            (rs.rows, ev.stats().bgp_bindings)
+        };
+        let (off_rows, off) = run(FilterPushdown::Off);
+        let (rows, on) = run(FilterPushdown::On);
+        assert_eq!(rows, off_rows, "{options:?}");
+        assert_eq!(rows.len(), 300, "{options:?}");
+        // 300 films; per film two actors, and without pushdown their names.
+        assert_eq!(off, 300 + 300 * 4, "{options:?}");
+        assert_eq!(on, 300 + 300 * 2, "{options:?}");
     }
 }
