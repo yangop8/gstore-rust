@@ -535,8 +535,20 @@ pooled iterator per lazy RocksDB walk, resumed over deletion runs
 (`lazy_walks_seek_on_one_pooled_iterator_and_resume_deletion_runs`); the
 cancelled scan with FILTER pushdown on and off (`tests/stream_scan.rs`);
 the transaction begin stamps (`begin_stamps_strictly_increase_whatever_the_clock`,
-`reloads_never_give_two_transactions_one_begin_time`). Every one of these
-fails with the change it guards removed (checked by mutation).
+`begin_takes_the_stamp_after_the_servers_latest_begin`). From the
+integration review: one yield per waiting connection
+(`one_waiting_connection_makes_one_idle_connection_yield`,
+`an_idle_connection_does_not_yield_to_a_pool_saturated_no_more`); a
+saturated on-disk count adjusted in a transaction does not order a group
+(`a_saturated_disk_count_a_transaction_adjusts_does_not_order_a_group`);
+the hooks' guards stay on their thread
+(`the_mode_guards_stay_on_their_thread`). Every one of these fails with
+the change it guards removed (checked by mutation).
+`reloads_never_give_two_transactions_one_begin_time` (txn_lifecycle)
+covers the begin stamps end to end, but sees a begin time taken from the
+clock alone only when a whole commit / unload / load / begin cycle falls
+within one millisecond — in 6 of 8 runs of its file in a reviewer's
+check, never when run alone.
 
 ### Dependency security updates (after the review-fix campaign)
 
