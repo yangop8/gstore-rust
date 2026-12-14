@@ -123,10 +123,7 @@ use std::ops::ControlFlow;
 use super::*;
 use crate::parser::sparql::RS_FUNCTIONS;
 use crate::query::value::{order_key_tuple, OrderKey};
-
-/// The largest per-predicate count a `COUNT(*)` takes from the store as
-/// exact (see the module docs): 2³¹.
-const EXACT_COUNT_LIMIT: u64 = 1 << 31;
+use crate::store::EXACT_COUNT_LIMIT;
 
 /// Above this many rows, the group heap is used only when it keeps at most
 /// `1 / HEAP_SHARE` of the possible rows ([`group_heap_pays`]).

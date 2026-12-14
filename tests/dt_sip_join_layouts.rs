@@ -249,3 +249,104 @@ fn the_mode_reaches_the_evaluator_on_every_layout() {
         );
     }
 }
+
+/// The positions of `needle` in `hay`.
+fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    hay.windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A group's conjunct `?s <p> ?o` whose predicate count the on-disk store
+/// holds saturated (`u32::MAX`, an unknown count) and an open
+/// transaction's delete adjusts below `u32::MAX` is not ordered by that
+/// count (only a count below 2³¹ is taken, the bound a `COUNT(*)` trusts):
+/// it is evaluated up front, as without sideways information passing, so
+/// the group joins in the same order and gives its rows in the same order;
+/// and a `COUNT(*)` of the pattern counts its solutions. Fails with every
+/// count below `u32::MAX` taken as exact.
+#[test]
+fn a_saturated_disk_count_a_transaction_adjusts_does_not_order_a_group() {
+    const SAT: &str = "<http://ex/sat>";
+    let scratch = TempDir::new("saturated");
+    // 77 subjects of <sat> with one object, so its statistics record is
+    // (77, 77, 1); <q> links three subjects to each of them (231 triples).
+    let mut text = String::new();
+    for i in 0..77 {
+        text.push_str(&format!("<http://ex/m{i}> {SAT} <http://ex/hub> .\n"));
+        for x in 0..3 {
+            text.push_str(&format!(
+                "<http://ex/x{x}> <http://ex/q> <http://ex/m{i}> .\n"
+            ));
+        }
+    }
+    let data = scratch.path().join("data.nt");
+    fs::write(&data, &text).unwrap();
+    let dir = scratch.path().join("stream");
+    Database::build_disk(&dir, &[&data]).unwrap();
+    // Saturate <sat>'s count in the file.
+    let kv = dir.join("kvstore.kv");
+    let mut bytes = fs::read(&kv).unwrap();
+    let record: Vec<u8> = [77u32, 77, 1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let at = find_all(&bytes, &record);
+    assert_eq!(at.len(), 1, "one statistics record (77, 77, 1): {at:?}");
+    bytes[at[0]..at[0] + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&kv, &bytes).unwrap();
+
+    let mut db = Database::open_with(
+        &dir,
+        &OpenOptions::new().with_disk_query_mode(DiskQueryMode::Stream),
+    )
+    .unwrap();
+    db.set_query_cache_size(0);
+    // In the transaction <sat> has 76 triples and its count reads
+    // u32::MAX - 1; <q> has 231. Joined by their sizes, <sat>'s conjunct
+    // comes first (rows by ?s, then ?x); ordered by that count, <q>'s
+    // would (rows by ?x, then ?s).
+    db.begin().unwrap();
+    db.query(&format!(
+        "DELETE DATA {{ <http://ex/m0> {SAT} <http://ex/hub> }}"
+    ))
+    .unwrap();
+    let q = format!("SELECT ?s ?x WHERE {{ {{ ?s {SAT} ?o }} {{ ?x <http://ex/q> ?s }} }}");
+    let reference = run(&mut db, &q, SipMode::Off, false).unwrap();
+    let QueryResult::Select(rs) = &reference else {
+        panic!("{reference:?}");
+    };
+    assert_eq!(rs.rows.len(), 76 * 3);
+    assert_eq!(
+        rs.rows[0][0],
+        rs.rows[1][0],
+        "by ?s first: {:?}",
+        &rs.rows[..3]
+    );
+    for sip in [SipMode::Auto, SipMode::Always] {
+        for streaming in [false, true] {
+            assert_eq!(
+                run(&mut db, &q, sip, streaming).as_ref(),
+                Ok(&reference),
+                "{sip:?}, streaming {streaming}"
+            );
+        }
+    }
+    let count = format!("SELECT (COUNT(*) AS ?n) WHERE {{ ?s {SAT} ?o }}");
+    for streaming in [false, true] {
+        let QueryResult::Select(rs) = run(&mut db, &count, SipMode::Auto, streaming).unwrap()
+        else {
+            panic!("not a SELECT result");
+        };
+        assert_eq!(
+            rs.rows,
+            vec![vec![Some(
+                "\"76\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string()
+            )]],
+            "streaming {streaming}"
+        );
+    }
+    db.rollback().unwrap();
+}

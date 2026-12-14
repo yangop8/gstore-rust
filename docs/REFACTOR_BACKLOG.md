@@ -428,7 +428,7 @@ What the seven packages of the query-performance campaign after the IMDb benchma
 
 - `COUNT(*)` over a big `OPTIONAL` (kit x03, ~1.1× on the snapshot) still enumerates the OPTIONAL's per-solution lookups; counting it as the left count times the right multiplicities would be a new special case.
 - `GROUP BY` (q11, x09) still materializes the WHERE solutions before grouping; a streaming `GROUP BY` would remove that.
-- The 2³¹ guard on the on-disk per-predicate count (a saturating `u32`) has no test with that many triples.
+- The 2³¹ guard on the on-disk per-predicate count (a saturating `u32`) is tested with a count forced to `u32::MAX` in the file and adjusted by a transaction (`tests/dt_sip_join_layouts.rs`, for `COUNT(*)` and a group's join order), not with that many triples.
 - Pre-existing, seen in review: a stateful user function used both as a SELECT expression and as an `ORDER BY … LIMIT` key is called in another order by the streaming heap than by the full evaluation; `SELECT (COUNT(?p) AS ?p)` over a predicate variable (an alias SPARQL forbids) renders the count with the predicate column's flag.
 
 ### K.3 Lazy scans (perf-stream-scan)

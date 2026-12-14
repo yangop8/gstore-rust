@@ -61,7 +61,11 @@
 //!   is restricted to, inside an OPTIONAL). Other conjuncts are evaluated in
 //!   full, as their sizes decide the order. The join order therefore relies
 //!   on the counts being exact: a backend whose count differs from its list
-//!   would join in another order (and break contract C1 anyway).
+//!   would join in another order (and break contract C1 anyway). A
+//!   predicate's count of 2³¹ or more is not taken (the bound a `COUNT(*)`
+//!   trusts too): the on-disk store keeps it in 32 bits that saturate, and
+//!   a transaction's overlay adjusts a saturated count by its own writes, so
+//!   such a conjunct is evaluated up front like an uncounted one.
 //!
 //! # When it pays
 //!
@@ -107,6 +111,7 @@
 use std::collections::hash_map::Entry;
 
 use super::*;
+use crate::store::EXACT_COUNT_LIMIT;
 
 /// Whether the evaluations of this thread pass information sideways
 /// ([`sip_mode_on_this_thread`]). A test and benchmark hook, not an API.
@@ -303,15 +308,18 @@ fn expr_has_exists(e: &Expr) -> bool {
 impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The exact number of solutions of `gp` when the store counts it
     /// without evaluating it: one triple pattern with a variable subject
-    /// and object (distinct) and a constant predicate (`count_so_by_p`) or a
-    /// third distinct, pure predicate variable (`triple_count`), or a UNION
-    /// of such. `None` for anything else, a mixed variable, or a count too
-    /// large for a disk store's counters to be trusted.
+    /// and object (distinct) and a constant predicate (`count_so_by_p`,
+    /// when below 2³¹ — `EXACT_COUNT_LIMIT`, the bound a `COUNT(*)` trusts
+    /// too: the on-disk store's 32-bit counts saturate, and a transaction's
+    /// overlay adjusts a saturated count to below `u32::MAX`) or a third
+    /// distinct, pure predicate variable (`triple_count`, exact in every
+    /// store), or a UNION of such. `None` for anything else, a mixed
+    /// variable, or a predicate count not below that bound.
     pub(super) fn exact_count(&self, gp: &GraphPattern, layout: &VarLayout) -> Option<u64> {
-        let count = match gp {
+        match gp {
             GraphPattern::Union(a, b) => self
                 .exact_count(a, layout)?
-                .checked_add(self.exact_count(b, layout)?)?,
+                .checked_add(self.exact_count(b, layout)?),
             GraphPattern::Bgp(tps) => {
                 let [tp] = tps.as_slice() else {
                     return None;
@@ -330,23 +338,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         if p == s || p == o || !layout.is_pred[p] {
                             return None;
                         }
-                        self.store.triple_count()
+                        Some(self.store.triple_count())
                     }
                     // A predicate not in the dictionary (or not an IRI)
                     // matches nothing.
                     PatternTerm::Term(_) => match self.compile_pattern(tp, layout) {
                         Some(PatPlan {
                             p: Slot::Const(p), ..
-                        }) => self.store.count_so_by_p(p),
-                        Some(_) => return None,
-                        None => 0,
+                        }) => {
+                            let count = self.store.count_so_by_p(p);
+                            (count < EXACT_COUNT_LIMIT).then_some(count)
+                        }
+                        Some(_) => None,
+                        None => Some(0),
                     },
                 }
             }
-            _ => return None,
-        };
-        // An on-disk store keeps its counts in 32 bits.
-        (count < u64::from(u32::MAX)).then_some(count)
+            _ => None,
+        }
     }
 
     /// The conjuncts of a group ready to be joined, in the order

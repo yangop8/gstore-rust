@@ -392,7 +392,7 @@ sources ─▶ 解析(每个源一个解析线程,按源顺序重放) ─▶ 编
 r4-storage-format(disk#4、disk#5、disk#15、gap-accel-soundness#4、robust#11),无格式变化:
 
 - **`vstree.kv` 边读边校验**:种类字节、条目数 ≤ 32、子节点 id 在 `1..page` 且在父节点之下、每个节点的签名是其条目签名的并且等于父节点里它那一项、叶子深度一致、深度 ≤ 8、每个节点至多访问一次、头部的根与计数。损坏的文件不过滤任何东西;`open_disk` 拒绝缺失、为空或头部损坏的 `vstree.kv`("… (remove it to rebuild the index)")。没有页校验和,有些损坏仍看不出来(叶子里被改掉的实体 id,或某个叶子条目丢了一位而同一叶子的另一条目也置了这一位,仍可能藏住一个匹配)。`eaf5320` 夹具里的 `vstree.kv` 能通过新校验。
-- **`pred_stats` 计数饱和**:磁盘布局逐谓词的 `pred_stats` 计数是 `u32`,在 `u32::MAX` 处饱和(表示"未知,至少这么大"),删除不会让它回落,直到 `DiskStore::rebuild_stats` 重新计数;RocksDB 的 `c|p` 是精确的 `u64`(批量与增量构建都是)。
+- **`pred_stats` 计数饱和**:磁盘布局逐谓词的 `pred_stats` 计数是 `u32`,在 `u32::MAX` 处饱和(表示"未知,至少这么大"),删除不会让它回落,直到 `DiskStore::rebuild_stats` 重新计数;事务的 overlay 在饱和值上照常加减(结果可以低于 `u32::MAX`),所以查询引擎只把低于 2³¹ 的计数当作精确(`COUNT(*)` 由它作答、sip-join 按它给组内合取项排序,`store::EXACT_COUNT_LIMIT`);RocksDB 的 `c|p` 是精确的 `u64`(批量与增量构建都是)。
 - **溢出链的读取有界**:记录长度至多为文件各页的有效载荷,提前结束的链是错误。
 
 ### 持久性审计(fsync)

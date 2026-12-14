@@ -362,7 +362,11 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   one plan, switching to one full evaluation when the lookups have cost
   about that much. A restricted all-variable pattern looks each candidate
   up instead of scanning the store. The hash join builds its table on the
-  smaller side (output order unchanged). Snapshot (round-2 review, warm
+  smaller side (output order unchanged). A predicate count of 2³¹ or more
+  is not taken as exact (the bound `COUNT(*)` uses: the on-disk store's
+  32-bit counts saturate, and a transaction's overlay adjusts a saturated
+  count below `u32::MAX` — integration review); such a conjunct is
+  evaluated up front. Snapshot (round-2 review, warm
   5): q02 318 → 1.02, q04 997 → 3.96, q05 3673 → 3.69, q10 221 → 93.1, x08
   12855 → 0.151, x11 2173 → 0.152, x12 314 → 0.210, x13 311 → 0.423; peak
   RSS 5273 → 2796 MiB. On-disk Stream (warm 3): q05 4441 → 3.35, x08 14770

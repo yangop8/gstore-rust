@@ -52,6 +52,16 @@ fn count_bulk_load_sorted(n: u64) {
 /// A sorted, de-duplicated adjacency map `key → Vec<(a, b)>`.
 type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 
+/// The largest [`TripleSource::count_so_by_p`] the query engine takes as
+/// exact (a `COUNT(*)` answered from it, a group's conjunct ordered by it):
+/// 2³¹. The on-disk store keeps a predicate's count in 32 bits that
+/// saturate at `u32::MAX` (an unknown count), and a transaction's overlay
+/// adjusts a saturated count by its own deletes and inserts, so the count
+/// can drop below `u32::MAX` without being exact; a count below 2³¹ is
+/// exact unless a transaction deleted more than 2³¹ triples of the
+/// predicate. [`TripleSource::triple_count`] is exact in every store.
+pub(crate) const EXACT_COUNT_LIMIT: u64 = 1 << 31;
+
 /// The triple-access interface the query engine evaluates against. Implemented
 /// by the in-memory [`TripleStore`] and the on-disk `DiskStore`, so the same
 /// optimizer + executor can run either fully in memory or *streaming* from disk
@@ -82,10 +92,11 @@ type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 /// prefix — but an override must return **exactly** what the default returns,
 /// so that the cost model, and with it every plan and solution order, never
 /// changes. The query engine also orders a group's conjuncts by these counts
-/// ([`count_so_by_p`](Self::count_so_by_p), and
-/// [`triple_count`](Self::triple_count) for `?s ?p ?o`, which must equal
-/// [`iter_all`](Self::iter_all)'s length) in place of their evaluated
-/// sizes. On a read error (reported through
+/// ([`count_so_by_p`](Self::count_so_by_p) below 2³¹ — the on-disk store
+/// keeps it in 32 bits that saturate, and a transaction's overlay adjusts a
+/// saturated count — and [`triple_count`](Self::triple_count) for
+/// `?s ?p ?o`, which must equal [`iter_all`](Self::iter_all)'s length) in
+/// place of their evaluated sizes. On a read error (reported through
 /// [`read_scope::note_read_error`]) the `has_*` methods answer `true`: an id is
 /// never treated as unused when in doubt.
 ///
