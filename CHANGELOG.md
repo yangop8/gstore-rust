@@ -423,8 +423,10 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   final one; cause not established). On-disk Stream, a different absent
   key per row (the cache's worst case, a review shape): 7446 / 7363 → 7494
   / 7632 ms (+1–4 %). Between writes an idle pooled iterator pins the
-  table files it reads for up to a second (disk space after compaction;
-  `docs/DEPLOY.md`).
+  table files it reads until the pool is next emptied (a write, flush,
+  ingestion or close) or a pooled scan runs more than a second after the
+  iterator was created — on a server that runs no further query or write,
+  indefinitely (disk space after compaction; `docs/DEPLOY.md`).
 - **Sideways information passing** (perf-sip-join): a huge left side with
   an uncounted `OPTIONAL` right side, which is always restricted, +3 %
   (`COUNT(*)` over directors with an `OPTIONAL` rating, 873 → 903 ms); an
