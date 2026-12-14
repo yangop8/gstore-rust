@@ -653,8 +653,64 @@ impl KeyCache {
 /// which moves with every page write and every rolled-back operation: an
 /// entry only answers a reader that sees the same pages, so no term written
 /// since — by whatever path — is ever reported absent.
+///
+/// Admission: while a space's cache has room, every absence is cached. Once
+/// it is full (within one shard's share of its budget), an absence is
+/// cached only on its key's second miss (since
+/// the space's [`Doorkeeper`] was last cleared): a query whose computed keys
+/// are all different — each looked up once — would otherwise pay an insert
+/// and an eviction per row for entries nobody asks for again, and push out
+/// the ones that are (review: such a query was about 10 % slower than with
+/// no cache at all). The doorkeeper only decides what is cached, never what
+/// a look-up answers.
 pub(crate) struct AbsentKeyCache {
     spaces: [ClockCache<Arc<str>, ()>; 3],
+    doorkeepers: [Doorkeeper; 3],
+}
+
+/// Bits of a [`Doorkeeper`]: 8 KiB per space.
+const DOORKEEPER_BITS: usize = 1 << 16;
+
+/// A first-sighting filter (TinyLFU's "doorkeeper"): a bit per hash of the
+/// keys missed since it was last cleared. A key whose bit is set was (most
+/// likely) missed before; a collision only admits a key one miss early. It
+/// is cleared when half its bits are set, so it remembers about the last
+/// `DOORKEEPER_BITS / 2` first misses.
+struct Doorkeeper {
+    bits: Box<[AtomicU64]>,
+    /// Bits set since the last clear (approximate under races, which only
+    /// move the next clear).
+    set: AtomicUsize,
+    hasher: RandomState,
+}
+
+impl Doorkeeper {
+    fn new() -> Doorkeeper {
+        Doorkeeper {
+            bits: (0..DOORKEEPER_BITS / 64)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            set: AtomicUsize::new(0),
+            hasher: RandomState::new(),
+        }
+    }
+
+    /// Whether `key` was missed before since the last clear; records this
+    /// miss.
+    fn seen_before(&self, key: &str) -> bool {
+        let bit = (self.hasher.hash_one(key) as usize) % DOORKEEPER_BITS;
+        let (word, mask) = (&self.bits[bit / 64], 1u64 << (bit % 64));
+        if word.fetch_or(mask, Ordering::Relaxed) & mask != 0 {
+            return true;
+        }
+        if self.set.fetch_add(1, Ordering::Relaxed) + 1 >= DOORKEEPER_BITS / 2 {
+            self.set.store(0, Ordering::Relaxed);
+            for w in self.bits.iter() {
+                w.store(0, Ordering::Relaxed);
+            }
+        }
+        false
+    }
 }
 
 impl AbsentKeyCache {
@@ -667,7 +723,10 @@ impl AbsentKeyCache {
             ClockCache::new(eighth),
         ];
         spaces[Space::Literal as usize] = ClockCache::new(budget - 2 * eighth);
-        AbsentKeyCache { spaces }
+        AbsentKeyCache {
+            spaces,
+            doorkeepers: [Doorkeeper::new(), Doorkeeper::new(), Doorkeeper::new()],
+        }
     }
 
     fn of(&self, space: Space) -> &ClockCache<Arc<str>, ()> {
@@ -682,11 +741,19 @@ impl AbsentKeyCache {
     }
 
     /// Record that `key` is absent from `space` in the pages at write
-    /// generation `generation` (see [`ClockCache::insert_at`]).
+    /// generation `generation` (see [`ClockCache::insert_at`]) — once the
+    /// space's cache is full, only on the key's second miss (see the type's
+    /// docs).
     pub fn insert_at(&self, space: Space, key: &str, generation: u64) {
+        let cache = self.of(space);
+        // Full: within one shard's share of the budget (each shard evicts on
+        // its own, so the total stays a little below the budget).
+        let full = cache.bytes() >= cache.budget() - cache.budget() / SHARDS;
+        if full && !self.doorkeepers[space as usize].seen_before(key) {
+            return;
+        }
         let cost = key.len() + ENTRY_OVERHEAD;
-        self.of(space)
-            .insert_at(Arc::from(key), (), cost, generation)
+        cache.insert_at(Arc::from(key), (), cost, generation)
     }
 
     /// Entries resident.
@@ -722,6 +789,40 @@ impl AbsentKeyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review: an absent-key cache admits every absence while it has room;
+    /// once full, a key missed once is (but for a doorkeeper collision) not
+    /// cached — no insert, no eviction — and one missed again is.
+    #[test]
+    fn a_full_absent_key_cache_admits_a_key_on_its_second_miss() {
+        let c = AbsentKeyCache::new(64 << 10);
+        let key = |i: u32| format!("\"computed value {i:010}\"");
+        // While there is room: cached on the first miss.
+        c.insert_at(Space::Literal, &key(0), 0);
+        assert!(c.contains_at(Space::Literal, &key(0), 0));
+        let lit = c.of(Space::Literal);
+        let mut i = 1;
+        while lit.bytes() < lit.budget() - lit.budget() / SHARDS {
+            c.insert_at(Space::Literal, &key(i), 0);
+            i += 1;
+        }
+        // Full: one miss each of 1000 new keys evicts (almost) nothing.
+        let evictions = lit.counters().2;
+        for j in 0..1000 {
+            c.insert_at(Space::Literal, &key(1_000_000 + j), 0);
+        }
+        let admitted = lit.counters().2 - evictions;
+        assert!(admitted < 200, "{admitted} keys missed once were cached");
+        // A second miss caches each.
+        for j in 0..50 {
+            c.insert_at(Space::Literal, &key(2_000_000 + j), 0);
+            c.insert_at(Space::Literal, &key(2_000_000 + j), 0);
+        }
+        for j in 0..50 {
+            assert!(c.contains_at(Space::Literal, &key(2_000_000 + j), 0), "{j}");
+        }
+        assert!(lit.bytes() <= lit.budget());
+    }
 
     #[test]
     fn stays_within_its_budget_and_keeps_hot_entries() {
