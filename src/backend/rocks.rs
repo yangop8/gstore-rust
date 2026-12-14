@@ -3746,11 +3746,12 @@ mod tests {
     /// resets the iterator's status, so the error has to be seen before it.
     #[test]
     fn a_bad_spo_block_fails_so_by_p_instead_of_shortening_it() {
-        let dir = scratch("sobyp_corrupt");
+        let dir = Dir::new("sobyp_corrupt");
         const PRED: PredId = 3;
         let (subjects, objects) = (10u32, 1000u32);
         {
-            let mut store = RocksStore::open_with(&dir, &RocksTuning::rocksdb_defaults()).unwrap();
+            let mut store =
+                RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
             for s in 0..subjects {
                 for o in 0..objects {
                     assert!(store.insert(IdTriple::new(100 + s, PRED, 100_000 + o)));
@@ -3763,13 +3764,13 @@ mod tests {
         // The SPO table file: flip bytes a third of the way in (its data
         // blocks; the index and footer are at its end).
         let sst = {
-            let db = DB::open_cf(&Options::default(), &dir, ALL_CFS).unwrap();
+            let db = DB::open_cf(&Options::default(), &dir.0, ALL_CFS).unwrap();
             let files = db.live_files().unwrap();
             let f = files
                 .iter()
                 .find(|f| f.column_family_name == CF_SPO)
                 .expect("an spo table file");
-            dir.join(f.name.trim_start_matches('/'))
+            dir.0.join(f.name.trim_start_matches('/'))
         };
         let mut bytes = std::fs::read(&sst).unwrap();
         let at = bytes.len() / 3;
@@ -3778,7 +3779,7 @@ mod tests {
         }
         std::fs::write(&sst, &bytes).unwrap();
 
-        let store = RocksStore::open_with(&dir, &RocksTuning::rocksdb_defaults()).unwrap();
+        let store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
         let scope = crate::store::read_scope::ReadScope::enter();
         let got = TripleSource::so_by_p(&store, PRED);
         let err = scope.take_error();
@@ -3799,7 +3800,6 @@ mod tests {
         assert!(scope.take_error().is_some());
         drop(scope);
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- the scan iterator pool ------------------------------------------
@@ -4662,14 +4662,15 @@ mod tests {
     /// (an abort) or a wrapped sum (an out-of-bounds panic).
     #[test]
     fn damaged_card_counters_do_not_size_iter_all() {
-        let dir = scratch("iterall_card");
+        let dir = Dir::new("iterall_card");
         let triples: Vec<IdTriple> = (0..10u32)
             .flat_map(|i| [IdTriple::new(i, 1, 50 + i), IdTriple::new(i, 2, 70 + i)])
             .collect();
         let mut want = triples.clone();
         want.sort_unstable_by_key(|t| (t.pred, t.sub, t.obj));
         {
-            let mut store = RocksStore::open_with(&dir, &RocksTuning::rocksdb_defaults()).unwrap();
+            let mut store =
+                RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
             for t in &triples {
                 assert!(store.insert(*t));
             }
@@ -4677,7 +4678,8 @@ mod tests {
         }
         for bad in [1000u64, 0x0000_4000_0000_0000, u64::MAX - 5, u64::MAX] {
             {
-                let store = RocksStore::open_with(&dir, &RocksTuning::rocksdb_defaults()).unwrap();
+                let store =
+                    RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
                 store
                     .db
                     .put_cf(store.cf(CF_STATS), tag1(T_CARD, 1), bad.to_be_bytes())
@@ -4687,7 +4689,7 @@ mod tests {
                     .put_cf(store.cf(CF_STATS), tag1(T_CARD, 2), bad.to_be_bytes())
                     .unwrap();
             }
-            let store = RocksStore::open_with(&dir, &RocksTuning::rocksdb_defaults()).unwrap();
+            let store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
             assert_eq!(store.pred_counts(1).card, bad);
             let scope = crate::store::read_scope::ReadScope::enter();
             assert_eq!(TripleSource::iter_all(&store), want, "c|p = {bad:#x}");
@@ -4695,6 +4697,5 @@ mod tests {
             assert_eq!(TripleSource::so_by_p(&store, 1).len(), 10, "c|p = {bad:#x}");
             assert_eq!(scope.take_error(), None);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
