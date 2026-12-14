@@ -395,11 +395,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// `EXISTS` substituted the outer solution's values) is answered by the
     /// store's exact triple count, without a scan.
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
-        // Only existence matters: a property path hands each pair out once,
-        // and `Auto` prepares the BGPs for a walk that stops at the first
-        // solution (both executors alike).
+        // Only existence matters: a property path hands each pair out once.
         let _sets = self.path_set_mode(true);
-        let _exists = self.existence_scope();
         if !self.topk.early_termination {
             return !self.eval_pattern(gp, layout).is_empty();
         }
@@ -426,7 +423,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         accept: &dyn Fn(&Binding) -> bool,
     ) -> bool {
         let _sets = self.path_set_mode(true);
-        let _exists = self.existence_scope();
         if !self.topk.early_termination {
             return self.eval_pattern(gp, layout).iter().any(accept);
         }

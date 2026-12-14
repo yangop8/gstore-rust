@@ -54,10 +54,10 @@ perf-layout-scan change no row order at all.
      search choose another plan; and the seed is declined — always on an
      in-memory tree (snapshot, Materialize from a snapshot, a rebuilt
      RocksDB tree), but on an out-of-core tree (`vstree.kv`: the on-disk
-     layout in Stream and Materialize mode) only inside an `ASK` /
-     `EXISTS` pattern or when the seed's listing costs more than the BGP's
-     cheapest start (below). On the kit this is one query of 38 (q09, a
-     `LIMIT 10` star, on the snapshot and on disk).
+     layout in Stream and Materialize mode) only when the seed's listing
+     costs more than the BGP's cheapest start (below). On the kit this is
+     one query of 38 (q09, a `LIMIT 10` star, on the snapshot and on
+     disk).
   2. **The greedy planner's frontier ties** (a fix): for BGPs planned
      greedily (more than 14 patterns, or more than 64 variables in the
      query) equal-score frontier variables were taken in a per-`HashSet`
@@ -121,11 +121,14 @@ perf-layout-scan change no row order at all.
     so `Tree`'s plan and order) when that price is at most the cheapest
     start any plan of the BGP has without it — a full scan of one pattern
     plus one lookup per scanned triple, `card × (1 + 64)`, least over the
-    patterns — and declined otherwise, and always inside the pattern of an
-    `ASK` or `EXISTS` (a walk that stops at its first solution, which no
-    count bounds from below; both executors alike; plans prepared there are
-    cached under a key of their own wherever that changes a decision). An
-    in-memory tree always declines it, as reviewed.
+    patterns — and declined otherwise, inside the pattern of an `ASK` or
+    `EXISTS` as anywhere else (integration review: declining it there
+    whatever the price made a walk that stops at its first solution scan a
+    whole population first when the two barely overlap or do not overlap —
+    an `ASK`, and a `FILTER EXISTS` / `NOT EXISTS` per row, 64–168× slower
+    than base on the on-disk database in Stream mode, 11–31× in Materialize
+    mode; numbers below). An in-memory tree always declines it, as
+    reviewed.
 
   Every decision depends only on the query, the store's exact counts and
   the tree's kind, and is the same in both executors. `VsStats` gains
@@ -337,6 +340,36 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   550 and x07 5.69 → 209, disk Materialize x02 10.1 → 159 and x07 1.69 →
   43.4; the listing rule brings them back to within about a millisecond of
   base.
+
+  The a02 figures above predate the integration review, which made the
+  rule apply inside `ASK` / `EXISTS` too (until then such a seed was
+  declined there whatever its price). Five shapes on the on-disk database,
+  all built with rustc 1.99.1: a02, and four review shapes, each a BGP
+  `?x :p ?a . ?x :q ?b` over a predicate of people and one of titles (two
+  large populations, no subject in both): e1, an `ASK` over death years
+  and ratings; e2, an `ASK` over names and titles; e3 and e4, a `FILTER
+  NOT EXISTS` of e1's BGP and a `FILTER EXISTS` of e2's per row of a small
+  anchored pattern. Base → before → after the review fix, `devcheck BIN
+  a02 x02 x07 q09 --sparql e1 … e4 --warm 5`, one after another, load
+  1–3, the same answers from every binary:
+
+  | query | Stream | Materialize |
+  |---|---|---|
+  | a02 | 3.52 → 0.176 → 2.08 | 24.6 → 0.181 → 20.5 |
+  | e1 | 1.04 → 124 → 0.894 | 1.24 → 36.0 → 1.66 |
+  | e2 | 5.18 → 334 → 13.1 | 9.65 → 110 → 22.1 |
+  | e3 | 118 → 19811 → 125 | 182 → 5674 → 195 |
+  | e4 | 747 → 55824 → 2096 | 1237 → 17596 → 2629 |
+
+  (x02, x07 and q09, no existence checks, did not change.) Base against
+  after the fix, alternating (base, after, base, after; Stream `--warm 9`,
+  Materialize `--warm 5`; load 0.9–1.0): Stream a02 3.18 / 3.27 → 2.25 /
+  3.17, e1 0.962 / 0.838 → 0.918 / 1.73, e2 7.89 / 8.74 → 8.76 / 11.4, e3
+  115 / 123 → 123 / 129, e4 1264 / 1303 → 1278 / 1267 ms; Materialize a02
+  26.8 / 27.6 → 20.2 / 21.5, e1 1.48 / 1.65 → 1.69 / 1.51, e2 22.3 / 21.5
+  → 18.7 / 21.1, e3 190 / 190 → 202 / 199, e4 3132 / 3566 → 3220 / 3062
+  ms: level with base, the one-run gaps on e2 and e4 above not repeated.
+  a02 gives its gain back (trade-offs).
 - **Aggregation** (perf-agg, new `src/query/aggregate.rs`): a SELECT whose
   only results are counts no longer materializes its solutions
   (`COUNT(*)` over one pattern `?s <p> ?o` or `?s ?p ?o` reads the store's
@@ -415,6 +448,16 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   ms lie in the listed seed's path; the cause is not established
   (`docs/REFACTOR_BACKLOG.md` K.1). RocksDB has no tree after open and is
   not affected.
+- **An existence check that finds a solution at once, over two large
+  populations, on an out-of-core tree** (integration review; the kit's
+  a02): the seed is listed as for any other BGP whose listing is priced
+  within its cheapest start, though the walk without it would stop at its
+  first solution — on-disk Stream 0.176 → 2.08–3.17 ms, Materialize 0.181
+  → 20.2–21.5 ms against the review's head (base 3.2–3.5 and 24.6–27.6 ms;
+  measured numbers above). The rule cannot tell how soon a walk finds a
+  solution; declining the seed in every existence check made those over
+  two large populations with no subject in both 11–168× slower than base
+  instead (`docs/REFACTOR_BACKLOG.md` K.1).
 - **A full scan run to the end on the on-disk store in Stream mode**
   (perf-stream-scan) goes one predicate at a time, for bounded memory:
   `ASK { ?s ?p ?o FILTER(?s = ?o) }` (warm 2) 59062 → 63693 ms (1.08×),
@@ -485,10 +528,10 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
 equality under random pushed FILTER estimates on every planner
 (`pushed_filter_estimates_keep_the_plan_on_every_planner`); the
 out-of-core listing rule (`a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off`,
-`an_existence_check_caches_its_plans_apart_on_a_disk_tree`,
 `disk_listings_above_the_limit_keep_the_trees_sets_and_plans`, and the
-listed / anchored / `ASK` forms in `dt_vs_seed`); one pooled iterator per
-lazy RocksDB walk, resumed over deletion runs
+listed / anchored forms and the `ASK` / `EXISTS` / `NOT EXISTS` forms
+over two overlapping and two disjoint populations in `dt_vs_seed`); one
+pooled iterator per lazy RocksDB walk, resumed over deletion runs
 (`lazy_walks_seek_on_one_pooled_iterator_and_resume_deletion_runs`); the
 cancelled scan with FILTER pushdown on and off (`tests/stream_scan.rs`);
 the transaction begin stamps (`begin_stamps_strictly_increase_whatever_the_clock`,

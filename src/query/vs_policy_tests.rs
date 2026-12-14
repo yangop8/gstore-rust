@@ -8,9 +8,9 @@
 //! the filter estimates of pushed FILTER conjuncts — and one the
 //! store bounds above the seed limit (*declined large*) never changes an
 //! answer; an out-of-core tree lists such a seed (`Tree`'s set) where the
-//! listing pays off, outside existence checks. After deletes (the tree then holds stale bits) an in-memory tree
-//! still gives equal sets and an out-of-core one gives subsets of `Tree`'s
-//! that still hold every answer.
+//! listing pays off. After deletes (the tree then holds stale bits) an
+//! in-memory tree still gives equal sets and an out-of-core one gives
+//! subsets of `Tree`'s that still hold every answer.
 //!
 //! A child module of the engine, so it can look at the candidate sets and
 //! the plan `prepare_bgp` hands the executors.
@@ -1167,9 +1167,10 @@ fn two_populations() -> (Dictionary, TripleStore) {
 /// within the BGP's cheapest start: `?x A ?a . ?x B ?b` (two populations,
 /// no other start) is listed — `Tree`'s set, plan and rows in order under
 /// both executors; with an anchored start (`?m G <c>`, two triples) it is
-/// declined; inside `ASK` (a walk that stops at the first solution) it is
-/// declined; an in-memory tree declines it as reviewed. Fails with the
-/// listing rule removed (declined) or applied to every tree or to `ASK`.
+/// declined; inside `ASK` the same rule lists it (a walk that stops at its
+/// first solution may still scan a whole population first); an in-memory
+/// tree declines it as reviewed. Fails with the listing rule removed
+/// (declined), applied to every tree, or not applied inside `ASK`.
 #[test]
 fn a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off() {
     let (d, store) = two_populations();
@@ -1219,70 +1220,28 @@ fn a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off() {
             }
         }
     }
-    // Inside ASK: declined on the out-of-core tree too, by both executors.
+    // Inside ASK the same rule: listed on the out-of-core tree, declined on
+    // the in-memory one, by both executors.
     let ask = crate::parser::sparql::parse(&format!(
         "ASK {{ ?x {} ?a . ?x {} ?b }}",
         predicate(1),
         predicate(2)
     ))
     .unwrap();
-    for streaming in [false, true] {
-        let prev = force_streaming_on_this_thread(streaming);
-        let ev = Evaluator::with_vstree(&d, &store, &disk).with_vs_policy(VsPolicy::Auto);
-        reset_vs_stats();
-        let answer = ev.evaluate(&ask).unwrap();
-        let st = vs_stats();
-        force_streaming_on_this_thread(prev);
-        assert!(matches!(answer, QueryResult::Ask(true)), "{answer:?}");
-        assert_eq!(
-            (st.listed, st.declined_large),
-            (0, 1),
-            "ASK, streaming {streaming}"
-        );
-    }
-}
-
-/// The plans of a BGP prepared inside an existence check are cached apart
-/// from the plans of the same patterns outside one where that changes
-/// `Auto`'s seeds (an out-of-core tree): the listing outside is not served
-/// the plan chosen without it. Elsewhere the cache is shared. Fails with
-/// the key salt removed.
-#[test]
-fn an_existence_check_caches_its_plans_apart_on_a_disk_tree() {
-    let (d, store) = two_populations();
-    let tmp = TempDir::new("existence");
-    let mem = VsTree::build(entries(&store));
-    let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
-    let _limit = scoped_seed_limit(10);
-    let var = |v: &str| PatternTerm::Var(v.into());
-    let tps: Vec<TriplePattern> = [(1, "a"), (2, "b")]
-        .map(|(p, o)| TriplePattern {
-            subject: var("x"),
-            predicate: PatternTerm::Term(predicate(p)),
-            object: var(o),
-        })
-        .to_vec();
-    let layout = bgp_layout(&tps);
-    for (kind, tree, cached) in [("disk", &disk, 2), ("memory", &mem, 1)] {
-        for existence_first in [true, false] {
+    for (kind, tree) in [("memory", &mem), ("disk", &disk)] {
+        for streaming in [false, true] {
+            let prev = force_streaming_on_this_thread(streaming);
             let ev = Evaluator::with_vstree(&d, &store, tree).with_vs_policy(VsPolicy::Auto);
-            let none = HashMap::new();
-            let mut decided = Vec::new();
-            for inside in [existence_first, !existence_first] {
-                let _scope = inside.then(|| ev.existence_scope());
-                reset_vs_stats();
-                assert!(matches!(
-                    ev.prepare_bgp(&tps, &layout, &none),
-                    PreparedBgp::Plan(_)
-                ));
-                decided.push((inside, vs_stats().listed));
-            }
-            let what = format!("{kind}, existence first: {existence_first}");
-            assert_eq!(ev.plan_cache.borrow().len(), cached, "{what}");
-            for (inside, listed) in decided {
-                let want = u64::from(kind == "disk" && !inside);
-                assert_eq!(listed, want, "{what}, inside: {inside}");
-            }
+            reset_vs_stats();
+            let answer = ev.evaluate(&ask).unwrap();
+            let st = vs_stats();
+            force_streaming_on_this_thread(prev);
+            assert!(matches!(answer, QueryResult::Ask(true)), "{answer:?}");
+            assert_eq!(
+                (st.listed, st.declined_large),
+                if kind == "disk" { (1, 0) } else { (0, 1) },
+                "ASK, {kind}, streaming {streaming}"
+            );
         }
     }
 }

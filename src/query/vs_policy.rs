@@ -60,9 +60,12 @@
 //!       `card × (1 + 64)`, least over the BGP's patterns: then the listing
 //!       at most doubles that start, while it spares the scans a seed cuts
 //!       (two large populations that barely overlap, `?x :p ?a . ?x :q ?b`,
-//!       below). Except where only existence matters (the pattern of an
-//!       `ASK` or `EXISTS`): a walk there stops at its first solution, so
-//!       no count bounds its cost from below, and the seed is declined. An
+//!       below). The same rule holds where only existence matters (the
+//!       pattern of an `ASK` or `EXISTS`): a walk there stops at its first
+//!       solution, but over two populations that barely overlap it may scan
+//!       a whole one before it finds one (or finds there is none), which the
+//!       listing spares; where a solution comes at once the listing (priced
+//!       at most the cheapest start) costs more than the walk would. An
 //!       in-memory tree's seed above the limit is always declined. The
 //!       answers are those of `Tree`, but a seed feeds the planner's
 //!       estimates for the variable (its distinct values become
@@ -85,12 +88,9 @@
 //!       have cut the first scan to the overlap, without it the BGP scans
 //!       one population in full (the same answers, more time). On an
 //!       out-of-core tree that shape, with no other start, is listed as
-//!       above; an in-memory tree, and an existence check on either, still
-//!       pays it. Probing a deterministic sample of the cheapest bit's
-//!       entities could tell that shape apart there too (not done). The
-//!       plan cache keeps the plans of an existence check apart from those
-//!       of the same patterns outside one wherever that changes a decision
-//!       (`Auto` on an out-of-core tree);
+//!       above (in an `ASK` or `EXISTS` too); an in-memory tree still pays
+//!       it. Probing a deterministic sample of the cheapest bit's entities
+//!       could tell that shape apart there too (not done);
 //!   - everything else (an in-memory tree's probes and walks) as `Tree`.
 //!
 //!   Wherever both compute a set (every variable but the declined ones), on
@@ -121,10 +121,10 @@
 //! [`scoped_vs_policy`] override of the current thread, the process default
 //! ([`set_default_vs_policy`]), and the environment variable
 //! `GSTORE_VS_POLICY=auto|tree|off` (read once). Every decision depends only
-//! on the query (including whether only existence matters), the store's
-//! exact counts and the tree's kind, never on time, so it is deterministic
-//! — and the same in both executors, which prepare a BGP the same way;
-//! [`vs_stats`] counts them per thread.
+//! on the query, the store's exact counts and the tree's kind — not on time,
+//! nor on whether only the existence of the solutions matters — so it is
+//! deterministic, and the same in both executors, which prepare a BGP the
+//! same way; [`vs_stats`] counts them per thread.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -317,7 +317,7 @@ pub struct VsStats {
     pub declined_single: u64,
     /// No first set given (by [`VsPolicy::Auto`]): the store's bound on the
     /// seed exceeds [`SEED_LIMIT`] — and on an out-of-core tree its listing
-    /// costs more than the BGP's cheapest start, or only existence matters.
+    /// costs more than the BGP's cheapest start.
     pub declined_large: u64,
     /// Tree present but not consulted because of [`VsPolicy::Off`].
     pub off: u64,

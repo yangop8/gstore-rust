@@ -980,13 +980,6 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// whatever its number of routes. Shared with `GRAPH` sub-evaluators;
     /// a sub-`SELECT` decides for itself (see [`PathSetMode`]).
     path_sets: Rc<std::cell::Cell<bool>>,
-    /// Whether only the existence of the solutions being computed matters
-    /// (the pattern of an `ASK` or an `EXISTS`, sub-`SELECT`s included):
-    /// a walk then stops at its first solution, so `VsPolicy::Auto` lists
-    /// no seed above the limit from an out-of-core tree (see
-    /// `refine_candidates_with_vstree`). Shared with `GRAPH`
-    /// sub-evaluators.
-    existence_only: Rc<std::cell::Cell<bool>>,
 }
 
 /// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
@@ -1314,7 +1307,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: PATH_MAX_DUPLICATES,
             path_duplicates: Rc::default(),
             path_sets: Rc::default(),
-            existence_only: Rc::default(),
         }
     }
 
@@ -3346,16 +3338,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// While the returned guard lives, only the existence of the solutions
-    /// this evaluator computes matters ([`existence_only`](Self::existence_only));
-    /// dropping it restores the previous state.
-    fn existence_scope(&self) -> PathSetMode {
-        PathSetMode {
-            prev: self.existence_only.replace(true),
-            cell: Rc::clone(&self.existence_only),
-        }
-    }
-
     /// Whether the solutions of SELECT `q` only matter as distinct rows, so
     /// its property paths may hand each pair out once: `DISTINCT` without
     /// aggregation or projected graph function, and no function anywhere in
@@ -3857,7 +3839,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: self.path_max_duplicates,
             path_duplicates: Rc::clone(&self.path_duplicates),
             path_sets: Rc::clone(&self.path_sets),
-            existence_only: Rc::clone(&self.existence_only),
         }
     }
 
@@ -4541,12 +4522,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `constant_star`), so it needs no plan search — nor the counts the
         // search asks for. Any other plan is memoised (gStore `plan_cache`).
         let star = plans.len() <= 3 && constant_star(&plans) && !plain_plans();
-        let mut plain_key = plans_key(&plans);
-        if self.existence_decides_seeds() {
-            // `Auto` lists seeds from an out-of-core tree outside existence
-            // checks only: a plan chosen inside one is cached apart.
-            plain_key = existence_plans_key(plain_key);
-        }
+        let plain_key = plans_key(&plans);
         let key = if estimates.is_empty() {
             plain_key
         } else {
@@ -4845,15 +4821,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         out
     }
 
-    /// Whether being inside an existence check changes `Auto`'s seed
-    /// decisions here: `Auto` on an out-of-core tree (see
-    /// `refine_candidates_with_vstree`). Its plans are then cached apart.
-    fn existence_decides_seeds(&self) -> bool {
-        self.existence_only.get()
-            && self.vstree.is_some_and(|t| !t.can_probe())
-            && self.vs_policy.unwrap_or_else(vs_policy::current_vs_policy) == VsPolicy::Auto
-    }
-
     /// Intersect the VS-tree's signature candidates into the exact candidate
     /// sets (both are sound supersets, so the intersection stays sound and only
     /// tightens), or seed a variable without a set with them. Applies to
@@ -4975,12 +4942,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // — unless the tree is out of core, where the seed is
                         // a listing the store's exact counts price, and that
                         // price is no more than the cheapest start of the
-                        // BGP without it (outside existence checks, whose
-                        // walk stops at the first solution).
+                        // BGP without it (inside an existence check too: a
+                        // walk that stops at its first solution may still
+                        // scan a whole population before it finds one, or
+                        // finds none).
                         let bound = self.seed_bound(&sig);
                         if bound > vs_policy::seed_limit()
                             && (vstree.can_probe()
-                                || self.existence_only.get()
                                 || self.listing_price(&sig, bound) > cheapest_start(plans, counts))
                         {
                             vs_policy::count(|s| s.declined_large += 1);
@@ -8497,9 +8465,8 @@ type CountedPairs = Vec<((u32, u32), u64)>;
 type PathPairs = Rc<CountedPairs>;
 
 /// While it lives, the solutions an evaluator computes hand each property
-/// path pair out once ([`Evaluator::path_set_mode`]), or only their
-/// existence matters ([`Evaluator::existence_scope`]); dropping it restores
-/// the previous state of that flag (a sub-`SELECT` inside an `EXISTS`, say).
+/// path pair out once ([`Evaluator::path_set_mode`]); dropping it restores
+/// the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
 struct PathSetMode {
     cell: Rc<std::cell::Cell<bool>>,
     prev: bool,
@@ -8972,18 +8939,6 @@ fn plans_key(plans: &[PatPlan]) -> u64 {
             }
         }
     }
-    h.finish()
-}
-
-/// The plan-cache key of compiled patterns of plain key `plain` prepared
-/// inside an existence check where that changes `Auto`'s seeds
-/// ([`Evaluator::existence_decides_seeds`]): a hash under a tag of its own,
-/// so such a plan is never reused outside one (nor the other way round).
-fn existence_plans_key(plain: u64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    0xE5u8.hash(&mut h);
-    plain.hash(&mut h);
     h.finish()
 }
 

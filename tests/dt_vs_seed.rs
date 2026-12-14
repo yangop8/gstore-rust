@@ -5,7 +5,7 @@
 //!   pattern is neither walked (in-memory tree) nor listed (out-of-core
 //!   tree); a seed the store bounds above `SEED_LIMIT` is not walked, one
 //!   bounded at it is; above it an out-of-core tree lists it only where the
-//!   listing pays off and outside `ASK` / `EXISTS`.
+//!   listing pays off, inside `ASK` / `EXISTS` too.
 //! - The battery: kit-shaped queries over a synthetic film graph (variable
 //!   stars, anchored stars, OPTIONAL, UNION, FILTER, FILTER EXISTS, ASK,
 //!   COUNT, GROUP BY, LIMIT / OFFSET, ORDER BY), adversarial shapes around
@@ -875,8 +875,11 @@ const LIMIT: usize = 1 << 16;
 /// out-of-core tree a seed above the limit is a listing, kept where its
 /// price is within the BGP's cheapest start: `?x p ?a . ?x r ?b` has no
 /// other start (listed), the same with `<s5> k ?a` (one triple) has one
-/// (declined), and inside `ASK` it is declined. Fails with the large
-/// decline removed, or with the listing rule removed or applied to `ASK`.
+/// (declined). The pattern of an `ASK` or `EXISTS` follows the same rule
+/// (listed): two large populations that overlap (`p`, `r`: true) or not at
+/// all (`p`, `z`: false, where a walk without the seed scans a whole
+/// population before it knows). Fails with the large decline removed, or
+/// with the listing rule removed or not applied inside `ASK` / `EXISTS`.
 #[test]
 fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
     assert_eq!(LIMIT as u64, SEED_LIMIT);
@@ -890,6 +893,8 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
         if i > 0 {
             text.push_str(&format!("{s} <http://ex/q> \"v\" .\n"));
         }
+        // A population as large as `p`'s that shares no subject with it.
+        text.push_str(&format!("<http://ex/t{i}> <http://ex/z> \"v\" .\n"));
     }
     text.push_str("<http://ex/s5> <http://ex/k> \"v\" .\n");
     let nt = tmp.0.join("large.nt");
@@ -905,7 +910,28 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
     let above = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b }";
     let anchored = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b . \
                     <http://ex/s5> <http://ex/k> ?a }";
-    let ask = "ASK { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b }";
+    // Existence checks over two populations above the limit: overlapping
+    // (`p`, `r`) and disjoint (`p`, `z`); the outer pattern of the EXISTS
+    // forms has no subject variable, so it decides nothing.
+    let checks = [
+        ("ASK { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b }", "true"),
+        ("ASK { ?x <http://ex/p> ?a . ?x <http://ex/z> ?b }", "false"),
+        (
+            "SELECT ?c WHERE { <http://ex/s5> <http://ex/k> ?c \
+             FILTER EXISTS { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b } }",
+            "\"v\"",
+        ),
+        (
+            "SELECT ?c WHERE { <http://ex/s5> <http://ex/k> ?c \
+             FILTER EXISTS { ?x <http://ex/p> ?a . ?x <http://ex/z> ?b } }",
+            "",
+        ),
+        (
+            "SELECT ?c WHERE { <http://ex/s5> <http://ex/k> ?c \
+             FILTER NOT EXISTS { ?x <http://ex/p> ?a . ?x <http://ex/z> ?b } }",
+            "\"v\"",
+        ),
+    ];
     let count = |n: usize| {
         vec![vec![Some(format!(
             "\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
@@ -937,13 +963,21 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
                 (0, 1),
                 "{name}: an anchored start, declined"
             );
-            let (rows, st) = run(&mut db, ask, Run::Auto, options);
-            assert_eq!(rows, vec![vec![Some("true".to_string())]], "{name}");
-            assert_eq!(
-                (st.seeded + st.listed, st.declined_large),
-                (0, 1),
-                "{name}: an existence check, declined"
-            );
+            for (q, want) in checks {
+                let (rows, st) = run(&mut db, q, Run::Auto, options);
+                let want: Rows = if want.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![vec![Some(want.to_string())]]
+                };
+                assert_eq!(rows, want, "{name}: {q}");
+                assert_eq!(
+                    (st.seeded + st.listed, st.declined_large),
+                    if disk { (1, 0) } else { (0, 1) },
+                    "{name}: an existence check, listed from the store if out of core: {q}"
+                );
+                assert_eq!(st.tree_reads(), 0, "{name}: {q}");
+            }
         }
         let (rows, st) = run(&mut db, above, Run::Tree, TopKOptions::ALL);
         assert_eq!(rows, count(LIMIT + 1), "{name}");
