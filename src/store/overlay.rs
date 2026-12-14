@@ -36,6 +36,8 @@
 //!   touches; the global and per-predicate ones are memoized until the
 //!   overlay next changes;
 //! * `iter_all` merges in `(p, s, o)` order;
+//! * the lazy scans (`for_each_*`) visit the same merges, reading the base
+//!   through its own lazy scan as far as the visitor goes;
 //! * a key the overlay does not touch (no added or removed triple under it)
 //!   is answered by the base directly — the untouched-key fast path: the
 //!   overlay keeps a small Bloom filter of the subjects, objects and
@@ -44,12 +46,13 @@
 //!   exact merge path).
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
-use super::{read_scope, TripleSource, TripleStore};
+use super::{read_scope, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
 /// `(s, p, o)` order, without duplicates.
@@ -398,6 +401,72 @@ fn merge_by<T: Copy, K: Ord>(
 /// [`merge_by`] on the values themselves.
 fn merge<T: Copy + Ord>(base: Vec<T>, removed: &[T], added: &[T]) -> Vec<T> {
     merge_by(base, removed, added, |x| *x)
+}
+
+/// [`merge_by`], lazily: `base` hands the base list to the visitor it is
+/// given (a lazy scan of the base store), and `f` gets the merged list —
+/// the very entries `merge_by` returns, in its order — until it breaks.
+/// Nothing is collected: the base is read only as far as `f` goes.
+fn merge_visit<T: Copy, K: Ord>(
+    base: impl FnOnce(&mut dyn FnMut(T) -> ControlFlow<()>) -> ControlFlow<()>,
+    removed: &[T],
+    added: &[T],
+    key: impl Fn(&T) -> K,
+    f: &mut dyn FnMut(T) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let (mut r, mut a) = (0usize, 0usize);
+    base(&mut |x| {
+        let kx = key(&x);
+        while r < removed.len() && key(&removed[r]) < kx {
+            r += 1;
+        }
+        if r < removed.len() && key(&removed[r]) == kx {
+            r += 1;
+            return ControlFlow::Continue(());
+        }
+        while a < added.len() {
+            match key(&added[a]).cmp(&kx) {
+                std::cmp::Ordering::Less => {
+                    a += 1;
+                    f(added[a - 1])?;
+                }
+                std::cmp::Ordering::Equal => a += 1,
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        f(x)
+    })?;
+    for &y in &added[a..] {
+        f(y)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// [`merge_visit`] of `(a, b)` pairs, ordered by the pair, with a pair
+/// visitor at both ends.
+fn merge_visit_pairs(
+    base: impl FnOnce(&mut PairVisitor<'_>) -> ControlFlow<()>,
+    removed: &[(u32, u32)],
+    added: &[(u32, u32)],
+    f: &mut PairVisitor<'_>,
+) -> ControlFlow<()> {
+    merge_visit(
+        |g| base(&mut |a, b| g((a, b))),
+        removed,
+        added,
+        |&x| x,
+        &mut |(a, b)| f(a, b),
+    )
+}
+
+/// [`merge_visit`] of ids, with an id visitor at both ends.
+fn merge_visit_ids(
+    base: impl FnOnce(&mut IdVisitor<'_>) -> ControlFlow<()>,
+    removed: &[u32],
+    added: &[u32],
+    f: &mut IdVisitor<'_>,
+) -> ControlFlow<()> {
+    merge_visit(|g| base(g), removed, added, |&x| x, f)
 }
 
 /// The ascending, duplicate-free union of two ascending, duplicate-free lists.
@@ -794,6 +863,93 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         let removed: Vec<IdTriple> = self.removed().iter_all().collect();
         let added: Vec<IdTriple> = self.added().iter_all().collect();
         merge_by(base, &removed, &added, |t| (t.pred, t.sub, t.obj))
+    }
+
+    // ---- lazy scans: the list methods' merges, visited as the base is read --
+
+    fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        if !self.overlay.may_touch_subject(sub) {
+            return self.base.for_each_po_by_s(sub, f);
+        }
+        merge_visit_pairs(
+            |g| self.base.for_each_po_by_s(sub, g),
+            self.removed().po_by_s(sub),
+            self.added().po_by_s(sub),
+            f,
+        )
+    }
+
+    fn for_each_o_by_sp(
+        &self,
+        sub: EntityLiteralId,
+        pred: PredId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.overlay.may_touch_subject(sub) {
+            return self.base.for_each_o_by_sp(sub, pred, f);
+        }
+        merge_visit_ids(
+            |g| self.base.for_each_o_by_sp(sub, pred, g),
+            &self.removed().o_by_sp(sub, pred),
+            &self.added().o_by_sp(sub, pred),
+            f,
+        )
+    }
+
+    fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        if !self.overlay.may_touch_object(obj) {
+            return self.base.for_each_ps_by_o(obj, f);
+        }
+        merge_visit_pairs(
+            |g| self.base.for_each_ps_by_o(obj, g),
+            self.removed().ps_by_o(obj),
+            self.added().ps_by_o(obj),
+            f,
+        )
+    }
+
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.overlay.may_touch_object(obj) {
+            return self.base.for_each_s_by_po(pred, obj, f);
+        }
+        merge_visit_ids(
+            |g| self.base.for_each_s_by_po(pred, obj, g),
+            &self.removed().s_by_po(pred, obj),
+            &self.added().s_by_po(pred, obj),
+            f,
+        )
+    }
+
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.for_each_so_by_p(pred, f);
+        }
+        merge_visit_pairs(
+            |g| self.base.for_each_so_by_p(pred, g),
+            self.removed().so_by_p(pred),
+            self.added().so_by_p(pred),
+            f,
+        )
+    }
+
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        if self.plain() {
+            return self.base.for_each_triple(f);
+        }
+        let removed: Vec<IdTriple> = self.removed().iter_all().collect();
+        let added: Vec<IdTriple> = self.added().iter_all().collect();
+        merge_visit(
+            |g| self.base.for_each_triple(g),
+            &removed,
+            &added,
+            |t| (t.pred, t.sub, t.obj),
+            f,
+        )
     }
 
     // ---- C1: exact arithmetic, probes over the touched keys only ---------

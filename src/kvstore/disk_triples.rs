@@ -61,6 +61,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -71,10 +72,13 @@ use crate::error::{GStoreError, Result};
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
-use crate::store::{MutableStore, Overlay, OverlayChanges, OverlayView, TripleSource};
+use crate::store::{
+    visit_ids, visit_pairs, IdVisitor, MutableStore, Overlay, OverlayChanges, OverlayView,
+    PairVisitor, TripleSource, TripleVisitor,
+};
 
 use super::pager::{FailureFlag, Pager};
-use super::store::DiskStore;
+use super::store::{DiskStore, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -222,12 +226,34 @@ impl TripleSource for DiskSource<'_> {
     fn has_predicate(&self, pred: PredId) -> bool {
         or_true(self.store.try_has_predicate(pred))
     }
+
+    // A full scan reads a predicate, or a run of small ones, at a time, as far
+    // as the visitor goes (`DiskStore::try_for_each_triple`); the other lazy
+    // scans keep the defaults (their lists are read whole and sorted anyway,
+    // or short).
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        or_report_flow(self.store.try_for_each_triple(f))
+    }
+}
+
+/// The outcome of a lazy scan; a read error is reported and ends the scan
+/// as a shorter list would (the statement fails through its read scope).
+#[inline]
+fn or_report_flow(r: io::Result<ControlFlow<()>>) -> ControlFlow<()> {
+    r.unwrap_or_else(|e| {
+        report(e);
+        ControlFlow::Continue(())
+    })
 }
 
 // ---- long posting lists --------------------------------------------------------
 
 /// Lists with at least this many entries are kept in the [`ListCache`].
 const LIST_CACHE_MIN_LEN: usize = 2048;
+// A full scan's pass holds a cacheable list only as its first predicate,
+// where `for_each_committed_triple` looks the list up.
+const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
+
 /// The byte budget of the [`ListCache`] (entries are charged 4 or 8 bytes
 /// each, plus [`LIST_ENTRY_OVERHEAD`]).
 const LIST_CACHE_BYTES: usize = 32 << 20;
@@ -258,6 +284,28 @@ impl CachedList {
                 CachedList::Ids(v) => v.len() * 4,
                 CachedList::Pairs(v) => v.len() * 8,
             }
+    }
+}
+
+/// A posting list lent by the [`ListCache`] or just read from the store.
+enum Listed<T> {
+    Cached(Arc<[T]>),
+    Read(Vec<T>),
+}
+
+impl<T: Copy> Listed<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Listed::Cached(list) => list,
+            Listed::Read(list) => list,
+        }
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Listed::Cached(list) => list.to_vec(),
+            Listed::Read(list) => list,
+        }
     }
 }
 
@@ -1323,20 +1371,26 @@ impl DiskTriples {
     /// An id list of the committed store: from the [`ListCache`], or `read`
     /// (whose result is cached when it is long).
     fn cached_ids(&self, key: ListKey, read: impl FnOnce() -> Vec<u32>) -> Vec<u32> {
+        self.listed_ids(key, read).into_vec()
+    }
+
+    /// [`cached_ids`](Self::cached_ids), lending a cached list instead of
+    /// copying it (a lazy scan visits it in place).
+    fn listed_ids(&self, key: ListKey, read: impl FnOnce() -> Vec<u32>) -> Listed<u32> {
         let epoch = self.epoch();
         // The cache's guard is released at the end of this statement: the
-        // hit is copied out of its `Arc` after that, so concurrent readers
-        // of long lists do not queue on the copy.
+        // hit is copied out of (or visited in) its `Arc` after that, so
+        // concurrent readers of long lists do not queue on the copy.
         let hit = self.list_cache().get(epoch, key);
         if let Some(CachedList::Ids(hit)) = hit {
-            return hit.to_vec();
+            return Listed::Cached(hit);
         }
         let list = read();
         if list.len() >= LIST_CACHE_MIN_LEN {
             self.list_cache()
                 .put(epoch, key, CachedList::Ids(Arc::from(list.as_slice())));
         }
-        list
+        Listed::Read(list)
     }
 
     /// A pair list of the committed store (see [`cached_ids`](Self::cached_ids)).
@@ -1345,18 +1399,76 @@ impl DiskTriples {
         key: ListKey,
         read: impl FnOnce() -> Vec<(u32, u32)>,
     ) -> Vec<(u32, u32)> {
+        self.listed_pairs(key, read).into_vec()
+    }
+
+    /// [`cached_pairs`](Self::cached_pairs), lending a cached list (see
+    /// [`listed_ids`](Self::listed_ids)).
+    fn listed_pairs(
+        &self,
+        key: ListKey,
+        read: impl FnOnce() -> Vec<(u32, u32)>,
+    ) -> Listed<(u32, u32)> {
         let epoch = self.epoch();
-        // Copied after the guard is released (see `cached_ids`).
+        // Copied or visited after the guard is released (see `listed_ids`).
         let hit = self.list_cache().get(epoch, key);
         if let Some(CachedList::Pairs(hit)) = hit {
-            return hit.to_vec();
+            return Listed::Cached(hit);
         }
         let list = read();
         if list.len() >= LIST_CACHE_MIN_LEN {
             self.list_cache()
                 .put(epoch, key, CachedList::Pairs(Arc::from(list.as_slice())));
         }
-        list
+        Listed::Read(list)
+    }
+
+    /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
+    /// store, a pass at a time as
+    /// [`DiskStore::try_for_each_triple`] reads it — one predicate, or a run
+    /// of small ones — except that a pass's first predicate (found by a POS
+    /// seek) is visited from the [`ListCache`] when it holds the predicate's
+    /// pairs: a list long enough to be cached starts a pass of its own (its
+    /// statistics permitting). What a pass reads is not cached: a full scan
+    /// would push the lists queries reuse out of the cache, and `iter_all`,
+    /// the list it visits, never used the cache either.
+    fn for_each_committed_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        let epoch = self.epoch();
+        let mut from = Some(0);
+        while let Some(start) = from {
+            let p = match self.store.try_next_predicate(start) {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(e) => {
+                    report(e);
+                    break;
+                }
+            };
+            // The cache's guard is released at the end of this statement,
+            // before the visitor runs: it may read through the cache too.
+            let hit = self.list_cache().get(epoch, ListKey::SoByP(p));
+            if let Some(CachedList::Pairs(hit)) = hit {
+                for &(s, o) in hit.iter() {
+                    f(IdTriple::new(s, p, o))?;
+                }
+                from = p.checked_add(1);
+                continue;
+            }
+            let (pass, next) = match self.store.try_triple_pass(p, TRIPLE_PASS) {
+                Ok(pass) => pass,
+                Err(e) => {
+                    report(e);
+                    break;
+                }
+            };
+            for (q, pairs) in pass {
+                for (s, o) in pairs {
+                    f(IdTriple::new(s, q, o))?;
+                }
+            }
+            from = next;
+        }
+        ControlFlow::Continue(())
     }
 
     /// The transaction overlay to read through, if it holds anything.
@@ -1423,6 +1535,29 @@ macro_rules! read {
             None => {
                 let $src = base;
                 $body
+            }
+        }
+    }};
+}
+
+/// A lazy scan of a long list (see the lazy scans of `impl TripleSource for
+/// DiskTriples`): `$through` over the overlay's view while a transaction
+/// holds changes, else `$visit` (`visit_ids` / `visit_pairs`) of the list
+/// `$listed` lends; a broken store visits nothing after reporting.
+macro_rules! visit_list {
+    ($self:ident, $f:ident, |$src:ident| $through:expr, $visit:ident, $listed:expr) => {{
+        if !$self.readable() {
+            return ControlFlow::Continue(());
+        }
+        match $self.overlay() {
+            Some(overlay) => {
+                let base = DiskSource::new(&$self.store);
+                let $src = OverlayView::new(&base, overlay);
+                $through
+            }
+            None => {
+                let list = $listed;
+                $visit(list.as_slice().iter().copied(), $f)
             }
         }
     }};
@@ -1523,6 +1658,50 @@ impl TripleSource for DiskTriples {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         read!(self, true, |s| s.has_predicate(pred))
+    }
+
+    // Lazy scans. Through the overlay while a transaction holds changes
+    // (its lazy merges over the store); otherwise a long list comes as its
+    // list method gives it — from the `ListCache`, or read and cached when
+    // long — but a cached one is visited in place instead of copied. The
+    // per-key lists (`po_by_s`, `o_by_sp`) keep the defaults.
+
+    fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_list!(self, f, |s| s.for_each_ps_by_o(obj, f), visit_pairs, {
+            self.listed_pairs(ListKey::PsByO(obj), || {
+                DiskSource::new(&self.store).ps_by_o(obj)
+            })
+        })
+    }
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        visit_list!(self, f, |s| s.for_each_s_by_po(pred, obj, f), visit_ids, {
+            self.listed_ids(ListKey::SByPo(pred, obj), || {
+                DiskSource::new(&self.store).s_by_po(pred, obj)
+            })
+        })
+    }
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        visit_list!(self, f, |s| s.for_each_so_by_p(pred, f), visit_pairs, {
+            self.listed_pairs(ListKey::SoByP(pred), || {
+                DiskSource::new(&self.store).so_by_p(pred)
+            })
+        })
+    }
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        if !self.readable() {
+            return ControlFlow::Continue(());
+        }
+        match self.overlay() {
+            Some(overlay) => {
+                OverlayView::new(&DiskSource::new(&self.store), overlay).for_each_triple(f)
+            }
+            None => self.for_each_committed_triple(f),
+        }
     }
 }
 

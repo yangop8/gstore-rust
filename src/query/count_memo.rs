@@ -14,10 +14,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
-use crate::store::TripleSource;
+use crate::store::{IdVisitor, PairVisitor, TripleSource, TripleVisitor};
 
 use super::candidates::ConstEdge;
 use super::engine::FxBuildHasher;
@@ -128,6 +129,34 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     }
     fn iter_all(&self) -> Vec<IdTriple> {
         self.inner.iter_all()
+    }
+    fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        self.inner.for_each_po_by_s(sub, f)
+    }
+    fn for_each_o_by_sp(
+        &self,
+        sub: EntityLiteralId,
+        pred: PredId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_o_by_sp(sub, pred, f)
+    }
+    fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        self.inner.for_each_ps_by_o(obj, f)
+    }
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_s_by_po(pred, obj, f)
+    }
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        self.inner.for_each_so_by_p(pred, f)
+    }
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        self.inner.for_each_triple(f)
     }
     fn count_po_by_s(&self, sub: EntityLiteralId) -> u64 {
         self.memo((Count::PoByS, sub, 0), || self.inner.count_po_by_s(sub))

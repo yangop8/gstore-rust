@@ -18,10 +18,14 @@
 //! solution. Solutions arrive in the order the full evaluation produces them,
 //! so the rows are the same. How far each pattern streams:
 //!
-//! * **BGP** — fully: the left-deep plan runs depth first (one candidate
-//!   list per partial solution, no intermediate result), a bushy plan streams
-//!   its left operand and probes the materialized right one. Both use the
-//!   plan the full evaluation would use (same candidates, same plan cache).
+//! * **BGP** — fully: the left-deep plan runs depth first (each pattern's
+//!   triples read through the store's lazy scans, `TripleSource::for_each_*`,
+//!   only as far as solutions are taken; no intermediate result), a bushy
+//!   plan streams its left operand and probes the materialized right one.
+//!   Both use the plan the full evaluation would use (same candidates, same
+//!   plan cache). `ASK` / `EXISTS` of a lone all-variable pattern
+//!   `{ ?s ?p ?o }` reads no triple at all: it holds exactly when the
+//!   store's triple count is not zero.
 //!   A BGP with a *mixed* variable (a predicate variable also bound as a
 //!   subject/object, see `VarLayout::pred_alias`) runs its left-deep order
 //!   depth first with the same id translation as `eval_mixed_pipeline`.
@@ -129,12 +133,17 @@
 //!
 //! # Cancellation and memory
 //!
-//! The streaming executor polls the cancel flag at every BGP step and every
-//! filtered solution, DP-B before every match; a cancelled query still
-//! reports [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
-//! Streaming keeps one candidate list per BGP depth; the heap `O(k)`
-//! solutions; DP-B the semi-join-reduced edges of the tree plus the list
-//! elements it computed.
+//! The streaming executor polls the cancel flag at every BGP step, after
+//! every 1024th triple a pattern's scan reads and at every filtered
+//! solution, DP-B before every match; a cancelled query still reports
+//! [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
+//! Streaming a BGP holds no candidate list (a backend's lazy scan holds what
+//! it reads at once: the on-disk store one predicate's pairs, or a run of
+//! small predicates' up to 2048 triples, for a full scan; a predicate scan
+//! restricted to few object candidates collects their triples to sort
+//! them), except with a mixed variable, which keeps one candidate list per
+//! BGP depth; the heap `O(k)` solutions; DP-B the semi-join-reduced edges
+//! of the tree plus the list elements it computed.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -366,7 +375,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     // ---- early termination ---------------------------------------------
 
     /// Whether `gp` has a solution — for `ASK` and `EXISTS`: stops at the
-    /// first one when early termination is on.
+    /// first one when early termination is on. With it on, a lone
+    /// all-variable pattern `{ ?s ?p ?o }` (three distinct variables, after
+    /// `EXISTS` substituted the outer solution's values) is answered by the
+    /// store's exact triple count, without a scan.
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
         // Only existence matters: a property path hands each pair out once.
         let _sets = self.path_set_mode(true);
@@ -374,6 +386,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return !self.eval_pattern(gp, layout).is_empty();
         }
         self.bump(|s| s.streamed += 1);
+        if all_variable_triple(gp) {
+            return self.store.triple_count() > 0;
+        }
         let mut found = false;
         let _ = self.stream_pattern(gp, layout, &mut |_| {
             found = true;
@@ -924,11 +939,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let plan = &p.plans[pi];
         // As `extend`: the candidate sets are looked up once, and a small one
         // turns a predicate scan into lookups (same triples, same order).
+        // The scan is lazy: it stops where the sink stops (or a cancel).
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
-        for (s, pr, o) in self.candidate_triples_in(&binding, plan, s_cands, o_cands) {
+        // `STOP` when the sink stopped or a cancel cut the scan short.
+        self.scan_candidates(&binding, plan, s_cands, o_cands, &mut |s, pr, o| {
             if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                continue;
+                return GO;
             }
             let mut nb = binding.clone();
             if unify(&mut nb, &plan.s, s)
@@ -938,8 +955,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.note_bindings(1);
                 self.stream_left_deep(p, depth + 1, nb, sink)?;
             }
-        }
-        GO
+            GO
+        })
     }
 
     /// A bushy plan (see [`eval_join_tree`](Self::eval_join_tree)): stream
@@ -960,9 +977,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let empty = vec![None; layout.len()];
                 let s_cands = slot_candidates(&plan.s, &p.cands);
                 let o_cands = slot_candidates(&plan.o, &p.cands);
-                for (s, pr, o) in self.candidate_triples_in(&empty, plan, s_cands, o_cands) {
+                self.scan_candidates(&empty, plan, s_cands, o_cands, &mut |s, pr, o| {
                     if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                        continue;
+                        return GO;
                     }
                     let mut nb = empty.clone();
                     if unify(&mut nb, &plan.s, s)
@@ -972,8 +989,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         self.note_bindings(1);
                         sink(nb)?;
                     }
-                }
-                GO
+                    GO
+                })
             }
             JoinTree::Join(l, r) => {
                 let lv = tree_vars(l, &p.plans);
@@ -1867,6 +1884,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             out.extend(combos.into_iter().map(|c| (w, c)));
         }
         out
+    }
+}
+
+/// Whether `gp` is a single triple pattern of three distinct variables —
+/// `{ ?s ?p ?o }`, which has a solution exactly when the store holds a
+/// triple (no constant, no repeated variable, no candidate set to meet).
+fn all_variable_triple(gp: &GraphPattern) -> bool {
+    let GraphPattern::Bgp(tps) = gp else {
+        return false;
+    };
+    let [tp] = tps.as_slice() else {
+        return false;
+    };
+    match (&tp.subject, &tp.predicate, &tp.object) {
+        (PatternTerm::Var(s), PatternTerm::Var(p), PatternTerm::Var(o)) => {
+            s != p && s != o && p != o
+        }
+        _ => false,
     }
 }
 

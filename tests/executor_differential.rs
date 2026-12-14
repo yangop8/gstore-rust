@@ -18,7 +18,10 @@
 //!   most (named graphs and `GRAPH ?g` reuse, OPTIONAL / MINUS / EXISTS with
 //!   maybe-unbound keys, property paths and negated property sets,
 //!   sub-SELECTs in every position, aggregates, SELECT aliases, mixed
-//!   predicate variables, ORDER BY over mixed types, the built-ins).
+//!   predicate variables, ORDER BY over mixed types, the built-ins, and
+//!   all-variable patterns — `ASK` / `EXISTS` of a lone `{ ?s ?p ?o }`, which
+//!   the streaming executor answers from the dataset's triple count, also
+//!   against an update's `WITH` / `USING` dataset).
 //!
 //! on every storage layout (in memory; saved as a snapshot and opened; the
 //! on-disk store in Materialize and in Stream mode; RocksDB with
@@ -603,10 +606,26 @@ const PROBES: &[(&str, &str)] = &[
     ("construct-where", "CONSTRUCT WHERE { ?s <http://ex/q> ?o }"),
     ("describe", "DESCRIBE <http://ex/alice>"),
     ("describe-var", "DESCRIBE ?s WHERE { ?s <http://ex/age> 25 }"),
+    // all-variable patterns: the triple-count answer and the lazy scans
+    ("ask-all-variable", "ASK { ?s ?p ?o }"),
+    ("ask-all-variable-group", "ASK { { ?s ?p ?o } }"),
+    ("ask-repeated-variable", "ASK { ?s ?p ?s }"),
+    ("ask-graph-all-variable", "ASK { GRAPH <http://ex/g3> { ?s ?p ?o } }"),
+    ("ask-missing-graph-all-variable", "ASK { GRAPH <http://ex/g9> { ?s ?p ?o } }"),
+    ("exists-all-variable", "SELECT ?s WHERE { ?s <http://ex/name> ?n FILTER EXISTS { ?a ?b ?c } }"),
+    ("not-exists-all-variable", "SELECT ?s WHERE { ?s <http://ex/name> ?n FILTER NOT EXISTS { ?a ?b ?c } }"),
+    ("exists-all-variable-outer-bound", "SELECT ?s ?n WHERE { ?s <http://ex/name> ?n FILTER EXISTS { ?s ?p ?n } }"),
+    ("exists-all-variable-in-graph", "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?x ?y ?z FILTER EXISTS { ?a ?b ?c } } }"),
+    ("limit-all-variable", "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 3"),
+    ("offset-limit-all-variable", "SELECT ?s ?p ?o WHERE { ?s ?p ?o } OFFSET 5 LIMIT 4"),
     // updates
     ("update-insert-where", "INSERT { ?k <http://ex/knownBy> ?s } WHERE { ?s <http://ex/knows> ?k }"),
     ("update-delete-insert-limit-sub", "DELETE { ?n <http://ex/val> ?v } INSERT { ?n <http://ex/val2> ?v } WHERE { { SELECT ?n ?v WHERE { ?n <http://ex/val> ?v } ORDER BY ?v LIMIT 2 } }"),
     ("update-graph", "INSERT { GRAPH <http://ex/g4> { ?s <http://ex/copy> ?o } } WHERE { GRAPH ?g { ?s <http://ex/p> ?o } }"),
+    ("update-with-not-exists-all-variable", "WITH <http://ex/g9> INSERT { <http://ex/r> <http://ex/m> \"empty\" } WHERE { FILTER NOT EXISTS { ?s ?p ?o } }"),
+    ("update-with-exists-all-variable", "WITH <http://ex/g3> INSERT { <http://ex/r> <http://ex/m> \"g3\" } WHERE { FILTER EXISTS { ?s ?p ?o } }"),
+    ("update-using-exists-all-variable", "INSERT { <http://ex/r> <http://ex/m> \"none\" } USING <http://ex/g9> WHERE { FILTER EXISTS { ?s ?p ?o } }"),
+    ("update-using-not-exists-all-variable", "INSERT { <http://ex/r> <http://ex/m> \"using\" } USING <http://ex/g9> WHERE { FILTER NOT EXISTS { ?s ?p ?o } }"),
 ];
 
 fn probe_battery(scratch: &Path) -> Battery {
