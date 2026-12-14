@@ -151,7 +151,9 @@
 //! Every prefix scan runs a raw iterator, decoding each key in place (no
 //! allocation per key), and stops at the first key outside the prefix.
 //! Prefix scans of the triple orderings and of the `stats` CF (the query
-//! path) reuse idle iterators from a pool (below); every other scan — of
+//! path, including the SPO seeks of `so_by_p` and of the lazy scans below,
+//! one leased iterator per walk) reuse idle iterators from a pool (below);
+//! every other scan — of
 //! another column family, of a whole column family (an empty prefix:
 //! `iter_all`), and the rest of a pooled scan that had to be resumed —
 //! runs a fresh iterator whose `iterate_upper_bound` is the prefix's
@@ -2109,7 +2111,7 @@ impl RocksStore {
     /// is not empty; if that one gives up on a run of deleted keys
     /// (`Incomplete`), the scan goes on after the last key it visited on a
     /// fresh iterator bounded by the prefix's successor — the one other
-    /// scans use (see the module docs).
+    /// scans use (see the module docs and [`scan_pooled`](Self::scan_pooled)).
     fn try_scan(
         &self,
         cf: &str,
@@ -2121,37 +2123,60 @@ impl RocksStore {
                 return Err(ScanError::Read(e));
             }
         }
-        let mut last = LastKey::new();
         // A scan of a whole column family (`iter_all`) takes a fresh
         // iterator, as before the pool: creating one costs nothing next to
         // reading every key, and the scan then pays no per-key bookkeeping.
-        let pooled = if prefix.is_empty() {
-            None
-        } else {
-            pooled_cf(cf)
-        };
-        let start = match pooled {
-            None => prefix.to_vec(),
-            Some(i) => {
-                let mut lease = self.lease(i);
-                match visit_range(lease.it(), prefix, prefix, true, &mut last, &mut f) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(e) => {
-                        // An iterator that failed a read (a damaged block, an
-                        // I/O error) is not given back to serve other scans.
-                        if matches!(e, ScanError::Read(_)) {
-                            lease.entry = None;
-                        }
-                        return Err(e);
+        if !prefix.is_empty() {
+            if let Some(i) = pooled_cf(cf) {
+                // The lease is given back when this statement ends.
+                return self.scan_pooled(&mut None, i, prefix, &mut f);
+            }
+        }
+        let mut last = LastKey::new();
+        let mut it = self.raw_iter(cf, prefix_end(prefix));
+        visit_range(&mut it, prefix, prefix, false, &mut last, &mut f).map(|_| ())
+    }
+
+    /// [`try_scan`](Self::try_scan) of the non-empty `prefix` of the pooled
+    /// column family `POOLED_CFS[cf]`, on the iterator `lease` holds —
+    /// leased on first use and kept for the caller's next scan of the same
+    /// column family, so a walk that seeks many short ranges (the lazy
+    /// scans' SPO runs: [`walk_spo_runs`](Self::walk_spo_runs)) leases one
+    /// iterator for all of them. An `Incomplete` status resumes the scan on
+    /// a fresh bounded iterator (the lease stays usable: the next seek
+    /// resets its status); a read error drops the leased iterator instead
+    /// of giving it back (a later scan through `lease` leases another).
+    /// The caller checks for injected read failures.
+    fn scan_pooled<'a, F>(
+        &'a self,
+        lease: &mut Option<Lease<'a>>,
+        cf: usize,
+        prefix: &[u8],
+        f: &mut F,
+    ) -> std::result::Result<(), ScanError>
+    where
+        F: FnMut(&[u8], &[u8]) -> std::result::Result<bool, String>,
+    {
+        let mut last = LastKey::new();
+        let held = lease.get_or_insert_with(|| self.lease(cf));
+        match visit_range(held.it(), prefix, prefix, true, &mut last, f) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                // An iterator that failed a read (a damaged block, an I/O
+                // error) is not given back to serve other scans.
+                if matches!(e, ScanError::Read(_)) {
+                    if let Some(mut failed) = lease.take() {
+                        failed.entry = None;
                     }
                 }
-                self.pool.resumed.fetch_add(1, Ordering::Relaxed);
-                last.resume_at(prefix)
+                return Err(e);
             }
-        };
-        let mut it = self.raw_iter(cf, prefix_end(prefix));
-        visit_range(&mut it, &start, prefix, false, &mut last, &mut f).map(|_| ())
+        }
+        self.pool.resumed.fetch_add(1, Ordering::Relaxed);
+        let start = last.resume_at(prefix);
+        let mut it = self.raw_iter(POOLED_CFS[cf], prefix_end(prefix));
+        visit_range(&mut it, &start, prefix, false, &mut last, f).map(|_| ())
     }
 
     /// Visit every key of `cf` starting with `prefix`, ascending, decoded in
@@ -2736,8 +2761,9 @@ impl RocksStore {
     /// predicate's), in `(p, s, o)` order — the keys ascending, each run's
     /// objects from one SPO seek to `(s, p)` — until `f` breaks or the
     /// `seeks` budget is spent (one per subject walked; the walk then stops
-    /// before the next subject). One counter iterator and one SPO iterator
-    /// serve the whole walk. A read error is reported and ends the walk
+    /// before the next subject). One counter iterator and one SPO iterator,
+    /// both leased from the pool (see the module docs), serve the whole
+    /// walk. A read error is reported and ends the walk
     /// ([`SeekWalk::Done`]).
     fn walk_spo_runs(
         &self,
@@ -2749,7 +2775,10 @@ impl RocksStore {
             note_read_error(format!("rocksdb read ({CF_SPO}): {e}"));
             return SeekWalk::Done;
         }
-        let mut spo = self.raw_iter(CF_SPO, None);
+        // One pooled SPO iterator serves every run of the walk (a seek
+        // each); it goes back to the pool when the walk ends.
+        let spo_cf = pooled_cf(CF_SPO).expect("SPO scans are pooled");
+        let mut spo: Option<Lease<'_>> = None;
         let mut last = None;
         let mut end = SeekWalk::Done;
         let res = self.try_scan(CF_STATS, prefix, |k, _| {
@@ -2760,27 +2789,25 @@ impl RocksStore {
             *seeks -= 1;
             check_len(CF_STATS, k, TAG2_LEN)?;
             let (pred, s) = (de(&k[1..5]), de(&k[5..9]));
-            let at = key2(s, pred);
-            spo.seek(at);
-            while let Some(key) = spo.key() {
-                if !key.starts_with(&at) {
-                    break;
-                }
+            let mut stopped = false;
+            // A read error that ends this run (a bad block) fails the walk
+            // — the list must not be silently short.
+            self.scan_pooled(&mut spo, spo_cf, &key2(s, pred), &mut |key, _| {
                 check_len(CF_SPO, key, KEY3_LEN)?;
                 let t = IdTriple::new(s, pred, de(&key[8..12]));
                 last = Some(t);
-                if f(t).is_break() {
-                    end = SeekWalk::Stopped;
-                    return Ok(false);
-                }
-                spo.next();
+                stopped = f(t).is_break();
+                Ok(!stopped)
+            })
+            .map_err(|e| match e {
+                ScanError::Read(e) => format!("rocksdb read ({CF_SPO}): {e}"),
+                ScanError::Visit(e) => e,
+            })?;
+            if stopped {
+                end = SeekWalk::Stopped;
+                return Ok(false);
             }
-            // Checked after every subject's run: the next seek resets the
-            // iterator's status, so an error that ended this run (a bad
-            // block) would be lost — and the list silently short.
-            spo.status()
-                .map(|()| true)
-                .map_err(|e| format!("rocksdb read ({CF_SPO}): {}", e.into_string()))
+            Ok(true)
         });
         let failed = match res {
             Ok(()) => false,
@@ -3743,6 +3770,10 @@ mod tests {
             subjects * objects
         );
         drop(scope);
+        // The walk's pooled SPO iterator failed the read: it is not given
+        // back to serve other scans.
+        let spo = pooled_cf(CF_SPO).unwrap();
+        assert_eq!(store.pool.lock().iter().filter(|e| e.cf == spo).count(), 0);
         // The same damage seen by a full scan, for comparison.
         let scope = crate::store::read_scope::ReadScope::enter();
         let _ = TripleSource::iter_all(&store);
@@ -4243,6 +4274,132 @@ mod tests {
             } else {
                 assert_eq!(failed, failed_first, "the same scans fail, and only they");
             }
+        }
+        drop(store);
+    }
+
+    /// The lazy walks' SPO seeks — `so_by_p` of a predicate with long
+    /// object runs, `for_each_so_by_p` and `for_each_triple` — run on one
+    /// pooled SPO iterator per walk (a walk leases two iterators: the
+    /// `stats` keys' and that one), given back when the walk ends. A run of
+    /// deleted keys longer than the skip limit inside a subject's run, in
+    /// the memtable and in a table file, resumes on a bounded iterator:
+    /// the walks visit exactly the lists, in their order, with no read
+    /// error, also when the visitor stops early.
+    #[test]
+    fn lazy_walks_seek_on_one_pooled_iterator_and_resume_deletion_runs() {
+        let dir = Dir::new("pool_lazy_walks");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        // P has long object runs (`so_by_p` seeks every subject); Q has
+        // short ones and more than LAZY_SCAN_MIN triples (the lazy walk
+        // seeks a few subjects, then reads the POS range).
+        const P: PredId = 5;
+        const Q: PredId = 6;
+        let run = POOL_SKIP_LIMIT as u32 * 3;
+        let mut model: Vec<IdTriple> = Vec::new();
+        for s in 100..108u32 {
+            for o in (0..20).chain(100_000..100_020) {
+                assert!(store.insert(IdTriple::new(s, P, o)));
+                model.push(IdTriple::new(s, P, o));
+            }
+        }
+        for s in 200..200 + LAZY_SCAN_MIN as u32 + 500 {
+            assert!(store.insert(IdTriple::new(s, Q, 7)));
+            model.push(IdTriple::new(s, Q, 7));
+        }
+        // Deleted runs inside subject 103's P run and subject 200's Q run
+        // (the first subject either walk seeks).
+        for (s, p) in [(103, P), (200, Q)] {
+            for o in 1000..1000 + run {
+                assert!(store.insert(IdTriple::new(s, p, o)));
+            }
+            for o in 1000..1000 + run {
+                assert!(store.remove(IdTriple::new(s, p, o)));
+            }
+        }
+        model.sort_unstable_by_key(|t| (t.pred, t.sub, t.obj));
+        let pairs = |p: PredId| -> Vec<(u32, u32)> {
+            model
+                .iter()
+                .filter(|t| t.pred == p)
+                .map(|t| (t.sub, t.obj))
+                .collect()
+        };
+        let (model_p, model_q) = (pairs(P), pairs(Q));
+        let c = store.pred_counts(P);
+        assert!(c.card >= SEEK_RUN * c.subjects, "P is not on the seek path");
+        assert!(!store.long_object_runs(Q));
+        assert!(store.pred_counts(Q).card > LAZY_SCAN_MIN);
+        let spo = pooled_cf(CF_SPO).unwrap();
+        let idle_spo =
+            |store: &RocksStore| store.pool.lock().iter().filter(|e| e.cf == spo).count();
+
+        for flushed in [false, true] {
+            if flushed {
+                store.flush().unwrap();
+            }
+            let scope = crate::store::read_scope::ReadScope::enter();
+            // One walk, one SPO iterator (and one `stats` iterator).
+            store.pool.invalidate();
+            let (c0, r0, resumed0) = store.pool_counts();
+            assert_eq!(store.so_by_p(P), model_p, "flushed: {flushed}");
+            assert_eq!(store.pool_counts().0, c0 + 2, "flushed: {flushed}");
+            assert_eq!(store.pool_counts().1, r0, "no lease per subject's run");
+            assert_eq!(idle_spo(&store), 1, "the walk gave its SPO iterator back");
+            assert!(
+                store.pool_counts().2 > resumed0,
+                "subject 103's run resumed"
+            );
+
+            for (p, want) in [(P, &model_p), (Q, &model_q)] {
+                let mut got = Vec::new();
+                let flow = store.for_each_so_by_p(p, &mut |s, o| {
+                    got.push((s, o));
+                    ControlFlow::Continue(())
+                });
+                assert!(flow.is_continue());
+                assert_eq!(&got, want, "pred {p}, flushed: {flushed}");
+                for stop in [0, 1, 19, 20, 39, 40, 41, want.len() - 1] {
+                    let mut got = Vec::new();
+                    let flow = store.for_each_so_by_p(p, &mut |s, o| {
+                        got.push((s, o));
+                        if got.len() > stop {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    });
+                    assert!(flow.is_break(), "pred {p}, stop {stop}");
+                    assert_eq!(
+                        got,
+                        want[..=stop],
+                        "pred {p}, stop {stop}, flushed: {flushed}"
+                    );
+                }
+            }
+            let mut all = Vec::new();
+            let flow = store.for_each_triple(&mut |t| {
+                all.push(t);
+                ControlFlow::Continue(())
+            });
+            assert!(flow.is_continue());
+            assert_eq!(all, model, "flushed: {flushed}");
+            assert_eq!(store.iter_all(), model);
+            for stop in [0, 39, 40, 41, 330, model.len() - 1] {
+                let mut got = Vec::new();
+                let flow = store.for_each_triple(&mut |t| {
+                    got.push(t);
+                    if got.len() > stop {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                assert!(flow.is_break());
+                assert_eq!(got, model[..=stop], "stop {stop}, flushed: {flushed}");
+            }
+            assert_eq!(scope.take_error(), None, "flushed: {flushed}");
+            assert_eq!(store.check_stats(), Ok(()));
         }
         drop(store);
     }
