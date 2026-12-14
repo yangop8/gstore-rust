@@ -223,7 +223,8 @@ perf-layout-scan change no row order at all.
 - Hidden test hooks: `vs_policy::scoped_seed_limit`,
   `engine::sip_mode_on_this_thread` (`SipMode::{Off, Auto, Always}`),
   `engine::filter_pushdown_on_this_thread` (`FilterPushdown::{Off, Push,
-  On, Unbounded}`).
+  On, Unbounded}`); their guards are `!Send` (dropped on another thread,
+  one would restore that thread's setting).
 - Fixed: `RUSTDOCFLAGS='-D warnings' cargo doc -p gstore --features
   rocksdb` failed on four links in the `backend` / `backend::rocks` module
   docs (a crate-private link, redundant explicit targets, the module

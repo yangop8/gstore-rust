@@ -133,15 +133,18 @@ thread_local! {
 pub fn filter_pushdown_on_this_thread(mode: FilterPushdown) -> FilterPushdownGuard {
     FilterPushdownGuard {
         previous: PUSHDOWN.with(|m| m.replace(mode)),
+        _not_send: std::marker::PhantomData,
     }
 }
 
 /// Restores the previous [`FilterPushdown`] of this thread when dropped
-/// ([`filter_pushdown_on_this_thread`]).
+/// ([`filter_pushdown_on_this_thread`]). The guard is `!Send`: dropped on
+/// another thread it would restore that thread's mode.
 #[doc(hidden)]
 #[must_use = "the mode is restored when the guard is dropped"]
 pub struct FilterPushdownGuard {
     previous: FilterPushdown,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for FilterPushdownGuard {

@@ -133,15 +133,18 @@ thread_local! {
 pub fn sip_mode_on_this_thread(mode: SipMode) -> SipModeGuard {
     SipModeGuard {
         previous: SIP_MODE.with(|m| m.replace(mode)),
+        _not_send: std::marker::PhantomData,
     }
 }
 
 /// Restores the previous [`SipMode`] of this thread when dropped
-/// ([`sip_mode_on_this_thread`]).
+/// ([`sip_mode_on_this_thread`]). The guard is `!Send`: dropped on another
+/// thread it would restore that thread's mode.
 #[doc(hidden)]
 #[must_use = "the mode is restored when the guard is dropped"]
 pub struct SipModeGuard {
     previous: SipMode,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for SipModeGuard {
@@ -585,5 +588,43 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         prepared
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::marker::PhantomData;
+
+    /// `IsSend::<T>::SEND`: whether `T` is `Send`, decided at compile time.
+    /// The inherent constant exists only for a `Send` type and takes
+    /// precedence over the trait's default.
+    struct IsSend<T>(PhantomData<T>);
+
+    trait NotSend {
+        const SEND: bool = false;
+    }
+
+    impl<T> NotSend for IsSend<T> {}
+
+    impl<T: Send> IsSend<T> {
+        const SEND: bool = true;
+    }
+
+    /// The guards of the thread-local test hooks cannot be moved to another
+    /// thread, whose mode they would restore when dropped there (leaving
+    /// their own thread in the mode they set). Fails with a guard `Send`.
+    #[test]
+    fn the_mode_guards_stay_on_their_thread() {
+        assert_eq!(
+            [
+                IsSend::<SipMode>::SEND,
+                IsSend::<SipModeGuard>::SEND,
+                IsSend::<FilterPushdownGuard>::SEND,
+                IsSend::<vs_policy::SeedLimitGuard>::SEND,
+            ],
+            [true, false, false, false],
+            "SipMode (the check itself), SipModeGuard, FilterPushdownGuard, SeedLimitGuard"
+        );
     }
 }
