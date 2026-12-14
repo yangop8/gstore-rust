@@ -433,7 +433,22 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   → 0, and 1–82 `BrokenPipe` errors per pass → 0; requests per second +1–5
   %; p99 1.3–4.7 ms (base 3.1–7.8 ms). With a saturated pool (8 workers;
   4, 8, 16, 24 clients) forced closes 33–54 % → 0 %, 9.5 %, 34.6 %, 51.3 %
-  — never more than base, as the rule yields only where base's did.
+  (the rule closes only where base's did). Re-measured on the integrated
+  tree, with one close per waiting connection (the same sweep, base and
+  this tree alternating in one session, two rounds each; base the kit's
+  baseline built with rustc 1.89, this tree built with 1.99.1; load
+  1.7–3.4): `thread_num` 30, 1–16 clients: forced closes 32.5–38.3 % → 0,
+  `BrokenPipe` errors 7–82 per client count → 0, requests per second
+  +1.4–2.4 %, p99 0.38–0.72 ms → 0.28–0.45 ms. Saturated pool (8 workers;
+  4, 8, 16, 24 clients): forced closes 32.4–32.8 %, 32.4–33.3 %,
+  39.7–41.8 %, 49.1–50.5 % → 0 %, 10.5–11.8 %, 34.9–39.0 %, 53.5–54.6 %
+  (the tree before responses counted their workers leaving: 0 %,
+  13.5–15.0 %, 39.6–40.7 %, 54.9–55.2 %), `BrokenPipe` errors 19–24,
+  35–38, 81–83, 122–125 → 0, 3–6, 28–34, 72–73. With 24 clients (three
+  per worker) connections wait all the time, nearly every connection
+  closes for one, and the forced-close rate is a few points above base's,
+  whose idle connections closed without a `Connection: close`
+  (reconnects 5949–6108 → 6448–6584).
 - **`gadd` / `gsub`** (perf-server-cli; `bench.py update`, the kit's
   100 000-triple batch on a copy of the 3049 MiB on-disk database, load
   1–3): default `gadd` 21.8–23.4 s and 2092 MiB peak RSS → 16.3–16.7 s and
