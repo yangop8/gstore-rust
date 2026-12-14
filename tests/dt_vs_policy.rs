@@ -7,7 +7,9 @@
 //!
 //! - `Auto` (the default) answers exactly what `Tree` (the tree for every
 //!   subject variable, the behaviour before the policy) answers, rows in the
-//!   same order; `Off` (no tree) gives the same answers (compared as
+//!   same order (these graphs are far below the seed limit, so `Auto`
+//!   declines only the seeds of one-pattern variables, which keep the plan);
+//!   `Off` (no tree) gives the same answers (compared as
 //!   multisets: a different candidate set may change the plan, hence the
 //!   order of solutions without `ORDER BY`; with `ORDER BY` in order too);
 //! - the policy's decisions are deterministic (the same counts for the same

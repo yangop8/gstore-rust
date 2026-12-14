@@ -265,7 +265,7 @@ pub(crate) fn optimize_until(
     // Beyond that the exact DP is infeasible: build a greedy order and then
     // refine it with bounded 2-opt local search (cheaper, better-than-greedy
     // plans for 15–30-pattern conjunctive queries) instead of using raw greedy.
-    if n > LEFTDEEP_DP_LIMIT || num_vars > 64 {
+    if !exact_search(n, num_vars) {
         return ExecPlan {
             order: greedy_2opt_until(plans, store, candidates, num_vars, stop),
             tree: None,
@@ -295,6 +295,56 @@ pub(crate) fn optimize_until(
     };
 
     ExecPlan { order, tree }
+}
+
+/// Whether [`optimize_until`] plans a BGP of `n` patterns, in a query of
+/// `num_vars` variables, with the exact DP (else greedily, then 2-opt).
+fn exact_search(n: usize, num_vars: usize) -> bool {
+    n <= LEFTDEEP_DP_LIMIT && num_vars <= 64
+}
+
+/// Where a variable occurs in a BGP, for [`plan_reads_candidates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Occurrence {
+    /// The patterns with the variable in their subject or object slot.
+    pub(crate) patterns: usize,
+    /// The subject and object slots it occupies (`?x p ?x`: two in one
+    /// pattern) — its degree in the greedy planner's query graph.
+    pub(crate) slots: usize,
+}
+
+/// Whether the plan [`optimize_until`] chooses for a BGP of `n` patterns,
+/// in a query of `num_vars` variables, can depend on the candidate set of a
+/// variable occurring as `var` says; `join_node` tells whether some
+/// variable of the BGP occupies two or more subject/object slots. `false`:
+/// the plan is the same whether that variable has a set, which set, or
+/// none (`VsPolicy::Auto` then declines to seed it):
+///
+/// * a single pattern needs no search;
+/// * the exact search (the DPs) reads a set only as the variable's
+///   distinct-value estimate where two disjoint sub-plans join on it —
+///   only for a variable of two or more patterns;
+/// * the greedy planner (`planner::plan`) reads the sets of its nodes
+///   only — the variables of two or more subject/object slots, or every
+///   subject/object variable when no variable has two — and its 2-opt
+///   refinement, like the DPs, the estimates of variables two patterns
+///   share.
+///
+/// Keep in step with the planners: a set read anywhere else must make
+/// this `true`.
+pub(crate) fn plan_reads_candidates(
+    n: usize,
+    num_vars: usize,
+    var: Occurrence,
+    join_node: bool,
+) -> bool {
+    if n <= 1 {
+        false
+    } else if exact_search(n, num_vars) {
+        var.patterns >= 2
+    } else {
+        var.slots >= 2 || !join_node
+    }
 }
 
 /// Per-BGP cost inputs: pattern cardinalities, per-pattern join-variable bitmasks
