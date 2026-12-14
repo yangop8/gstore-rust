@@ -25,16 +25,18 @@
   bump the pool's generation and empty the pool, so no scan starts on a
   view older than the last change. An iterator is tagged with the
   generation read before it was created; one given back with an older tag —
-  also by a scan that raced an invalidation — is dropped, never leased. The
+  also by a scan that raced an invalidation — is dropped, never leased, and
+  so is one whose scan failed a read (a damaged block, an I/O error). The
   pool keeps at most 64 idle iterators (one given back to a full pool is
   dropped), and every pooled scan first retires the idle iterators created
   more than one second ago. Known effect: between writes an idle iterator
   pins the RocksDB version it was created on, so table files compaction has
-  replaced stay on disk until the next write, close, or pooled scan more
-  than a second after that iterator's creation. Round 1 also saw a higher
-  end-of-run server RSS on RocksDB with the pool (cause not established);
-  in this round's runs the end-of-run RSS was not higher than the base's
-  (figures under "Measured numbers").
+  replaced stay on disk until the pool is next emptied (any of the changes
+  above, or close) or a pooled scan runs more than a second after that
+  iterator's creation. Round 1 also saw a higher end-of-run server RSS on
+  RocksDB with the pool (cause not established); in this round the
+  end-of-run RSS was the base's within 0.1 % in two comparisons and 1–2 %
+  (27–51 MiB) higher in two (figures under "Measured numbers").
 - Query performance (Stream mode): the out-of-core dictionary now
   remembers keys its `*2id` trees do not hold — typically a value a query
   computes per row (`BIND`, a function's answer) and turns into an id — in
@@ -43,12 +45,19 @@
   generation it was read at (read under the pager's read guard): any page
   write (a term interned by any path, a triple written) and any rolled-back
   operation invalidates it, so a term written since is never reported
-  absent. Interning neither probes nor fills the cache.
+  absent. Interning neither probes nor fills the cache. Admission: while a
+  space's cache has room every absence is cached; once it is full (within
+  one shard's share of its budget) an absence is cached only on its key's
+  second miss since the space's doorkeeper (a 64 Ki-bit first-sighting
+  filter, cleared when half full) was last cleared — so a query whose
+  computed keys are all different does not pay an insert and an eviction
+  per row (without it such a query was 9–12 % slower than the base).
 - Memory budget (Stream mode): the dictionary's string → id share of
   `dict_cache_mb` (one fifth, 16 MiB of the default 80) is now split three
   to one between found keys (12 MiB) and absent keys (4 MiB); the absent
   share is divided per space (literals three quarters, entities and
-  predicates an eighth each). The total is unchanged.
+  predicates an eighth each). The total is unchanged; the three
+  doorkeepers add a fixed 24 KiB (8 KiB per space) outside it.
 - `CacheStats` (`Dictionary::cache_stats`): on an out-of-core dictionary
   `key_entries`, `key_bytes` and `key_budget` cover both key caches (found
   and absent keys); `evictions` includes the absent-key cache's;
@@ -80,6 +89,22 @@
   including a failed intern's rollback and an intern by the store sharing
   the pager; an absence read before a racing write not cached past it;
   interning leaves the cache alone).
+- New tests (review): in `src/backend/rocks.rs`, random insert and delete
+  runs (up to 700 keys of one `(s, p)`, 300 of one `(p, o)`, whole
+  subjects) with flushes, every list a query reads compared in order with
+  the in-memory store after each step (at least 50 resumed scans); six
+  reader threads sharing one store; a damaged table-file block read
+  through pooled iterators (only the scans that reach it fail, the same
+  ones twice, and their iterators leave the pool); SPARQL over resumed
+  pooled scans — nested `OPTIONAL`, `UNION` branches leaving a variable
+  unbound, `VALUES` with unknown terms, a literal and an IRI of the same
+  text, predicate variables, named graphs, `DISTINCT`, `ORDER BY` ties with
+  `LIMIT`/`OFFSET`, `ASK`, `EXISTS`, `GROUP BY` — against the in-memory
+  store with top-k on and off, through deletions in memtables, table files
+  and rolled-back and committed transactions. In `src/dict/cache.rs`, a
+  full absent-key cache admits a key on its second miss only; in
+  `src/kvstore/disk_dict.rs`, readers caching absences while another
+  backend on the same pager interns the keys never miss an interned key.
 
 ## GAP_PLAN status line
 none
@@ -92,126 +117,122 @@ none
   and the "有界缓存" bullet (`TermCache` / `KeyCache`, 16 MiB): the key
   budget is now `KeyCache` 12 MiB + absent-key cache 4 MiB (by default),
   the absent-key cache follows the pager's write generation (any page write
-  or rollback empties it), and `intern` does not use it.
+  or rollback empties it), `intern` does not use it, and once full it
+  admits an absence on the key's second miss only (doorkeeper, 8 KiB per
+  space outside the budget).
 - docs/STORAGE_BACKEND.md, RocksDB "读" bullet ("有界的 raw iterator 扫描"):
   prefix scans of the triple orderings and the `stats` CF lease pooled,
   unbounded iterators with a skip limit of 256 (resume on a bounded
   iterator after `Incomplete`); whole-column-family scans (`iter_all`) and
   the other column families' scans still take a fresh iterator, as before;
-  the invalidation and retirement rules and the pinning effect as in the
-  Changelog bullets above.
+  an iterator whose scan failed a read is dropped; the invalidation and
+  retirement rules and the pinning effect as in the Changelog bullets
+  above.
 - docs/DEPLOY.md (RocksDB operations): disk space — between writes, table
   files that compaction replaced can stay on disk while an idle pooled
   iterator pins them (released by the next write, close, or a pooled scan
   more than one second after that iterator's creation).
 
 ## Measured numbers
-Machine: 4 CPUs, shared with other agents' builds, tests and benchmark runs
-throughout (load average 1–9 at the runs below; each figure's load is in
-its devcheck output). Tool: the kit's `devcheck.py` (one server per run,
-warm medians, every answer checked against the kit's expected answers: no
-run below had a mismatch or an error). Base: `f585d65` and branch: this
-package's code, both built the same way in this session (`cargo +1.99.1
-build --release --locked -p gstore --bins --features rocksdb`); the kit's
-own 1.89 baseline binaries were measured only for reference (RocksDB q06
-2868 ms, q08 3334, q17 5106, q12 713; Stream q08 1697, q17 2102). Times are
-warm medians in ms, base → branch.
+Tool: the kit's `devcheck.py` (one server per run, query cache off, warm
+medians, every answer checked against the kit's expected answers: no run
+below had a mismatch or an error). Machine: 4 CPUs, shared with other
+agents' jobs (each figure's load average is in its devcheck output; noted
+below). Times are warm medians in ms, base → branch.
 
-RocksDB, targeted queries, two pairs (base first; `devcheck BIN q06 q08 q09
-q12 q14 q17 q18 q20 a01 a04 x02 x06 x07 x08 x10 x11 --rocks --warm 3`; pair
-1 base at load 8.6, branch at 3.6; pair 2 both at about 1):
+**Review re-measurement (the final code, 2026-12-14).** Base: `f585d65`,
+branch: this package's final code, both built in the same session with
+`cargo +1.99.1 build --release --locked -p gstore --bins --features
+rocksdb` (rustc 1.99.1); the kit's 1.89 baseline binaries
+(`/home/user/imdb-bench/bin-baseline`, outside the repository) were run in
+the same sessions for reference.
 
-| query | pair 1 | pair 2 |
-|---|---|---|
-| q06 | 2817 → 1405 (2.00×) | 2649 → 1368 (1.94×) |
-| q08 | 3236 → 1849 (1.75×) | 3093 → 1860 (1.66×) |
-| q14 | 1593 → 989 (1.61×) | 1404 → 992 (1.42×) |
-| q17 | 5122 → 2811 (1.82×) | 4580 → 2879 (1.59×) |
-| q18 | 2512 → 1197 (2.10×) | 2380 → 1200 (1.98×) |
-| x02 | 2471 → 1096 (2.25×) | 2241 → 1133 (1.98×) |
-| x06 | 1506 → 697 (2.16×) | 1470 → 709 (2.07×) |
-| x07 | 437 → 213 (2.05×) | 428 → 210 (2.04×) |
-| q09 | 22.9 → 20.6 | 23.1 → 19.8 |
-| q12 | 688 → 655 | 619 → 639 |
-| q20 | 0.861 → 0.600 | 0.698 → 0.830 |
-| a01 (full scan) | 3472 → 3381 | 3385 → 3363 |
-| a04 (full scan) | 3618 → 3380 | 3325 → 3490 |
-| x08 | 16745 → 15823 | 15635 → 15610 |
-| x10 (full scan) | 11892 → 10547 | 10381 → 10385 |
-| x11 | 6003 → 5540 | 5352 → 5308 |
+RocksDB, targeted (`devcheck BIN q06 q08 q14 q17 q18 x02 x06 x07 q12 a01
+--rocks --warm 3`, branch then base, load 1.0): q06 2684 → 1437 (1.87×),
+q08 3200 → 1869 (1.71×), q14 1537 → 943 (1.63×), q17 4732 → 2818 (1.68×),
+q18 2406 → 1159 (2.08×), x02 2227 → 1109 (2.01×), x06 1406 → 711 (1.98×),
+x07 423 → 209 (2.02×); q12 667 → 654 and a01 (`ASK { ?s ?p ?o }`, a
+whole-store scan, not pooled) 3503 → 3636: equal within the run-to-run
+spread. End VmHWM / VmRSS: base 2461.0 / 2137.2 MiB, branch 2461.1 /
+2137.4 MiB. An earlier session of the same set (the code before the
+review's two changes, which do not touch the successful scan path;
+alternating base, branch, 1.89 baseline, branch, base at load 1–2) gave
+the same picture (q06 2714 / 2555 → 1367 / 1445, 1.89 baseline 2661; q17
+4486 / 4513 → 2790 / 2760, 1.89 baseline 4637) with end VmHWM / VmRSS
+base 2458.8 / 2135.2 and 2457.9 / 2134.1 MiB, branch 2509.6 / 2185.7 and
+2484.9 / 2161.2 MiB (27–51 MiB higher; cause not established).
 
-End of run, server VmHWM / VmRSS: base 7213.6 / 4156.2 and 7215.2 / 4158.1
-MiB, branch 7214.3 / 4157.1 and 7191.9 / 4134.5 MiB.
+RocksDB, the q02 shape (`q02 x12 x13`: a director's films, their titles
+and `OPTIONAL` rating; `--rocks --warm 9`, three alternating base/branch
+pairs, load 4 → 1.5): q02 298 / 286 / 273 → 296 / 309 / 297, x12 290 /
+286 / 278 → 318 / 300 / 301, x13 296 / 293 / 278 → 314 / 324 / 305 — the
+branch 5–9 % slower. With glibc's dynamic mmap threshold fixed for both
+builds (`MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072`, two
+pairs, load ~5) the difference was gone: q02 289 / 296 → 295 / 278, x12
+284 / 276 → 301 / 270, x13 285 / 303 → 287 / 295. The RocksDB part of
+these queries is one long scan of a predicate's POS range (on a pooled
+iterator) and a few hundred short scans; long pooled scans are not slower
+elsewhere (q12, a full POS range scan of a larger predicate: 667 → 654). This
+points at allocator behaviour rather than the scans, but the cause is not
+established.
 
-RocksDB, single-predicate scans (long pooled prefix scans) and short
-queries, three pairs (branch first; `--rocks --warm 7`): q07 798 / 809 /
-838 → 793 / 820 / 847; q12 629 / 615 / 651 → 640 / 630 / 606; x05 541 / 576
-/ 525 → 547 / 537 / 582; x13 304 / 349 / 286 → 316 / 310 / 342; q09 22.1 /
-24.8 / 21.3 → 20.4 / 20.1 / 25.0; q20 0.486 / 0.499 / 0.525 → 0.513 / 0.419
-/ 0.462. x12 303 / 327 / 299 → 335 / 315 / 333 (and 316 → 346 in the
-`--all` run below): slower in three of these four comparisons, by 9–11 %,
-the one such query on RocksDB. Its profile (40 gdb stack samples per build)
-is mostly `malloc`/`free` building the join's row index in both builds, the
-RocksDB scan a small share; the same query shape on a synthetic RocksDB
-database (4.5M triples, a gserver per build, 4 alternating rounds) was not
-slower (241 / 244 / 230 / 211 → 216 / 220 / 218 / 235 ms). Not established;
-for a quiet measurement.
+RocksDB `--all` (`devcheck BIN --all --rocks --warm 1`, branch at load
+1.2 then base at load 4–7 while other jobs built): 38 OK each. Faster:
+q06 1.58×, q08 1.68×, q14 1.46×, q17 1.70×, q18 2.03×, x01 1.49×, x02
+1.99×, x06 2.02×, x07 2.01×; every other query within ±12 % (q02 0.89×,
+x12 0.93×, x13 0.91×: the shape above; a03 145260 → 147102, x08 15642 →
+16036, x10 11353 → 10312). End VmHWM / VmRSS: base 7240.8 / 4183.4 MiB,
+branch 7242.0 / 4184.7 MiB.
 
-RocksDB `--all` (`devcheck BIN --all --rocks --warm 1`, one warm run per
-query, branch then base, load 3–4): 38 OK each. Faster: q06 2709 → 1744,
-q08 3212 → 1944, q14 1566 → 1069, q17 4899 → 3116, q18 2503 → 1272, x01
-5.06 → 2.98, x02 2346 → 1198, x06 1469 → 721, x07 426 → 219. Whole-store
-scans: a01 3394 → 3669, a03 147302 → 153358, a04 3616 → 3584, x10 10665 →
-10642. Every other query within ±12 % (q07 0.88×, x12 0.91×, q12 0.92×, x05
-0.91×, x13 0.93×, x08 0.94×; q10 1.11×, x03 1.09×) but the sub-millisecond
-q15 (0.338 → 0.204). End VmHWM / VmRSS: base 7240.3 / 4182.9 MiB, branch
-7239.1 / 4181.5 MiB.
-
-A regression found and fixed in this round: the first version leased a
-pooled iterator for whole-store scans too, through a non-generic scan loop
-(`&mut dyn FnMut` visitor) that compared every key with the empty prefix
-(`bcmp`, a quarter of the profile's samples): RocksDB a01 (`ASK { ?s ?p ?o
-}`) went from 3891 / 3968 / 4059 to 6819 / 7243 / 7355 ms (three
-alternating pairs), and a01, a03, a04, x04, x08, x10 and x11 were
-0.53–0.75× in an `--all` run. The loop is generic and inlined again and
-skips an empty prefix (64aeae6; a01 then 3963 → 4150 and 4646 → 4841 ms),
-and a whole-column-family scan takes a fresh iterator and records no last
-key (6ab154e; the figures above).
-
-Stream mode, targeted queries, two pairs (base first; `devcheck BIN q06 q08
-q09 q12 q17 q20 --mode stream --warm 5`): q06 871 → 873, 856 → 887; q08
-1560 → 1380, 1464 → 1374; q09 7.96 → 7.05, 6.87 → 6.53; q12 398 → 423, 381
-→ 424; q17 1744 → 1876, 1693 → 1790; q20 0.562 → 0.744, 0.579 → 0.764.
-Order control (`q09 q12 q20 q08 --mode stream --warm 20`, branch first, two
-pairs): q08 1284 vs 1498 and 1309 vs 1596 (branch vs base); q12 411 vs 420
-and 367 vs 430; q20 0.358 vs 0.466 and 0.399 vs 0.543; q09 13.7 vs 13.8 and
-13.1 vs 14.9. Three more base-first pairs (`q09 q12 q20 --warm 20`) gave
-q12 393 / 358 / 393 → 438 / 458 / 412 and q20 0.385 / 0.405 / 0.354 → 0.439
-/ 0.384 / 0.357. So the q12 and q20 differences follow the order of the two
-servers in this session, not the build: q12's profile has no dictionary
-frame, and a synthetic Stream database (4.2M triples) gave the same times
-for the same query shape (`COUNT(*)` over one predicate: 420 / 420 / 426 →
-424 / 422 / 414 ms). q08 (a `BIND` computed per row, the absent-key cache's
-case) is faster in every comparison: 1.07–1.29× here, 1.08–1.16× in three
-base-first pairs of round-2's first build (1508 / 1629 / 1747 → 1397 / 1464
-/ 1508), and 2440 → 1900 ms on a synthetic database (6.2M triples) for the
-same shape. q17 was slower in 7 of the round's 8 comparisons, by 1–12 %
-(also with the branch first: 1874 → 2003 in `--all`); its profiles (60
-samples per build) are dominated by `pread` of SPO leaf pages in both
-builds (48 of 59 and 37 of 60 samples), a path the change does not touch,
-and the same query shape on the synthetic database showed no difference
-(6580 / 6420 / 6600 / 6210 → 6510 / 6330 / 6750 / 6500 ms). Not
-established; for a quiet measurement.
+Stream, targeted (`devcheck BIN q06 q08 q12 q17 q20 --sparql S1 --sparql
+S2 --sparql S3 --mode stream --warm 5`, base, branch, base, branch, load
+1.0–1.5). S1–S3 are review shapes over the kit's data, outside the
+repository: S1 binds, for every row of a large string-valued predicate,
+the string with a fixed suffix appended and joins it back to that
+predicate, counting the rows (one look-up of a different absent key per
+row: the absent-key cache's worst case); S2 does the same with a key built
+from a small-domain integer predicate (few distinct absent keys, each
+looked up many times); S3 binds a number computed from an integer
+predicate per row and counts it. q08 1486 / 1477 → 1305 / 1331
+(1.12×), S2 3787 / 3772 → 1608 / 1591 (2.36×), S3 1105 / 1104 → 731 / 722
+(1.52×), S1 7446 / 7363 → 7494 / 7632 (+1–4 %); q06 852 / 838 → 839 /
+854, q12 388 / 376 → 400 / 395, q17 1713 / 1653 → 1707 / 1749, q20 0.623
+/ 0.654 → 0.907 / 0.730: within the spread of the base's own runs (q17
+1586–1713 ms over this session's four base runs; q20 is sub-millisecond).
+Without the review's doorkeeper (the implementation's binary, the same
+session, two pairs, load 1–3) S1 was 6845 / 6914 → 7673 / 7529 (9–12 %
+slower), S2 2.45×, S3 1.5×, q08 1.10–1.14×.
 
 Stream `--all` (`devcheck BIN --all --mode stream --warm 1`, branch then
-base, load 6–9): 38 OK each; q08 1791 → 1389, q09 12.2 → 7.37, q10 165 →
-138; the rest within ±12 % but sub-millisecond single samples (q03 0.297 →
-0.241, q19 0.345 → 0.432, q20 0.865 → 1.12). End VmHWM / VmRSS: base 5440.8
-/ 2383.7 MiB, branch 5451.0 / 2393.5 MiB.
+base, load 1.0 and 1.7): 38 OK each; q08 1496 → 1367, q12 601 → 514, x01
+25.6 → 22.1; the others within ±12 % except single sub-millisecond
+samples (q01, q03, x04) and x03 728 → 852, a05 2.16 → 2.52, which a
+re-check (`x03 x04 q01 q03 a05 q10 --mode stream --warm 7`, two pairs,
+load 1.7–2.8) put level: x03 579 / 566 → 536 / 576, a05 1.25 / 1.36 →
+1.27 / 1.35, x04 0.205 / 0.184 → 0.179 / 0.205. End VmHWM / VmRSS: base
+5444.3 / 2386.9 MiB, branch 5460.3 / 2402.8 MiB (+16 MiB; the absent-key
+cache is at most 4 MiB of it).
 
-Left for a quiet machine: every figure above was taken with other jobs
-running; the RocksDB x12 and Stream q17 differences above are the ones to
-re-check.
+**The implementation's runs (2026-12-13/14, before the review).** Same
+method (base and branch built with rustc 1.99.1 in one session; load 1–9).
+RocksDB targeted, two pairs: q06 2817 → 1405 and 2649 → 1368, q08 3236 →
+1849 and 3093 → 1860, q14 1593 → 989 and 1404 → 992, q17 5122 → 2811 and
+4580 → 2879, q18 2512 → 1197 and 2380 → 1200, x02 2471 → 1096 and 2241 →
+1133, x06 1506 → 697 and 1470 → 709, x07 437 → 213 and 428 → 210; q12,
+q20, a01, a04, x08, x10, x11 level. RocksDB `--all`: 38 OK each, end
+VmHWM / VmRSS base 7240.3 / 4182.9 MiB, branch 7239.1 / 4181.5 MiB. Stream
+q08 1.07–1.29× faster in every comparison; Stream `--all` 38 OK each.
+
+A regression the implementation found and fixed: its first version leased
+a pooled iterator for whole-store scans too, through a non-generic scan
+loop (`&mut dyn FnMut` visitor) that compared every key with the empty
+prefix (`bcmp`, a quarter of the profile's samples): RocksDB a01 (`ASK {
+?s ?p ?o }`) went from 3891 / 3968 / 4059 to 6819 / 7243 / 7355 ms (three
+alternating pairs), and a01, a03, a04, x04, x08, x10 and x11 were
+0.53–0.75× in an `--all` run. The loop is generic and inlined again and
+skips an empty prefix (64aeae6), and a whole-column-family scan takes a
+fresh iterator and records no last key (6ab154e): a01 is level since
+(3498 / 3406 → 3382 / 3330 and 3503 → 3636 in the review's sessions).
 
 ## Requests/Not yet
 - Not met / not contained here: RocksDB q12 (`SELECT (COUNT(*) …)` over one
@@ -238,6 +259,16 @@ re-check.
 - The pool's `created` / `reused` / `resumed` counters are test-only (no
   API); exposing them (e.g. in server stats) would be an API addition left
   for later.
-- To re-check on a quiet machine: RocksDB x12 and Stream q17, the two
-  queries that were slower in most comparisons of this round (by up to
-  11 % and 12 %) without a cause found (see "Measured numbers").
+- To re-check on a quiet machine: RocksDB q02, x12 and x13 were 5–9 %
+  slower than the base in the review's three alternating pairs and level
+  with glibc's mmap threshold fixed for both builds; the cause (allocator
+  behaviour around the pooled iterators' pinned blocks is the likeliest)
+  is not established (see "Measured numbers"). Stream q17, which the
+  implementation measured up to 12 % slower, was level in the review's
+  four runs.
+- RocksDB end RSS was the base's within 0.1 % in two comparisons and
+  27–51 MiB higher in two; idle pooled iterators keep the data blocks
+  and the store state (memtables, files) they were created on until they
+  are retired, but whether that is the difference was not established.
+- The absent-key cache's doorkeepers (3 × 8 KiB) are outside the
+  `dict_cache_mb` budget; making them part of it is left for later.
