@@ -2,7 +2,7 @@
 
 > Phase 6(`docs/PHASE6_PLAN.md`)的测量记录:方法、数据生成器与 UBA / WatDiv 的区别、测量规程、闸门与阈值、基线的 bless 规则、最终结果、退出闸门 G1–G7 的判定,以及与上游 gStore 的对比和它的限制。命令与选项的完整说明在 [`bench/README.md`](../bench/README.md)。
 >
-> 数字的出处:标记 `<!-- gstore-bench report ARGS -->` … `<!-- /gstore-bench report -->` 之间的表格由 `gstore-bench report ARGS` 从提交的 `bench/results/*.json` 生成,不要手改(`gstore-bench report --update docs/BENCHMARKS.md` 重新生成,`--check` 校验);其余数字或者出自这些文件,或者出自某个工作包的"安静测量阶段"(quiet stage:空闲的参考机,同一会话里测基线与分支),逐处注明。各包的测量记录已并入 `CHANGELOG.md` 的 Phase 6 一节。第 10 节是之后 IMDb 基准后续(查询性能)的整体测量:工具包在仓库之外,数字出自它的 `devcheck.py`,不来自 `bench/results`。
+> 数字的出处:标记 `<!-- gstore-bench report ARGS -->` … `<!-- /gstore-bench report -->` 之间的表格由 `gstore-bench report ARGS` 从提交的 `bench/results/*.json` 生成,不要手改(`gstore-bench report --update docs/BENCHMARKS.md` 重新生成,`--check` 校验);其余数字或者出自这些文件,或者出自某个工作包的"安静测量阶段"(quiet stage:空闲的参考机,同一会话里测基线与分支),逐处注明。各包的测量记录已并入 `CHANGELOG.md` 的 Phase 6 一节。第 10 节是之后 IMDb 基准后续(查询性能)的整体测量:工具包在仓库之外,数字出自它的脚本(`devcheck.py`、`bench.py`、`ka_sweep.py`、`ask_check.py`),不来自 `bench/results`。
 
 ## 1. 方法
 
@@ -436,3 +436,27 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 | e4 | 747 → 55824 → 2096 | 1237 → 17596 → 2629 |
 
 交替复测(base、修复后、base、修复后;Stream `--warm 9`,Materialize `--warm 5`;负载 0.9–1.0):Stream a02 3.18 / 3.27 → 2.25 / 3.17,e1 0.962 / 0.838 → 0.918 / 1.73,e2 7.89 / 8.74 → 8.76 / 11.4,e3 115 / 123 → 123 / 129,e4 1264 / 1303 → 1278 / 1267;Materialize a02 26.8 / 27.6 → 20.2 / 21.5,e1 1.48 / 1.65 → 1.69 / 1.51,e2 22.3 / 21.5 → 18.7 / 21.1,e3 190 / 190 → 202 / 199,e4 3132 / 3566 → 3220 / 3062。与 base 持平,上表一次运行里 e2、e4 的差距没有重现。a02 把收益还了回去(遍历本可在第一个解就停,种子却照样被列举),但不慢于 base:接受的代价(`CHANGELOG.md`,"Accepted trade-offs";`docs/REFACTOR_BACKLOG.md` K.1)。
+
+### 10.1 同编译器复测(2026-12-14)
+
+集成头推送之后,另一个会话把 base(`f585d65`)和 head(`9f80b46`)完整重测了一遍:两边都用 rustc 1.89.0 以 `--release --features rocksdb` 构建,2026-12-14 13:10–14:31 UTC,机器上没有其他作业。每种布局每边一次 `--all --warm 5`(工具包的 `bench.py`,先后顺序按布局交替),除 ask-check 外启动前把库文件读进 page cache,查询缓存关闭,`thread_num` 30。数据、查询常量和机器都与第一次 IMDb 报告不同,所以不能与它比;与 §10 的集成表(06:03–06:31 UTC 的运行)和其后的复审修复测量也是不同的会话,只宜比较同一次运行里的 base 与 head。汇总:
+
+| 布局 | 热中位数之和 base → head | 倍数 | 单查询比值的几何平均 | 快 ≥ 2× / ≥ 10× | 答案 OK base / head | 结束时 VmHWM base → head |
+|---|---:|---:|---:|---:|---|---:|
+| 快照 | 62.5 s → 6.0 s | 10.5× | 35.44× | 28 / 20 | 38/38 / 38/38 | 9634 → 4079 MiB |
+| 磁盘 Stream | 122.6 s → 10.2 s | 12.1× | 22.72× | 26 / 19 | 38/38 / 38/38 | 7497 → 1105 MiB |
+| 磁盘 Materialize | 59.7 s → 5.9 s | 10.2× | 22.22× | 24 / 17 | 38/38 / 38/38 | 9262 → 3328 MiB |
+| RocksDB | 265.2 s → 15.0 s | 17.7× | 27.34× | 24 / 17 | 38/38 / 38/38 | 8926 → 3153 MiB |
+
+集成时的计数(上文汇总里 Stream 27 条、Materialize 26 条快 2 倍以上;`CHANGELOG.md` 集成表的 ≥ 2× / ≥ 10× 是 27 / 20 与 26 / 17)测于集成复审修 a02 之前。修复后 a02 在 Stream 上是 1.60×、Materialize 上 1.10×:Stream 的差别全在 a02(集成表 11.6×);Materialize 只算 a02(157×)会是 25 / 16,复测是 24 / 17,因为 q18 降到 2× 以下(2.12× → 1.75×)、a05 升过 10×(4.08× → 10.5×),这两处是会话差异。
+
+- 并发(`bench.py`,8 个 keep-alive 客户端各 500 个请求,另有 1 个每次新建连接的客户端):forced close Stream 81.8% → 0,快照 75.7% → 0;吞吐 2.03×、1.82×。
+- keep-alive sweep(`ka_sweep.py`,Stream,1–16 个客户端,两轮):`BrokenPipe` base 306 个(31 000 次请求)→ head 0;head 的 forced close 处处为 0,p99 0.450–0.591 ms(base 0.457–0.834,10 格里 7 格低于 base)。
+- ask-check(`ask_check.py`,a01–a05,每种布局新起一个服务器):Stream 结束时 VmHWM 694 → 50 MiB(快照 2859 → 2531,RocksDB 1559 → 1038;起点 2531、11、1038 MiB)。
+- 磁盘库默认模式的 `gadd` / `gsub`(`bench.py`,10 万条,单次):gadd 25.9 s / 2096 MiB → 18.5 s / 63 MiB,gsub 36.0 s / 2253 MiB → 24.9 s / 58 MiB。head 的 Stream 模式不顺带重建过期的 `vstree.kv`,重建推迟到下一次 Materialize 模式打开(或带 `vstree_on_open` 的 Stream 打开),这部分代价不在数字里:base 的 gsub 让库增大 3.1 MiB,峰值 RSS 比它的 gadd 高 157 MiB(`CHANGELOG.md`)。
+- RocksDB 的写入与 `gbuild`(`bench.py`;隔离复测,顺序 base、head、head、base):gadd 7.50 / 7.73 → 7.23 / 7.07 s,gsub 7.53 / 7.65 → 7.55 / 7.98 s,峰值 RSS 两边都是 1059–1064 MiB;gbuild 115.4 / 103.5 → 112.1 / 103.8 s,持平(单次复测里看似变慢的 106.2 → 113.2 s 是单次噪声加时间漂移)。快照与磁盘的 gbuild(单次)150.1 → 148.6 s、102.6 → 93.7 s,峰值 RSS 与库大小两边相同。
+
+隔离复测(`devcheck.py`,14:36–15:35 UTC,138 次运行,逐个执行,答案全部 OK)的结论:
+- 热中位数上真正变慢的只有快照 x02 51.2 → 127.9 ms(0.40×)和 x07 37.7 → 46.0 ms(0.82×),各 4 组交替全部更慢,即接受的代价(K.1)。磁盘上 x02 / x07 / x06 的残留开销,这次的单次运行分辨不了,以上文的交替测量为准。
+- 单次复测里另外 13 个慢 10% 以上的亚毫秒点,每边 3–11 次交替运行后都是噪声(RocksDB 只有每边 3 次);Materialize 的 q01、q15 有约 15–20 µs 的倾向(0.135 → 0.149、0.126 → 0.147 ms,11 组交替),统计上不显著。
+- 大查询之后,同一 worker 线程上接下来的 1–3 个请求会有 glibc malloc 停顿,逐次减弱;不影响 `--all` 顺序的热中位数,但同一线程上之后的大查询也会变慢:磁盘 Stream 上某段历史之后紧跟 x03 的请求 head 77–98 ms、base 0.90 ms;x09 之后 head 51–57 ms、base 9–11 ms。数字、成因与修法见 `docs/REFACTOR_BACKLOG.md` K.9,可选的 glibc 设置见 `docs/DEPLOY.md`。

@@ -13,13 +13,35 @@ and merged after them; Phase 4 (reasoning rules and PFN functions) was
 developed from the Phases 0–3 head and merged after Phase 5; Phase 6 (scale
 and performance) was developed on the merged Phases 0–5. A review-fix
 campaign then fixed the findings of a code review of the Phase 6 tree,
-dependency security updates followed it, and a follow-up to an IMDb
-benchmark then made the slow query and server paths it found faster. That
-follow-up comes first below, followed by the dependency security updates,
-the campaign, Phase 6 and the CI notes. Then the
+dependency security updates followed it, a follow-up to an IMDb
+benchmark then made the slow query and server paths it found faster, and a
+serde_json security update followed that. The serde_json update comes first
+below, followed by the IMDb follow-up, the earlier dependency security
+updates, the campaign, Phase 6 and the CI notes. Then the
 integration sections record what joining the earlier phases changed, newest
 first, and the remaining ones each phase, newest first (Phase 5, then
 Phase 4, …).
+
+### Dependency security update: serde_json (after the IMDb benchmark follow-up)
+
+`cargo audit` (packaging.yml's non-blocking RustSec job) reported three
+vulnerabilities, all in serde_json 1.0.150. `Cargo.lock` now locks 1.0.157
+and changes nothing else: 1.0.157 declares `rust-version` 1.71, below the
+MSRV (1.89), and needs no crate the lock does not already hold. There is no
+API, configuration or on-disk format change.
+
+- **serde_json** 1.0.150 → 1.0.157: RUSTSEC-2026-0659 ("Deserialization of
+  `bool` in a map key can produce non-UTF-8 error message"; fixed in
+  1.0.156), RUSTSEC-2026-0649 ("Deserializing RawValue from Map skips JSON
+  validation"; fixed in 1.0.157) and RUSTSEC-2026-0650 ("Parsing Value from
+  untrusted input can overflow stack"; fixed in 1.0.157). Only the gnlqa and
+  gstore-bench workspace members use it (gnlqa also through `ureq`'s `json`
+  feature); the gstore crate — the library, `gserver` and the command-line
+  tools — does not link it. `gnlqa/Cargo.toml` and `bench/Cargo.toml` now
+  require 1.0.157.
+- Still reported, as an allowed warning that does not fail the job:
+  `bincode` 1.3.3 is unmaintained (RUSTSEC-2025-0141, no fixed release);
+  recorded in `docs/REFACTOR_BACKLOG.md` (J.14).
 
 ### Query performance (IMDb benchmark follow-up)
 
@@ -275,6 +297,16 @@ run. Sum of the 38 warm medians, base → head, and the server's peak RSS:
 | on-disk, Materialize | 49.9 s → 4.97 s | 7796 → 2977 MiB | 26 | 17 |
 | RocksDB | 207.7 s → 12.4 s | 7203 → 2521 MiB | 24 | 17 |
 
+The on-disk counts were measured before the integration review's a02 fix
+(an `ASK` / `EXISTS` seed priced like any other, below; a02 then gives
+its gain back on an out-of-core tree): after it, a02 is 1.60× on Stream
+and 1.10× on Materialize (same-compiler re-benchmark, `docs/BENCHMARKS.md`
+§10.1), which makes Stream 26 / 19 — the whole difference is a02, 11.6× in
+the table above. On Materialize a02 (157× in the table) alone would make
+25 / 16; the re-benchmark gave 24 / 17 because q18 fell below 2× (2.12× →
+1.75×) and a05 rose above 10× (4.08× → 10.5×), differences between the
+sessions.
+
 For example (snapshot, base → head): q05 3519 → 1.89, q11 6501 → 601,
 q12 390 → 0.201, q17 828 → 57.2, a03 6898 → 0.180, x08 11466 → 0.254,
 x09 6541 → 1686, x10 6753 → 897 ms; RocksDB q06 2477 → 150, q17 4343 →
@@ -439,7 +471,12 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   baseline built with rustc 1.89, this tree built with 1.99.1; load
   1.7–3.4): `thread_num` 30, 1–16 clients: forced closes 32.5–38.3 % → 0,
   `BrokenPipe` errors 7–82 per client count → 0, requests per second
-  +1.4–2.4 %, p99 0.38–0.72 ms → 0.28–0.45 ms. Saturated pool (8 workers;
+  +1.4–2.4 %, p99 0.38–0.72 ms → 0.28–0.45 ms. (The same-compiler
+  re-benchmark — both sides built with rustc 1.89, `thread_num` 30, at most
+  16 kept-alive clients, so the pool was not saturated — gave this tree p99
+  0.450–0.591 ms, below base's 0.457–0.834 ms in 7 of 10 cells, and
+  reproduced 0 % forced closes and 0 errors at every client count;
+  `docs/BENCHMARKS.md` §10.1.) Saturated pool (8 workers;
   4, 8, 16, 24 clients): forced closes 32.4–32.8 %, 32.4–33.3 %,
   39.7–41.8 %, 49.1–50.5 % → 0 %, 10.5–11.8 %, 34.9–39.0 %, 53.5–54.6 %
   (the tree before responses counted their workers leaving: 0 %,
@@ -454,7 +491,15 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   1–3): default `gadd` 21.8–23.4 s and 2092 MiB peak RSS → 16.3–16.7 s and
   59 MiB; `gsub` 29.6–32.8 s and 2249 MiB → 18.7–19.5 s and 53–54 MiB. A
   400 000-triple batch: Stream `gadd` 71.8 s / 91 MiB, `gsub` 86.4 s / 62
-  MiB, against Materialize 77.8 s / 2092 MiB and 89.8 s / 2288 MiB.
+  MiB, against Materialize 77.8 s / 2092 MiB and 89.8 s / 2288 MiB. Part
+  of `gsub`'s saving is deferred work: a Stream-mode `gadd` / `gsub` does
+  not rebuild a stale `vstree.kv` (behaviour change above), so the rebuild
+  moves to the next Materialize-mode open — the next `gserver` start (its
+  default `disk_query_mode` is `memory`) or `gquery` run, for example — or
+  a Stream-mode open with `vstree_on_open`, and its cost is in none of
+  these numbers. In the re-benchmark (`docs/BENCHMARKS.md` §10.1) base's
+  `gsub` grew the database by 3.1 MiB and peaked 157 MiB above its `gadd`;
+  the head's left the size unchanged.
 
 #### Accepted trade-offs
 
@@ -534,6 +579,19 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   one session, 566 → 572 in another; the integrated tree against the kit's
   baseline (same compiler, warm 9, two alternating pairs) Stream 461 / 451
   → 494 / 478 ms, Materialize 272 / 271 → 284 / 286 ms (+5–7 %).
+
+#### Known issue
+
+- **A stall in glibc's allocator after a very large query** (not fixed):
+  the first one to three requests a worker thread serves after a very
+  large query (a big `OPTIONAL` count, a `GROUP BY`) can take tens of
+  milliseconds, less each time — most likely glibc deferring the merge of
+  the small per-solution blocks it freed; the benchmark's warm medians are
+  not affected. On-disk Stream, first run of x04: 77–98 ms after x03 with
+  a particular history (base 0.90 ms), 51–57 ms after x09 (base 9–11 ms).
+  Two optional glibc settings cure the first case and at most halve the
+  second (`docs/DEPLOY.md`, Operations); details and the proposed fix:
+  `docs/REFACTOR_BACKLOG.md` K.9.
 
 #### Tests
 

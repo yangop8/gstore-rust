@@ -1146,6 +1146,45 @@ settings `TaskConfig::callback_workers`, default 2,
 task of the running server are removed by the retention sweep (see
 [Downloads and exports](#downloads-and-exports)).
 
+### Latency after very large queries (glibc malloc)
+
+After a very large query (a big `OPTIONAL` join counted, a `GROUP BY` over
+millions of solutions), the first one to three requests the same worker
+thread serves can take 25–100 ms instead of about a millisecond, less each
+time. `/status` is not affected, and a query repeated right away soon
+returns to normal; a large query that follows another one on the same
+worker can itself run slower (in the benchmark a large `OPTIONAL` count
+took 730–780 ms after a large `GROUP BY` instead of about 480–490 ms). The
+cause is most likely glibc's allocator merging the many small blocks the
+query freed (strong evidence, not proof:
+[`docs/REFACTOR_BACKLOG.md`](REFACTOR_BACKLOG.md) K.9, not fixed yet). Two
+glibc settings, read from the `gserver` process's environment (there is no
+`conf.ini` key), help:
+
+* `GLIBC_TUNABLES=glibc.malloc.mxfast=0` or `MALLOC_ARENA_MAX=1` removed
+  the stall that follows a large `OPTIONAL` count after a particular
+  earlier history (77–98 ms → 1.4–3.1 ms) but only roughly halved the one
+  right after a large `GROUP BY` (51–57 → 23–25 ms), and helped little
+  when another large query ran in between.
+* `MALLOC_ARENA_MAX=1` makes all workers share one malloc arena; its effect
+  on concurrent throughput was not measured (it lowered one run's peak RSS
+  from 1059 to 658 MiB).
+* jemalloc loaded with `LD_PRELOAD` removed both stalls in the same tests
+  but made another query shape about 3× slower: measure your own workload
+  before adopting it.
+
+With systemd, in a drop-in (`systemctl edit gserver`), then restart the
+service:
+
+```ini
+[Service]
+Environment=GLIBC_TUNABLES=glibc.malloc.mxfast=0
+```
+
+With Docker, add `-e GLIBC_TUNABLES=glibc.malloc.mxfast=0` to the `docker
+run` line (Compose: under `environment:`); `MALLOC_ARENA_MAX=1` is set the
+same way.
+
 ## Command-line tools
 
 The tools work on the databases of their **current directory** (`<name>` is
