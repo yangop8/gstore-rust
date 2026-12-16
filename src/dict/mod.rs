@@ -370,6 +370,14 @@ pub trait DiskTermSource: fmt::Debug + Send + Sync {
     /// e.g. a freed hole or one past the end).
     fn resolve(&self, space: Space, id: u32) -> Result<Option<Arc<str>>>;
 
+    /// [`resolve`](Self::resolve) for a one-off read of many ids (the keys
+    /// of a big sort): the same answer, but a backend with a cache serves a
+    /// hit from it without admitting a miss, so such a read does not leave
+    /// one cached string per id it read (the default resolves).
+    fn resolve_uncached(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
+        self.resolve(space, id)
+    }
+
     /// Intern `key` in `space`, returning its id (existing or new). A
     /// read-only backend refuses (the default).
     fn intern(&self, space: Space, key: &str) -> Result<u32> {
@@ -1915,6 +1923,40 @@ impl Dictionary {
             return None;
         }
         self.resolve(Space::Predicate, id)
+    }
+
+    /// [`term`](Self::term) for a one-off read of many ids (the keys of a big
+    /// sort): an out-of-core backend reads a string its cache does not hold
+    /// without admitting it ([`DiskTermSource::resolve_uncached`]); in memory
+    /// the same borrow. A backend's read error is noted (C2).
+    pub(crate) fn term_uncached(&self, id: EntityLiteralId) -> Option<TermStr<'_>> {
+        self.resolve_uncached(Space::of_id(id), id)
+    }
+
+    /// [`pred`](Self::pred) for a one-off read of many ids (see
+    /// [`term_uncached`](Self::term_uncached)).
+    pub(crate) fn pred_uncached(&self, id: PredId) -> Option<TermStr<'_>> {
+        if id == INVALID_PRED_ID {
+            return None;
+        }
+        self.resolve_uncached(Space::Predicate, id)
+    }
+
+    /// [`resolve`](Self::resolve) through the backend's
+    /// [`resolve_uncached`](DiskTermSource::resolve_uncached).
+    fn resolve_uncached(&self, space: Space, id: u32) -> Option<TermStr<'_>> {
+        let Some(b) = &self.backing else {
+            return self.mem_resolve(space, id).map(TermStr::Borrowed);
+        };
+        if id == INVALID_ENTITY_LITERAL_ID {
+            return None;
+        }
+        b.resolve_uncached(space, id)
+            .unwrap_or_else(|e| {
+                note_read_error(format_args!("dictionary {} id {id}: {e}", space.name()));
+                None
+            })
+            .map(TermStr::Shared)
     }
 
     /// [`term`](Self::term), with a backend's read error returned.

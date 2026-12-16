@@ -828,3 +828,100 @@ fn the_group_heap_is_used_exactly_when_it_pays() {
         );
     }
 }
+
+/// A sort of `BULK_SORT_ROWS` rows or more over an out-of-core dictionary
+/// decodes its bare variables' keys without caching them (see the module
+/// docs): the dictionary's term cache and the query's id memo gain no entry
+/// per key, where a smaller sort caches them as before. Either way the rows
+/// come in the order the in-memory dictionary gives: by object, subject and
+/// predicate columns, over every kind of term [`objects`] has and terms
+/// drawn per row, with ties.
+#[test]
+fn a_bulk_sort_caches_no_key_and_keeps_the_order() {
+    use crate::kvstore::{DiskDict, DiskStore};
+    let path = std::env::temp_dir().join(format!("gstore_bulk_sort_{}.kv", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("kv.wal"));
+    let n = BULK_SORT_ROWS + 500;
+    let objs = objects();
+    let mut rng = Rng(11);
+    let mut text = String::new();
+    for i in 0..n {
+        let v = rng.below(n / 2);
+        let o = match i % 8 {
+            0 | 1 => objs[rng.below(objs.len())].clone(),
+            2 => typed(&format!("{}", v as i64 - (n / 4) as i64), "integer"),
+            3 => typed(&format!("{v}.5"), "decimal"),
+            4 => Term::Literal {
+                value: format!("w{v}"),
+                datatype: None,
+                lang: Some(["en", "fr"][v % 2].into()),
+            },
+            5 => Term::plain_literal(format!("w{v}")),
+            6 => typed(&format!("20{:02}-01-01T00:00:00Z", v % 100), "dateTime"),
+            _ => ex(&format!("o{v}")),
+        };
+        let line = format!(
+            "<http://ex/s{i}> <http://ex/p{}> {} .\n",
+            i % 3,
+            o.to_ntriples()
+        );
+        text.push_str(&line);
+    }
+    let ds = DiskStore::build_str(&path, 256, &text).unwrap();
+    let eager = ds.dictionary().unwrap();
+    // A new backend each time: its caches start empty.
+    let lazy = || {
+        Dictionary::from_backing(std::sync::Arc::new(
+            DiskDict::open_shared(ds.shared_pager()).unwrap(),
+        ))
+    };
+    // The result, the terms the dictionary cached and the values memoized.
+    let eval = |dict: &Dictionary, q: &str, opts: TopKOptions| {
+        let ev = Evaluator::new(dict, &ds).with_topk_options(opts);
+        let r = ev.evaluate(&parse(q).unwrap()).unwrap();
+        let memoized = ev.memo.borrow().values.len();
+        (r, dict.cache_stats().term_entries, memoized)
+    };
+    let sorts = [
+        // n rows: bulk.
+        "SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?o DESC(?s)",
+        "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY DESC(?p) ?o",
+        "SELECT ?s (COUNT(?o) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?s ORDER BY ?c DESC(?s)",
+        // n / 3 rows, and about 2,700 groups (one per distinct object):
+        // not bulk.
+        "SELECT ?s ?o WHERE { ?s :p1 ?o } ORDER BY DESC(?o) ?s",
+        "SELECT ?o (COUNT(?s) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?o ORDER BY DESC(?c) ?o",
+    ];
+    for q in sorts {
+        let q = format!("{PREFIX}{q}");
+        for opts in [TopKOptions::NONE, TopKOptions::ALL] {
+            let (expected, _, _) = eval(&eager, &q, opts);
+            assert_eq!(eval(&lazy(), &q, opts).0, expected, "{opts:?}: {q}");
+        }
+    }
+    // The sort of `rows` rows keeps one of them: only its term is cached.
+    let first = |rows: usize| {
+        let q = format!(
+            "SELECT ?o WHERE {{ {{ SELECT ?o WHERE {{ ?s ?p ?o }} LIMIT {rows} }} }} \
+             ORDER BY ?o LIMIT 1"
+        );
+        let (expected, _, _) = eval(&eager, &q, TopKOptions::NONE);
+        let (got, cached, memoized) = eval(&lazy(), &q, TopKOptions::NONE);
+        assert_eq!(got, expected, "{rows} rows");
+        (cached, memoized)
+    };
+    let (cached, memoized) = first(BULK_SORT_ROWS);
+    assert!(
+        cached <= 1 && memoized == 0,
+        "bulk: {cached} cached, {memoized} memoized"
+    );
+    let (cached, memoized) = first(BULK_SORT_ROWS - 1);
+    assert!(
+        cached > 1000 && memoized > 1000,
+        "not bulk: {cached} cached, {memoized} memoized"
+    );
+    drop(ds);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("kv.wal"));
+}

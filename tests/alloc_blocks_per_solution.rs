@@ -10,7 +10,9 @@
 //! unsorted-list backlog). These counts are the same on every machine, to
 //! a few blocks (on the disk Stream layout they vary by a few between runs
 //! of the same binary: keep a few hundred blocks of slack on its lines),
-//! so the guard bounds them instead of the stall's time:
+//! so the guard bounds them instead of the stall's time — and the terms a
+//! query adds to an out-of-core dictionary's term cache, which outlive it
+//! (a block each: case B's survivors):
 //!
 //! * (a) `COUNT(*)` over a big OPTIONAL, streamed and materialized
 //!   (`TopKOptions::NONE`): the right side indexed in a `RowIndex`;
@@ -262,10 +264,14 @@ impl Case {
 }
 
 /// The most small blocks a case may hold at once beyond what the thread
-/// held before (`small_peak_extra`), and keep after it (`small_left`).
+/// held before (`small_peak_extra`), and keep after it (`small_left`); the
+/// most terms it may add to the dictionary's term cache (on the disk
+/// Stream layout: an in-memory dictionary has no cache and reports a
+/// constant).
 struct Bound {
     peak: usize,
     left: isize,
+    cached: isize,
 }
 
 /// The bounds, in the data's sizes: N = 20,000 subjects, R = 10,085 right
@@ -275,8 +281,8 @@ struct Bound {
 /// Materialize where they differ; a range where a layout's count varies
 /// between runs) and after each change that tightened it. A bound has
 /// about 2,000 blocks of slack for what is not per solution (the parse,
-/// the plan, the result).
-fn bound(layout: Layout, case: Case, data: &Data) -> Bound {
+/// the plan, the result), and about 100 cached terms.
+fn bound(case: Case, data: &Data) -> Bound {
     let (n, r, e, g, h) = (
         N,
         data.right_rows,
@@ -285,44 +291,55 @@ fn bound(layout: Layout, case: Case, data: &Data) -> Bound {
         data.genre_edges,
     );
     // Kept after a query: its result, and on the disk Stream layout the
-    // terms its decodes added to the dictionary's cache (head: at most 75
-    // in memory and about 120 to 130 on Stream, but G + 68 to G + 72 for
-    // (b) on Stream, which decodes every group's key).
-    let left = |decoded: usize| (decoded + 2000) as isize;
+    // terms its decodes added to the dictionary's cache, which hold a
+    // block each (head: at most 75 in memory and about 120 to 130 on
+    // Stream, but G + 68 to G + 72 for (b) on Stream, which decoded every
+    // group's key into the cache).
+    let left = 2000;
     match case {
         // (a) streamed: the R right rows, one block each. Head 28,099 /
         // 28,104-28,106 / 28,100 (2.8 R: also two blocks per right key in
         // the RowIndex, the key's values and its rows; bound 3 R + 2,000).
         // RowIndex chains (inline keys, one `next` array): 10,135 / 10,142
-        // / 10,136 (R + 50).
+        // / 10,136 (R + 50). No term decoded (none cached, head and S2).
         Case::OptionalStreamed => Bound {
             peak: r * 6 / 5 + 2000,
-            left: left(0),
+            left,
+            cached: 100,
         },
         // (a) materialized: also the N left rows and the joined rows (N,
         // and one more per second `:r`). Head 69,191 (2 N + 2.9 R; bound
         // 2 N + 3 R + 2,000). RowIndex chains: 51,224 (2 N + 1.1 R).
         Case::OptionalMaterialized => Bound {
             peak: 2 * n + r * 6 / 5 + 2000,
-            left: left(0),
+            left,
+            cached: 100,
         },
-        // (b): the E rows of the inner pattern, a group row and a
-        // projected row per group; on Stream also a cached term and a
-        // sort key per group. Head 90,702 / 120,875-120,879 / 90,702
-        // (E + 2.0 G / E + 4.0 G / E + 2.0 G); kept 7 / 15,125-15,129 / 7.
-        Case::TopGroups if layout == Layout::DiskStream => Bound {
-            peak: e + 4 * g + 2000,
-            left: left(g),
-        },
+        // (b): the E rows of the inner pattern, then a group row and a sort
+        // key per group. Head 90,702 / 120,873-120,879 / 90,702 (E + 2.0 G
+        // / E + 4.0 G / E + 2.0 G; bounds E + 2 G + 2,000 and, on Stream,
+        // E + 4 G + 2,000): on Stream the sort decoded each group's key
+        // into the dictionary's term cache and the query's id memo, two
+        // more blocks per group; kept 7 / 15,125-15,129 / 7 (bounds 2,000
+        // and G + 2,000 on Stream), 15,057 terms (G) cached on Stream. A
+        // sort of 4,096 rows or more decodes without caching (S2): Stream
+        // 90,755-90,767 (E + 2 G + 252 to 264, about 60 more than in
+        // memory), kept 62-74, no term cached; one bound for every layout,
+        // and at most 1 % of G terms cached.
         Case::TopGroups => Bound {
             peak: e + 2 * g + 2000,
-            left: left(0),
+            left,
+            cached: (g / 100) as isize,
         },
         // (c): the H rows of the pattern. Head 30,195 / 30,265-30,273 /
-        // 30,195.
+        // 30,195; on Stream its result's 24 terms (GENRES) cached. Since
+        // (b) caches nothing (S2): Stream 30,291-30,298, kept 147-154 (the
+        // term cache's shards, still empty, allocate their first tables
+        // here).
         Case::Histogram => Bound {
             peak: h + 2000,
-            left: left(0),
+            left,
+            cached: (GENRES + 100) as isize,
         },
     }
 }
@@ -352,32 +369,34 @@ fn guard(layout: Layout) {
     let file = scratch.path().join("data.nt");
     std::fs::write(&file, &data.nt).unwrap();
     let mut db = open_layout(layout, &file, scratch.path());
-    let mut measured: Vec<(Case, BlockStats)> = Vec::new();
+    let mut measured: Vec<(Case, BlockStats, isize)> = Vec::new();
     for case in CASES {
         let q = case.query(&data);
         db.set_topk_options(case.options());
+        let before = db.dict().cache_stats().term_entries as isize;
         let (result, stats) = blocks_during(|| db.query(&q));
+        let admitted = db.dict().cache_stats().term_entries as isize - before;
         match result {
             Ok(QueryResult::Select(rs)) => case.check(&data, &rs.rows, layout),
             other => panic!("{layout:?} {case:?}: {other:?}"),
         }
-        measured.push((case, stats));
+        measured.push((case, stats, admitted));
     }
     let mut report = format!(
         "{layout:?}: N {N}, R {}, E {}, G {}, k {}, H {}\n",
         data.right_rows, data.actor_edges, data.groups, data.top_k, data.genre_edges
     );
-    for (case, s) in &measured {
+    for (case, s, admitted) in &measured {
         writeln!(
             report,
             "  {case:?}: allocs {}, small_allocs {}, small_peak_extra {}, small_left {}, \
-             bytes {}",
+             bytes {}, terms cached {admitted}",
             s.allocs, s.small_allocs, s.small_peak_extra, s.small_left, s.bytes
         )
         .unwrap();
     }
     eprint!("{report}");
-    for (case, s) in &measured {
+    for (case, s, _) in &measured {
         let least = floor(*case, &data);
         assert!(
             s.bytes >= least,
@@ -386,8 +405,8 @@ fn guard(layout: Layout) {
             s.bytes
         );
     }
-    for (case, s) in &measured {
-        let b = bound(layout, *case, &data);
+    for (case, s, admitted) in &measured {
+        let b = bound(*case, &data);
         assert!(
             s.small_peak_extra <= b.peak,
             "{layout:?} {case:?}: {} small blocks held at once, bound {}\n{report}",
@@ -399,6 +418,12 @@ fn guard(layout: Layout) {
             "{layout:?} {case:?}: {} small blocks kept, bound {}\n{report}",
             s.small_left,
             b.left
+        );
+        assert!(
+            *admitted <= b.cached,
+            "{layout:?} {case:?}: {admitted} terms added to the dictionary's cache, bound {}\n\
+             {report}",
+            b.cached
         );
     }
 }

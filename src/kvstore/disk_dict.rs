@@ -10,6 +10,10 @@
 //! * **id → string** (result rows, FILTER values): read from the `id2*`
 //!   [`IvArray`] in place ([`IvArray::get_with`], no intermediate copy) into a
 //!   shared `Arc<str>`, kept in a bounded [`TermCache`] (64 MiB by default).
+//!   [`resolve_uncached`](DiskTermSource::resolve_uncached) (the keys of a
+//!   big sort, read once) is served from that cache but does not add to it:
+//!   a sort of many distinct terms would otherwise leave each of them cached,
+//!   one small block per term between the blocks the query frees.
 //! * **string → id** (query constants): the `*2id` B+tree
 //!   ([`BTree::get_with`]), kept in a bounded [`KeyCache`] (12 MiB by
 //!   default). A key the tree does not hold — typically a computed value a
@@ -668,6 +672,27 @@ impl DiskDict {
             ))),
         }
     }
+
+    /// Id → string through the term cache, then the `id2*` array; with
+    /// `admit`, a string read from the array is cached (at the epoch taken
+    /// before the read, see the module docs).
+    fn resolve_in(&self, space: Space, id: u32, admit: bool) -> Result<Option<Arc<str>>> {
+        let epoch = self.epoch();
+        if let Some(s) = self.terms.get_at(space, id, epoch) {
+            return Ok(Some(s));
+        }
+        let Some((arr, key)) = self.slot(space, id) else {
+            return Ok(None);
+        };
+        let s = arr.get_with(&self.pager(), key, decode)?;
+        if admit {
+            self.after_read();
+            if let Some(s) = &s {
+                self.terms.insert_at(space, id, Arc::clone(s), epoch);
+            }
+        }
+        Ok(s)
+    }
 }
 
 impl DiskTermSource for DiskDict {
@@ -678,19 +703,13 @@ impl DiskTermSource for DiskDict {
     }
 
     fn resolve(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
-        let epoch = self.epoch();
-        if let Some(s) = self.terms.get_at(space, id, epoch) {
-            return Ok(Some(s));
-        }
-        let Some((arr, key)) = self.slot(space, id) else {
-            return Ok(None);
-        };
-        let s = arr.get_with(&self.pager(), key, decode)?;
-        self.after_read();
-        if let Some(s) = &s {
-            self.terms.insert_at(space, id, Arc::clone(s), epoch);
-        }
-        Ok(s)
+        self.resolve_in(space, id, true)
+    }
+
+    /// Through the term cache like [`resolve`](DiskTermSource::resolve),
+    /// but a string read from the pages is not cached.
+    fn resolve_uncached(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
+        self.resolve_in(space, id, false)
     }
 
     /// An existing key answers its id (no write). A new one is written
@@ -1015,6 +1034,51 @@ mod tests {
             dd.resolve(Space::Literal, lit).unwrap().as_deref(),
             Some("\"literal number 5\"")
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// An uncached read answers what `resolve` answers, in every space and
+    /// past the end, from the cache when it holds the term, and adds
+    /// nothing to it; so does the dictionary front end's uncached path.
+    #[test]
+    fn an_uncached_read_answers_as_resolve_and_caches_nothing() {
+        let (path, ds) = store("uncached", 300);
+        let dd = Arc::new(DiskDict::open_shared(ds.shared_pager()).unwrap());
+        let eager = ds.dictionary().unwrap();
+        for space in Space::ALL {
+            for id in space.first_id()..=dd.id_limit(space) {
+                let got = dd.resolve_uncached(space, id).unwrap();
+                assert_eq!(
+                    got.as_deref(),
+                    eager.resolve(space, id).as_deref(),
+                    "{space:?} {id}"
+                );
+            }
+        }
+        assert_eq!(dd.cache_stats().term_entries, 0, "nothing was cached");
+        // A cached term is served from the cache (a hit), and stays cached.
+        let s = dd.resolve(Space::Entity, 7).unwrap();
+        let hits = dd.cache_stats().hits;
+        assert_eq!(dd.resolve_uncached(Space::Entity, 7).unwrap(), s);
+        assert_eq!(dd.cache_stats().hits, hits + 1);
+        assert_eq!(dd.cache_stats().term_entries, 1);
+        // The dictionary's uncached term and predicate reads.
+        let lazy = Dictionary::from_backing(dd.clone());
+        let lit = LITERAL_FIRST_ID + 5;
+        assert_eq!(
+            lazy.term_uncached(lit).as_deref(),
+            eager.term(lit).as_deref()
+        );
+        assert_eq!(lazy.term_uncached(8).as_deref(), eager.term(8).as_deref());
+        assert_eq!(lazy.pred_uncached(3).as_deref(), eager.pred(3).as_deref());
+        assert_eq!(lazy.pred_uncached(crate::model::id::INVALID_PRED_ID), None);
+        assert_eq!(
+            lazy.term_uncached(crate::model::id::INVALID_ENTITY_LITERAL_ID),
+            None
+        );
+        assert_eq!(dd.cache_stats().term_entries, 1, "still only the one");
+        assert_eq!(eager.pred_uncached(3).as_deref(), eager.pred(3).as_deref());
+        drop(lazy);
         std::fs::remove_file(&path).ok();
     }
 

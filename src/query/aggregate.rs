@@ -82,6 +82,28 @@
 //! — a total order, so an unstable sort gives exactly the stable sort's
 //! order.
 //!
+//! A sort of [`BULK_SORT_ROWS`] rows or more over an out-of-core dictionary
+//! decodes those per-id keys without caching what it reads: the dictionary
+//! does not admit the strings to its term cache
+//! ([`Dictionary::term_uncached`]) and the query's id memo is read but not
+//! filled. Such a sort decodes each distinct id once (its key is then kept
+//! in the `KeyMemo` while the sort runs), so caching its reads saved the
+//! sort nothing, while it left one small block per term in the cache,
+//! between the blocks the query frees: what fragmented the heap behind
+//! K.9's case B. The decoded value is the same, and so is the order.
+//!
+//! The cost is a second read where the sorted rows are then written out
+//! with the key's column (a result that projects it): the result's strings
+//! are read again (in id order, through the cache) and cached then, as
+//! before, so those terms are decoded twice and stay cached all the same (a
+//! repeated sort finds them there). A sort whose keys are not written out
+//! reads them from the pages each time it runs, where the cache could have
+//! kept them (within its budget). Measured on the benchmark kit's Stream
+//! layout, neither made a big sort slower: sorts without `LIMIT` of about a
+//! million rows, by a projected and by an unprojected key, and of about
+//! 940,000 group rows written out, ran about 10 to 30 % faster than with
+//! the cached decode, on a fresh server and when repeated.
+//!
 //! # The best group rows in a heap
 //!
 //! An aggregate query with `ORDER BY` and `LIMIT` (and no `DISTINCT`) keeps
@@ -134,6 +156,10 @@ const HEAP_SHARE: usize = 8;
 
 /// How often (in solutions) a streamed count polls the cancel flag.
 const COUNT_POLL: u64 = 1024;
+
+/// From this many rows on, a sort over an out-of-core dictionary decodes
+/// its bare variables' keys without caching them (see the module docs).
+const BULK_SORT_ROWS: usize = 4096;
 
 /// How many ids of each dictionary range an [`IdSet`] keeps in its bitmap
 /// (at most 32 MiB each); larger ones go to its hash set.
@@ -709,12 +735,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The key of `id` (unbound: `None`) in a memoized column: its
-    /// position in `memo`.
-    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool) -> usize {
+    /// position in `memo`. `bulk`: decoded without caching (see the module
+    /// docs).
+    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool, bulk: bool) -> usize {
         if let Some(&i) = memo.index.get(&id) {
             return i;
         }
-        let key = order_key_tuple(&id.and_then(|id| self.id_to_value(id, is_pred)));
+        let value = id.and_then(|id| {
+            if bulk {
+                self.id_to_value_bulk(id, is_pred)
+            } else {
+                self.id_to_value(id, is_pred)
+            }
+        });
+        let key = order_key_tuple(&value);
         let i = memo.keys.len();
         memo.keys.push(key);
         memo.index.insert(id, i);
@@ -743,6 +777,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             Keys(Vec<OrderKey>),
         }
         let n = solutions.len();
+        let bulk = n >= BULK_SORT_ROWS && self.dict.is_disk_backed();
         let sources = key_sources(order_by, layout);
         let mut cols: Vec<Col> = sources
             .iter()
@@ -757,7 +792,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             for (src, col) in sources.iter().zip(&mut cols) {
                 match (src, col) {
                     (&KeySource::Column { col, is_pred }, Col::Memo(memo, at)) => {
-                        at.push(self.memo_key(memo, b.get(col).copied().flatten(), is_pred));
+                        let id = b.get(col).copied().flatten();
+                        at.push(self.memo_key(memo, id, is_pred, bulk));
                     }
                     (KeySource::Expr(e), Col::Keys(keys)) => {
                         keys.push(order_key_tuple(&self.eval_value(e, b, layout)));
@@ -906,7 +942,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let id = |col: usize| row.get(col).copied().flatten();
         match (&sources[j], memos) {
             (&KeySource::Column { col, is_pred }, Some(memos)) => {
-                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred))
+                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred, false))
             }
             (&KeySource::Column { col, is_pred }, None) => Got::Own(order_key_tuple(
                 &id(col).and_then(|id| self.id_to_value(id, is_pred)),

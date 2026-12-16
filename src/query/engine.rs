@@ -5523,6 +5523,29 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         v
     }
 
+    /// [`id_to_value`](Self::id_to_value) for a one-off decode of many ids
+    /// (the keys of a big sort, see `aggregate`): the same value, but it
+    /// only reads the query's [`IdMemo`], and an out-of-core dictionary
+    /// does not cache the strings it reads for it
+    /// ([`Dictionary::term_uncached`]). So such a decode keeps nothing per
+    /// id beyond what its caller keeps.
+    fn id_to_value_bulk(&self, id: u32, is_pred: bool) -> Option<Value> {
+        if is_synth(id) {
+            return self.extras.borrow().term(id).map(Value::from_term);
+        }
+        if self.dict.is_disk_backed() {
+            if let Some(v) = self.memo.borrow().values.get(&(id, is_pred)) {
+                return v.clone();
+            }
+        }
+        let s = if is_pred {
+            self.dict.pred_uncached(id)
+        } else {
+            self.dict.term_uncached(id)
+        };
+        s.and_then(|s| key_term(&s)).map(|t| Value::from_term(&t))
+    }
+
     /// Evaluate an expression to the RDF term it denotes, for what sees
     /// terms rather than values — `STR`, `DATATYPE`, `sameTerm` and the copy
     /// `BIND(… AS ?v)` / `(… AS ?v)` binds. A variable denotes the term it is
@@ -10226,10 +10249,12 @@ mod builtin_tests {
     }
 
     /// The id → term / value memo serves an out-of-core dictionary only and
-    /// is bounded by bytes, not entries: a FILTER and an ORDER BY over more
-    /// large literals than the budget holds answer every row while the memo
-    /// stays within `MEMO_MAX_BYTES`; over an in-memory dictionary nothing is
-    /// memoized (its strings are borrowed).
+    /// is bounded by bytes, not entries: a FILTER and an ORDER BY … LIMIT 1
+    /// (the bounded heap) that decode more large literals than the budget
+    /// holds answer right while the memo stays within `MEMO_MAX_BYTES`; the
+    /// sort of all 6,000 rows (a bulk sort, see `aggregate`) only reads it,
+    /// empty or full; over an in-memory dictionary nothing is memoized (its
+    /// strings are borrowed).
     #[test]
     fn id_memo_is_byte_bounded_and_out_of_core_only() {
         use crate::kvstore::DiskStore;
@@ -10252,11 +10277,21 @@ mod builtin_tests {
         };
         let filter = "SELECT ?s WHERE { ?s <http://ex/d> ?d FILTER(STRLEN(?d) > 0) }";
         let order = "SELECT ?s WHERE { ?s <http://ex/d> ?d } ORDER BY DESC(?d) LIMIT 1";
+        let sort = "SELECT ?s WHERE { ?s <http://ex/d> ?d } ORDER BY DESC(?d)";
+        let memo = |ev: &Evaluator<'_, DiskStore>| {
+            let m = ev.memo.borrow();
+            (m.bytes, m.terms.len(), m.values.len())
+        };
 
         let lazy = ds.lazy_dictionary();
         let ev = Evaluator::new(&lazy, &ds);
+        assert_eq!(rows(&ev, sort), n);
+        assert_eq!(memo(&ev), (0, 0, 0), "a bulk sort memoizes nothing");
         assert_eq!(rows(&ev, filter), n);
         assert_eq!(rows(&ev, order), 1);
+        let filled = memo(&ev);
+        assert_eq!(rows(&ev, sort), n);
+        assert_eq!(memo(&ev), filled, "a bulk sort only reads the memo");
         {
             let m = ev.memo.borrow();
             assert!(
@@ -10277,9 +10312,8 @@ mod builtin_tests {
         let ev = Evaluator::new(&mem, &ds);
         assert_eq!(rows(&ev, filter), n);
         assert_eq!(rows(&ev, order), 1);
-        let m = ev.memo.borrow();
-        assert_eq!((m.bytes, m.terms.len(), m.values.len()), (0, 0, 0));
-        drop(m);
+        assert_eq!(rows(&ev, sort), n);
+        assert_eq!(memo(&ev), (0, 0, 0));
         drop(ev);
         drop(ds);
         let _ = std::fs::remove_file(&path);
