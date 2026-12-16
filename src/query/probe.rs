@@ -21,6 +21,14 @@
 //! order, so the operators keep their output order (left-major,
 //! right-minor) and the work is the size of the output, not the product.
 //!
+//! A group's whole-key index holds no heap block per key (K.9): the key's
+//! values sit inline in the table (up to [`INLINE_KEY_VARS`] variables)
+//! and its rows are a chain through one `next` array of the index, as in
+//! the hash join's table. A block per key (its values, its rows) cost two
+//! small allocations per distinct key; once freed, hundreds of thousands
+//! of them stayed in glibc's fastbins, and the thread's next larger
+//! allocation merged them all at once (one call of about 100 ms).
+//!
 //! The partial indexes are bounded (round-3 review): together they hold at
 //! most [`PARTIAL_INDEX_FACTOR`] times the operand's rows. Left solutions
 //! binding many different parts of a group's key (each a VALUES row
@@ -58,8 +66,107 @@ pub(super) fn rows_visited_on_this_thread() -> u64 {
 
 /// Row indices of the right operand, ascending.
 type Rows = Vec<usize>;
-/// Key values (one per key variable, in key order) → the rows holding them.
+/// Key values (one per key variable, in key order) → the rows holding them
+/// (a partial index).
 type KeyIndex = HashMap<Vec<u32>, Rows, FxBuildHasher>;
+
+/// The end of a chain in [`RowIndex::next`].
+const END: usize = usize::MAX;
+
+/// The most key variables a group's whole-key index holds inline; a longer
+/// key is a boxed slice (one block per key, for its values; its rows are
+/// chained like an inline key's).
+const INLINE_KEY_VARS: usize = 4;
+
+/// The rows holding one key: the first and the last of its chain (the
+/// rows in between follow [`RowIndex::next`]).
+#[derive(Clone, Copy)]
+struct Chain {
+    first: usize,
+    last: usize,
+}
+
+/// A group's whole-key index: its key values (one per key variable, in
+/// key order) → their rows' [`Chain`]. Every key of a group has the
+/// group's key length, so an inline key is padded with 0 unambiguously.
+enum FullIndex {
+    /// Keys of at most [`INLINE_KEY_VARS`] variables.
+    Inline(HashMap<[u32; INLINE_KEY_VARS], Chain, FxBuildHasher>),
+    /// Longer keys (looked up by a slice).
+    Wide(HashMap<Box<[u32]>, Chain, FxBuildHasher>),
+}
+
+/// The value of `v` in `row` as a key part (`u32::MAX` if unbound, as
+/// before; a whole-key index holds rows that bind the whole key and is
+/// probed only by left solutions that do).
+fn key_part(row: &Binding, v: usize) -> u32 {
+    row[v].unwrap_or(u32::MAX)
+}
+
+/// `row`'s values of `key` (at most [`INLINE_KEY_VARS`]), padded with 0.
+fn inline_key(key: &[usize], row: &Binding) -> [u32; INLINE_KEY_VARS] {
+    let mut k = [0; INLINE_KEY_VARS];
+    for (slot, &v) in k.iter_mut().zip(key) {
+        *slot = key_part(row, v);
+    }
+    k
+}
+
+impl FullIndex {
+    /// An empty index for keys of `vars` variables.
+    fn new(vars: usize) -> FullIndex {
+        if vars <= INLINE_KEY_VARS {
+            FullIndex::Inline(HashMap::default())
+        } else {
+            FullIndex::Wide(HashMap::default())
+        }
+    }
+
+    /// Append row `ri` (`row`) to its key's chain: rows are appended in
+    /// ascending order, so every chain is. `scratch` holds a wide key.
+    fn append(
+        &mut self,
+        key: &[usize],
+        row: &Binding,
+        ri: usize,
+        next: &mut [usize],
+        scratch: &mut Vec<u32>,
+    ) {
+        let new = Chain {
+            first: ri,
+            last: ri,
+        };
+        let chain = match self {
+            FullIndex::Inline(map) => map.entry(inline_key(key, row)).or_insert(new),
+            FullIndex::Wide(map) => {
+                scratch.clear();
+                scratch.extend(key.iter().map(|&v| key_part(row, v)));
+                match map.get_mut(scratch.as_slice()) {
+                    Some(chain) => chain,
+                    None => map.entry(scratch.as_slice().into()).or_insert(new),
+                }
+            }
+        };
+        if chain.last != ri {
+            next[chain.last] = ri;
+            chain.last = ri;
+        }
+    }
+
+    /// The first row of the chain of `l`'s values of `key` ([`END`] when
+    /// no row holds them). A wide key is collected first (one short-lived
+    /// block per probe, as every probe had before).
+    fn first(&self, key: &[usize], l: &Binding) -> usize {
+        let chain = match self {
+            FullIndex::Inline(map) => map.get(&inline_key(key, l)),
+            FullIndex::Wide(map) => {
+                let k: Vec<u32> = key.iter().map(|&v| key_part(l, v)).collect();
+                map.get(k.as_slice())
+            }
+        };
+        chain.map_or(END, |c| c.first)
+    }
+}
 
 /// The rows of a solution set that bind the same shared variables.
 struct Group {
@@ -68,8 +175,9 @@ struct Group {
     key: Vec<usize>,
     /// The group's rows, ascending.
     rows: Rows,
-    /// The rows by their values of `key` (empty when `key` is).
-    full: KeyIndex,
+    /// The rows by their values of `key` (empty when `key` is), chained
+    /// through [`RowIndex::next`].
+    full: FullIndex,
     /// Indexes on a strict, non-empty part of `key`, built the first time a
     /// left solution binds just that part. Keyed by the part.
     partial: RefCell<HashMap<Vec<usize>, KeyIndex>>,
@@ -132,6 +240,11 @@ pub(super) struct RowIndex {
     /// The rows grouped by the shared variables they bind, in the order of
     /// each group's first row.
     groups: Vec<Group>,
+    /// Per row of the operand: the next row of its key's chain in its
+    /// group's whole-key index ([`END`] at a chain's end, and for the rows
+    /// of a group without a key). Empty when no group has a key (nothing
+    /// is chained: no shared variable, or no row binding one).
+    next: Vec<usize>,
     /// The entries (row references) every group's partial indexes hold
     /// together, and the most they may ([`PARTIAL_INDEX_FACTOR`] × rows).
     partial_held: Cell<usize>,
@@ -164,6 +277,11 @@ impl RowIndex {
         // The group of each binding pattern seen so far.
         let mut by_key: HashMap<Vec<usize>, usize, FxBuildHasher> = HashMap::default();
         let mut key: Vec<usize> = Vec::with_capacity(vars.len());
+        // Allocated with the first keyed row: a solution set without one
+        // (an OPTIONAL no left solution shares a variable with, a join of
+        // disconnected parts) is one key-less group that chains nothing.
+        let mut next: Vec<usize> = Vec::new();
+        let mut scratch: Vec<u32> = Vec::new();
         for (ri, r) in rows.iter().enumerate() {
             key.clear();
             key.extend(vars.iter().copied().filter(|&v| r[v].is_some()));
@@ -174,7 +292,7 @@ impl RowIndex {
                     groups.push(Group {
                         key: key.clone(),
                         rows: Vec::new(),
-                        full: KeyIndex::default(),
+                        full: FullIndex::new(key.len()),
                         partial: RefCell::default(),
                     });
                     groups.len() - 1
@@ -183,12 +301,15 @@ impl RowIndex {
             let g = &mut groups[gi];
             g.rows.push(ri);
             if !g.key.is_empty() {
-                let k = g.key.iter().map(|&v| r[v].unwrap_or(u32::MAX)).collect();
-                g.full.entry(k).or_default().push(ri);
+                if next.is_empty() {
+                    next = vec![END; rows.len()];
+                }
+                g.full.append(&g.key, r, ri, &mut next, &mut scratch);
             }
         }
         RowIndex {
             groups,
+            next,
             partial_held: Cell::new(0),
             partial_cap: PARTIAL_INDEX_FACTOR.saturating_mul(rows.len()),
             visited: Cell::new(0),
@@ -250,11 +371,10 @@ impl RowIndex {
                 f(ri)?;
             }
         } else if bound == g.key.len() {
-            let k: Vec<u32> = g.key.iter().map(|&v| l[v].unwrap_or(u32::MAX)).collect();
-            if let Some(found) = g.full.get(&k) {
-                for &ri in found {
-                    f(ri)?;
-                }
+            let mut ri = g.full.first(&g.key, l);
+            while ri != END {
+                f(ri)?;
+                ri = self.next[ri];
             }
         } else {
             let part: Vec<usize> = g.key.iter().copied().filter(|&v| l[v].is_some()).collect();
@@ -393,6 +513,203 @@ mod tests {
             });
             assert!(flow.is_break());
             assert_eq!(seen, 2);
+        }
+    }
+
+    /// Rows over `width` variables, each bound (with probability 7/8) to a
+    /// value below `domain`.
+    fn dense_rows(rng: &mut Rng, width: usize, domain: usize, n: usize) -> Vec<Binding> {
+        (0..n)
+            .map(|_| {
+                (0..width)
+                    .map(|_| (rng.below(8) != 0).then(|| rng.below(domain) as u32))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The rows a [`RowIndex`] reports it looked at, by the definition: one
+    /// per candidate handed out, plus a group's rows the first time a
+    /// strict part of its key is looked up (indexed while the partial
+    /// indexes hold at most [`PARTIAL_INDEX_FACTOR`] × rows, scanned each
+    /// time past that).
+    struct Work {
+        /// The groups' keys, in the order of their first rows.
+        keys: Vec<Vec<usize>>,
+        /// The group of each row.
+        group_of: Vec<usize>,
+        /// The (group, part) pairs indexed so far.
+        indexed: Vec<(usize, Vec<usize>)>,
+        /// The entries those indexes hold.
+        held: usize,
+    }
+
+    impl Work {
+        fn new(right: &[Binding], shared: &[usize]) -> Work {
+            let mut vars: Vec<usize> = Vec::new();
+            for &v in shared {
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            let mut keys: Vec<Vec<usize>> = Vec::new();
+            let mut group_of = Vec::new();
+            for r in right {
+                let key: Vec<usize> = vars.iter().copied().filter(|&v| r[v].is_some()).collect();
+                let gi = keys.iter().position(|k| *k == key).unwrap_or(keys.len());
+                if gi == keys.len() {
+                    keys.push(key);
+                }
+                group_of.push(gi);
+            }
+            Work {
+                keys,
+                group_of,
+                indexed: Vec::new(),
+                held: 0,
+            }
+        }
+
+        /// The rows of group `gi` a lookup for `l` looks at beyond its
+        /// candidates.
+        fn lookup(&mut self, gi: usize, l: &Binding) -> u64 {
+            let key = &self.keys[gi];
+            let part: Vec<usize> = key.iter().copied().filter(|&v| l[v].is_some()).collect();
+            if part.is_empty()
+                || part.len() == key.len()
+                || self.indexed.contains(&(gi, part.clone()))
+            {
+                return 0;
+            }
+            let len = self.group_of.iter().filter(|&&g| g == gi).count();
+            if self.held + len <= PARTIAL_INDEX_FACTOR * self.group_of.len() {
+                self.held += len;
+                self.indexed.push((gi, part));
+            }
+            len as u64
+        }
+
+        /// The rows `for_each_candidate` looks at for `l`, `found` of them
+        /// handed out.
+        fn candidates(&mut self, l: &Binding, found: usize) -> u64 {
+            found as u64
+                + (0..self.keys.len())
+                    .map(|gi| self.lookup(gi, l))
+                    .sum::<u64>()
+        }
+
+        /// The rows `removes` looks at for `l`: the lookups of the groups
+        /// sharing a variable `l` binds, in order, up to the first that has
+        /// a candidate, and that candidate.
+        fn removes(&mut self, l: &Binding, right: &[Binding]) -> u64 {
+            let mut work = 0;
+            for gi in 0..self.keys.len() {
+                if !self.keys[gi].iter().any(|&v| l[v].is_some()) {
+                    continue;
+                }
+                work += self.lookup(gi, l);
+                let key = &self.keys[gi];
+                let hit = (0..right.len()).any(|ri| {
+                    self.group_of[ri] == gi
+                        && key.iter().all(|&v| l[v].is_none() || l[v] == right[ri][v])
+                });
+                if hit {
+                    return work + 1;
+                }
+            }
+            work
+        }
+    }
+
+    /// K.9: the whole-key indexes chain their rows instead of keeping a
+    /// block per key. Over keys of 1 to 6 variables (inline up to
+    /// [`INLINE_KEY_VARS`], boxed beyond; listed in any order, one of them
+    /// sometimes twice), rows binding mixes of them (several groups) and
+    /// values from a small domain (long chains), every probe hands out the
+    /// rows a scan finds, ascending, `removes` agrees with the definition,
+    /// and both count the rows they looked at as before.
+    #[test]
+    fn chained_indexes_give_the_scanned_rows_and_count_their_work() {
+        let mut rng = Rng(41);
+        for k in 1..=6 {
+            for _ in 0..150 {
+                let width = k + 2;
+                let mut vars: Vec<usize> = (0..width).collect();
+                for i in (1..width).rev() {
+                    vars.swap(i, rng.below(i + 1));
+                }
+                let mut shared = vars[..k].to_vec();
+                if rng.below(4) == 0 {
+                    shared.push(shared[rng.below(k)]);
+                }
+                let domain = 1 + rng.below(3);
+                let n = rng.below(48);
+                let right = dense_rows(&mut rng, width, domain, n);
+                // One more value on the left: some keys match no row.
+                let left = dense_rows(&mut rng, width, domain + 1, 24);
+                let index = RowIndex::new(&right, &shared);
+                let mut work = Work::new(&right, &shared);
+                for l in &left {
+                    let want = agreeing(&right, &shared, l);
+                    let before = index.visited.get();
+                    let mut got = Vec::new();
+                    let _ = index.for_each_candidate(&right, l, |ri| {
+                        got.push(ri);
+                        ControlFlow::<()>::Continue(())
+                    });
+                    assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+                    assert_eq!(got, want, "k {k}, {shared:?}: {l:?} {right:?}");
+                    assert_eq!(
+                        index.visited.get() - before,
+                        work.candidates(l, got.len()),
+                        "k {k}, {shared:?}: {l:?} {right:?}"
+                    );
+                    let removes = want.iter().any(|&ri| {
+                        shared
+                            .iter()
+                            .any(|&v| l[v].is_some() && right[ri][v].is_some())
+                    });
+                    let before = index.visited.get();
+                    assert_eq!(index.removes(&right, l), removes, "k {k}: {l:?} {right:?}");
+                    assert_eq!(
+                        index.visited.get() - before,
+                        work.removes(l, &right),
+                        "k {k}, {shared:?}: {l:?} {right:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// K.9 review: an index whose groups have no key chains nothing, so it
+    /// allocates no `next` array (8 bytes per row nothing would read): no
+    /// shared variable (an OPTIONAL no left solution shares a variable
+    /// with), or no row binding one. One keyed row allocates it whole.
+    #[test]
+    fn an_index_without_a_keyed_group_chains_nothing() {
+        let right: Vec<Binding> = (0..100u32).map(|i| vec![None, Some(i)]).collect();
+        for shared in [&[][..], &[0][..]] {
+            let index = RowIndex::new(&right, shared);
+            assert_eq!(index.next.capacity(), 0, "{shared:?}");
+            let mut got = Vec::new();
+            let _ = index.for_each_candidate(&right, &vec![Some(3), None], |ri| {
+                got.push(ri);
+                ControlFlow::<()>::Continue(())
+            });
+            assert_eq!(got, (0..right.len()).collect::<Vec<_>>(), "{shared:?}");
+        }
+        let mut keyed = right.clone();
+        keyed[60][0] = Some(3);
+        let index = RowIndex::new(&keyed, &[0]);
+        assert_eq!(index.next.len(), keyed.len());
+        for x in [3, 4] {
+            let l = vec![Some(x), None];
+            let mut got = Vec::new();
+            let _ = index.for_each_candidate(&keyed, &l, |ri| {
+                got.push(ri);
+                ControlFlow::<()>::Continue(())
+            });
+            assert_eq!(got, agreeing(&keyed, &[0], &l), "{l:?}");
         }
     }
 

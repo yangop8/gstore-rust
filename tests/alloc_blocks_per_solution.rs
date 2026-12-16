@@ -290,17 +290,20 @@ fn bound(layout: Layout, case: Case, data: &Data) -> Bound {
     // (b) on Stream, which decodes every group's key).
     let left = |decoded: usize| (decoded + 2000) as isize;
     match case {
-        // (a) streamed: the R right rows, one block each, and two blocks
-        // per right key in the RowIndex (the key's values, its rows).
-        // Head 28,099 / 28,104-28,106 / 28,100 (2.8 R).
+        // (a) streamed: the R right rows, one block each. Head 28,099 /
+        // 28,104-28,106 / 28,100 (2.8 R: also two blocks per right key in
+        // the RowIndex, the key's values and its rows; bound 3 R + 2,000).
+        // RowIndex chains (inline keys, one `next` array): 10,135 / 10,142
+        // / 10,136 (R + 50).
         Case::OptionalStreamed => Bound {
-            peak: 3 * r + 2000,
+            peak: r * 6 / 5 + 2000,
             left: left(0),
         },
         // (a) materialized: also the N left rows and the joined rows (N,
-        // and one more per second `:r`). Head 69,191 (2 N + 2.9 R).
+        // and one more per second `:r`). Head 69,191 (2 N + 2.9 R; bound
+        // 2 N + 3 R + 2,000). RowIndex chains: 51,224 (2 N + 1.1 R).
         Case::OptionalMaterialized => Bound {
-            peak: 2 * n + 3 * r + 2000,
+            peak: 2 * n + r * 6 / 5 + 2000,
             left: left(0),
         },
         // (b): the E rows of the inner pattern, a group row and a
