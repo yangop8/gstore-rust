@@ -166,7 +166,7 @@ Phase 6(`docs/PHASE6_PLAN.md`)没有改动查询语义:每一项优化都要求�
   - **惰性扫描**:`TripleSource` 的六个 `for_each_*` 访问者扫描与列表方法访问同样的条目、同样的顺序;执行器逐个三元组地读,`ASK` / `EXISTS` / `LIMIT` 只读到所需为止;取消标志在单个模式的扫描里每读 1024 个三元组轮询一次;`ASK { ?s ?p ?o }`(以及代入外层解之后的同形 `EXISTS`)用数据集的精确三元组计数回答。
   - **侧向信息传递**(`src/query/sip.rs`,模块文档给出限制的契约及其能到达的范围):`OPTIONAL` 的右侧、组里 store 能精确计数的合取项,按前面的解绑定的值受限求值;BGP 在计划选定之后才把这些值作为候选集加入,所以计划、计划缓存与解序都不变。组的连接顺序对精确计数的合取项使用 store 的计数,依赖契约 C1 的 `count_so_by_p` 与 `triple_count` 等于 `iter_all` 的长度。计划与候选集无关的受限 BGP(一个模式、常量星形或已缓存的计划)跳过 VS-tree 精化,这依赖树持有每个实体签名的超集(只在 `index_valid` 时使用)。
   - **FILTER 下推**(`src/query/filter_push.rs`,模块文档给出契约:哪些合取项移动、在哪里检查、扫描界与唯一的解序变化及其确切条件):BGP(或 BGP 上的 BIND 链)之上的 FILTER 在 BGP 的连接里、其变量一绑定就检查;它与常量的比较作为连接顺序的 filter estimates(优化器模块文档 "Filter estimates";带估计选出的计划只有在全扫描不超过不带估计的计划的 `ESTIMATE_SCAN_LIMIT` = 4 倍时才用)。
-  - **聚合**(`src/query/aggregate.rs`):只有计数的 SELECT 不物化其解;`GROUP BY` 一遍按 id 编号分组;`ORDER BY` 对裸变量的排序键每个不同 id 只算一次;`GROUP BY` 之后的 `ORDER BY … LIMIT` 用有界堆——行与行序与原来的求值相同。
+  - **聚合**(`src/query/aggregate.rs`):只有计数的 SELECT 不物化其解;`GROUP BY` 一遍按 id 编号分组;`ORDER BY` 对裸变量的排序键每个不同 id 只算一次(字典在磁盘上、排序 ≥ 4096 行时,这些键解码后既不进 `TermCache` 也不进 `IdMemo`,`docs/REFACTOR_BACKLOG.md` K.9);`GROUP BY` 之后的 `ORDER BY … LIMIT` 用有界堆——行与行序与原来的求值相同。
 - **结果物化**:SELECT 结果按 4096 行一块物化;字典在磁盘上时,每块每个 id 空间一次排序批量解析。FILTER / BIND / ORDER BY 的 id → term / value 备忘(`IdMemo`)只用于 out-of-core 字典,每查询至多 8 MiB。
 - **子串索引**:`CONTAINS` / `STRSTARTS` / `STRENDS` / 无元字符 `REGEX` 的 trigram 候选剪枝索引按字典 generation 缓存在数据库里(`Database::string_index()` / `cached_string_index()`),新增或释放一个词就失效;只对内存字典构建,建成后常驻内存(R2-DICT 的安静测量阶段,phase6 `0c9bdb6`:univ 38 时 430,954,544 字节)。out-of-core 字典上子串 FILTER 直接扫描(D5)。
 

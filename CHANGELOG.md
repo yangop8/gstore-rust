@@ -14,13 +14,156 @@ developed from the Phases 0–3 head and merged after Phase 5; Phase 6 (scale
 and performance) was developed on the merged Phases 0–5. A review-fix
 campaign then fixed the findings of a code review of the Phase 6 tree,
 dependency security updates followed it, a follow-up to an IMDb
-benchmark then made the slow query and server paths it found faster, and a
-serde_json security update followed that. The serde_json update comes first
-below, followed by the IMDb follow-up, the earlier dependency security
-updates, the campaign, Phase 6 and the CI notes. Then the
-integration sections record what joining the earlier phases changed, newest
-first, and the remaining ones each phase, newest first (Phase 5, then
-Phase 4, …).
+benchmark then made the slow query and server paths it found faster, a
+serde_json security update followed that, and a fix of the allocator stall
+that the follow-up's re-benchmark had found came last. The stall fix comes
+first below, followed by the serde_json update, the IMDb follow-up, the
+earlier dependency security updates, the campaign, Phase 6 and the CI
+notes. Then the integration sections record what joining the earlier phases
+changed, newest first, and the remaining ones each phase, newest first
+(Phase 5, then Phase 4, …).
+
+### Allocator stall fix (K.9, after the serde_json update)
+
+The same-compiler re-benchmark of the IMDb follow-up found that after a
+very large query the next requests a worker thread served could stall in
+glibc's allocator for tens of milliseconds, and that later large queries on
+that thread ran slower (the known issue of the follow-up, below;
+`docs/REFACTOR_BACKLOG.md` K.9). Profiling the worker's heap found the
+small blocks behind it: after a big `OPTIONAL` count (x03), the freed blocks
+of its probe index, two per distinct key, which glibc merged at the
+thread's next larger allocation; after a big sorted grouping (x09), the
+dictionary strings its sort had decoded into the term cache, allocated
+between the query's short-lived blocks and outliving them; and, with
+glibc's mmap threshold fixed, the rows of x03's right operand as well, one
+heap block per solution. The query engine no longer makes them, within the
+limits below. **Answers and the order of solutions are unchanged** on
+every layout; there is no configuration or on-disk format change, and the
+optional glibc settings in `docs/DEPLOY.md` are no longer needed for it.
+
+#### What changed
+
+- **The probe index chains its rows** (`src/query/probe.rs`): `RowIndex`,
+  the index that `OPTIONAL`, `MINUS` and the joins with unbound shared
+  variables probe, hashed each group of the right operand in a
+  `HashMap<Vec<u32>, Vec<usize>>`: two small heap blocks per distinct key.
+  It now keeps the keys inline in its table (four ids, padded; a boxed
+  slice only above four key variables) with the first and the last row of
+  each key's chain, and one `next` array over the operand's rows, as the
+  hash join does; a chain hands out the candidates in the operand's order,
+  as the row lists did. After a warm x03 these blocks were about 820,000
+  chunks in glibc's fastbins, which the thread's next larger allocation
+  merged in one call of about 100 ms; with this change the fastbins hold 47,
+  and the next request's slowest allocator call takes 0.75 ms.
+- **A big sort decodes its keys without caching them**
+  (`src/query/aggregate.rs`, `src/dict`, `src/kvstore/disk_dict.rs`): the
+  full sort (an `ORDER BY` the bounded heaps do not take, the group rows of
+  an aggregate query without the group heap, `CONSTRUCT`) of 4,096 rows or
+  more (`BULK_SORT_ROWS`) over an out-of-core dictionary — the on-disk store
+  in Stream mode — reads the query's id memo without adding to it and the
+  dictionary's term cache without admitting what it misses. x09 left about
+  600,000 cached strings behind, and glibc kept the holes between them in
+  its bins (about 588,000 free chunks after x09, 33,806 of them on the
+  unsorted list; now 2,116 and 2). The values, and so the order, are the
+  same. Smaller sorts, the group heap and every dictionary held in memory
+  (the in-memory store, the snapshot, Materialize mode, RocksDB) are
+  unchanged. The accepted cost: where the sorted rows are written out with
+  the key's column, the result decodes those strings again and caches them
+  then; no big sort got slower (about a million rows by a projected key,
+  median of 9 runs, 9.16 → 7.90 s against the build before this change).
+- **Rows keep up to six slots inline** (`src/query/row.rs`): the
+  evaluator's row (`Binding`) was a `Vec<Option<u32>>`, one heap block per
+  solution; it is an enum now, six slots inline and a `Vec` above, 56 bytes
+  either way. A projected result row is one too; a grouped query with a
+  `LIMIT` and no `DISTINCT` projects only the first OFFSET + LIMIT group
+  rows, which are in their final order by then (x09 projected about
+  940,000 group rows, one block each); `COUNT(DISTINCT *)` keeps the
+  solutions it has seen in a set of rows. With glibc's mmap threshold fixed
+  at 128 KiB, where large frees never consolidate the heap, the rows kept
+  stalling the first request after x03 ×2 once the probe index was fixed
+  (4.4–4.8 ms, and 12.1–13.7 ms after q18 ×6); now 0.71–1.02 ms.
+
+#### API and compatibility
+
+- `DiskTermSource` gains a provided method `resolve_uncached(space, id)`:
+  the answer `resolve` gives, but a backend with a cache serves a hit from
+  it without admitting a miss. The default calls `resolve`; `DiskDict`
+  overrides it. Other implementations need no change.
+
+#### Measured numbers
+
+Release builds with rustc 1.89 and `--features rocksdb`: *before* is
+9f80b46 (the re-benchmark's head, the query code of the known issue
+below), *after* this tree's query code; the IMDb kit (per-layout numbers
+and the other runs: `docs/BENCHMARKS.md` §10.2). The first run of x04 on
+the on-disk store in Stream mode, one keep-alive connection, after:
+
+| history | before | after |
+|---|---:|---:|
+| the `--all` order | 113.0 / 110.1 ms | 0.71 / 0.64 ms |
+| q18 ×6, x03 ×2 | 104.5–124.1 ms | 0.78 / 0.72 ms |
+| q17, q18, a01–a05, x01, x02, x03, ×6 each | 112.4 / 114.6 ms | 0.72 / 0.82 ms |
+| x09 ×2 | 52.8–54.7 ms | 1.02 / 0.85 ms |
+| mmap threshold fixed at 128 KiB: x03 ×2 / q18 ×6, x03 ×2 / x09 ×2 | up to 91.5 / 142.7 / 49.5 ms | at most 0.79 / 1.02 / 1.06 ms |
+
+- **Later queries on the same thread**: after x09 ×2, x03's median is
+  192–209 ms against 200–216 ms without x09 (before 893 ms), q13's warm
+  runs 114–126 ms against 106–131 ms (before 385–388 ms); measured with
+  the first two changes.
+- **The whole kit** (`devcheck.py --all --warm 5`, before and after
+  alternating, two pairs per layout, 38/38 OK in every run): the sum of the
+  38 warm medians after / before is 0.83 on the snapshot, 0.73 on Stream,
+  0.79 on Materialize and 0.88 on RocksDB (noisy); no query of 1 ms or
+  more is over 10 % slower in both pairs (Materialize x02 is slower in
+  both, by 21 % and 3 %); a few sub-millisecond ones are, by 0.02–0.21 ms.
+  Snapshot, Stream, Materialize, RocksDB: x03 509 → 161, 670 → 175, 559 →
+  189, 816 → 369 ms; x09 2,095 → 1,949, 4,018 → 2,571, 2,294 → 2,000,
+  3,198 → 2,394 ms; q11 674 → 542, 803 → 563, 688 → 552, 1,236 → 987 ms.
+  The server's peak RSS (VmHWM at the end) is lower on each: 4,080–4,084 →
+  3,984, 1,058–1,148 → 898, 3,307–3,314 → 3,207–3,209 and 3,183 →
+  2,747–2,751 MiB.
+- **Allocation calls** per query on a fresh Stream server (an
+  `LD_PRELOAD` counting shim): x03 3,461,432 → 10,925, q13 1,249,524 →
+  7,025, q11 7,824,523 → 2,846,820, x09 12,178,826 → 5,797,793; the most
+  small blocks live at once 1,235,491 → 1,770, 1,244,468 → 2,059,
+  3,095,666 → 2,930 and 5,638,148 → about 945,000 (x09's sort keys).
+- **Concurrency** (`bench.py concurrency`, Stream, 8 keep-alive clients ×
+  500 and × 5,000 requests and a connection-churn client): every response
+  right, no errors; throughput and latency within the run-to-run spread of
+  before (26,712–30,929 against 26,089–36,058 requests per second).
+
+#### Remaining limits
+
+- Only sorts of 4,096 rows or more skip the term cache; a big sort still
+  holds one key `String` per row (about 945,000 small blocks live at once
+  during x09); a huge result still allocates a `String` per cell; and rows
+  wider than six slots still take one heap block each, 32 bytes more than
+  before. Stream x02 is slower after some histories, by about 3 ms
+  (9.3–11.1 against 5.5–7.7 ms): glibc now unmaps the heap of its large
+  buffers after each run, so the next run faults them in again, which
+  `GLIBC_TUNABLES=glibc.malloc.arena_max=1` avoids. On a fresh server,
+  where both builds fault them in on every run, it is still about 1 ms
+  (about 10 %, noisy) slower, cause not established; in the `--all` order
+  it was not slower. Details: `docs/REFACTOR_BACKLOG.md` K.9.
+
+#### Tests
+
+`tests/alloc_blocks_per_solution.rs`, with per-thread block counters in
+`tests/common/alloc_counter.rs`, bounds the small heap blocks five query
+shapes hold at once and leave behind — an `OPTIONAL` count (streamed and
+materialized), the x09 shape, a `GROUP BY` histogram, `COUNT(DISTINCT *)`
+and group rows wider than six slots — on the in-memory store and the
+on-disk store in Stream and in Materialize mode, and the terms a big sort
+adds to the term cache, with answers checked against the data generator's.
+`tests/big_sorts_keep_the_in_memory_order.rs`: 14 sorts over 18 kinds of
+terms with an out-of-core dictionary (also with a 16 KiB term cache), in
+and after a transaction, against the in-memory dictionary's order.
+`tests/grouped_rows_offset_limit_distinct.rs`: eight aggregate shapes
+under twenty `DISTINCT` / `OFFSET` / `LIMIT` combinations. Probes with rows
+wider than six slots in `tests/executor_differential.rs`; unit tests in
+`src/query/probe.rs` (the chains against a scan), `src/query/row.rs` (the
+row against a `Vec` model), `src/query/aggregate_tests.rs` and
+`src/kvstore/disk_dict.rs`.
 
 ### Dependency security update: serde_json (after the IMDb benchmark follow-up)
 
@@ -580,18 +723,17 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   baseline (same compiler, warm 9, two alternating pairs) Stream 461 / 451
   → 494 / 478 ms, Materialize 272 / 271 → 284 / 286 ms (+5–7 %).
 
-#### Known issue
+#### Known issue (fixed since)
 
-- **A stall in glibc's allocator after a very large query** (not fixed):
-  the first one to three requests a worker thread serves after a very
-  large query (a big `OPTIONAL` count, a `GROUP BY`) can take tens of
-  milliseconds, less each time — most likely glibc deferring the merge of
-  the small per-solution blocks it freed; the benchmark's warm medians are
-  not affected. On-disk Stream, first run of x04: 77–98 ms after x03 with
-  a particular history (base 0.90 ms), 51–57 ms after x09 (base 9–11 ms).
-  Two optional glibc settings cure the first case and at most halve the
-  second (`docs/DEPLOY.md`, Operations); details and the proposed fix:
-  `docs/REFACTOR_BACKLOG.md` K.9.
+- **A stall in glibc's allocator after a very large query** — fixed after
+  the serde_json update ("Allocator stall fix (K.9)", above): the first
+  one to three requests a worker thread served after a very large query (a
+  big `OPTIONAL` count, a `GROUP BY`) could take tens of milliseconds, less
+  each time — glibc paying for the small blocks the query left behind; the
+  benchmark's warm medians were not affected. On-disk Stream, first run of
+  x04: 77–98 ms after x03 with a particular history (base 0.90 ms), 51–57
+  ms after x09 (base 9–11 ms); with the fix 0.64–1.02 ms after the same
+  kinds of history. Details: `docs/REFACTOR_BACKLOG.md` K.9.
 
 #### Tests
 

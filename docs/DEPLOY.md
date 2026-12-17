@@ -1148,42 +1148,51 @@ task of the running server are removed by the retention sweep (see
 
 ### Latency after very large queries (glibc malloc)
 
-After a very large query (a big `OPTIONAL` join counted, a `GROUP BY` over
-millions of solutions), the first one to three requests the same worker
-thread serves can take 25–100 ms instead of about a millisecond, less each
-time. `/status` is not affected, and a query repeated right away soon
-returns to normal; a large query that follows another one on the same
-worker can itself run slower (in the benchmark a large `OPTIONAL` count
-took 730–780 ms after a large `GROUP BY` instead of about 480–490 ms). The
-cause is most likely glibc's allocator merging the many small blocks the
-query freed (strong evidence, not proof:
-[`docs/REFACTOR_BACKLOG.md`](REFACTOR_BACKLOG.md) K.9, not fixed yet). Two
-glibc settings, read from the `gserver` process's environment (there is no
-`conf.ini` key), help:
+Before this release, the first one to three requests a worker thread served
+after a very large query (a big `OPTIONAL` join counted, a `GROUP BY` over
+millions of solutions) could take tens of milliseconds instead of about a
+millisecond, less each time, and a large query that followed another one on
+the same worker could itself run slower: glibc's allocator was paying for
+the many small blocks such a query left behind. The query engine no longer
+leaves them in the query shapes that stalled
+([`docs/REFACTOR_BACKLOG.md`](REFACTOR_BACKLOG.md) K.9, resolved, lists the
+remaining risks): in the benchmark the first request after such a query
+takes 0.64–1.02 ms with glibc's default settings (before 52.8–124.1 ms),
+and the next large query runs as fast as on its own. No glibc setting is
+needed for it any more.
 
-* `GLIBC_TUNABLES=glibc.malloc.mxfast=0` or `MALLOC_ARENA_MAX=1` removed
-  the stall that follows a large `OPTIONAL` count after a particular
-  earlier history (77–98 ms → 1.4–3.1 ms) but only roughly halved the one
-  right after a large `GROUP BY` (51–57 → 23–25 ms), and helped little
-  when another large query ran in between.
-* `MALLOC_ARENA_MAX=1` makes all workers share one malloc arena; its effect
-  on concurrent throughput was not measured (it lowered one run's peak RSS
-  from 1059 to 658 MiB).
-* jemalloc loaded with `LD_PRELOAD` removed both stalls in the same tests
-  but made another query shape about 3× slower: measure your own workload
+The glibc settings below stay optional. They are read from the `gserver`
+process's environment (there is no `conf.ini` key):
+
+* `MALLOC_ARENA_MAX=1` (or `GLIBC_TUNABLES=glibc.malloc.arena_max=1`)
+  makes all workers share one malloc arena. With it, a query that
+  allocates large temporary buffers (the benchmark's x02, about 29 MB per
+  run) stops faulting them in again on every run: on-disk Stream after
+  another large query 6.6–7.4 ms instead of 9.3–11.1 ms with glibc's
+  default per-thread arenas. Before the fix it also lowered one run's peak
+  RSS from 1059 to 658 MiB. Its effect on concurrent throughput was not
+  measured.
+* `GLIBC_TUNABLES=glibc.malloc.mxfast=0` and `MALLOC_ARENA_MAX=1` were
+  partial workarounds before the fix: either removed the stall that
+  followed a large `OPTIONAL` count after a particular earlier history
+  (77–98 ms → 1.4–3.1 ms), but only roughly halved the one right after a
+  large `GROUP BY` (51–57 → 23–25 ms); `mxfast=0` did not remove the
+  slowdown of the large queries that followed either (not measured with
+  `MALLOC_ARENA_MAX=1`). Neither is needed for the stall now.
+* jemalloc loaded with `LD_PRELOAD` removed both stalls before the fix but
+  made another query shape about 3× slower: measure your own workload
   before adopting it.
 
-With systemd, in a drop-in (`systemctl edit gserver`), then restart the
-service:
+To set one with systemd, in a drop-in (`systemctl edit gserver`), then
+restart the service:
 
 ```ini
 [Service]
-Environment=GLIBC_TUNABLES=glibc.malloc.mxfast=0
+Environment=MALLOC_ARENA_MAX=1
 ```
 
-With Docker, add `-e GLIBC_TUNABLES=glibc.malloc.mxfast=0` to the `docker
-run` line (Compose: under `environment:`); `MALLOC_ARENA_MAX=1` is set the
-same way.
+With Docker, add `-e MALLOC_ARENA_MAX=1` to the `docker run` line (Compose:
+under `environment:`); `GLIBC_TUNABLES` is set the same way.
 
 ## Command-line tools
 
