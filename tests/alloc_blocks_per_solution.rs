@@ -19,6 +19,8 @@
 //! * (b) `COUNT` / `SUM` over a sub-SELECT grouping many keys, ordered by
 //!   the count and cut to 40 % of the groups (the sort path, not the heap);
 //! * (c) a histogram: `GROUP BY` over few groups, ordered by the count;
+//! * (d) `COUNT(DISTINCT *)` over the OPTIONAL of (a): the solutions and
+//!   the set of the distinct ones;
 //!
 //! each on the in-memory store and on the on-disk store in Stream and in
 //! Materialize mode, against answers computed from the generator. The
@@ -194,13 +196,16 @@ enum Case {
     TopGroups,
     /// (c).
     Histogram,
+    /// (d).
+    DistinctStar,
 }
 
-const CASES: [Case; 4] = [
+const CASES: [Case; 5] = [
     Case::OptionalStreamed,
     Case::OptionalMaterialized,
     Case::TopGroups,
     Case::Histogram,
+    Case::DistinctStar,
 ];
 
 impl Case {
@@ -219,6 +224,11 @@ impl Case {
             ),
             Case::Histogram => "SELECT ?g (COUNT(?m) AS ?c) WHERE { ?m <http://ex/genre> ?g } \
                                 GROUP BY ?g ORDER BY DESC(?c) ?g"
+                .to_string(),
+            // Not a count-only query (COUNT(DISTINCT *) needs the
+            // solutions): grouped as one group.
+            Case::DistinctStar => "SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?m <http://ex/p> ?d \
+                                   OPTIONAL { ?m <http://ex/r> ?x } }"
                 .to_string(),
         }
     }
@@ -243,7 +253,9 @@ impl Case {
                 .unwrap_or_else(|| panic!("{layout:?} {self:?}: not an integer: {text}"))
         };
         match self {
-            Case::OptionalStreamed | Case::OptionalMaterialized => {
+            // Every solution of the OPTIONAL is distinct (a subject has
+            // one `:p`, its `:r` objects differ).
+            Case::OptionalStreamed | Case::OptionalMaterialized | Case::DistinctStar => {
                 assert_eq!(rows.len(), 1, "{layout:?} {self:?}");
                 assert_eq!(int(&rows[0][0]), data.optional_count, "{layout:?} {self:?}");
             }
@@ -283,10 +295,11 @@ struct Bound {
 /// between runs) and after each change that tightened it — until rows
 /// were kept inline, the bound was on `small_peak_extra` alone (the kept
 /// blocks, a few dozen to 150 but G on Stream for (b) at head, counted in
-/// it). A bound has about 2,000 blocks of slack for what is not per
-/// solution (the parse, the plan, the result), and about 100 cached terms;
-/// N / 16 is far below every count of rows a case holds (R, N, E, H), so
-/// a block per row, or per right key, fails it.
+/// it). (d) came after the inline rows, measured from there. A bound has
+/// about 2,000 blocks of slack for what is not per solution (the parse,
+/// the plan, the result), and about 100 cached terms; N / 16 is far below
+/// every count of rows a case holds (R, N, E, H), so a block per row, or
+/// per right key, fails it.
 fn bound(case: Case, data: &Data) -> Bound {
     let g = data.groups as isize;
     let few = (N / 16 + 2000) as isize;
@@ -359,6 +372,16 @@ fn bound(case: Case, data: &Data) -> Bound {
             left,
             cached: (GENRES + 100) as isize,
         },
+        // (d): the solutions of (a) (inline, in one buffer) and the set of
+        // the distinct ones. With a set of `Vec` keys, one block per
+        // distinct solution: 21,160 held, 21,155 freed (every layout). A
+        // set of rows (inline): 59 held, 54 freed; bound N / 16 + 2,000
+        // freed.
+        Case::DistinctStar => Bound {
+            freed: few,
+            left,
+            cached: 100,
+        },
     }
 }
 
@@ -375,6 +398,7 @@ fn floor(case: Case, data: &Data) -> usize {
         Case::OptionalMaterialized => N + data.right_rows,
         Case::TopGroups => data.actor_edges,
         Case::Histogram => data.genre_edges,
+        Case::DistinctStar => data.optional_count as usize,
     };
     rows * 2 * std::mem::size_of::<Option<u32>>()
 }

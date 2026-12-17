@@ -3038,7 +3038,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // only the query's own variables: the hidden variables of `[]` /
         // `( … )` (existential blank nodes, which `SELECT DISTINCT *` leaves
         // out too) and a mixed predicate variable's predicate-space twin are
-        // not part of it.
+        // not part of it. The mappings seen are rows: inline up to six
+        // visible variables, so the set is one table, not a block per
+        // distinct solution (K.9).
         if func == AggFunc::Count && arg.is_none() {
             if distinct {
                 let visible: Vec<usize> = (0..layout.len())
@@ -3047,7 +3049,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         !is_anon_var(name) && !name.starts_with(PRED_ALIAS_PREFIX)
                     })
                     .collect();
-                let mut seen: HashSet<Vec<Option<u32>>> = HashSet::new();
+                let mut seen: HashSet<Binding> = HashSet::new();
                 let n = sols
                     .iter()
                     .filter(|b| {
