@@ -2000,7 +2000,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// a backend read error is noted (C2) and leaves the cells unbound.
     fn materialize_chunk(
         &self,
-        rows: &[Vec<Option<u32>>],
+        rows: &[Binding],
         is_pred: &[bool],
         out: &mut Vec<Vec<Option<String>>>,
     ) {
@@ -2060,11 +2060,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Evaluate a SELECT into id-space result rows over its result variables.
     /// Returns `(result vars, per-column is_pred, rows)`. Used both for the
     /// top-level result and for sub-`SELECT`s (shared dictionary + extras).
-    #[allow(clippy::type_complexity)]
     fn eval_select_solutions(
         &self,
         q: &SelectQuery,
-    ) -> Result<(Vec<String>, Vec<bool>, Vec<Vec<Option<u32>>>)> {
+    ) -> Result<(Vec<String>, Vec<bool>, Vec<Binding>)> {
         // gStore's advanced graph functions, `(shortestPath(…) AS ?v)`: each is
         // computed once over the distinct bindings of its vertex arguments
         // across all solutions (per group with GROUP BY) and placed with
@@ -2167,13 +2166,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // (a variable is looked up as an IRI and is missing); next to
                 // other projections there is no row at all.
                 if only_gfn {
-                    vec![vec![self.eval_proj_call(
+                    vec![Binding::from(vec![self.eval_proj_call(
                         &gfns[0].call,
                         &[],
                         &layout,
                         &bind_only,
                         true,
-                    )?]]
+                    )?])]
                 } else {
                     Vec::new()
                 }
@@ -2188,7 +2187,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 } else {
                     None
                 };
-                vec![vec![value]]
+                vec![Binding::from(vec![value])]
             } else if has_agg {
                 // Grouped, filtered by HAVING, joined with a trailing VALUES and
                 // ordered by ORDER BY there.
@@ -2404,7 +2403,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         where_len: usize,
         q: &SelectQuery,
         result_vars: &[String],
-    ) -> Result<Vec<Option<u32>>> {
+    ) -> Result<Binding> {
         match &q.projection {
             Projection::All => Ok(result_vars
                 .iter()
@@ -2701,7 +2700,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         bind_only: &HashSet<String>,
         q: &SelectQuery,
-    ) -> Result<Vec<Vec<Option<u32>>>> {
+    ) -> Result<Vec<Binding>> {
         let items = match &q.projection {
             Projection::Items(items) => items,
             Projection::All => {
@@ -2928,7 +2927,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.push_group_row(&mut grows, gb, &glayout);
             }
         }
-        let grows = self.finish_group_rows(grows, &order_by, &glayout);
+        let mut grows = self.finish_group_rows(grows, &order_by, &glayout);
+        // In their final order, and without DISTINCT, only the first
+        // OFFSET + LIMIT group rows can reach the result
+        // (`apply_row_modifiers` skips OFFSET rows, then keeps LIMIT): the
+        // rest are not projected (K.9). With DISTINCT two group rows may
+        // project to the same row, so every one is.
+        if !q.distinct {
+            if let Some(limit) = q.limit {
+                grows.truncate(q.offset.unwrap_or(0).saturating_add(limit));
+            }
+        }
         Ok(grows
             .iter()
             .map(|gb| {
@@ -4118,7 +4127,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         rows.into_iter()
             .map(|r| {
                 let mut b = Binding::unbound(layout.len());
-                for (col, id) in r.into_iter().enumerate() {
+                for (col, &id) in r.iter().enumerate() {
                     if let Some(idx) = slots[col] {
                         // A predicate-typed inner column carries a *predicate*-
                         // dictionary id, but a variable a sub-SELECT binds is
@@ -8241,7 +8250,7 @@ fn eval_minus(
 }
 
 /// DISTINCT, OFFSET and LIMIT over a SELECT's projected rows, in that order.
-fn apply_row_modifiers(q: &SelectQuery, mut rows: Vec<Vec<Option<u32>>>) -> Vec<Vec<Option<u32>>> {
+fn apply_row_modifiers(q: &SelectQuery, mut rows: Vec<Binding>) -> Vec<Binding> {
     if q.distinct {
         let mut seen = std::collections::HashSet::new();
         rows.retain(|r| seen.insert(r.clone()));

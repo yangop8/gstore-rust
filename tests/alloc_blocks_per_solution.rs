@@ -335,7 +335,12 @@ fn bound(case: Case, data: &Data) -> Bound {
         // 15,256 held, 15,249 / 15,247 / 15,249 freed (G + 190), kept 7 /
         // 70-72 / 7: one block per group stays, the sort key's text while
         // the group rows are sorted (one string per distinct ?a), then
-        // the group's projected row; bound G + 2,000 freed.
+        // the group's projected row; bound G + 2,000 freed. Projected
+        // rows inline, and only the first OFFSET + LIMIT group rows
+        // projected (S4): the same peak, the sort keys' strings (15,256 /
+        // 15,315-15,319 / 15,256 held, 15,249 / 15,247 / 15,249 freed),
+        // G fewer allocations (76,011 / 92,586-92,589 / 76,011, were
+        // 91,070 / 107,644-107,649 / 91,070); same bound.
         Case::TopGroups => Bound {
             freed: g + 2000,
             left,
@@ -347,6 +352,8 @@ fn bound(case: Case, data: &Data) -> Bound {
         // term cache's shards, still empty, allocate their first tables
         // here); bound H + 2,000. Inline rows: 211 / 310 / 211 held, 136 /
         // 161 / 136 freed, kept 75 / 149 / 75; bound N / 16 + 2,000 freed.
+        // Projected rows inline (S4): 187 / 284-288 / 187 held, 112 / 137
+        // / 112 freed.
         Case::Histogram => Bound {
             freed: few,
             left,

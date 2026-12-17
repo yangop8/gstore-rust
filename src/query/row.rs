@@ -1,5 +1,6 @@
 //! [`Binding`], the evaluator's row: one solution's `var index → bound id`
-//! (`None` = unbound), as wide as its scope's variable layout.
+//! (`None` = unbound), as wide as its scope's variable layout, or a
+//! SELECT's projected row, one slot per result variable.
 //!
 //! A row of up to [`INLINE`] slots keeps them inline — in the `Vec<Binding>`,
 //! the heap entry or the stack frame that holds the row — and owns no heap

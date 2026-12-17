@@ -1243,14 +1243,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// bounded heap. Returns a prefix of the projected rows the full path
     /// would produce (before DISTINCT/OFFSET/LIMIT), long enough for them —
     /// or `None` when no fast path applies.
-    #[allow(clippy::type_complexity)]
     pub(super) fn select_fast_path(
         &self,
         q: &SelectQuery,
         pattern: &GraphPattern,
         layout: &VarLayout,
         result_vars: &[String],
-    ) -> Result<Option<Vec<Vec<Option<u32>>>>> {
+    ) -> Result<Option<Vec<Binding>>> {
         let Some(limit) = q.limit.or_else(forced_limit) else {
             return Ok(None);
         };
@@ -1450,7 +1449,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         ctx: &OrderCtx<'_>,
         result_vars: &[String],
         k: usize,
-    ) -> Result<Vec<Vec<Option<u32>>>> {
+    ) -> Result<Vec<Binding>> {
         // best: (key, seq) → row, at most k entries; rank: row → its entry.
         let mut best = BTreeMap::new();
         let mut rank = HashMap::new();

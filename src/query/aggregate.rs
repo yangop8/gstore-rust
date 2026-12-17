@@ -129,6 +129,12 @@
 //! rows (`group_heap_pays`). [`TopKOptions::bounded_heap`] governs it, and
 //! [`EvalStats::heap_topk`] counts it.
 //!
+//! Without the heap, a query with `LIMIT` and no `DISTINCT` projects only
+//! the first `OFFSET + LIMIT` group rows, once they are in their final
+//! order: one group row gives one result row, so `LIMIT` would cut the
+//! rows after them. With `DISTINCT` every group row is projected, since
+//! which rows are duplicates depends on all of them.
+//!
 //! The streaming executor's heap for `ORDER BY … LIMIT` without grouping
 //! (`topk`) keeps its best solutions in the same structure when every key
 //! is pure, so a solution that loses on its first key is never asked for
@@ -448,7 +454,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         q: &SelectQuery,
         pattern: &GraphPattern,
         layout: &VarLayout,
-    ) -> Result<Option<Vec<Option<u32>>>> {
+    ) -> Result<Option<Binding>> {
         if !self.topk.early_termination || plain() {
             return Ok(None);
         }
