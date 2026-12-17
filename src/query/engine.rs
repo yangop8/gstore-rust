@@ -5099,19 +5099,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// class's direction whose predicate is one of the class's (sorted,
     /// distinct).
     fn bit_class_members(&self, class: &BitClass) -> Vec<u32> {
-        let mut members: Vec<u32> = Vec::new();
-        for &p in &class.preds {
-            members.extend(match class.dir {
+        // The entities of one predicate's list. The list is ascending and
+        // duplicate-free (TripleSource's ordering contract) and the entities
+        // are exactly the ids below LITERAL_FIRST_ID, so they are a prefix:
+        // cut the list there instead of testing every id (a subject list has
+        // nothing to drop).
+        let entities = |p: PredId| {
+            let mut list = match class.dir {
                 EdgeDir::Out => self.store.subs_by_p(p),
                 EdgeDir::In => self.store.objs_by_p(p),
-            });
+            };
+            debug_assert!(list.windows(2).all(|w| w[0] < w[1]));
+            list.truncate(list.partition_point(|&x| is_entity_id(x)));
+            list
+        };
+        match class.preds.as_slice() {
+            // The store's list itself, without a copy.
+            [p] => entities(*p),
+            // Only the entities of each list are merged and sorted.
+            preds => {
+                let mut members: Vec<u32> = Vec::new();
+                for &p in preds {
+                    members.extend(entities(p));
+                }
+                members.sort_unstable();
+                members.dedup();
+                members
+            }
         }
-        members.retain(|&x| is_entity_id(x));
-        if class.preds.len() > 1 {
-            members.sort_unstable();
-            members.dedup();
-        }
-        members
     }
 
     /// The entities whose signature, as the store's edges give it, has every

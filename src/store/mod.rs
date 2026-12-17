@@ -135,9 +135,13 @@ pub trait TripleSource {
     fn s_by_po(&self, pred: PredId, obj: EntityLiteralId) -> Vec<EntityLiteralId>;
     /// `? p ?` — `(sub, obj)` pairs for a predicate.
     fn so_by_p(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)>;
-    /// Distinct subjects appearing with a predicate.
+    /// Distinct subjects appearing with a predicate, ascending (see the
+    /// [ordering contract](Self#ordering-contract): the query engine cuts
+    /// the entities off this list by a binary search).
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId>;
-    /// Distinct objects appearing with a predicate.
+    /// Distinct objects appearing with a predicate, ascending (see the
+    /// [ordering contract](Self#ordering-contract): the query engine cuts
+    /// the entities off this list by a binary search).
     fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId>;
     /// All ids that appear as a subject.
     fn subject_keys(&self) -> Vec<EntityLiteralId>;

@@ -456,6 +456,189 @@ fn retain_sorted_equals_a_binary_search_filter() {
     }
 }
 
+/// Check [`Evaluator::bit_class_members`] (each of the store's sorted lists
+/// cut at its first literal id) against a filter of every id of the lists,
+/// then a sort. Returns whether the filter dropped an id and whether the
+/// class has several predicates.
+fn check_class_members<S: TripleSource>(
+    ev: &Evaluator<'_, S>,
+    class: &BitClass,
+    what: &str,
+) -> (bool, bool) {
+    let mut listed: Vec<u32> = Vec::new();
+    for &p in &class.preds {
+        listed.extend(match class.dir {
+            EdgeDir::Out => ev.store.subs_by_p(p),
+            EdgeDir::In => ev.store.objs_by_p(p),
+        });
+    }
+    let mut want = listed.clone();
+    want.retain(|&x| is_entity_id(x));
+    want.sort_unstable();
+    want.dedup();
+    let what = format!("{what} {:?} {:?}", class.dir, class.preds);
+    assert_eq!(ev.bit_class_members(class), want, "{what}");
+    (want.len() < listed.len(), class.preds.len() > 1)
+}
+
+/// The members of every predicate bit's class, in both directions, are the
+/// entities of the class's lists, sorted and distinct: on one store, on
+/// shards (lists gathered and re-sorted), on the on-disk store (Stream
+/// mode's backend and its committed store) and through a transaction's
+/// overlay (lists merged; in memory and on disk), with literal objects and
+/// predicates sharing a bit.
+#[test]
+fn bit_class_members_are_the_entities_of_the_lists() {
+    let (mut cut, mut multi, mut multi_cut) = (0, 0, 0);
+    for seed in 1..=6u64 {
+        let (d, store) = graph(seed);
+        let triples: Vec<IdTriple> = TripleSource::iter_all(&store);
+        let sharded = crate::cluster::ShardedStore::from_triples(3, triples.iter().copied());
+        let tmp = TempDir::new("members");
+        let ds = crate::kvstore::DiskStore::open(tmp.0.join("kvstore.kv"), 64).unwrap();
+        let mut disk = crate::kvstore::DiskTriples::new(ds).unwrap();
+        disk.insert_many(triples.iter().copied()).unwrap();
+        // A transaction's view: some triples removed, some added.
+        let id = |t: &Term| d.term_id(t).unwrap();
+        let pred = |i: usize| d.predicate_id(&predicate(i).dict_key()).unwrap();
+        let mut rng = Rng(seed * 6151 + 1);
+        let mut changes = Vec::new();
+        for &t in &triples {
+            if rng.chance(30) {
+                changes.push((false, t));
+            }
+        }
+        for _ in 0..300 {
+            let s = id(&entity(rng.below(ENTITIES)));
+            let o = if rng.chance(25) {
+                id(&literal(rng.below(LITERALS)))
+            } else {
+                id(&entity(rng.below(ENTITIES)))
+            };
+            changes.push((true, IdTriple::new(s, pred(rng.below(PREDICATES)), o)));
+        }
+        let mut overlay = crate::store::Overlay::new();
+        for &(add, t) in &changes {
+            if add {
+                overlay.insert(&store, t);
+            } else {
+                overlay.remove(&store, t);
+            }
+        }
+        let view = overlay.view(&store);
+        let one = Evaluator::new(&d, &store);
+        let shards = Evaluator::new(&d, &sharded);
+        let txn = Evaluator::new(&d, &view);
+        let mut tally = |(c, m): (bool, bool)| {
+            cut += usize::from(c);
+            multi += usize::from(m);
+            multi_cut += usize::from(c && m);
+        };
+        // The classes of every predicate bit in both directions, of the
+        // store and of the transaction's view.
+        let (mut classes, mut txn_classes) = (Vec::new(), Vec::new());
+        for i in 0..PREDICATES {
+            for dir in [EdgeDir::Out, EdgeDir::In] {
+                let mut bit = Signature::new();
+                bit.encode_query_edge(Some(pred(i)), None, dir);
+                let what = format!("seed {seed} p{i}");
+                for class in one.predicate_bit_classes(&bit).into_iter().flatten() {
+                    classes.push((what.clone(), class));
+                }
+                for class in txn.predicate_bit_classes(&bit).into_iter().flatten() {
+                    txn_classes.push((what.clone(), class));
+                }
+            }
+        }
+        let committed = Evaluator::new(&d, disk.disk_store().unwrap());
+        let stream = Evaluator::new(&d, &disk);
+        for (what, class) in &classes {
+            tally(check_class_members(&one, class, what));
+            tally(check_class_members(&shards, class, what));
+            tally(check_class_members(
+                &committed,
+                class,
+                &format!("{what} (disk store)"),
+            ));
+            tally(check_class_members(
+                &stream,
+                class,
+                &format!("{what} (disk)"),
+            ));
+        }
+        for (what, class) in &txn_classes {
+            tally(check_class_members(&txn, class, &format!("{what} (txn)")));
+        }
+        // The same transaction on the disk store.
+        disk.begin().unwrap();
+        for &(add, t) in &changes {
+            if add {
+                disk.insert_triple(t).unwrap();
+            } else {
+                disk.remove_triple(t).unwrap();
+            }
+        }
+        let disk_txn = Evaluator::new(&d, &disk);
+        for (what, class) in &txn_classes {
+            tally(check_class_members(
+                &disk_txn,
+                class,
+                &format!("{what} (disk txn)"),
+            ));
+        }
+        assert!(disk.rollback());
+    }
+    // Lists with literals cut, classes of several predicates, and both.
+    assert!(
+        cut > 100 && multi > 100 && multi_cut > 20,
+        "{cut} cut, {multi} multi, {multi_cut} both"
+    );
+}
+
+/// The cut falls exactly between `LITERAL_FIRST_ID - 1` (an entity) and
+/// `LITERAL_FIRST_ID` (a literal), in both directions (a list is ids, a
+/// subject list included) and with several predicates.
+#[test]
+fn bit_class_members_cut_at_the_first_literal_id() {
+    let lf = LITERAL_FIRST_ID;
+    let edge = [lf - 2, lf - 1, lf, lf + 1, 2 * lf - 1];
+    let mut triples = Vec::new();
+    for (i, &x) in (0u32..).zip(&edge) {
+        triples.push(IdTriple::new(i, 1, x)); // objects across the edge
+        triples.push(IdTriple::new(x, 2, 10 + i)); // subjects across it
+    }
+    triples.extend([
+        IdTriple::new(5, 3, lf - 1),
+        IdTriple::new(6, 3, lf),
+        IdTriple::new(7, 3, 3),
+    ]);
+    let mut store = TripleStore::new();
+    store.bulk_load(triples.iter().copied());
+    let sharded = crate::cluster::ShardedStore::from_triples(2, triples);
+    let d = Dictionary::new();
+    let one = Evaluator::new(&d, &store);
+    let shards = Evaluator::new(&d, &sharded);
+    let cases: [(EdgeDir, &[PredId], Vec<u32>); 6] = [
+        (EdgeDir::In, &[1], vec![lf - 2, lf - 1]),
+        (EdgeDir::In, &[1, 3], vec![3, lf - 2, lf - 1]),
+        (EdgeDir::In, &[2, 3], vec![3, 10, 11, 12, 13, 14, lf - 1]),
+        (EdgeDir::Out, &[2], vec![lf - 2, lf - 1]),
+        (EdgeDir::Out, &[1, 2], vec![0, 1, 2, 3, 4, lf - 2, lf - 1]),
+        (EdgeDir::Out, &[3], vec![5, 6, 7]),
+    ];
+    for (dir, preds, want) in cases {
+        let class = BitClass {
+            dir,
+            preds: preds.to_vec(),
+            card: 0,
+        };
+        let what = format!("{dir:?} {preds:?}");
+        assert_eq!(one.bit_class_members(&class), want, "{what}");
+        assert_eq!(shards.bit_class_members(&class), want, "{what}");
+        check_class_members(&one, &class, &what);
+    }
+}
+
 /// A star of constant edges on `?a` (`?a p o` / `s p ?a`), its constants
 /// taken from triples of the store so that it often has solutions.
 fn star(rng: &mut Rng, triples: &[IdTriple], d: &Dictionary) -> Vec<TriplePattern> {
