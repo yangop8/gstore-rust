@@ -1166,12 +1166,14 @@ process's environment (there is no `conf.ini` key):
 
 * `MALLOC_ARENA_MAX=1` (or `GLIBC_TUNABLES=glibc.malloc.arena_max=1`)
   makes all workers share one malloc arena. With it, a query that
-  allocates large temporary buffers (the benchmark's x02, about 29 MB per
-  run) stops faulting them in again on every run: on-disk Stream after
-  another large query 6.6–7.4 ms instead of 9.3–11.1 ms with glibc's
-  default per-thread arenas. Before the fix it also lowered one run's peak
-  RSS from 1059 to 658 MiB. Its effect on concurrent throughput was not
-  measured.
+  allocates large temporary buffers does not fault them in again on every
+  run, which glibc's default per-thread arenas can do: the benchmark's
+  x02, when it still allocated about 29 MB per run in four blocks, took
+  6.6–7.4 ms instead of 9.3–11.1 ms on-disk Stream after another large
+  query (it now allocates two such blocks, and no history measured
+  re-faults them on every run). Before the fix it also lowered one run's
+  peak RSS from 1059 to 658 MiB. Its effect on concurrent throughput was
+  not measured.
 * `GLIBC_TUNABLES=glibc.malloc.mxfast=0` and `MALLOC_ARENA_MAX=1` were
   partial workarounds before the fix: either removed the stall that
   followed a large `OPTIONAL` count after a particular earlier history

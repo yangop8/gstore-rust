@@ -82,6 +82,22 @@ optional glibc settings in `docs/DEPLOY.md` are no longer needed for it.
   at 128 KiB, where large frees never consolidate the heap, the rows kept
   stalling the first request after x03 ×2 once the probe index was fixed
   (4.4–4.8 ms, and 12.1–13.7 ms after q18 ×6); now 0.71–1.02 ms.
+- **A bit class's members are a cut of the store's lists**
+  (`src/query/engine.rs`; found while looking into x02, see the measured
+  numbers below): with an out-of-core VS-tree (the on-disk store) the
+  `Auto` policy lists a seed, or checks the remaining bits of a candidate
+  set, through the entities of a predicate bit's `subs_by_p` / `objs_by_p`
+  lists. It copied those lists and tested every id for an entity. The
+  lists are ascending and the entities are the ids below
+  `LITERAL_FIRST_ID`, so each list is now cut by a binary search; a bit of
+  one predicate takes the store's list without a copy, a bit of several
+  sorts only their entities. On the kit the test was 62 % of x02's
+  instructions on Stream (a 29-byte loop, whose alignment alone made the
+  intermediate build 0e53577 faster than the others, below), and the two
+  copies were half of x02's four large temporary blocks: the last of them
+  went into a new heap that glibc unmapped after every run, so that on a
+  fresh Stream server, with the default malloc, every build faulted 2,691
+  pages in again on every x02.
 
 #### API and compatibility
 
@@ -89,12 +105,18 @@ optional glibc settings in `docs/DEPLOY.md` are no longer needed for it.
   the answer `resolve` gives, but a backend with a cache serves a hit from
   it without admitting a miss. The default calls `resolve`; `DiskDict`
   overrides it. Other implementations need no change.
+- `TripleSource::subs_by_p` and `objs_by_p` say in their docs that the
+  lists are ascending, as the trait's ordering contract already required:
+  the query engine now depends on it (a backend that returned one out of
+  order would lose members of a VS-tree bit class; debug builds assert
+  the order).
 
 #### Measured numbers
 
 Release builds with rustc 1.89 and `--features rocksdb`: *before* is
 9f80b46 (the re-benchmark's head, the query code of the known issue
-below), *after* this tree's query code; the IMDb kit (per-layout numbers
+below), *after* 092140a, this tree's query code without the bit-class cut
+(whose numbers are the last item); the IMDb kit (per-layout numbers
 and the other runs: `docs/BENCHMARKS.md` §10.2). The first run of x04 on
 the on-disk store in Stream mode, one keep-alive connection, after:
 
@@ -115,7 +137,11 @@ the on-disk store in Stream mode, one keep-alive connection, after:
   38 warm medians after / before is 0.83 on the snapshot, 0.73 on Stream,
   0.79 on Materialize and 0.88 on RocksDB (noisy); no query of 1 ms or
   more is over 10 % slower in both pairs (Materialize x02 is slower in
-  both, by 21 % and 3 %); a few sub-millisecond ones are, by 0.02–0.21 ms.
+  both, by 21 % and 3 %, with the same instructions on both builds:
+  placement or noise; no longer after the bit-class cut); a few
+  sub-millisecond ones are, by 0.02–0.21 ms (Materialize x11–x13 by
+  0.12–0.19 ms, though they run 2.6–7.2 % fewer instructions and, measured
+  paired, take the same time within ±0.03 ms: noise).
   Snapshot, Stream, Materialize, RocksDB: x03 509 → 161, 670 → 175, 559 →
   189, 816 → 369 ms; x09 2,095 → 1,949, 4,018 → 2,571, 2,294 → 2,000,
   3,198 → 2,394 ms; q11 674 → 542, 803 → 563, 688 → 552, 1,236 → 987 ms.
@@ -131,6 +157,48 @@ the on-disk store in Stream mode, one keep-alive connection, after:
   500 and × 5,000 requests and a connection-churn client): every response
   right, no errors; throughput and latency within the run-to-run spread of
   before (26,712–30,929 against 26,089–36,058 requests per second).
+- **x02 between the builds**: this fix adds no instructions to x02
+  (callgrind, per run: 47.54 M on Stream and 73.03 M on Materialize on
+  9f80b46, on the intermediate build 0e53577 and on 092140a, within
+  0.003 %, and the same to the instruction in the functions that run 93 %
+  of them on Stream and 98 % on Materialize), so its differences between
+  them are placement, not code. On a fresh server 092140a shows no
+  consistent difference from 9f80b46: measured on fresh servers side by
+  side, request by request, the paired differences were −0.6 to +0.5 ms,
+  the sign changing between batches; the "about 1 ms slower" first noted
+  here compared servers started one after another, one to eight per
+  build, on a host whose speed drifts. 0e53577 was 0.15–0.9 ms faster
+  than both (the median paired difference of each batch) only because of
+  where its link put the 29-byte filter loop of `bit_class_members` (62 %
+  of x02's instructions) within its 64-byte line: relinking 092140a's own
+  object files with the code unit that holds the loop shifted by 32
+  bytes, so that of x02's hot code only that loop changed its offset in
+  a line, to 0e53577's, made it as fast (the alignment of the loop). The
+  bit-class cut (next item) removes that loop.
+- **The bit-class cut** (7d39d31 against 092140a; callgrind, every
+  thread, 10 runs after 2 warm ones): x02 47.54 → 16.51 M instructions
+  per run on Stream, 73.03 → 42.00 M on Materialize, x07 −54 / −40 %
+  and a02 −43 / −3 % on Stream / Materialize; the kit's other queries
+  that list a seed 0.4–7.4 % fewer, the 28 that do not within −2.0 to
+  +4.6 % (the extremes are sub-millisecond queries: a few thousand
+  instructions in glibc's malloc). x02 on fresh Stream servers, measured
+  interleaved request by request (three fresh servers side by side, 16
+  sets of 30 rounds, two batches): 4.13 / 4.16 ms against 7.97 / 8.26 ms
+  with `GLIBC_TUNABLES=glibc.malloc.arena_max=1` and 4.26 / 4.32 against
+  13.46 / 13.64 ms with the default malloc (9f80b46: 7.97 / 8.25 and
+  13.71 / 13.52 ms), paired −3.77 / −3.98 ms and −9.26 / −9.31 ms
+  against 092140a, faster in 16 of 16 sets every time; its blocks are
+  faulted in again at most once per server, not on every run (the other
+  two 2,691 pages per run with the default malloc); after q08 2.5–3.9 ms
+  (9f80b46 5.9–7.1, 092140a 9.7–11.5 ms).
+  The same design for x07 1.38 → 0.82 ms, a02 2.72 → 2.25 ms, q17 175 →
+  164 ms. `devcheck --all`, two alternating pairs per layout, 38/38 OK:
+  x02 7.47 / 6.70 → 2.56 / 2.60 ms on Stream, 10.5 / 10.9 → 5.97 /
+  6.55 ms on Materialize; of the nine queries slower in both pairs (by
+  more than 5 % and 0.2 ms) only Stream q14 runs the changed code, with
+  0.4 % fewer instructions, and re-run alone in the other order only
+  Materialize q10 still is, which interleaved is not (3.22 → 3.12 ms,
+  slower in 3 of 12 sets).
 
 #### Remaining limits
 
@@ -138,13 +206,20 @@ the on-disk store in Stream mode, one keep-alive connection, after:
   holds one key `String` per row (about 945,000 small blocks live at once
   during x09); a huge result still allocates a `String` per cell; and rows
   wider than six slots still take one heap block each, 32 bytes more than
-  before. Stream x02 is slower after some histories, by about 3 ms
-  (9.3–11.1 against 5.5–7.7 ms): glibc now unmaps the heap of its large
-  buffers after each run, so the next run faults them in again, which
-  `GLIBC_TUNABLES=glibc.malloc.arena_max=1` avoids. On a fresh server,
-  where both builds fault them in on every run, it is still about 1 ms
-  (about 10 %, noisy) slower, cause not established; in the `--all` order
-  it was not slower. Details: `docs/REFACTOR_BACKLOG.md` K.9.
+  before. x02 still allocates about 15 MB per run on Stream in two large
+  temporary blocks (the list cache's copies of its two subject lists),
+  and whether glibc keeps the heap they live in mapped from one run to
+  the next is placement. Before the bit-class cut (four blocks, about
+  29 MB), with the default malloc, glibc faulted them in again on every
+  run after some histories (2,691 pages, 3–6 ms per run) and not after
+  others, and which build did depended on the history: on a fresh Stream
+  server every build did; after q08 on Stream 092140a did and 9f80b46 did
+  not (9.3–11.1 against 5.5–7.7 ms); with `devcheck --all`'s order
+  replayed on Materialize 9f80b46 did and 092140a did not. No history
+  measured re-faults the two remaining blocks on every run, but another
+  one might;
+  `GLIBC_TUNABLES=glibc.malloc.arena_max=1` avoids it. Details:
+  `docs/REFACTOR_BACKLOG.md` K.9.
 
 #### Tests
 
@@ -657,9 +732,13 @@ x11 --rocks --warm 3`, two alternating pairs): a01 3217 → 0.161, a04 3236
   Materialize x02 14.1 / 14.6 → 15.1 / 16.5 ms, x07 1.50 / 1.43 → 1.76 /
   1.65 ms. With `GSTORE_VS_POLICY=off` the head is level or faster (Stream
   x02 307 / 297 → 280 / 278, x07 105 / 105 → 104 / 102 ms), so the 0.3–1.4
-  ms lie in the listed seed's path; the cause is not established
-  (`docs/REFACTOR_BACKLOG.md` K.1). RocksDB has no tree after open and is
-  not affected.
+  ms lie in the listed seed's path, most likely in the filter of the
+  listed members that the allocator stall fix's bit-class cut (above)
+  removed: re-measured after it against the base (warm 9, two alternating
+  pairs) both are below it, Stream x02 9.90 / 11.5 → 4.46 / 2.39 ms, x07
+  1.31 / 1.50 → 1.07 / 0.58 ms, Materialize x02 22.1 / 22.8 → 6.99 / 7.56
+  ms, x07 1.79 / 1.68 → 0.92 / 1.45 ms (`docs/REFACTOR_BACKLOG.md` K.1).
+  RocksDB has no tree after open and is not affected.
 - **An existence check that finds a solution at once, over two large
   populations, on an out-of-core tree** (integration review; the kit's
   a02): the seed is listed as for any other BGP whose listing is priced
