@@ -35,7 +35,11 @@ use std::ops::{Deref, DerefMut};
 /// queries (one to five variables, aggregates included); a row of six
 /// `Option<u32>` slots is 56 bytes, as a narrow `Vec` row was (its 24
 /// bytes plus a heap chunk of 32). A wider row costs those 56 bytes plus
-/// its `Vec`'s block.
+/// its `Vec`'s block. A group row has a slot per WHERE variable and two
+/// per aggregate under an alias (its hidden column and the alias's), so
+/// a grouping over three variables with two aggregates is already wider:
+/// one block per group, as before rows were inline (the allocation
+/// guard's case (e), `tests/alloc_blocks_per_solution.rs`).
 pub(super) const INLINE: usize = 6;
 
 /// A solution row: inline up to [`INLINE`] slots, in a `Vec` above that.

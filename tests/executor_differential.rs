@@ -622,7 +622,7 @@ const PROBES: &[(&str, &str)] = &[
     ("wide-chain-eight", "SELECT ?a ?b ?c ?d ?va ?vb ?vc ?vd WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc . ?d <http://ex/val> ?vd }"),
     ("wide-alias-push", "SELECT ?a ?c (?va + ?vb + ?vc AS ?s) (?s * 10 AS ?t) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc }"),
     ("wide-alias-push-order-limit", "SELECT ?a ?c (?va + ?vb + ?vc AS ?s) (?s * 10 AS ?t) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc } ORDER BY DESC(?t) LIMIT 2"),
-    ("wide-group-resize", "SELECT ?a (COUNT(?c) AS ?n) (SUM(?vc) AS ?s) (MIN(?vb) AS ?lo) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc } GROUP BY ?a ORDER BY DESC(?s) ?a LIMIT 3"),
+    ("wide-group-resize", "SELECT ?a (COUNT(?c) AS ?n) (SUM(?vc) AS ?s) (MIN(?vb) AS ?lo) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc } GROUP BY ?a ORDER BY DESC(?s) ?a LIMIT 2"),
     ("wide-group-at-the-bound", "SELECT ?a (SUM(?vd) AS ?s) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d . ?a <http://ex/val> ?va . ?d <http://ex/val> ?vd } GROUP BY ?a HAVING (SUM(?vd) > 0)"),
     ("wide-optional-unbound-keys", "SELECT * WHERE { ?a <http://ex/next> ?b . ?a <http://ex/val> ?va OPTIONAL { ?b <http://ex/next> ?c . ?c <http://ex/val> ?vc . ?c <http://ex/mixed> ?m } OPTIONAL { ?a <http://ex/mixed> ?am . ?b <http://ex/mixed> ?bm } }"),
     ("wide-values-minus-distinct", "SELECT DISTINCT * WHERE { VALUES (?a ?b ?c ?d ?e ?f ?g) { (1 2 3 4 5 6 7) (1 2 3 4 5 6 7) (1 2 3 4 5 6 UNDEF) (7 6 5 4 3 2 1) (UNDEF 2 3 4 5 6 8) } MINUS { VALUES (?a ?g) { (7 1) } } } ORDER BY ?g ?a"),
@@ -864,8 +864,9 @@ fn the_probe_battery_is_answered_alike_by_both_executors() {
 /// The answers of the probes whose rows are wider than an inline row
 /// (`wide-*`), worked out by hand: one line per row, its cells separated by
 /// spaces (`<http://ex/n1>` as `n1`, a literal as its lexical form, unbound
-/// as `-`). The differential compares the executors with each other, and
-/// both keep their rows in the same row type: this checks the answer.
+/// as `-`), in the query's order where it has an ORDER BY. The
+/// differential compares the executors with each other, and both keep
+/// their rows in the same row type: this checks the answer.
 const WIDE_ANSWERS: &[(&str, &[&str])] = &[
     (
         "wide-chain-eight",
@@ -876,11 +877,12 @@ const WIDE_ANSWERS: &[(&str, &[&str])] = &[
         &["n1 n3 6 60", "n2 n4 4 40", "n3 n5 -1 -10"],
     ),
     ("wide-alias-push-order-limit", &["n1 n3 6 60", "n2 n4 4 40"]),
-    ("wide-group-resize", &["n1 1 2 1", "n2 1 1 2", "n3 1 -4 1"]),
+    // Three groups (?s = 2, 1, -4), LIMIT 2 cuts the sorted group rows.
+    ("wide-group-resize", &["n1 1 2 1", "n2 1 1 2"]),
     ("wide-group-at-the-bound", &["n1 1"]),
     (
         "wide-values-minus-distinct",
-        &["1 2 3 4 5 6 7", "1 2 3 4 5 6 -", "- 2 3 4 5 6 8"],
+        &["1 2 3 4 5 6 -", "1 2 3 4 5 6 7", "- 2 3 4 5 6 8"],
     ),
     (
         "wide-subselect-lift",
@@ -919,11 +921,15 @@ fn wide_rows_give_the_answers_worked_out_by_hand() {
                 .find(|(n, _)| n == name)
                 .unwrap_or_else(|| panic!("no probe {name}"))
                 .1;
+            // Rows in the query's order where it fixes one, else sorted.
+            let ordered = text.contains("ORDER BY");
             let mut want: Vec<Vec<String>> = rows
                 .iter()
                 .map(|r| r.split(' ').map(String::from).collect())
                 .collect();
-            want.sort();
+            if !ordered {
+                want.sort();
+            }
             for setting in SETTINGS {
                 match run(&mut db, setting, text) {
                     Ok(QueryResult::Select(rs)) => {
@@ -932,7 +938,9 @@ fn wide_rows_give_the_answers_worked_out_by_hand() {
                             .iter()
                             .map(|r| r.iter().map(short).collect())
                             .collect();
-                        got.sort();
+                        if !ordered {
+                            got.sort();
+                        }
                         assert_eq!(got, want, "{name} [{} {}]", layout.name(), setting.name);
                     }
                     other => panic!("{name} [{} {}]: {other:?}", layout.name(), setting.name),

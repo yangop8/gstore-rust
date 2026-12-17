@@ -829,6 +829,49 @@ fn the_group_heap_is_used_exactly_when_it_pays() {
     }
 }
 
+/// Only the group rows that can reach the result are projected (K.9): with
+/// a LIMIT and no DISTINCT, the first OFFSET + LIMIT of them in their final
+/// order; with DISTINCT, or without a LIMIT, every one. On the sort path
+/// (`TopKOptions::NONE`: every group row is kept and sorted) and with the
+/// group heap. The answers are checked by
+/// `tests/grouped_rows_offset_limit_distinct.rs`.
+#[test]
+fn only_the_group_rows_that_can_reach_the_result_are_projected() {
+    let groups = 60;
+    let (dict, store) = many_groups(groups);
+    let cases = [
+        // (DISTINCT or not, solution modifiers, group rows projected)
+        ("", "ORDER BY DESC(?c) ?s OFFSET 2 LIMIT 3", 5),
+        ("", "ORDER BY ?s LIMIT 1", 1),
+        ("", "LIMIT 4", 4),
+        ("", "OFFSET 10 LIMIT 4", 14),
+        ("", "OFFSET 58 LIMIT 5", groups),
+        ("", "ORDER BY DESC(?c) ?s LIMIT 100", groups),
+        ("", "ORDER BY DESC(?c) ?s", groups),
+        ("", "OFFSET 3", groups),
+        ("DISTINCT", "ORDER BY DESC(?c) ?s LIMIT 3", groups),
+        ("DISTINCT", "LIMIT 3", groups),
+    ];
+    for opts in [TopKOptions::NONE, TopKOptions::ALL] {
+        let ev = Evaluator::new(&dict, &store).with_topk_options(opts);
+        for (distinct, modifiers, projected) in cases {
+            let text = format!(
+                "{PREFIX}SELECT {distinct} ?s (COUNT(*) AS ?c) WHERE {{ ?s :p ?o }} \
+                 GROUP BY ?s {modifiers}"
+            );
+            let Query::Select(q) = parse(&text).unwrap() else {
+                panic!("not a SELECT: {text}")
+            };
+            let layout = VarLayout::build(&q.pattern);
+            let solutions = ev.eval_pattern(&q.pattern, &layout);
+            let rows = ev
+                .eval_aggregation(&solutions, &layout, &HashSet::new(), &q)
+                .unwrap();
+            assert_eq!(rows.len(), projected, "{opts:?}: {text}");
+        }
+    }
+}
+
 /// A sort of `BULK_SORT_ROWS` rows or more over an out-of-core dictionary
 /// decodes its bare variables' keys without caching them (see the module
 /// docs): the dictionary's term cache and the query's id memo gain no entry

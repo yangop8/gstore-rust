@@ -21,6 +21,8 @@
 //! * (c) a histogram: `GROUP BY` over few groups, ordered by the count;
 //! * (d) `COUNT(DISTINCT *)` over the OPTIONAL of (a): the solutions and
 //!   the set of the distinct ones;
+//! * (e) a grouping whose group rows are wider than an inline row (one
+//!   per subject, two aggregates under aliases: seven slots);
 //!
 //! each on the in-memory store and on the on-disk store in Stream and in
 //! Materialize mode, against answers computed from the generator. The
@@ -80,6 +82,9 @@ struct Data {
     groups: usize,
     /// `:genre` triples: the rows (c) groups (H).
     genre_edges: usize,
+    /// The solutions of `?m :genre ?g . ?m :actor ?a`: the rows (e) groups
+    /// (J; its groups are the N subjects).
+    genre_actor_rows: usize,
     /// (a): the solutions of `?m :p ?d OPTIONAL { ?m :r ?x }`.
     optional_count: u64,
     /// (b): the groups kept (40 % of G) and the sum of their counts.
@@ -100,7 +105,7 @@ fn generate() -> Data {
     let mut optional_count = 0u64;
     let mut actor_counts = vec![0u64; N];
     let mut genre_counts = [0u64; GENRES];
-    let (mut actor_edges, mut genre_edges) = (0, 0);
+    let (mut actor_edges, mut genre_edges, mut genre_actor_rows) = (0, 0, 0);
     for i in 0..N {
         let m = format!("<http://ex/m{i}>");
         writeln!(nt, "{m} <http://ex/p> <http://ex/d{}> .", rng.below(N / 8)).unwrap();
@@ -128,6 +133,7 @@ fn generate() -> Data {
         if i % 2 == 1 {
             genres.push((g + 1 + rng.below(GENRES - 1)) % GENRES);
         }
+        genre_actor_rows += genres.len() * seen.len();
         for g in genres {
             genre_counts[g] += 1;
             genre_edges += 1;
@@ -151,6 +157,7 @@ fn generate() -> Data {
         actor_edges,
         groups,
         genre_edges,
+        genre_actor_rows,
         optional_count,
         top_k,
         top_sum,
@@ -198,14 +205,17 @@ enum Case {
     Histogram,
     /// (d).
     DistinctStar,
+    /// (e).
+    WideGroups,
 }
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 6] = [
     Case::OptionalStreamed,
     Case::OptionalMaterialized,
     Case::TopGroups,
     Case::Histogram,
     Case::DistinctStar,
+    Case::WideGroups,
 ];
 
 impl Case {
@@ -229,6 +239,12 @@ impl Case {
             // solutions): grouped as one group.
             Case::DistinctStar => "SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?m <http://ex/p> ?d \
                                    OPTIONAL { ?m <http://ex/r> ?x } }"
+                .to_string(),
+            // The inner group row: the three WHERE variables, a hidden
+            // column per aggregate and a column per alias.
+            Case::WideGroups => "SELECT (COUNT(*) AS ?k) (SUM(?c) AS ?s) WHERE { \
+                                 SELECT ?m (COUNT(?g) AS ?c) (COUNT(?a) AS ?n) WHERE { \
+                                 ?m <http://ex/genre> ?g . ?m <http://ex/actor> ?a } GROUP BY ?m }"
                 .to_string(),
         }
     }
@@ -258,6 +274,15 @@ impl Case {
             Case::OptionalStreamed | Case::OptionalMaterialized | Case::DistinctStar => {
                 assert_eq!(rows.len(), 1, "{layout:?} {self:?}");
                 assert_eq!(int(&rows[0][0]), data.optional_count, "{layout:?} {self:?}");
+            }
+            Case::WideGroups => {
+                assert_eq!(rows.len(), 1, "{layout:?} {self:?}");
+                assert_eq!(int(&rows[0][0]), N as u64, "{layout:?} {self:?}");
+                assert_eq!(
+                    int(&rows[0][1]),
+                    data.genre_actor_rows as u64,
+                    "{layout:?} {self:?}"
+                );
             }
             Case::TopGroups => {
                 assert_eq!(rows.len(), 1, "{layout:?} {self:?}");
@@ -289,17 +314,18 @@ struct Bound {
 
 /// The bounds, in the data's sizes: N = 20,000 subjects, R = 10,085 right
 /// rows of (a), E = 60,389 rows and G = 15,057 groups of (b) (k = 6,022
-/// kept), H = 30,000 rows of (c). Next to each line: the values measured
-/// on the code before the K.9 changes ("head": memory / disk Stream / disk
-/// Materialize where they differ; a range where a layout's count varies
-/// between runs) and after each change that tightened it — until rows
-/// were kept inline, the bound was on `small_peak_extra` alone (the kept
-/// blocks, a few dozen to 150 but G on Stream for (b) at head, counted in
-/// it). (d) came after the inline rows, measured from there. A bound has
-/// about 2,000 blocks of slack for what is not per solution (the parse,
-/// the plan, the result), and about 100 cached terms; N / 16 is far below
-/// every count of rows a case holds (R, N, E, H), so a block per row, or
-/// per right key, fails it.
+/// kept), H = 30,000 rows of (c), J = 90,391 rows of (e) (in N groups).
+/// Next to each line: the values measured on the code before the K.9
+/// changes ("head": memory / disk Stream / disk Materialize where they
+/// differ; a range where a layout's count varies between runs) and after
+/// each change that tightened it — until rows were kept inline, the bound
+/// was on `small_peak_extra` alone (the kept blocks, a few dozen to 150
+/// but G on Stream for (b) at head, counted in it). (d) and (e) came after
+/// the inline rows, measured from there. A bound has about 2,000 blocks of
+/// slack for what is not per solution (the parse, the plan, the result),
+/// and about 100 cached terms; N / 16 is far below every count of rows a
+/// case holds (R, N, E, H, J), so a block per row, or per right key, fails
+/// it.
 fn bound(case: Case, data: &Data) -> Bound {
     let g = data.groups as isize;
     let few = (N / 16 + 2000) as isize;
@@ -382,6 +408,19 @@ fn bound(case: Case, data: &Data) -> Bound {
             left,
             cached: 100,
         },
+        // (e): the J rows of the inner pattern (inline), then a group row
+        // per subject: three WHERE variables, a hidden column per
+        // aggregate and a column per alias, seven slots, so in a `Vec`
+        // (src/query/row.rs): a block per group, as a group row cost
+        // before rows were inline. 20,116 held, 20,109 / 20,107 / 20,109
+        // freed (N + 107 to 109), kept 7 / 9 / 7; bound N + 2,000 freed.
+        // Its projected rows (three slots) are inline: a block each would
+        // double the peak (40,114 held).
+        Case::WideGroups => Bound {
+            freed: (N + 2000) as isize,
+            left,
+            cached: 100,
+        },
     }
 }
 
@@ -399,6 +438,7 @@ fn floor(case: Case, data: &Data) -> usize {
         Case::TopGroups => data.actor_edges,
         Case::Histogram => data.genre_edges,
         Case::DistinctStar => data.optional_count as usize,
+        Case::WideGroups => data.genre_actor_rows,
     };
     rows * 2 * std::mem::size_of::<Option<u32>>()
 }
@@ -425,8 +465,13 @@ fn guard(layout: Layout) {
         measured.push((case, stats, admitted));
     }
     let mut report = format!(
-        "{layout:?}: N {N}, R {}, E {}, G {}, k {}, H {}\n",
-        data.right_rows, data.actor_edges, data.groups, data.top_k, data.genre_edges
+        "{layout:?}: N {N}, R {}, E {}, G {}, k {}, H {}, J {}\n",
+        data.right_rows,
+        data.actor_edges,
+        data.groups,
+        data.top_k,
+        data.genre_edges,
+        data.genre_actor_rows
     );
     for (case, s, admitted) in &measured {
         writeln!(
