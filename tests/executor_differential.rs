@@ -614,6 +614,25 @@ const PROBES: &[(&str, &str)] = &[
     ("contains-prefilter", "SELECT ?s ?n WHERE { ?s <http://ex/name> ?n FILTER(CONTAINS(?n, \"aro\") || STRSTARTS(?n, \"X\")) }"),
     ("union-different-vars", "SELECT ?a ?b WHERE { { ?a <http://ex/p> <http://ex/b> } UNION { <http://ex/b> <http://ex/q> ?b } }"),
     ("blank-node-results", "SELECT ?x ?n WHERE { ?x <http://ex/name> ?n FILTER(isBlank(?x)) }"),
+    // rows wider than an inline row (src/query/row.rs keeps up to six
+    // slots inline, a wider row in a Vec): wide from the start, crossing
+    // the bound as alias columns are pushed or group rows resized, with
+    // unbound slots, through OPTIONAL, MINUS, DISTINCT, sub-SELECT lifts,
+    // EXISTS, paths, UNION, GRAPH, CONSTRUCT and mixed predicate variables
+    ("wide-chain-eight", "SELECT ?a ?b ?c ?d ?va ?vb ?vc ?vd WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc . ?d <http://ex/val> ?vd }"),
+    ("wide-alias-push", "SELECT ?a ?c (?va + ?vb + ?vc AS ?s) (?s * 10 AS ?t) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc }"),
+    ("wide-alias-push-order-limit", "SELECT ?a ?c (?va + ?vb + ?vc AS ?s) (?s * 10 AS ?t) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc } ORDER BY DESC(?t) LIMIT 2"),
+    ("wide-group-resize", "SELECT ?a (COUNT(?c) AS ?n) (SUM(?vc) AS ?s) (MIN(?vb) AS ?lo) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc } GROUP BY ?a ORDER BY DESC(?s) ?a LIMIT 3"),
+    ("wide-group-at-the-bound", "SELECT ?a (SUM(?vd) AS ?s) WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d . ?a <http://ex/val> ?va . ?d <http://ex/val> ?vd } GROUP BY ?a HAVING (SUM(?vd) > 0)"),
+    ("wide-optional-unbound-keys", "SELECT * WHERE { ?a <http://ex/next> ?b . ?a <http://ex/val> ?va OPTIONAL { ?b <http://ex/next> ?c . ?c <http://ex/val> ?vc . ?c <http://ex/mixed> ?m } OPTIONAL { ?a <http://ex/mixed> ?am . ?b <http://ex/mixed> ?bm } }"),
+    ("wide-values-minus-distinct", "SELECT DISTINCT * WHERE { VALUES (?a ?b ?c ?d ?e ?f ?g) { (1 2 3 4 5 6 7) (1 2 3 4 5 6 7) (1 2 3 4 5 6 UNDEF) (7 6 5 4 3 2 1) (UNDEF 2 3 4 5 6 8) } MINUS { VALUES (?a ?g) { (7 1) } } } ORDER BY ?g ?a"),
+    ("wide-subselect-lift", "SELECT ?x ?y ?k ?top WHERE { ?x <http://ex/next> ?y . ?x <http://ex/val> ?vx . ?y <http://ex/val> ?vy . ?x <http://ex/mixed> ?mx . ?y <http://ex/mixed> ?my { SELECT ?x (COUNT(?z) AS ?k) (MAX(?vz) AS ?top) WHERE { ?x <http://ex/next>/<http://ex/next> ?z . ?z <http://ex/val> ?vz } GROUP BY ?x } }"),
+    ("wide-exists", "SELECT ?a ?d WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d FILTER EXISTS { ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?c <http://ex/val> ?vc . ?d <http://ex/val> ?vd . ?a <http://ex/mixed> ?ma FILTER(?va > ?vd + 2) } }"),
+    ("wide-paths", "SELECT ?a ?c WHERE { ?a <http://ex/next>+ ?b . ?b <http://ex/val> ?vb . ?a <http://ex/val> ?va . ?a <http://ex/mixed> ?ma . ?b <http://ex/next>* ?c . ?c <http://ex/val> ?vc FILTER(?vc < 0 && ?va > ?vb) }"),
+    ("wide-bind-chain", "SELECT ?a ?u WHERE { ?a <http://ex/next> ?b . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb BIND(?va + ?vb AS ?s) BIND(?s * 2 AS ?t) BIND(?t + 1 AS ?u) }"),
+    ("wide-union-graph", "SELECT * WHERE { { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d . ?d <http://ex/next> ?e . ?e <http://ex/val> ?ve . ?a <http://ex/val> ?va } UNION { GRAPH ?g { ?s <http://ex/p> ?o } } }"),
+    ("wide-mixed-pred-var", "SELECT * WHERE { ?n <http://ex/mixed> ?p . ?a ?p ?b . ?n <http://ex/val> ?v . ?b <http://ex/p> ?c . ?c <http://ex/p> ?d }"),
+    ("wide-construct", "CONSTRUCT { ?a <http://ex/sum> ?s } WHERE { ?a <http://ex/next> ?b . ?b <http://ex/next> ?c . ?c <http://ex/next> ?d . ?a <http://ex/val> ?va . ?b <http://ex/val> ?vb . ?d <http://ex/val> ?vd BIND(?va + ?vb + ?vd AS ?s) }"),
     // other query forms
     ("ask-true", "ASK { <http://ex/a> <http://ex/p>+ <http://ex/a> }"),
     ("ask-false", "ASK { <http://ex/d> <http://ex/p> ?x }"),
@@ -840,6 +859,87 @@ fn the_probe_battery_is_answered_alike_by_both_executors() {
     let scratch = TempDir::new("probe_data");
     let (d, n) = run_all(&[probe_battery(scratch.path())], &filter);
     verdict("probes/", d, n, &filter);
+}
+
+/// The answers of the probes whose rows are wider than an inline row
+/// (`wide-*`), worked out by hand: one line per row, its cells separated by
+/// spaces (`<http://ex/n1>` as `n1`, a literal as its lexical form, unbound
+/// as `-`). The differential compares the executors with each other, and
+/// both keep their rows in the same row type: this checks the answer.
+const WIDE_ANSWERS: &[(&str, &[&str])] = &[
+    (
+        "wide-chain-eight",
+        &["n1 n2 n3 n4 3 1 2 1", "n2 n3 n4 n5 1 2 1 -4"],
+    ),
+    (
+        "wide-alias-push",
+        &["n1 n3 6 60", "n2 n4 4 40", "n3 n5 -1 -10"],
+    ),
+    ("wide-alias-push-order-limit", &["n1 n3 6 60", "n2 n4 4 40"]),
+    ("wide-group-resize", &["n1 1 2 1", "n2 1 1 2", "n3 1 -4 1"]),
+    ("wide-group-at-the-bound", &["n1 1"]),
+    (
+        "wide-values-minus-distinct",
+        &["1 2 3 4 5 6 7", "1 2 3 4 5 6 -", "- 2 3 4 5 6 8"],
+    ),
+    (
+        "wide-subselect-lift",
+        &["n1 n2 1 2", "n2 n3 1 1", "n3 n4 1 -4"],
+    ),
+    ("wide-exists", &["n2 n5"]),
+    (
+        "wide-paths",
+        &[
+            "n1 n5", "n1 n5", "n1 n5", "n1 n5", "n2 n5", "n3 n5", "n3 n5", "n4 n5",
+        ],
+    ),
+    ("wide-bind-chain", &["n1 9", "n2 7", "n3 7", "n4 -5"]),
+];
+
+#[test]
+fn wide_rows_give_the_answers_worked_out_by_hand() {
+    let short = |c: &Option<String>| -> String {
+        match c.as_deref() {
+            None => "-".into(),
+            Some(s) => match (s.strip_prefix("<http://ex/"), s.strip_prefix('"')) {
+                (Some(iri), _) => iri.trim_end_matches('>').into(),
+                (_, Some(lit)) => lit.split('"').next().unwrap_or_default().into(),
+                _ => s.into(),
+            },
+        }
+    };
+    let scratch = TempDir::new("wide");
+    let data = scratch.path().join("probes.trig");
+    fs::write(&data, PROBE_DATA).unwrap();
+    for layout in [Layout::Memory, Layout::DiskStream] {
+        let mut db = open_layout(layout, &data, scratch.path()).unwrap();
+        for (name, rows) in WIDE_ANSWERS {
+            let text = PROBES
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("no probe {name}"))
+                .1;
+            let mut want: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| r.split(' ').map(String::from).collect())
+                .collect();
+            want.sort();
+            for setting in SETTINGS {
+                match run(&mut db, setting, text) {
+                    Ok(QueryResult::Select(rs)) => {
+                        let mut got: Vec<Vec<String>> = rs
+                            .rows
+                            .iter()
+                            .map(|r| r.iter().map(short).collect())
+                            .collect();
+                        got.sort();
+                        assert_eq!(got, want, "{name} [{} {}]", layout.name(), setting.name);
+                    }
+                    other => panic!("{name} [{} {}]: {other:?}", layout.name(), setting.name),
+                }
+            }
+        }
+    }
 }
 
 /// The suite must notice a divergence: an answer that differs from the

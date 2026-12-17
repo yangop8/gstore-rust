@@ -264,12 +264,13 @@ impl Case {
 }
 
 /// The most small blocks a case may hold at once beyond what the thread
-/// held before (`small_peak_extra`), and keep after it (`small_left`); the
-/// most terms it may add to the dictionary's term cache (on the disk
-/// Stream layout: an in-memory dictionary has no cache and reports a
-/// constant).
+/// held before and free again by its end (`small_peak_extra` −
+/// `small_left`: what glibc's free lists receive), and keep after it
+/// (`small_left`); the most terms it may add to the dictionary's term
+/// cache (on the disk Stream layout: an in-memory dictionary has no cache
+/// and reports a constant).
 struct Bound {
-    peak: usize,
+    freed: isize,
     left: isize,
     cached: isize,
 }
@@ -279,17 +280,16 @@ struct Bound {
 /// kept), H = 30,000 rows of (c). Next to each line: the values measured
 /// on the code before the K.9 changes ("head": memory / disk Stream / disk
 /// Materialize where they differ; a range where a layout's count varies
-/// between runs) and after each change that tightened it. A bound has
-/// about 2,000 blocks of slack for what is not per solution (the parse,
-/// the plan, the result), and about 100 cached terms.
+/// between runs) and after each change that tightened it — until rows
+/// were kept inline, the bound was on `small_peak_extra` alone (the kept
+/// blocks, a few dozen to 150 but G on Stream for (b) at head, counted in
+/// it). A bound has about 2,000 blocks of slack for what is not per
+/// solution (the parse, the plan, the result), and about 100 cached terms;
+/// N / 16 is far below every count of rows a case holds (R, N, E, H), so
+/// a block per row, or per right key, fails it.
 fn bound(case: Case, data: &Data) -> Bound {
-    let (n, r, e, g, h) = (
-        N,
-        data.right_rows,
-        data.actor_edges,
-        data.groups,
-        data.genre_edges,
-    );
+    let g = data.groups as isize;
+    let few = (N / 16 + 2000) as isize;
     // Kept after a query: its result, and on the disk Stream layout the
     // terms its decodes added to the dictionary's cache, which hold a
     // block each (head: at most 75 in memory and about 120 to 130 on
@@ -301,17 +301,22 @@ fn bound(case: Case, data: &Data) -> Bound {
         // 28,104-28,106 / 28,100 (2.8 R: also two blocks per right key in
         // the RowIndex, the key's values and its rows; bound 3 R + 2,000).
         // RowIndex chains (inline keys, one `next` array): 10,135 / 10,142
-        // / 10,136 (R + 50). No term decoded (none cached, head and S2).
+        // / 10,136 (R + 50; bound 1.2 R + 2,000). Inline rows (the right
+        // rows in the operand's buffer): 48 / 55 / 49 held at the peak, 43
+        // / 40 / 43 of them freed; bound N / 16 + 2,000 freed. No term
+        // decoded (none cached, head and S2).
         Case::OptionalStreamed => Bound {
-            peak: r * 6 / 5 + 2000,
+            freed: few,
             left,
             cached: 100,
         },
         // (a) materialized: also the N left rows and the joined rows (N,
         // and one more per second `:r`). Head 69,191 (2 N + 2.9 R; bound
-        // 2 N + 3 R + 2,000). RowIndex chains: 51,224 (2 N + 1.1 R).
+        // 2 N + 3 R + 2,000). RowIndex chains: 51,224 (2 N + 1.1 R; bound
+        // 2 N + 1.2 R + 2,000). Inline rows: 59 held, 54 freed; bound
+        // N / 16 + 2,000 freed.
         Case::OptionalMaterialized => Bound {
-            peak: 2 * n + r * 6 / 5 + 2000,
+            freed: few,
             left,
             cached: 100,
         },
@@ -324,20 +329,26 @@ fn bound(case: Case, data: &Data) -> Bound {
         // and G + 2,000 on Stream), 15,057 terms (G) cached on Stream. A
         // sort of 4,096 rows or more decodes without caching (S2): Stream
         // 90,755-90,767 (E + 2 G + 252 to 264, about 60 more than in
-        // memory), kept 62-74, no term cached; one bound for every layout,
-        // and at most 1 % of G terms cached.
+        // memory), kept 62-74, no term cached; one bound for every layout
+        // (E + 2 G + 2,000), and at most 1 % of G terms cached. Inline
+        // rows (the E rows and the G group rows): 15,256 / 15,317-15,319 /
+        // 15,256 held, 15,249 / 15,247 / 15,249 freed (G + 190), kept 7 /
+        // 70-72 / 7: one block per group stays, the sort key's text while
+        // the group rows are sorted (one string per distinct ?a), then
+        // the group's projected row; bound G + 2,000 freed.
         Case::TopGroups => Bound {
-            peak: e + 2 * g + 2000,
+            freed: g + 2000,
             left,
-            cached: (g / 100) as isize,
+            cached: g / 100,
         },
         // (c): the H rows of the pattern. Head 30,195 / 30,265-30,273 /
         // 30,195; on Stream its result's 24 terms (GENRES) cached. Since
         // (b) caches nothing (S2): Stream 30,291-30,298, kept 147-154 (the
         // term cache's shards, still empty, allocate their first tables
-        // here).
+        // here); bound H + 2,000. Inline rows: 211 / 310 / 211 held, 136 /
+        // 161 / 136 freed, kept 75 / 149 / 75; bound N / 16 + 2,000 freed.
         Case::Histogram => Bound {
-            peak: h + 2000,
+            freed: few,
             left,
             cached: (GENRES + 100) as isize,
         },
@@ -407,11 +418,13 @@ fn guard(layout: Layout) {
     }
     for (case, s, admitted) in &measured {
         let b = bound(*case, &data);
+        let freed = s.small_peak_extra as isize - s.small_left;
         assert!(
-            s.small_peak_extra <= b.peak,
-            "{layout:?} {case:?}: {} small blocks held at once, bound {}\n{report}",
+            freed <= b.freed,
+            "{layout:?} {case:?}: {} small blocks held at once, {freed} of them freed by \
+             the end, bound {}\n{report}",
             s.small_peak_extra,
-            b.peak
+            b.freed
         );
         assert!(
             s.small_left <= b.left,

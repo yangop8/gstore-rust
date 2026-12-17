@@ -431,7 +431,7 @@ mod tests {
     fn rows(rng: &mut Rng, width: usize, vars: &[usize], n: usize) -> Vec<Binding> {
         (0..n)
             .map(|_| {
-                let mut b = vec![None; width];
+                let mut b = Binding::unbound(width);
                 for &v in vars {
                     if rng.below(4) != 0 {
                         b[v] = Some(rng.below(3) as u32);
@@ -497,13 +497,13 @@ mod tests {
 
     #[test]
     fn a_break_stops_the_probe() {
-        let right: Vec<Binding> = (0..10).map(|i| vec![Some(i % 2), None]).collect();
+        let right: Vec<Binding> = (0..10).map(|i| vec![Some(i % 2), None].into()).collect();
         let mut extra = right.clone();
-        extra.push(vec![None, Some(1)]);
+        extra.push(vec![None, Some(1)].into());
         for right in [right, extra] {
             let index = RowIndex::new(&right, &[0, 1]);
             let mut seen = 0;
-            let flow = index.for_each_candidate(&right, &vec![Some(0), None], |_| {
+            let flow = index.for_each_candidate(&right, &vec![Some(0), None].into(), |_| {
                 seen += 1;
                 if seen == 2 {
                     ControlFlow::Break(())
@@ -687,12 +687,12 @@ mod tests {
     /// with), or no row binding one. One keyed row allocates it whole.
     #[test]
     fn an_index_without_a_keyed_group_chains_nothing() {
-        let right: Vec<Binding> = (0..100u32).map(|i| vec![None, Some(i)]).collect();
+        let right: Vec<Binding> = (0..100u32).map(|i| vec![None, Some(i)].into()).collect();
         for shared in [&[][..], &[0][..]] {
             let index = RowIndex::new(&right, shared);
             assert_eq!(index.next.capacity(), 0, "{shared:?}");
             let mut got = Vec::new();
-            let _ = index.for_each_candidate(&right, &vec![Some(3), None], |ri| {
+            let _ = index.for_each_candidate(&right, &vec![Some(3), None].into(), |ri| {
                 got.push(ri);
                 ControlFlow::<()>::Continue(())
             });
@@ -703,7 +703,7 @@ mod tests {
         let index = RowIndex::new(&keyed, &[0]);
         assert_eq!(index.next.len(), keyed.len());
         for x in [3, 4] {
-            let l = vec![Some(x), None];
+            let l: Binding = vec![Some(x), None].into();
             let mut got = Vec::new();
             let _ = index.for_each_candidate(&keyed, &l, |ri| {
                 got.push(ri);
@@ -729,7 +729,7 @@ mod tests {
         let mut rng = Rng(5);
         for _ in 0..300 {
             // A left solution binding a random strict part of the key.
-            let mut l: Binding = vec![None; width];
+            let mut l = Binding::unbound(width);
             for slot in l.iter_mut() {
                 if rng.below(2) == 0 {
                     *slot = Some(rng.below(7) as u32);
@@ -759,12 +759,12 @@ mod tests {
     fn a_probe_visits_only_its_candidates() {
         let n = 1000u32;
         // ?k bound in every row but one, ?x private to the right side.
-        let mut right: Vec<Binding> = (0..n).map(|i| vec![Some(i), Some(i)]).collect();
-        right.push(vec![None, Some(7)]);
+        let mut right: Vec<Binding> = (0..n).map(|i| vec![Some(i), Some(i)].into()).collect();
+        right.push(vec![None, Some(7)].into());
         let index = RowIndex::new(&right, &[0]);
         let mut visited = 0usize;
         for i in 0..n {
-            let _ = index.for_each_candidate(&right, &vec![Some(i), None], |_| {
+            let _ = index.for_each_candidate(&right, &vec![Some(i), None].into(), |_| {
                 visited += 1;
                 ControlFlow::<()>::Continue(())
             });
@@ -772,7 +772,7 @@ mod tests {
         // Each bound left row: its own match and the row without ?k.
         assert_eq!(visited, 2 * n as usize);
         let mut all = 0usize;
-        let _ = index.for_each_candidate(&right, &vec![None, None], |_| {
+        let _ = index.for_each_candidate(&right, &Binding::unbound(2), |_| {
             all += 1;
             ControlFlow::<()>::Continue(())
         });

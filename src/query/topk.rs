@@ -476,7 +476,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         sink: &mut Sink<'_>,
     ) -> Flow {
         match gp {
-            GraphPattern::Empty => sink(vec![None; layout.len()]),
+            GraphPattern::Empty => sink(Binding::unbound(layout.len())),
             GraphPattern::Bgp(tps) => self.stream_bgp(tps, layout, &HashMap::new(), sink),
             GraphPattern::Union(a, b) => {
                 self.stream_pattern(a, layout, sink)?;
@@ -638,7 +638,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // copies are handed out one at a time.
             GraphPattern::Path(p) => {
                 for ((s, o), k) in self.path_pattern_pairs(p) {
-                    let mut b = vec![None; layout.len()];
+                    let mut b = Binding::unbound(layout.len());
                     if !bind_node(&mut b, &p.subject, s, layout)
                         || !bind_node(&mut b, &p.object, o, layout)
                     {
@@ -1018,7 +1018,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match prepared {
             PreparedBgp::Empty => GO,
             PreparedBgp::Identity => {
-                let identity = vec![None; layout.len()];
+                let identity = Binding::unbound(layout.len());
                 if filter.is_some_and(|f| !self.all_pushed_hold(f, &identity, layout)) {
                     return GO;
                 }
@@ -1031,7 +1031,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mixed = mixed_slots(&p.plans, layout);
                 if !mixed.is_empty() {
                     let mut caches = MixedCaches::default();
-                    let start = vec![None; layout.len()];
+                    let start = Binding::unbound(layout.len());
                     // (`filter_push` leaves a FILTER over such a BGP whole;
                     // were a conjunct pushed, it is checked here.)
                     if let Some(f) = filter.filter(|f| !f.is_inert()) {
@@ -1050,9 +1050,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .map(|f| f.schedule(&p.plans, &p.exec, layout));
                 match &p.exec.tree {
                     Some(tree) => self.stream_join_tree(tree, &p, sched.as_ref(), layout, sink),
-                    None => {
-                        self.stream_left_deep(&p, sched.as_ref(), 0, vec![None; layout.len()], sink)
-                    }
+                    None => self.stream_left_deep(
+                        &p,
+                        sched.as_ref(),
+                        0,
+                        Binding::unbound(layout.len()),
+                        sink,
+                    ),
                 }
             }
         }
@@ -1166,7 +1170,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     return STOP;
                 }
                 let plan = &p.plans[*i];
-                let empty = vec![None; layout.len()];
+                let empty = Binding::unbound(layout.len());
                 let s_cands = slot_candidates(&plan.s, &p.cands);
                 let o_cands = slot_candidates(&plan.o, &p.cands);
                 // Rows a pushed conjunct drops poll the cancellation
@@ -1572,7 +1576,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.bump(|s| s.dpb_matches += pulled as u64);
                 return Ok(None);
             }
-            let mut b = vec![None; layout.len()];
+            let mut b = Binding::unbound(layout.len());
             en.fill_fr(root, pulled - 1, &mut b);
             if !filters
                 .iter()
@@ -1682,7 +1686,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for (lookup, wanted) in needs.iter_mut() {
             let (t, ks, kp, ko) = *lookup;
             let plan = &bgp.plans[steps[t].0];
-            let mut probe = vec![None; width];
+            let mut probe = Binding::unbound(width);
             for (slot, known) in [(&plan.s, ks), (&plan.p, kp), (&plan.o, ko)] {
                 if let (Slot::Var(v), Some(id)) = (slot, known) {
                     probe[*v] = Some(id);
@@ -2900,7 +2904,7 @@ mod tests {
                 assert!(pos.windows(2).all(|w| w[0] < w[1]), "{tree:?}");
             }
             for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
-                let mut full = vec![vec![None; layout.len()]];
+                let mut full = vec![Binding::unbound(layout.len())];
                 for &pi in &order {
                     let mut next = Vec::new();
                     for b in &full {
@@ -2917,7 +2921,7 @@ mod tests {
                     },
                 };
                 let streamed = collect(|sink| {
-                    ev.stream_left_deep(&p, None, 0, vec![None; layout.len()], sink)
+                    ev.stream_left_deep(&p, None, 0, Binding::unbound(layout.len()), sink)
                 });
                 assert_eq!(streamed, full, "{order:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
@@ -2970,7 +2974,7 @@ mod tests {
                     cands.insert(1, set(200, 500));
                 }
             }
-            let empty: Binding = vec![None; 2];
+            let empty = Binding::unbound(2);
             let mut want = Vec::new();
             for (s, pr, o) in ev.candidate_triples(&empty, &plan) {
                 if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {
@@ -3055,7 +3059,7 @@ mod tests {
         let rows = |vars: &[usize], rng: &mut Rng| -> Vec<Binding> {
             (0..rng.below(8))
                 .map(|_| {
-                    let mut b = vec![None; width];
+                    let mut b = Binding::unbound(width);
                     for &v in vars {
                         if rng.below(5) != 0 {
                             b[v] = Some(rng.below(3) as u32);

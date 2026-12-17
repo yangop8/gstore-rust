@@ -249,6 +249,12 @@ pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
 mod probe;
 use probe::RowIndex;
 
+// The row type: a solution's slots inline up to `row::INLINE` variables,
+// in a `Vec` above that (K.9).
+#[path = "row.rs"]
+mod row;
+use row::Binding;
+
 // Sideways information passing: an OPTIONAL's right side and a group's
 // counted operands evaluated restricted to the values the solutions before
 // them bind, in the order of their full evaluation. A child module so it
@@ -273,9 +279,6 @@ use filter_push::{BgpFilter, Schedule};
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// `xsd:dayTimeDuration`, the datatype produced by `TIMEZONE()`.
 const XSD_DAYTIMEDURATION: &str = "http://www.w3.org/2001/XMLSchema#dayTimeDuration";
-
-/// A partial/complete solution: `var index → bound id` (None = unbound).
-type Binding = Vec<Option<u32>>;
 
 /// Variable bookkeeping shared across a query evaluation.
 struct VarLayout {
@@ -2955,7 +2958,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> Binding {
         let mut gb: Binding = match sols.first() {
             Some(b) => (*b).clone(),
-            None => vec![None; layout.len()],
+            None => Binding::unbound(layout.len()),
         };
         gb.resize(glayout.len(), None);
         for (i, a) in aggs.iter().enumerate() {
@@ -3223,7 +3226,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn eval_path_pattern(&self, p: &PathPattern, layout: &VarLayout) -> Vec<Binding> {
         let mut out = Vec::new();
         for ((s, o), k) in self.path_pattern_pairs(p) {
-            let mut b = vec![None; layout.len()];
+            let mut b = Binding::unbound(layout.len());
             if !bind_node(&mut b, &p.subject, s, layout) || !bind_node(&mut b, &p.object, o, layout)
             {
                 continue;
@@ -3626,7 +3629,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// `src/query/filter_push.rs`).
     fn eval_pattern(&self, gp: &GraphPattern, layout: &VarLayout) -> Vec<Binding> {
         match gp {
-            GraphPattern::Empty => vec![vec![None; layout.len()]],
+            GraphPattern::Empty => vec![Binding::unbound(layout.len())],
             GraphPattern::Bgp(tps) => self.eval_bgp(tps, layout),
             GraphPattern::Union(a, b) => {
                 let mut left = self.eval_pattern(a, layout);
@@ -3698,7 +3701,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // error (see `failed`, reported by `check_cancel`), carrying `why`.
         let fail = |silent: bool, why: String| -> Vec<Binding> {
             if silent {
-                return vec![vec![None; layout.len()]];
+                return vec![Binding::unbound(layout.len())];
             }
             let mut failed = self.failed.borrow_mut();
             if failed.is_none() {
@@ -3785,7 +3788,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         solutions
             .into_iter()
             .map(|row| {
-                let mut b = vec![None; layout.len()];
+                let mut b = Binding::unbound(layout.len());
                 for (var, term) in row {
                     if let Some(&idx) = layout.index.get(&var) {
                         b[idx] = Some(self.term_to_id(&term));
@@ -4085,7 +4088,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> Vec<Binding> {
         rows.iter()
             .map(|row| {
-                let mut b = vec![None; layout.len()];
+                let mut b = Binding::unbound(layout.len());
                 for (vi, cell) in vars.iter().zip(row.iter()) {
                     if let (Some(&idx), Some(term)) = (layout.index.get(vi), cell.as_ref()) {
                         b[idx] = Some(self.term_to_id(term));
@@ -4114,7 +4117,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let slots: Vec<Option<usize>> = vars.iter().map(|v| layout.index.get(v).copied()).collect();
         rows.into_iter()
             .map(|r| {
-                let mut b = vec![None; layout.len()];
+                let mut b = Binding::unbound(layout.len());
                 for (col, id) in r.into_iter().enumerate() {
                     if let Some(idx) = slots[col] {
                         // A predicate-typed inner column carries a *predicate*-
@@ -4379,7 +4382,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (plans, candidates, plan) = match prepared {
             PreparedBgp::Empty => return Vec::new(),
             PreparedBgp::Identity => {
-                let identity = vec![None; layout.len()];
+                let identity = Binding::unbound(layout.len());
                 // Only a conjunct without variables can be pushed here.
                 if filter.is_some_and(|f| !self.all_pushed_hold(f, &identity, layout)) {
                     return Vec::new();
@@ -4415,7 +4418,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
 
         // Left-deep pipeline: extend partial bindings one pattern at a time.
-        let mut solutions: Vec<Binding> = vec![vec![None; layout.len()]];
+        let mut solutions: Vec<Binding> = vec![Binding::unbound(layout.len())];
         for (k, &pi) in plan.order.iter().enumerate() {
             // Cooperative cancellation: bail between join patterns (short-circuit
             // to empty; the Result-returning caller turns this into Cancelled).
@@ -4641,7 +4644,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         mixed: &[(usize, usize)],
     ) -> Vec<Binding> {
         let mut caches = MixedCaches::default();
-        let mut solutions: Vec<Binding> = vec![vec![None; layout.len()]];
+        let mut solutions: Vec<Binding> = vec![Binding::unbound(layout.len())];
         let mut fresh = Vec::new();
         for &pi in order {
             if self.cancelled() {
@@ -4751,7 +4754,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match tree {
             JoinTree::Leaf(i) => {
                 let plan = &plans[*i];
-                let empty = vec![None; layout.len()];
+                let empty = Binding::unbound(layout.len());
                 let mut out = Vec::new();
                 self.extend(&empty, plan, cands, &mut out);
                 if let Some(sched) = sched {
@@ -9629,7 +9632,7 @@ mod builtin_tests {
         let ev = Evaluator::new(&d, &s);
         let layout = VarLayout::from_vars(vec!["n".into()], vec![false]);
         let name_id = d.term_id(&Term::plain_literal("Hello World")).unwrap();
-        let binding: Binding = vec![Some(name_id)];
+        let binding: Binding = vec![Some(name_id)].into();
         let arg_pool = [
             Expr::Var("n".into()),
             Expr::Const(Term::iri("http://ex/a")),
@@ -10344,7 +10347,7 @@ mod join_method_tests {
     }
 
     fn b(vals: &[(usize, u32)], width: usize) -> Binding {
-        let mut row = vec![None; width];
+        let mut row = Binding::unbound(width);
         for &(i, v) in vals {
             row[i] = Some(v);
         }
@@ -10396,7 +10399,7 @@ mod join_method_tests {
                     cands.insert(1, set(200, 500));
                 }
             }
-            let binding: Binding = vec![None; 2];
+            let binding = Binding::unbound(2);
             let mut fast = Vec::new();
             ev.extend(&binding, &plan, &cands, &mut fast);
             let mut slow = Vec::new();
@@ -10462,7 +10465,7 @@ mod join_method_tests {
                     cands.insert(0, set(4000, 450));
                 }
             }
-            let binding: Binding = vec![None; 3];
+            let binding = Binding::unbound(3);
             let mut fast = Vec::new();
             ev.extend(&binding, &plan, &cands, &mut fast);
             let mut slow = Vec::new();
@@ -10501,7 +10504,7 @@ mod join_method_tests {
                 let shared: Vec<usize> = (0..k).collect();
                 // Each side binds a variable of its own (slot 6 or 7).
                 let mut row = |own: usize| -> Binding {
-                    let mut r = vec![None; 8];
+                    let mut r = Binding::unbound(8);
                     for slot in r.iter_mut().take(k) {
                         *slot = (next(10) != 0).then(|| next(3));
                     }
@@ -10533,7 +10536,7 @@ mod join_method_tests {
         };
         for shared in [vec![0usize], vec![0, 1]] {
             let mut row = |n: u32| -> Binding {
-                let mut r = vec![None; 4];
+                let mut r = Binding::unbound(4);
                 r[0] = Some(next(n));
                 r[1] = (next(4) != 0).then(|| next(3));
                 r[2 + next(2) as usize] = Some(next(1000));
