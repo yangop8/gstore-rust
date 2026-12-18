@@ -18,29 +18,46 @@
 //! solution. Solutions arrive in the order the full evaluation produces them,
 //! so the rows are the same. How far each pattern streams:
 //!
-//! * **BGP** — fully: the left-deep plan runs depth first (one candidate
-//!   list per partial solution, no intermediate result), a bushy plan streams
-//!   its left operand and probes the materialized right one. Both use the
-//!   plan the full evaluation would use (same candidates, same plan cache).
+//! * **BGP** — fully: the left-deep plan runs depth first (each pattern's
+//!   triples read through the store's lazy scans, `TripleSource::for_each_*`,
+//!   only as far as solutions are taken; no intermediate result), a bushy
+//!   plan streams its left operand and probes the materialized right one.
+//!   Both use the plan the full evaluation would use (same candidates, same
+//!   plan cache). `ASK` / `EXISTS` of a lone all-variable pattern
+//!   `{ ?s ?p ?o }` reads no triple at all: it holds exactly when the
+//!   store's triple count is not zero.
 //!   A BGP with a *mixed* variable (a predicate variable also bound as a
 //!   subject/object, see `VarLayout::pred_alias`) runs its left-deep order
 //!   depth first with the same id translation as `eval_mixed_pipeline`.
 //! * **FILTER, BIND, UNION, `GRAPH`** — fully (`UNION` streams its left
-//!   branch, then its right one; `GRAPH ?g` each named graph in turn).
+//!   branch, then its right one; `GRAPH ?g` each named graph in turn; the
+//!   conjuncts of a FILTER over a BGP are checked inside it before going
+//!   deeper, as the materializing executor checks them, module
+//!   `filter_push`).
 //! * **OPTIONAL, MINUS** — the left side streams; the right side is
 //!   evaluated in full once, on the first left solution — except an
 //!   OPTIONAL property path whose end point the left side binds: it is
 //!   walked from each left solution's value, once per distinct value (the
 //!   materializing executor does the same, so the rows come in the same
-//!   order; round-3 review of sparqlconf#9).
+//!   order; round-3 review of sparqlconf#9); and an OPTIONAL right side
+//!   that is a left-deep BGP starting with a pattern on a variable the left
+//!   side binds: its plan, prepared once, runs depth first from each left
+//!   solution, which yields the right solutions compatible with it in the
+//!   full evaluation's order, until these lookups have cost about one full
+//!   evaluation (what its first two steps surely cost) — then the right
+//!   side is evaluated in full after all (sideways information passing,
+//!   see `sip`).
 //! * **A group of several conjuncts** (`{ … } { … }`, a BGP next to
 //!   `VALUES`, a sub-SELECT, a path, …) — each conjunct is evaluated in full,
-//!   because their sizes decide the join order; the join itself then streams
-//!   (depth first over hash-indexed conjuncts, no intermediate result). A
-//!   property path whose end point another conjunct binds is the exception:
-//!   it is walked from the value each streamed solution binds, once per
-//!   distinct value, in the order the full evaluation uses (`PathJoin`,
-//!   review sparqlconf#9).
+//!   because their sizes decide the join order, except one the store counts
+//!   exactly (`?s <p> ?o`, `?s ?p ?o`, a UNION of such): its count is its
+//!   size, and it is evaluated at its turn, restricted to the values of the
+//!   conjuncts before it (`sip`); the join itself then streams (depth first
+//!   over hash-indexed conjuncts, no intermediate result). A property path
+//!   whose end point another conjunct binds is the exception: it is walked
+//!   from the value each streamed solution binds, once per distinct value,
+//!   in the order the full evaluation uses (`PathJoin`, review
+//!   sparqlconf#9).
 //! * **Property path** — its `(start, end)` pairs are walked in full, as
 //!   counts of routes, but the copies a pair reached by several routes
 //!   stands for are handed out one at a time, each past the first charged
@@ -59,7 +76,11 @@
 //! several keys, SELECT aliases) and ties are broken by the position of the
 //! solution in the WHERE solution sequence, which is what the full path's
 //! stable sort does. With `DISTINCT`, the heap holds the best distinct
-//! projected rows, each ranked by its best occurrence.
+//! projected rows, each ranked by its best occurrence. Without `DISTINCT`,
+//! when no key has an effect besides its value (no `EXISTS`, IRI call,
+//! `BNODE`, `RAND`, … — see the `aggregate` module), a solution's keys are
+//! computed lazily: a later key only while the earlier ones tie with the
+//! worst solution kept.
 //!
 //! # DP-B
 //!
@@ -125,12 +146,17 @@
 //!
 //! # Cancellation and memory
 //!
-//! The streaming executor polls the cancel flag at every BGP step and every
-//! filtered solution, DP-B before every match; a cancelled query still
-//! reports [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
-//! Streaming keeps one candidate list per BGP depth; the heap `O(k)`
-//! solutions; DP-B the semi-join-reduced edges of the tree plus the list
-//! elements it computed.
+//! The streaming executor polls the cancel flag at every BGP step, after
+//! every 1024th triple a pattern's scan reads and at every filtered
+//! solution, DP-B before every match; a cancelled query still reports
+//! [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
+//! Streaming a BGP holds no candidate list (a backend's lazy scan holds what
+//! it reads at once: the on-disk store one predicate's pairs, or a run of
+//! small predicates' up to 2048 triples, for a full scan; a predicate scan
+//! restricted to few object candidates collects their triples to sort
+//! them), except with a mixed variable, which keeps one candidate list per
+//! BGP depth; the heap `O(k)` solutions; DP-B the semi-join-reduced edges
+//! of the tree plus the list elements it computed.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -140,16 +166,30 @@ use super::*;
 
 /// Which of the `LIMIT` / `ORDER BY` / `ASK` optimizations an
 /// [`Evaluator`] may use ([`Evaluator::with_topk_options`]). All are on by
-/// default. Each returns exactly the rows the full evaluation returns, so
-/// switching one off only changes how much work a query does — the switch
-/// exists for testing and benchmarking.
+/// default. Each returns exactly the rows the full evaluation returns, in
+/// the same order, so switching one off only changes how much work a query
+/// does — the switch exists for testing and benchmarking.
+///
+/// Two of them also govern aggregate queries: `early_termination` lets a
+/// query whose only projections are `COUNT(*)`, `COUNT(?v)` or
+/// `COUNT(DISTINCT ?v)` (no `GROUP BY`, `HAVING`, `ORDER BY` or trailing
+/// `VALUES`) take the counts from the store or from the streamed WHERE
+/// solutions instead of materializing them, and
+/// `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep only the
+/// best OFFSET+LIMIT group rows. The other aggregate savings (counting ids
+/// instead of decoded terms, grouping on ids, computing each sort key once)
+/// change no answer and are not switchable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopKOptions {
     /// Stream the WHERE solutions and stop once they are enough: SELECT /
-    /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`.
+    /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`. Also: a
+    /// SELECT whose only projections are counts (`COUNT(*)`, `COUNT(?v)`,
+    /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, `COUNT(*)`
+    /// alone over a single triple pattern, reads the store's count.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
-    /// bounded heap instead of sorting all of them.
+    /// bounded heap instead of sorting all of them — after `GROUP BY` too
+    /// (the best group rows), when the heap keeps few of them.
     pub bounded_heap: bool,
     /// `ORDER BY` linear expression + `LIMIT` over a tree-shaped BGP:
     /// enumerate the matches in key order (DP-B).
@@ -178,7 +218,9 @@ impl TopKOptions {
         bounded_heap: true,
         dpb: DpbMode::Auto,
     };
-    /// Every optimization off: always evaluate in full, then sort and cut.
+    /// Every optimization off: always evaluate in full, then sort and cut
+    /// (a count-only SELECT counts the materialized solutions; every group
+    /// row is sorted).
     pub const NONE: TopKOptions = TopKOptions {
         early_termination: false,
         bounded_heap: false,
@@ -228,10 +270,13 @@ pub struct EvalStats {
     /// bushy plan's join produces.
     pub bgp_bindings: u64,
     /// Evaluations (SELECT, sub-SELECT, CONSTRUCT, ASK, EXISTS) that streamed
-    /// their WHERE solutions, able to stop early.
+    /// their WHERE solutions, able to stop early — and count-only SELECTs
+    /// (`COUNT(*)`, `COUNT(?v)`, `COUNT(DISTINCT ?v)`) that counted the
+    /// streamed solutions without storing them (a `COUNT(*)` reading the
+    /// store's count of a single pattern counts nowhere).
     pub streamed: u64,
     /// `ORDER BY` + `LIMIT` evaluations that kept the best solutions in a
-    /// bounded heap.
+    /// bounded heap — the best group rows, after `GROUP BY`, included.
     pub heap_topk: u64,
     /// `ORDER BY` + `LIMIT` evaluations answered by DP-B.
     pub dpb_topk: u64,
@@ -247,7 +292,9 @@ pub struct EvalStats {
     /// out, plus the rows a lookup on part of the shared variables scanned
     /// or indexed — about the operators' output, where comparing every
     /// left solution with every right one would count |left| × |right|.
-    /// Counted for the evaluation calls ([`Evaluator::evaluate`],
+    /// A streamed OPTIONAL that looks its right side up per left solution
+    /// counts the right solutions each lookup hands out. Counted for the
+    /// evaluation calls ([`Evaluator::evaluate`],
     /// [`Evaluator::eval_update_modify`]) that ran them.
     pub join_probe_rows: u64,
 }
@@ -275,7 +322,7 @@ const GO: Flow = ControlFlow::Continue(());
 const STOP: Flow = ControlFlow::Break(());
 
 /// A consumer of streamed solutions.
-type Sink<'s> = dyn FnMut(Binding) -> Flow + 's;
+pub(super) type Sink<'s> = dyn FnMut(Binding) -> Flow + 's;
 
 /// A BGP ready to run ([`Evaluator::prepare_bgp`]).
 pub(super) enum PreparedBgp {
@@ -317,7 +364,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.stats.set(EvalStats::default());
     }
 
-    fn bump(&self, f: impl FnOnce(&mut EvalStats)) {
+    pub(super) fn bump(&self, f: impl FnOnce(&mut EvalStats)) {
         let mut s = self.stats.get();
         f(&mut s);
         self.stats.set(s);
@@ -343,7 +390,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     // ---- early termination ---------------------------------------------
 
     /// Whether `gp` has a solution — for `ASK` and `EXISTS`: stops at the
-    /// first one when early termination is on.
+    /// first one when early termination is on. With it on, a lone
+    /// all-variable pattern `{ ?s ?p ?o }` (three distinct variables, after
+    /// `EXISTS` substituted the outer solution's values) is answered by the
+    /// store's exact triple count, without a scan.
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
         // Only existence matters: a property path hands each pair out once.
         let _sets = self.path_set_mode(true);
@@ -351,6 +401,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return !self.eval_pattern(gp, layout).is_empty();
         }
         self.bump(|s| s.streamed += 1);
+        if all_variable_triple(gp) {
+            return self.store.triple_count() > 0;
+        }
         let mut found = false;
         let _ = self.stream_pattern(gp, layout, &mut |_| {
             found = true;
@@ -423,33 +476,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         sink: &mut Sink<'_>,
     ) -> Flow {
         match gp {
-            GraphPattern::Empty => sink(vec![None; layout.len()]),
+            GraphPattern::Empty => sink(Binding::unbound(layout.len())),
             GraphPattern::Bgp(tps) => self.stream_bgp(tps, layout, &HashMap::new(), sink),
             GraphPattern::Union(a, b) => {
                 self.stream_pattern(a, layout, sink)?;
                 self.stream_pattern(b, layout, sink)
             }
+            // The conjuncts of a FILTER over a BGP (or over BINDs over one)
+            // are checked inside the BGP, as the materializing executor
+            // does (`filter_push`).
             GraphPattern::Filter(filters, inner) => {
-                let mut keep = |b: Binding| -> Flow {
-                    if self.cancelled() {
-                        return STOP;
-                    }
-                    if filters
-                        .iter()
-                        .all(|f| self.eval_ebv(f, &b, layout) == Some(true))
-                    {
-                        sink(b)
-                    } else {
-                        GO
-                    }
-                };
-                match inner.as_ref() {
-                    GraphPattern::Bgp(tps) => {
-                        let cons = self.filter_string_constraints(filters, layout);
-                        self.stream_bgp(tps, layout, &cons, &mut keep)
-                    }
-                    _ => self.stream_pattern(inner, layout, &mut keep),
-                }
+                self.stream_filter(filters, inner, layout, sink)
             }
             GraphPattern::Join(_, _) => {
                 let mut conjuncts = Vec::new();
@@ -489,12 +526,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .into_iter()
                     .filter(|v| avars.contains(v))
                     .collect();
-                let mut right: Option<Probe> = None;
+                let mut right = OptionalRight::Unset;
                 self.stream_pattern(a, layout, &mut |l| {
-                    let probe = right
-                        .get_or_insert_with(|| Probe::new(self.eval_pattern(b, layout), &hint));
+                    if let OptionalRight::Unset = right {
+                        right = self.optional_right(b, &avars, &hint, layout);
+                    }
                     let mut matched = false;
-                    probe.for_each_compatible(&l, &mut |m| {
+                    let mut keep = |m: Binding| -> Flow {
                         if filters
                             .iter()
                             .all(|f| self.eval_ebv(f, &m, layout) == Some(true))
@@ -504,7 +542,54 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         } else {
                             GO
                         }
-                    })?;
+                    };
+                    let mut exhausted = false;
+                    match &mut right {
+                        OptionalRight::Lookup {
+                            plan,
+                            spent,
+                            budget,
+                        } => {
+                            // The right solutions compatible with `l`, in
+                            // the order of the full evaluation: the plan run
+                            // depth first from `l` (see `sip`).
+                            let before = self.stats().bgp_bindings;
+                            let mut found = Vec::new();
+                            self.stream_left_deep(plan, None, 0, l.clone(), &mut |m| {
+                                found.push(m);
+                                GO
+                            })?;
+                            let work = self.stats().bgp_bindings.wrapping_sub(before);
+                            let handed = found.len() as u64;
+                            // The store lookups it made: one for the first
+                            // pattern, one for each solution of a step
+                            // before the last (all but the `handed` ones).
+                            let lookups = work.saturating_sub(handed).saturating_add(1);
+                            *spent = spent
+                                .saturating_add(lookups.saturating_mul(LOOKUP_COST))
+                                .saturating_add(work);
+                            self.bump(|s| {
+                                s.join_probe_rows = s.join_probe_rows.wrapping_add(handed)
+                            });
+                            exhausted = *spent > *budget;
+                            for m in found {
+                                keep(m)?;
+                            }
+                        }
+                        OptionalRight::Probe(probe) => probe.for_each_compatible(&l, &mut keep)?,
+                        OptionalRight::Unset => {}
+                    }
+                    if exhausted {
+                        // About one full evaluation spent on lookups:
+                        // evaluate the right side with the same plan and
+                        // probe it from now on.
+                        if let OptionalRight::Lookup { plan, .. } =
+                            std::mem::replace(&mut right, OptionalRight::Unset)
+                        {
+                            let rows = self.run_bgp(PreparedBgp::Plan(plan), layout);
+                            right = OptionalRight::Probe(Probe::new(rows, &hint));
+                        }
+                    }
                     if matched {
                         GO
                     } else {
@@ -543,14 +628,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             GraphPattern::Extend(inner, var, expr) => {
                 let vi = layout.index[var];
                 self.stream_pattern(inner, layout, &mut |mut b| {
-                    // Each solution is one of its own for `BNODE(str)` (as
-                    // the materializing executor's `BIND`).
-                    let solution = self.ctx.solution_scope();
-                    // BIND error/unbound leaves the variable unbound (no row drop).
-                    if let Some(id) = self.eval_id(expr, &b, layout) {
-                        b[vi] = Some(id);
-                    }
-                    drop(solution);
+                    // As the materializing executor's `BIND`.
+                    self.bind_one(&mut b, vi, expr, layout);
                     sink(b)
                 })
             }
@@ -559,7 +638,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // copies are handed out one at a time.
             GraphPattern::Path(p) => {
                 for ((s, o), k) in self.path_pattern_pairs(p) {
-                    let mut b = vec![None; layout.len()];
+                    let mut b = Binding::unbound(layout.len());
                     if !bind_node(&mut b, &p.subject, s, layout)
                         || !bind_node(&mut b, &p.object, o, layout)
                     {
@@ -623,10 +702,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Stream a group of conjuncts (see [`eval_join`](Self::eval_join)):
-    /// every conjunct is evaluated in full, as their sizes decide the join
-    /// order; the join then runs depth first. A property path whose end
-    /// point another conjunct binds is not evaluated in full but walked
-    /// from each bound value (see [`PathJoin`], review sparqlconf#9).
+    /// the conjuncts are taken in [`join_plan`](Self::join_plan)'s order —
+    /// each one evaluated in full, as their sizes decide the order, except
+    /// one the store counts exactly, which is evaluated at its turn,
+    /// restricted to the values of the conjuncts before it (`sip`) — and
+    /// the join then runs depth first. A property path whose end point
+    /// another conjunct binds is not evaluated in full but walked from each
+    /// bound value (see [`PathJoin`], review sparqlconf#9).
     fn stream_join(
         &self,
         conjuncts: &[&GraphPattern],
@@ -636,35 +718,35 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if let Some(group) = PathJoin::new(conjuncts, layout) {
             return self.stream_path_join(&group, layout, sink);
         }
-        let mut parts: Vec<Option<(Vec<Binding>, Vec<usize>)>> = conjuncts
-            .iter()
-            .map(|c| Some((self.eval_pattern(c, layout), pattern_vars(c, layout))))
-            .collect();
-        let order = {
-            let meta: Vec<(usize, &[usize])> = parts
-                .iter()
-                .map(|p| {
-                    p.as_ref()
-                        .map(|(b, v)| (b.len(), v.as_slice()))
-                        .unwrap_or_default()
-                })
-                .collect();
-            greedy_join_order(&meta)
-        };
-        let Some((&first, rest)) = order.split_first() else {
+        let mut plan = self.join_plan(conjuncts, layout);
+        let Some((&first, rest)) = plan.order.split_first() else {
             return GO;
         };
-        let (start, mut acc_vars) = parts[first].take().unwrap_or_default();
-        let mut probes = Vec::with_capacity(rest.len());
+        let part = plan.parts[first].take();
+        let start =
+            self.join_part_rows(part, conjuncts[first], &plan.vars[first], &[], None, layout);
+        let mut acc_vars = plan.vars[first].clone();
+        let mut probes: Vec<Probe> = Vec::with_capacity(rest.len());
         for &i in rest {
-            let (rows, vars) = parts[i].take().unwrap_or_default();
+            // A conjunct without a solution: so is the group.
+            if start.is_empty() || probes.last().is_some_and(|p| p.rows.is_empty()) {
+                return GO;
+            }
+            let vars = &plan.vars[i];
+            let rows = {
+                let sources: Vec<&[Binding]> = std::iter::once(start.as_slice())
+                    .chain(probes.iter().map(|p| p.rows.as_slice()))
+                    .collect();
+                let part = plan.parts[i].take();
+                self.join_part_rows(part, conjuncts[i], vars, &sources, None, layout)
+            };
             let shared: Vec<usize> = acc_vars
                 .iter()
                 .copied()
                 .filter(|v| vars.contains(v))
                 .collect();
             probes.push(Probe::new(rows, &shared));
-            for v in vars {
+            for &v in vars {
                 if !acc_vars.contains(&v) {
                     acc_vars.push(v);
                 }
@@ -674,6 +756,91 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             join_dfs(&probes, b, sink)?;
         }
         GO
+    }
+
+    /// Set up the right side `b` of a streamed OPTIONAL whose left side
+    /// binds `avars` (`hint`: the variables they share): a BGP whose plan
+    /// is left-deep, without a mixed variable, and starts with a pattern
+    /// whose subject or object is in `avars` is looked up per left
+    /// solution (`sip`), until the lookups have cost about one full
+    /// evaluation ([`lookup_budget`](Self::lookup_budget)); any other right
+    /// side is evaluated in full.
+    fn optional_right(
+        &self,
+        b: &GraphPattern,
+        avars: &[usize],
+        hint: &[usize],
+        layout: &VarLayout,
+    ) -> OptionalRight {
+        let GraphPattern::Bgp(tps) = b else {
+            return OptionalRight::Probe(Probe::new(self.eval_pattern(b, layout), hint));
+        };
+        if !sip::active() {
+            return OptionalRight::Probe(Probe::new(self.eval_pattern(b, layout), hint));
+        }
+        // Prepared as a restricted BGP: a plan that cannot depend on the
+        // candidate sets skips the VS-tree refinement, which only drops
+        // values no solution has.
+        let prepared = self.prepare_bgp_for(tps, layout, &HashMap::new(), true);
+        let first = match &prepared {
+            PreparedBgp::Plan(p)
+                if p.exec.tree.is_none() && mixed_slots(&p.plans, layout).is_empty() =>
+            {
+                p.exec.order.first().map(|&i| (p, &p.plans[i]))
+            }
+            _ => None,
+        };
+        let seeded = |slot: &Slot| matches!(slot, Slot::Var(v) if avars.contains(v));
+        let budget = match first {
+            Some((p, first)) if seeded(&first.s) || seeded(&first.o) => match sip::mode() {
+                sip::SipMode::Always => u64::MAX,
+                _ => self.lookup_budget(first, &p.cands, p.exec.order.len()),
+            },
+            _ => return OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
+        };
+        match prepared {
+            PreparedBgp::Plan(plan) => OptionalRight::Lookup {
+                plan,
+                spent: 0,
+                budget,
+            },
+            prepared => OptionalRight::Probe(Probe::new(self.run_bgp(prepared, layout), hint)),
+        }
+    }
+
+    /// About the work of one full evaluation of a right side whose
+    /// left-deep plan of `patterns` patterns starts with `first` (an end of
+    /// it bound by the left side; `cands`: the plan's candidate sets), in
+    /// the units the lookups are charged in (posting-list entries, a lookup
+    /// `LOOKUP_COST`), counting only what that evaluation surely does:
+    ///
+    /// - its first step reads the triples `first` matches with its own
+    ///   constants (exact counts, contract C1 of [`TripleSource`]; the
+    ///   predicate's count when only the predicate is constant, the store's
+    ///   count when nothing is). A constant end counts: the full evaluation
+    ///   of `?m :kind :rare` reads the subjects of `:rare`, not every
+    ///   `:kind` triple;
+    /// - its second step looks up each solution of the first
+    ///   ([`first_step_solutions`]).
+    ///
+    /// Later steps are not counted, so this stays below the full
+    /// evaluation's work (unless candidate sets from the other patterns let
+    /// its first step read fewer triples): the per-solution lookups stop
+    /// before they cost much more than evaluating in full.
+    fn lookup_budget(&self, first: &PatPlan, cands: &Candidates, patterns: usize) -> u64 {
+        let reads = match (&first.s, &first.p, &first.o) {
+            (Slot::Const(s), Slot::Const(p), _) => self.store.count_o_by_sp(*s, *p),
+            (_, Slot::Const(p), Slot::Const(o)) => self.store.count_s_by_po(*p, *o),
+            (_, Slot::Const(p), _) => self.store.pred_card(*p) as u64,
+            (Slot::Const(s), _, _) => self.store.count_po_by_s(*s),
+            (_, _, Slot::Const(o)) => self.store.count_ps_by_o(*o),
+            _ => self.store.triple_count(),
+        };
+        if patterns < 2 {
+            return reads;
+        }
+        let lookups = first_step_solutions(first, cands, reads);
+        reads.saturating_add(lookups.saturating_mul(LOOKUP_COST))
     }
 
     /// [`eval_path_join`](Self::eval_path_join), depth first: the first
@@ -830,21 +997,66 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         str_constraints: &HashMap<usize, Vec<String>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
-        match self.prepare_bgp(tps, layout, str_constraints) {
+        self.stream_prepared_bgp(
+            self.prepare_bgp(tps, layout, str_constraints),
+            layout,
+            None,
+            sink,
+        )
+    }
+
+    /// Stream a prepared BGP as [`run_bgp_with`](Self::run_bgp_with) runs
+    /// it: the conjuncts `filter` pushes into it are checked as soon as
+    /// their variables are bound, before going deeper (`filter_push`).
+    pub(super) fn stream_prepared_bgp(
+        &self,
+        prepared: PreparedBgp,
+        layout: &VarLayout,
+        filter: Option<&BgpFilter<'_>>,
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        match prepared {
             PreparedBgp::Empty => GO,
-            PreparedBgp::Identity => sink(vec![None; layout.len()]),
+            PreparedBgp::Identity => {
+                let identity = Binding::unbound(layout.len());
+                if filter.is_some_and(|f| !self.all_pushed_hold(f, &identity, layout)) {
+                    return GO;
+                }
+                sink(identity)
+            }
             PreparedBgp::Plan(p) => {
                 // A mixed variable in predicate position: the left-deep order
                 // with id translation, as `eval_bgp_constrained` runs it.
+                // Nothing is pushed into such a BGP.
                 let mixed = mixed_slots(&p.plans, layout);
                 if !mixed.is_empty() {
                     let mut caches = MixedCaches::default();
-                    let start = vec![None; layout.len()];
+                    let start = Binding::unbound(layout.len());
+                    // (`filter_push` leaves a FILTER over such a BGP whole;
+                    // were a conjunct pushed, it is checked here.)
+                    if let Some(f) = filter.filter(|f| !f.is_inert()) {
+                        return self.stream_mixed(&p, &mixed, &mut caches, 0, start, &mut |b| {
+                            if self.all_pushed_hold(f, &b, layout) {
+                                sink(b)
+                            } else {
+                                GO
+                            }
+                        });
+                    }
                     return self.stream_mixed(&p, &mixed, &mut caches, 0, start, sink);
                 }
+                let sched = filter
+                    .filter(|f| !f.is_inert())
+                    .map(|f| f.schedule(&p.plans, &p.exec, layout));
                 match &p.exec.tree {
-                    Some(tree) => self.stream_join_tree(tree, &p, layout, sink),
-                    None => self.stream_left_deep(&p, 0, vec![None; layout.len()], sink),
+                    Some(tree) => self.stream_join_tree(tree, &p, sched.as_ref(), layout, sink),
+                    None => self.stream_left_deep(
+                        &p,
+                        sched.as_ref(),
+                        0,
+                        Binding::unbound(layout.len()),
+                        sink,
+                    ),
                 }
             }
         }
@@ -884,10 +1096,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The left-deep pipeline, depth first: extend `binding` by the
-    /// `depth`-th pattern of the plan, one candidate at a time.
-    fn stream_left_deep(
+    /// `depth`-th pattern of the plan, one candidate at a time, checking
+    /// the FILTER conjuncts `sched` places after that step before going
+    /// deeper.
+    pub(super) fn stream_left_deep(
         &self,
         p: &BgpPlan,
+        sched: Option<&Schedule<'_>>,
         depth: usize,
         binding: Binding,
         sink: &mut Sink<'_>,
@@ -901,11 +1116,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let plan = &p.plans[pi];
         // As `extend`: the candidate sets are looked up once, and a small one
         // turns a predicate scan into lookups (same triples, same order).
+        // The scan is lazy: it stops where the sink stops (or a cancel).
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
-        for (s, pr, o) in self.candidate_triples_in(&binding, plan, s_cands, o_cands) {
+        let checks = sched.map_or(&[][..], |s| s.at_step(depth));
+        // Rows a pushed conjunct drops do not reach the next step's
+        // cancellation check: they poll it themselves (as the scan does
+        // after every `SCAN_POLL`-th triple it hands out).
+        let mut dropped = 0usize;
+        // `STOP` when the sink stopped or a cancel cut the scan short.
+        self.scan_candidates(&binding, plan, s_cands, o_cands, &mut |s, pr, o| {
             if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                continue;
+                return GO;
             }
             let mut nb = binding.clone();
             if unify(&mut nb, &plan.s, s)
@@ -913,33 +1135,50 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 && unify(&mut nb, &plan.o, o)
             {
                 self.note_bindings(1);
-                self.stream_left_deep(p, depth + 1, nb, sink)?;
+                if let Some(sched) = sched.filter(|_| !checks.is_empty()) {
+                    if !self.pushed_hold(sched, checks.iter().copied(), &nb) {
+                        dropped += 1;
+                        if dropped.is_multiple_of(1024) && self.cancelled() {
+                            return STOP;
+                        }
+                        return GO;
+                    }
+                }
+                self.stream_left_deep(p, sched, depth + 1, nb, sink)?;
             }
-        }
-        GO
+            GO
+        })
     }
 
     /// A bushy plan (see [`eval_join_tree`](Self::eval_join_tree)): stream
     /// the left operand, probe the right one, materialized on first use.
+    /// The FILTER conjuncts `sched` places at a node are checked on its
+    /// rows before they go on (`filter_push`), as `eval_join_tree` does.
     fn stream_join_tree(
         &self,
         tree: &JoinTree,
         p: &BgpPlan,
+        sched: Option<&Schedule<'_>>,
         layout: &VarLayout,
         sink: &mut Sink<'_>,
     ) -> Flow {
+        let mask = filter_push::tree_mask(tree);
+        let checks = sched.filter(|s| s.checks_node(mask));
         match tree {
             JoinTree::Leaf(i) => {
                 if self.cancelled() {
                     return STOP;
                 }
                 let plan = &p.plans[*i];
-                let empty = vec![None; layout.len()];
+                let empty = Binding::unbound(layout.len());
                 let s_cands = slot_candidates(&plan.s, &p.cands);
                 let o_cands = slot_candidates(&plan.o, &p.cands);
-                for (s, pr, o) in self.candidate_triples_in(&empty, plan, s_cands, o_cands) {
+                // Rows a pushed conjunct drops poll the cancellation
+                // check themselves (the sink polls the others).
+                let mut dropped = 0usize;
+                self.scan_candidates(&empty, plan, s_cands, o_cands, &mut |s, pr, o| {
                     if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                        continue;
+                        return GO;
                     }
                     let mut nb = empty.clone();
                     if unify(&mut nb, &plan.s, s)
@@ -947,10 +1186,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         && unify(&mut nb, &plan.o, o)
                     {
                         self.note_bindings(1);
+                        if let Some(sched) = checks {
+                            if !self.node_holds(sched, mask, &nb) {
+                                dropped += 1;
+                                if dropped.is_multiple_of(1024) && self.cancelled() {
+                                    return STOP;
+                                }
+                                return GO;
+                            }
+                        }
                         sink(nb)?;
                     }
-                }
-                GO
+                    GO
+                })
             }
             JoinTree::Join(l, r) => {
                 let lv = tree_vars(l, &p.plans);
@@ -959,16 +1207,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .filter(|v| lv.contains(v))
                     .collect();
                 let mut right: Option<Probe> = None;
-                self.stream_join_tree(l, p, layout, &mut |lb| {
+                // Joined rows a pushed conjunct drops poll the cancellation
+                // check themselves (the sink polls the others).
+                let mut dropped = 0usize;
+                self.stream_join_tree(l, p, sched, layout, &mut |lb| {
                     let probe = right.get_or_insert_with(|| {
                         Probe::new(
-                            self.eval_join_tree(r, &p.plans, &p.cands, layout).0,
+                            self.eval_join_tree(r, &p.plans, &p.cands, layout, sched).0,
                             &shared,
                         )
                     });
                     probe.for_each_compatible(&lb, &mut |m| {
                         self.note_bindings(1);
-                        sink(m)
+                        match checks {
+                            Some(sched) if !self.node_holds(sched, mask, &m) => {
+                                dropped += 1;
+                                if dropped.is_multiple_of(1024) && self.cancelled() {
+                                    return STOP;
+                                }
+                                GO
+                            }
+                            _ => sink(m),
+                        }
                     })
                 })
             }
@@ -983,14 +1243,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// bounded heap. Returns a prefix of the projected rows the full path
     /// would produce (before DISTINCT/OFFSET/LIMIT), long enough for them —
     /// or `None` when no fast path applies.
-    #[allow(clippy::type_complexity)]
     pub(super) fn select_fast_path(
         &self,
         q: &SelectQuery,
         pattern: &GraphPattern,
         layout: &VarLayout,
         result_vars: &[String],
-    ) -> Result<Option<Vec<Vec<Option<u32>>>>> {
+    ) -> Result<Option<Vec<Binding>>> {
         let Some(limit) = q.limit.or_else(forced_limit) else {
             return Ok(None);
         };
@@ -1144,6 +1403,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         ctx: &OrderCtx<'_>,
         k: usize,
     ) -> Vec<Binding> {
+        // Keys without effects are computed lazily: a later key only while
+        // the earlier ones tie with the worst solution kept (module
+        // `aggregate`). Any other key is computed for every solution.
+        if ctx.order_by.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+            let mut top = self.top_rows(k, ctx.order_by, &ctx.full, false);
+            let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+                self.order_extend(ctx, &mut b);
+                self.push_top(&mut top, b, &ctx.full);
+                GO
+            });
+            return top.into_rows();
+        }
         let mut heap = BinaryHeap::with_capacity(k.min(1024) + 1);
         let mut seq = 0u64;
         let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
@@ -1178,7 +1449,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         ctx: &OrderCtx<'_>,
         result_vars: &[String],
         k: usize,
-    ) -> Result<Vec<Vec<Option<u32>>>> {
+    ) -> Result<Vec<Binding>> {
         // best: (key, seq) → row, at most k entries; rank: row → its entry.
         let mut best = BTreeMap::new();
         let mut rank = HashMap::new();
@@ -1304,7 +1575,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.bump(|s| s.dpb_matches += pulled as u64);
                 return Ok(None);
             }
-            let mut b = vec![None; layout.len()];
+            let mut b = Binding::unbound(layout.len());
             en.fill_fr(root, pulled - 1, &mut b);
             if !filters
                 .iter()
@@ -1330,12 +1601,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         // Order as the full path: by the keys, ties by the position of the
         // match in the BGP's solution sequence.
-        let cons = if filters.is_empty() {
-            HashMap::new()
-        } else {
-            self.filter_string_constraints(filters, layout)
-        };
-        let PreparedBgp::Plan(bgp) = self.prepare_bgp(tps, layout, &cons) else {
+        // The plan the executors run: with the estimates of the FILTER
+        // conjuncts pushed into the BGP (`filter_push`).
+        let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
+        let PreparedBgp::Plan(bgp) = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false)
+        else {
             return Ok(None);
         };
         let Some(positions) = self.solution_positions(&bgp, &out, layout.len()) else {
@@ -1415,7 +1685,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for (lookup, wanted) in needs.iter_mut() {
             let (t, ks, kp, ko) = *lookup;
             let plan = &bgp.plans[steps[t].0];
-            let mut probe = vec![None; width];
+            let mut probe = Binding::unbound(width);
             for (slot, known) in [(&plan.s, ks), (&plan.p, kp), (&plan.o, ko)] {
                 if let (Slot::Var(v), Some(id)) = (slot, known) {
                     probe[*v] = Some(id);
@@ -1835,6 +2105,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 }
 
+/// Whether `gp` is a single triple pattern of three distinct variables —
+/// `{ ?s ?p ?o }`, which has a solution exactly when the store holds a
+/// triple (no constant, no repeated variable, no candidate set to meet).
+fn all_variable_triple(gp: &GraphPattern) -> bool {
+    let GraphPattern::Bgp(tps) = gp else {
+        return false;
+    };
+    let [tp] = tps.as_slice() else {
+        return false;
+    };
+    match (&tp.subject, &tp.predicate, &tp.object) {
+        (PatternTerm::Var(s), PatternTerm::Var(p), PatternTerm::Var(o)) => {
+            s != p && s != o && p != o
+        }
+        _ => false,
+    }
+}
+
 /// Clone a [`VarLayout`].
 fn clone_layout(l: &VarLayout) -> VarLayout {
     VarLayout {
@@ -1871,6 +2159,57 @@ fn tree_leaves(tree: &JoinTree, out: &mut Vec<usize>) {
             tree_leaves(r, out);
         }
     }
+}
+
+/// At most the number of solutions the first step of a plan yields whose
+/// first pattern is `first` and matches `reads` triples with its own
+/// constants (`cands`: the plan's candidate sets): all of them when no
+/// variable of `first` has a candidate set; the candidates of its one
+/// variable when its other two positions are constant (every constant
+/// edge of a variable is intersected into its set, so each candidate is
+/// one of those triples); else 0 (not known without reading).
+fn first_step_solutions(first: &PatPlan, cands: &Candidates, reads: u64) -> u64 {
+    let var = |slot: &Slot| match slot {
+        Slot::Var(v) => Some(*v),
+        Slot::Const(_) => None,
+    };
+    let (s, p, o) = (var(&first.s), var(&first.p), var(&first.o));
+    if (s.is_some() && (s == o || s == p)) || (p.is_some() && p == o) {
+        // A repeated variable keeps only some of the triples.
+        return 0;
+    }
+    let constrained: Vec<usize> = [s, p, o]
+        .into_iter()
+        .flatten()
+        .filter(|v| cands.contains_key(v))
+        .collect();
+    match (constrained.as_slice(), s, p, o) {
+        ([], ..) => reads,
+        ([v], Some(_), None, None) | ([v], None, None, Some(_)) => {
+            cands.get(v).map_or(0, |set| set.len() as u64)
+        }
+        _ => 0,
+    }
+}
+
+/// The right side of a streamed OPTIONAL, set up on its first left
+/// solution ([`Evaluator::optional_right`]).
+enum OptionalRight {
+    /// Not set up yet.
+    Unset,
+    /// Looked up per left solution with one prepared plan (`sip`): the work
+    /// spent on the lookups so far (in posting-list entries: each store
+    /// lookup they make costs `LOOKUP_COST` — one for the first pattern and
+    /// one per solution of each step before the last — and each solution
+    /// they extend one) and about the work of one full evaluation
+    /// (`lookup_budget`), after which the right side is evaluated in full.
+    Lookup {
+        plan: BgpPlan,
+        spent: u64,
+        budget: u64,
+    },
+    /// Evaluated in full, hash-indexed on the shared variables.
+    Probe(Probe),
 }
 
 /// One materialized join operand, indexed for probing: yields, for a left
@@ -2549,7 +2888,7 @@ mod tests {
                 join(join(leaf(3), leaf(2)), join(leaf(1), leaf(0))),
             ];
             for tree in trees {
-                let full = ev.eval_join_tree(&tree, &plans, &cands, &layout).0;
+                let full = ev.eval_join_tree(&tree, &plans, &cands, &layout, None).0;
                 let p = BgpPlan {
                     plans: copy_plans(&plans),
                     cands: cands.clone(),
@@ -2558,13 +2897,13 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                 };
-                let streamed = collect(|sink| ev.stream_join_tree(&tree, &p, &layout, sink));
+                let streamed = collect(|sink| ev.stream_join_tree(&tree, &p, None, &layout, sink));
                 assert_eq!(streamed, full, "{tree:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
                 assert!(pos.windows(2).all(|w| w[0] < w[1]), "{tree:?}");
             }
             for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
-                let mut full = vec![vec![None; layout.len()]];
+                let mut full = vec![Binding::unbound(layout.len())];
                 for &pi in &order {
                     let mut next = Vec::new();
                     for b in &full {
@@ -2580,8 +2919,9 @@ mod tests {
                         tree: None,
                     },
                 };
-                let streamed =
-                    collect(|sink| ev.stream_left_deep(&p, 0, vec![None; layout.len()], sink));
+                let streamed = collect(|sink| {
+                    ev.stream_left_deep(&p, None, 0, Binding::unbound(layout.len()), sink)
+                });
                 assert_eq!(streamed, full, "{order:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
                 assert!(pos.windows(2).all(|w| w[0] < w[1]), "{order:?}");
@@ -2633,7 +2973,7 @@ mod tests {
                     cands.insert(1, set(200, 500));
                 }
             }
-            let empty: Binding = vec![None; 2];
+            let empty = Binding::unbound(2);
             let mut want = Vec::new();
             for (s, pr, o) in ev.candidate_triples(&empty, &plan) {
                 if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {
@@ -2655,9 +2995,9 @@ mod tests {
                     tree: None,
                 },
             };
-            let left_deep = collect(|sink| ev.stream_left_deep(&bp, 0, empty.clone(), sink));
+            let left_deep = collect(|sink| ev.stream_left_deep(&bp, None, 0, empty.clone(), sink));
             assert_eq!(left_deep, want, "left-deep, round {round}");
-            let tree = collect(|sink| ev.stream_join_tree(&leaf(0), &bp, &layout, sink));
+            let tree = collect(|sink| ev.stream_join_tree(&leaf(0), &bp, None, &layout, sink));
             assert_eq!(tree, want, "join-tree leaf, round {round}");
         }
     }
@@ -2718,7 +3058,7 @@ mod tests {
         let rows = |vars: &[usize], rng: &mut Rng| -> Vec<Binding> {
             (0..rng.below(8))
                 .map(|_| {
-                    let mut b = vec![None; width];
+                    let mut b = Binding::unbound(width);
                     for &v in vars {
                         if rng.below(5) != 0 {
                             b[v] = Some(rng.below(3) as u32);
@@ -2784,5 +3124,27 @@ mod tests {
         assert_eq!(order("ABS(?x)"), None);
         assert_eq!(order("?nope + 1"), None);
         assert_eq!(order("?x * 4294967297"), None, "coefficient bound");
+    }
+
+    #[test]
+    fn first_step_solutions_never_exceed_what_the_first_pattern_yields() {
+        let v = Slot::Var;
+        let c = Slot::Const;
+        let pat = |s, p, o| PatPlan { s, p, o };
+        let mut cands = Candidates::default();
+        cands.insert(0, vec![3, 5, 9]);
+        // No candidate set on its variables: every triple it matches.
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), v(2)), &cands, 40), 40);
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), c(7)), &cands, 40), 40);
+        // One variable, the others constant: its candidates, each one of the
+        // matched triples.
+        assert_eq!(first_step_solutions(&pat(v(0), c(2), c(7)), &cands, 40), 3);
+        assert_eq!(first_step_solutions(&pat(c(7), c(2), v(0)), &cands, 40), 3);
+        // A candidate set on one of two variables, or a repeated variable:
+        // not known.
+        assert_eq!(first_step_solutions(&pat(v(0), c(2), v(1)), &cands, 40), 0);
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), v(0)), &cands, 40), 0);
+        assert_eq!(first_step_solutions(&pat(v(1), c(2), v(1)), &cands, 40), 0);
+        assert_eq!(first_step_solutions(&pat(v(1), v(1), c(7)), &cands, 40), 0);
     }
 }

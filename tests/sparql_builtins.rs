@@ -919,19 +919,30 @@ fn distinct_values(n: usize) -> Database {
 /// 16 times the values cost about 16 times as long (the bound allows 160,
 /// for a loaded machine). A linear `contains` per value made it quadratic:
 /// 160,000 distinct values took 37 s against 0.11 s for 10,000, and some
-/// thousand times what COUNT without DISTINCT took.
+/// thousand times what COUNT without DISTINCT took. Each DISTINCT aggregate
+/// is compared with itself without DISTINCT: `COUNT(?o)` counts ids
+/// without evaluating anything, so `COUNT(DISTINCT STR(?o))`, which builds
+/// a string per value, is measured against `COUNT(STR(?o))`.
 #[test]
 fn distinct_aggregates_scale_linearly() {
     let (small, large) = (distinct_values(10_000), distinct_values(160_000));
-    let plain = "SELECT (COUNT(?o) AS ?c) WHERE { ?s <http://ex/v> ?o }";
-    for q in [
-        "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
-        "SELECT (GROUP_CONCAT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
-        "SELECT (COUNT(DISTINCT STR(?o)) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+    for (q, plain) in [
+        (
+            "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+            "SELECT (COUNT(?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+        ),
+        (
+            "SELECT (GROUP_CONCAT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+            "SELECT (GROUP_CONCAT(?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+        ),
+        (
+            "SELECT (COUNT(DISTINCT STR(?o)) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+            "SELECT (COUNT(STR(?o)) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+        ),
     ] {
         let (d, p) = best_pair((&large, q), (&large, plain));
         eprintln!("{q}: 160k values {d:?}, without DISTINCT {p:?}");
-        assert!(d < p * 20, "{q}: 160k values {d:?}, COUNT(?o) {p:?}");
+        assert!(d < p * 20, "{q}: 160k values {d:?}, without DISTINCT {p:?}");
         let (a, b) = best_pair((&small, q), (&large, q));
         eprintln!("{q}: 10k values {a:?}, 160k values {b:?}");
         assert!(b < a * 160, "{q}: 10k values {a:?}, 160k values {b:?}");

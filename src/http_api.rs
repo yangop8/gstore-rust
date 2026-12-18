@@ -2717,6 +2717,22 @@ pub(crate) struct ApiState {
     /// Settings of the upstream-compatible `/api` layer (see
     /// [`ApiServer::with_gapi_config`]).
     pub(crate) gapi: GapiConfig,
+    /// The latest begin time (Unix milliseconds) a transaction of this
+    /// server got ([`next_begin_stamp`]).
+    pub(crate) last_begun: u128,
+}
+
+/// The begin time of a new transaction: `now` (Unix milliseconds), but
+/// always later than `last`, the latest one given before (which it
+/// becomes). The `<begin>` of a `<begin>_<tid>` id is what tells a
+/// transaction from an earlier one of the same number — ids restart at 1
+/// with every load (review gap-txn-lifecycle#2) — so two begins must never
+/// share it: a commit, an unload, a load and a begin can all fall within
+/// one millisecond, and the clock can step back.
+fn next_begin_stamp(last: &mut u128, now: u128) -> u128 {
+    let stamp = now.max(last.saturating_add(1));
+    *last = stamp;
+    stamp
 }
 
 impl ApiState {
@@ -3516,6 +3532,7 @@ impl ApiServer {
                     query_settings: GStoreConfig::default().query_settings(),
                     busy: HashSet::new(),
                     gapi: GapiConfig::default(),
+                    last_begun: 0,
                 }),
                 root,
                 check_point: true,
@@ -6103,10 +6120,9 @@ impl ApiInner {
                 format!("begin failed: {e}"),
             ));
         }
-        let begun = unix_millis() as u128;
         // Register it while the db lock is held, so the registry and the
         // slot always agree (a /commit locks the db before the registry).
-        let tid = {
+        let (tid, begun) = {
             let mut st = locked(&self.state);
             let conflict = if let Some(&open) = st.db_txn.get(name) {
                 Some(txn_already_open_err(name, open))
@@ -6129,6 +6145,9 @@ impl ApiInner {
             // gap-txn-lifecycle#2).
             let tid = slot.next_tid.max(1);
             slot.next_tid = tid.checked_add(1).unwrap_or(1);
+            // Later than every earlier begin of this server, so a stale
+            // `<begin>_<tid>` id never names this transaction.
+            let begun = next_begin_stamp(&mut st.last_begun, u128::from(unix_millis()));
             let now = self.txn_reap.now_ms();
             let txn = Txn {
                 db: name.to_string(),
@@ -6145,7 +6164,7 @@ impl ApiInner {
             }
             st.txns.insert((name.to_string(), tid), txn);
             st.db_txn.insert(name.to_string(), tid);
-            tid
+            (tid, begun)
         };
         slot.txn = Some(OpenTxn {
             tid,
@@ -8892,6 +8911,68 @@ pub(crate) mod parse_test_hook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transaction's begin time is later than every earlier one of the
+    /// server, also when the clock has not moved (two begins in one
+    /// millisecond) or stepped back: the `<begin>_<tid>` id of an earlier
+    /// load's transaction never names a new one (txn_lifecycle's
+    /// `a_stale_tid_of_an_earlier_load_never_ends_the_new_transaction` saw
+    /// a commit, an unload, a load and a begin within one millisecond).
+    #[test]
+    fn begin_stamps_strictly_increase_whatever_the_clock() {
+        let mut last = 0u128;
+        assert_eq!(next_begin_stamp(&mut last, 1_000), 1_000);
+        assert_eq!(
+            next_begin_stamp(&mut last, 1_000),
+            1_001,
+            "same millisecond"
+        );
+        assert_eq!(next_begin_stamp(&mut last, 1_000), 1_002);
+        assert_eq!(
+            next_begin_stamp(&mut last, 900),
+            1_003,
+            "the clock stepped back"
+        );
+        assert_eq!(next_begin_stamp(&mut last, 5_000), 5_000, "the clock again");
+        assert_eq!(last, 5_000);
+        let mut last = u128::MAX;
+        assert_eq!(next_begin_stamp(&mut last, 7), u128::MAX, "saturates");
+    }
+
+    /// `/begin` takes its begin time from the server's latest one
+    /// ([`next_begin_stamp`] at the call site): with that set far ahead of
+    /// the clock, two begins get it + 1 and + 2, and it follows them.
+    /// Deterministic, unlike txn_lifecycle's reload test, which sees a begin
+    /// time taken from the clock alone only when a whole commit / unload /
+    /// load / begin cycle falls within one millisecond. Fails with the call
+    /// site reading the clock alone.
+    #[test]
+    fn begin_takes_the_stamp_after_the_servers_latest_begin() {
+        let (server, addr) = start("begin_stamp");
+        let root = basic("root", "root");
+        let post = |target: &str| -> (u16, String) {
+            split_status_body(&raw_request(&addr, "POST", target, Some(&root), ""))
+        };
+        assert_eq!(post("/build?db_name=b").0, 200);
+        let ahead = u128::from(unix_millis()) + 1_000_000_000;
+        locked(&server.inner.state).last_begun = ahead;
+        for n in 1..=2u128 {
+            let (status, body) = post("/begin?db_name=b");
+            assert_eq!(status, 200, "{body}");
+            let tid: u64 = body
+                .split("\"TID\":\"")
+                .nth(1)
+                .and_then(|x| x.split('"').next())
+                .and_then(|t| t.parse().ok())
+                .expect("TID in begin response");
+            {
+                let st = locked(&server.inner.state);
+                assert_eq!(st.txns[&("b".to_string(), tid)].begun, ahead + n, "{n}");
+                assert_eq!(st.last_begun, ahead + n, "{n}");
+            }
+            assert_eq!(post(&format!("/rollback?tid={tid}")).0, 200);
+        }
+    }
 
     /// review design#3: the status-mapping table — one classification for
     /// every protocol layer. A statement error and a lifecycle failure get

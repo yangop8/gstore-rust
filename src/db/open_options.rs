@@ -32,6 +32,11 @@
 //! | `GSTORE_DISK_CACHE_MB` | [`disk_cache_pages`](OpenOptions::disk_cache_pages) | MiB of 4 KiB pages, at least 1 |
 //! | `GSTORE_VSTREE_ON_OPEN` | [`vstree_on_open`](OpenOptions::vstree_on_open) | `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` |
 //!
+//! A program whose own default disk query mode differs from the built-in one
+//! uses [`default_open_options_preferring`]: its mode takes the place of
+//! [`DEFAULT_DISK_QUERY_MODE`] only — installed defaults and the environment
+//! still win (`gadd` and `gsub` prefer Stream mode).
+//!
 //! [`Database::open_with`](crate::Database::open_with) takes its options as
 //! given: neither the installed defaults nor the environment change them (a
 //! test or a tool that needs one mode says so).
@@ -263,17 +268,41 @@ pub fn set_default_open_options(options: OpenOptions) {
 /// and [`free_ids_if_new`](OpenOptions::free_ids_if_new) from the process's
 /// id-reclamation policy when one is set ([`super::default_id_reclaim`]).
 pub fn default_open_options() -> OpenOptions {
-    let mut options = INSTALLED
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or_default();
-    for w in options.apply_env() {
+    default_open_options_preferring(DEFAULT_DISK_QUERY_MODE)
+}
+
+/// [`default_open_options`] for a program whose own default disk query mode
+/// is `mode`: `mode` takes the place of the built-in
+/// [`DEFAULT_DISK_QUERY_MODE`], and nothing else changes — options
+/// installed with [`set_default_open_options`] and the environment
+/// (`GSTORE_DISK_QUERY_MODE`) still win, and a variable whose value is not
+/// understood is logged and ignored (leaving `mode`). `gadd` and `gsub`
+/// open their database this way in [`DiskQueryMode::Stream`].
+pub fn default_open_options_preferring(mode: DiskQueryMode) -> OpenOptions {
+    let installed = *INSTALLED.read().unwrap_or_else(|e| e.into_inner());
+    let (mut options, warnings) =
+        resolve_open_options(installed, mode, |name| std::env::var(name).ok());
+    for w in warnings {
         crate::gs_warn!("open options: {w}");
     }
     if let Some(policy) = super::reclaim::configured_id_reclaim() {
         options.free_ids_if_new = policy == super::IdReclaim::Immediate;
     }
     options
+}
+
+/// The installed options, else the built-in ones with `preferred` as the
+/// disk query mode; then the variables of `var` on top. Returns the warnings
+/// of [`OpenOptions::apply_vars`].
+fn resolve_open_options(
+    installed: Option<OpenOptions>,
+    preferred: DiskQueryMode,
+    var: impl Fn(&str) -> Option<String>,
+) -> (OpenOptions, Vec<String>) {
+    let mut options =
+        installed.unwrap_or_else(|| OpenOptions::new().with_disk_query_mode(preferred));
+    let warnings = options.apply_vars(var);
+    (options, warnings)
 }
 
 #[cfg(test)]
@@ -350,5 +379,41 @@ mod tests {
         let mut o = OpenOptions::stream();
         assert!(o.apply_vars(vars(&[(ENV_DISK_QUERY_MODE, " ")])).is_empty());
         assert_eq!(o.disk_query_mode, DiskQueryMode::Stream);
+    }
+
+    /// A program's preferred mode replaces the built-in default only: the
+    /// installed defaults and the environment still win, and a value that is
+    /// not understood leaves the preferred mode (`gadd`, `gsub`).
+    #[test]
+    fn a_preferred_mode_replaces_only_the_built_in_default() {
+        let none = |_: &str| None;
+        let env = |v: &'static str| {
+            move |name: &str| (name == ENV_DISK_QUERY_MODE).then(|| v.to_string())
+        };
+        use DiskQueryMode::{Materialize, Stream};
+        for preferred in [Stream, Materialize] {
+            let (o, w) = resolve_open_options(None, preferred, none);
+            assert!(w.is_empty());
+            assert_eq!(o, OpenOptions::new().with_disk_query_mode(preferred));
+            let (o, _) = resolve_open_options(None, preferred, env("memory"));
+            assert_eq!(o.disk_query_mode, Materialize);
+            let (o, _) = resolve_open_options(None, preferred, env("stream"));
+            assert_eq!(o.disk_query_mode, Stream);
+            let (o, w) = resolve_open_options(None, preferred, env("fastest"));
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert_eq!(o.disk_query_mode, preferred, "a bad value is ignored");
+            let (o, _) = resolve_open_options(None, preferred, env(" "));
+            assert_eq!(o.disk_query_mode, preferred, "an empty value is unset");
+            // Installed defaults (gserver's conf.ini) win over the preference.
+            let installed = OpenOptions::materialize().with_disk_cache_pages(64);
+            let (o, _) = resolve_open_options(Some(installed), Stream, none);
+            assert_eq!(o, installed);
+            let installed = OpenOptions::stream();
+            let (o, _) = resolve_open_options(Some(installed), Materialize, none);
+            assert_eq!(o, installed);
+        }
+        // Without a preference of its own a program gets the built-in mode.
+        let (o, _) = resolve_open_options(None, DEFAULT_DISK_QUERY_MODE, none);
+        assert_eq!(o, OpenOptions::default());
     }
 }

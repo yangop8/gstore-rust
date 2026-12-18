@@ -818,6 +818,42 @@ fn a_stale_tid_of_an_earlier_load_never_ends_the_new_transaction() {
     assert!(api.ask("db1", "a"));
 }
 
+/// The root cause of a failure of the test above: the `<begin>` of a
+/// transaction was its begin millisecond, and a commit, an unload, a load
+/// and a begin can all fall within one, so the earlier load's
+/// transaction 1 and the new one had the same `<begin>_<tid>` id (and the
+/// stale commit ended the new transaction). Begin times now strictly
+/// increase per server: over many fast reload cycles every transaction 1
+/// has a `<begin>_1` id of its own, later than the one before, and a stale
+/// one never ends the new transaction.
+#[test]
+fn reloads_never_give_two_transactions_one_begin_time() {
+    let api = Api::start("stamps", TIMEOUT);
+    api.build("db1");
+    let begin_of = |long: &str| long.split('_').next().unwrap().parse::<u128>().unwrap();
+    let mut previous: Option<String> = None;
+    for cycle in 0..60 {
+        let tid = api.begin("root", "db1");
+        assert_eq!(tid, "1", "cycle {cycle}");
+        let (long, _) = logged(&api.root, "db1", &tid);
+        if let Some(old) = &previous {
+            assert!(
+                begin_of(&long) > begin_of(old),
+                "cycle {cycle}: {long} after {old}"
+            );
+            let j = api.end("root", "commit", "db1", old);
+            assert_eq!(code(&j), 1005, "cycle {cycle}: {j}");
+            assert!(api.is_open("db1", &tid), "cycle {cycle}");
+        }
+        assert_eq!(code(&api.end("root", "commit", "db1", &long)), 0);
+        for op in ["unload", "load"] {
+            let (st, body) = api.rest("POST", &format!("/{op}?db_name=db1"), ROOT, "");
+            assert_eq!(st, 200, "cycle {cycle} {op}: {body}");
+        }
+        previous = Some(long);
+    }
+}
+
 /// The REST endpoints parse transaction ids as `/api` does (review
 /// gap-txn-lifecycle#2): no sign, no other separator.
 #[test]

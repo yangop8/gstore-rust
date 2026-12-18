@@ -234,6 +234,16 @@ sudo systemctl restart gserver
   loaded database: size `LimitNOFILE` above the number of RocksDB databases
   loaded at once × `rocksdb_max_open_files`, plus the connection limit
   (`thread_num`, `queue_size`).
+* Worker pool (`thread_num`, at most 1 048 575; `queue_size`, at most
+  8 388 608): a kept-alive connection holds its worker until the pool is
+  saturated (more connections wait than workers are idle, or leaving as
+  their connection closes, to take them); then one kept-alive connection
+  closes per waiting connection — a response saying `Connection: close`,
+  or an idle connection yielding — and a response closing its connection
+  anyway counts as that close. A waiting connection may then wait for
+  that response to be written. Size `thread_num` above the number of
+  clients expected to keep connections alive at once (connection pools),
+  so they keep them.
 * Hardening (`systemd-analyze security gserver` rates the unit about 1.2,
   "OK"): the server writes only below `/var/lib/gstore`
   (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/gstore`) — the PFN
@@ -756,7 +766,13 @@ that the environment variables `GSTORE_DISK_QUERY_MODE`,
 `GSTORE_ROCKS_BLOCK_CACHE_MB` override their `conf.ini` keys whenever a
 database is opened (a variable left in a service's environment wins over the
 file); `gserver` logs the effective values at startup. The tools without a
-`conf.ini` (`gadd`, `gsub`, `gquery`, …) follow the variables only.
+`conf.ini` (`gadd`, `gsub`, `gquery`, …) follow the variables only. `gadd`
+and `gsub` open an on-disk database in **Stream** mode unless
+`GSTORE_DISK_QUERY_MODE` names a mode (`GSTORE_DISK_QUERY_MODE=memory`
+selects Materialize, their earlier default; a value that is not understood
+is logged and ignored, leaving Stream); `gquery` and the other tools keep
+the built-in default (Materialize). Snapshot and RocksDB databases open as
+before.
 
 **Inline comments.** A `#` or `;` starts an inline comment only when it
 stands as a word of its own — whitespace before it, whitespace or the end
@@ -849,7 +865,11 @@ see [systemd](#systemd)). `gserver` installs them at startup and again on
 RocksDB database also keeps four old info logs and bounds its write-ahead
 logs to 256 MiB; a `check_point` save of it is a commit point (an fsync of
 RocksDB's write-ahead log), and its memtables are flushed by `gcompact`, a
-backup and close. `[system] id_reclaim`
+backup and close. Its prefix scans reuse pooled iterators: between writes
+an idle pooled iterator pins the RocksDB version it was created on, so
+table files that compaction replaced can stay on disk until the next write,
+flush, close, or a scan more than one second after that iterator's
+creation — allow for that in the database's disk space. `[system] id_reclaim`
 (`on`, the default) reuses the ids of deleted terms; with it on, a new
 on-disk database is created in `kvstore.kv` version 2, which binaries older
 than Phase 6 refuse (`id_reclaim=off` keeps creating version 1).
@@ -863,7 +883,13 @@ examples copied); existing installations keep their `conf.ini`. `gbuild`
 reads `./conf/conf.ini` when it exists (`default_layout`, `id_reclaim`, the
 build and RocksDB keys); `gquery`,
 `gadd`, `gsub` and the other tools that open a database follow the
-environment only. Environment variables win over the file:
+environment only — `gadd` and `gsub` in Stream mode by default (see
+[Configuration and logs](#configuration-and-logs)): their open loads
+neither the dictionary nor the default graph and does not rebuild a stale
+`vstree.kv` (the next Materialize-mode open does, or a Stream-mode open
+with `vstree_on_open`), and a `gadd` stopped by a statement the on-disk
+store cannot hold (a term over the 2038-byte key limit) keeps and saves
+the statements before it. Environment variables win over the file:
 `GSTORE_DISK_QUERY_MODE=stream|memory`, `GSTORE_DISK_CACHE_MB`,
 `GSTORE_VSTREE_ON_OPEN`, `GSTORE_ID_RECLAIM=on|off` and
 `GSTORE_ROCKS_BLOCK_CACHE_MB` (a plain number of MiB, the block cache a
@@ -1120,6 +1146,56 @@ settings `TaskConfig::callback_workers`, default 2,
 task of the running server are removed by the retention sweep (see
 [Downloads and exports](#downloads-and-exports)).
 
+### Latency after very large queries (glibc malloc)
+
+Before this release, the first one to three requests a worker thread served
+after a very large query (a big `OPTIONAL` join counted, a `GROUP BY` over
+millions of solutions) could take tens of milliseconds instead of about a
+millisecond, less each time, and a large query that followed another one on
+the same worker could itself run slower: glibc's allocator was paying for
+the many small blocks such a query left behind. The query engine no longer
+leaves them in the query shapes that stalled
+([`docs/REFACTOR_BACKLOG.md`](REFACTOR_BACKLOG.md) K.9, resolved, lists the
+remaining risks): in the benchmark the first request after such a query
+takes 0.64–1.02 ms with glibc's default settings (before 52.8–124.1 ms),
+and the next large query runs as fast as on its own. No glibc setting is
+needed for it any more.
+
+The glibc settings below stay optional. They are read from the `gserver`
+process's environment (there is no `conf.ini` key):
+
+* `MALLOC_ARENA_MAX=1` (or `GLIBC_TUNABLES=glibc.malloc.arena_max=1`)
+  makes all workers share one malloc arena. With it, a query that
+  allocates large temporary buffers does not fault them in again on every
+  run, which glibc's default per-thread arenas can do: the benchmark's
+  x02, when it still allocated about 29 MB per run in four blocks, took
+  6.6–7.4 ms instead of 9.3–11.1 ms on-disk Stream after another large
+  query (it now allocates two such blocks, and no history measured
+  re-faults them on every run). Before the fix it also lowered one run's
+  peak RSS from 1059 to 658 MiB. Its effect on concurrent throughput was
+  not measured.
+* `GLIBC_TUNABLES=glibc.malloc.mxfast=0` and `MALLOC_ARENA_MAX=1` were
+  partial workarounds before the fix: either removed the stall that
+  followed a large `OPTIONAL` count after a particular earlier history
+  (77–98 ms → 1.4–3.1 ms), but only roughly halved the one right after a
+  large `GROUP BY` (51–57 → 23–25 ms); `mxfast=0` did not remove the
+  slowdown of the large queries that followed either (not measured with
+  `MALLOC_ARENA_MAX=1`). Neither is needed for the stall now.
+* jemalloc loaded with `LD_PRELOAD` removed both stalls before the fix but
+  made another query shape about 3× slower: measure your own workload
+  before adopting it.
+
+To set one with systemd, in a drop-in (`systemctl edit gserver`), then
+restart the service:
+
+```ini
+[Service]
+Environment=MALLOC_ARENA_MAX=1
+```
+
+With Docker, add `-e MALLOC_ARENA_MAX=1` to the `docker run` line (Compose:
+under `environment:`); `GLIBC_TUNABLES` is set the same way.
+
 ## Command-line tools
 
 The tools work on the databases of their **current directory** (`<name>` is
@@ -1259,6 +1335,17 @@ Behaviour an upgraded server or script may notice (the
   Likewise a database built from RDF/XML, JSON-LD or RDFa with relative
   references under a base (`../x`, `//host/x`, `?q`) keeps the IRIs the
   older readers resolved wrongly until it is rebuilt.
+* **`gadd` / `gsub` in Stream mode.** On an on-disk database they now open
+  in Stream mode by default (a few MiB of memory instead of the
+  Materialize working set; `GSTORE_DISK_QUERY_MODE=memory` restores the
+  earlier mode). A `gadd` batch that mixes default-graph triples and
+  named-graph quads may give a new term another id than in Materialize
+  mode, so a later query without `ORDER BY` over those terms may list its
+  solutions in another, equally valid order; a statement the store cannot
+  hold now stops `gadd` at that statement, keeping what came before: see
+  [Configuration and logs](#configuration-and-logs).
+* **Keep-alive.** Kept-alive connections are closed only while the worker
+  pool is saturated (see [systemd](#systemd), `thread_num`).
 * **`gbuild` exit status `3`** (built, statements skipped) and **`gserver`
   exit status `2`** (invalid arguments): see [Command-line
   tools](#command-line-tools).

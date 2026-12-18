@@ -4,10 +4,12 @@
 //! in-memory store, the on-disk [`DiskTriples`](crate::kvstore::DiskTriples)
 //! of a Stream-mode database, and RocksDB (feature `rocksdb`).
 
+use std::ops::ControlFlow;
+
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
-use super::{MutableStore, TripleSource, TripleStore};
+use super::{IdVisitor, MutableStore, PairVisitor, TripleSource, TripleStore, TripleVisitor};
 
 /// The runtime-selectable storage backend the [`Database`](crate::Database)
 /// holds (DESIGN §"Phase 2", route A). It is a [`StorageBackend`](super::StorageBackend)
@@ -219,6 +221,37 @@ impl TripleSource for Backend {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         backend_dispatch!(self, s, TripleSource::has_predicate(s, pred))
+    }
+
+    // ---- lazy scans: dispatched, so a variant's lazy override is used ------
+
+    fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_po_by_s(s, sub, f))
+    }
+    fn for_each_o_by_sp(
+        &self,
+        sub: EntityLiteralId,
+        pred: PredId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_o_by_sp(s, sub, pred, f))
+    }
+    fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_ps_by_o(s, obj, f))
+    }
+    fn for_each_s_by_po(
+        &self,
+        pred: PredId,
+        obj: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_s_by_po(s, pred, obj, f))
+    }
+    fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_so_by_p(s, pred, f))
+    }
+    fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_triple(s, f))
     }
 }
 

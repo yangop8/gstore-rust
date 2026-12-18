@@ -14,7 +14,8 @@ publish = false
 [dependencies]
 gstore = { path = ".." }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Same floor as gnlqa: 1.0.157 fixes RUSTSEC-2026-0649/0650/0659.
+serde_json = "1.0.157"
 
 [features]
 # Measure the RocksDB layout too (`--backends rocksdb`): opening and querying a

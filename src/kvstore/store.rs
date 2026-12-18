@@ -1919,6 +1919,94 @@ impl DiskStore {
         Ok(out)
     }
 
+    /// The smallest predicate id `>= from` that has a triple: one POS seek.
+    pub(crate) fn try_next_predicate(&self, from: PredId) -> io::Result<Option<PredId>> {
+        let pager = self.read_pager();
+        let mut cursor = io(self.pos.cursor_ge(&pager, &be32(from)))?;
+        match io(cursor.next_entry(&pager))? {
+            None => Ok(None),
+            Some((k, _)) if k.len() == 12 => Ok(Some(id_at(k, 0))),
+            Some(_) => Err(to_io(malformed("an index key has the wrong length"))),
+        }
+    }
+
+    /// One pass of [`try_for_each_triple`](Self::try_for_each_triple): from
+    /// one POS seek, the first predicate `>= from` that has a triple and the
+    /// predicates after it for as long as their statistics say all of them
+    /// together hold at most `max` triples — so a predicate larger than that
+    /// is read alone — each with its pairs sorted to `(s, o)` as
+    /// [`try_so_by_p`](Self::try_so_by_p) sorts them; and the predicate the
+    /// next pass starts from (`None` at the end of the store). The keys are
+    /// read in one sweep under the read lock and sorted after it is released.
+    pub(crate) fn try_triple_pass(&self, from: PredId, max: usize) -> io::Result<TriplePass> {
+        let mut groups: Vec<(PredId, Vec<u64>)> = Vec::new();
+        let mut held = 0usize;
+        let mut next = None;
+        {
+            let pager = self.read_pager();
+            let mut cursor = io(self.pos.cursor_ge(&pager, &be32(from)))?;
+            while let Some((k, _)) = io(cursor.next_entry(&pager))? {
+                if k.len() != 12 {
+                    return Err(to_io(malformed("an index key has the wrong length")));
+                }
+                let p = id_at(k, 0);
+                let last = groups.last().map(|g| g.0);
+                if last != Some(p) {
+                    // Keys must ascend; a damaged tree must not loop.
+                    if p < from || last.is_some_and(|l| p < l) {
+                        return Err(to_io(malformed("index keys out of order")));
+                    }
+                    let card = usize::try_from(self.stat(p).0).unwrap_or(usize::MAX);
+                    if last.is_some() && held.saturating_add(card) > max {
+                        next = Some(p);
+                        break;
+                    }
+                    held = held.saturating_add(card);
+                    groups.push((p, with_hint(self.stat(p).0.into())));
+                }
+                if let Some((_, keys)) = groups.last_mut() {
+                    keys.push(pack(id_at(k, 8), id_at(k, 4)));
+                }
+            }
+        }
+        let groups = groups
+            .into_iter()
+            .map(|(p, keys)| (p, sorted_pairs(keys)))
+            .collect();
+        Ok((groups, next))
+    }
+
+    /// [`try_iter_all`](Self::try_iter_all) — every triple in `(p, s, o)`
+    /// order — handed to `f` until it breaks (`Ok(Break)` then), a pass at a
+    /// time: one POS seek reads either one predicate, sorted as
+    /// [`try_so_by_p`](Self::try_so_by_p) sorts it, or a run of small
+    /// predicates that their statistics say hold at most 2048 triples
+    /// together; so a visitor that stops early reads only the passes it
+    /// reached, at most one pass is held, and a store of many small
+    /// predicates costs one seek per pass rather than two per predicate. No
+    /// lock is held while `f` runs. Run to the end this reads the triples in
+    /// POS order and sorts each predicate's, where `try_iter_all` reads the
+    /// SPO tree once and buckets — somewhat slower, but it never holds all
+    /// the triples (twice) in memory.
+    pub fn try_for_each_triple(
+        &self,
+        f: &mut crate::store::TripleVisitor<'_>,
+    ) -> io::Result<ControlFlow<()>> {
+        let mut from = Some(0);
+        while let Some(start) = from {
+            let (pass, next) = self.try_triple_pass(start, TRIPLE_PASS)?;
+            for (p, pairs) in pass {
+                for (s, o) in pairs {
+                    if f(IdTriple::new(s, p, o)).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
+            from = next;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     pub fn try_triple_count(&self) -> io::Result<u64> {
         Ok(self.triple_count)
     }
@@ -2440,9 +2528,13 @@ impl DiskStore {
 /// the index ranges each pattern touches through the page cache rather than
 /// materializing the whole graph in memory. Every method delegates to the
 /// matching `try_*` (so answers come in the trait's contract order); a read
-/// error degrades to an empty answer here and is *not* reported. Evaluate over
+/// error degrades to an empty answer here and is *not* reported. The lazy
+/// scans (`for_each_*`) keep the trait's defaults over these methods, so they
+/// too see a failed read as an empty list. Evaluate over
 /// [`DiskSource`] (as [`DiskStore::query`]
-/// does) or `DiskTriples` to have read errors fail the statement (C2).
+/// does) or `DiskTriples` to have read errors fail the statement (C2) — and
+/// to have a full scan read a predicate, or a run of small ones, at a time
+/// ([`try_for_each_triple`](DiskStore::try_for_each_triple)).
 impl TripleSource for DiskStore {
     fn exists(&self, s: u32, p: u32, o: u32) -> bool {
         self.try_exists(s, p, o).unwrap_or(false)
@@ -2622,6 +2714,23 @@ fn overflow_head(rec: &[u8]) -> Option<super::pager::PageId> {
         None
     }
 }
+
+/// How many triples a pass of
+/// [`try_for_each_triple`](DiskStore::try_for_each_triple) reads together
+/// when its predicates are small (by their statistics): a store of many
+/// small predicates is read in passes of up to this many triples, one POS
+/// seek each, instead of two seeks per predicate (review fix: a full scan
+/// run to the end over many predicates of a few triples each was slower
+/// than the one SPO sweep of `try_iter_all`). A predicate this large or
+/// larger is read alone, as the first of its pass.
+pub(crate) const TRIPLE_PASS: usize = 2048;
+
+/// A pass of [`DiskStore::try_triple_pass`]: the predicates read, each with
+/// its `(s, o)` pairs sorted, and the predicate the next pass starts from.
+pub(crate) type TriplePass = (
+    Vec<(PredId, Vec<(EntityLiteralId, EntityLiteralId)>)>,
+    Option<PredId>,
+);
 
 /// Intern every string of `arr` in `0..n`, in id order (an absent id is
 /// skipped, as the per-id loop this replaces did).

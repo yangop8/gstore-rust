@@ -12,7 +12,8 @@ repository = "https://github.com/yangop8/gstore-rust"
 # LLM-generated queries), its types, and (via HTTP) query execution.
 gstore = { path = ".." }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# 1.0.157 is the first release with the fixes for RUSTSEC-2026-0649/0650/0659.
+serde_json = "1.0.157"
 # Blocking HTTPS client for the Anthropic Messages API and (optionally) an
 # embedding service. rustls keeps it dependency-light (no system OpenSSL).
 ureq = { version = "2", features = ["json", "tls"], default-features = false }

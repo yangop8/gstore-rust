@@ -489,7 +489,8 @@ pub struct GStoreConfig {
     /// Upstream's socket-API port (default `9100`). The socket API is not
     /// built in gStore 1.4 and not served here; parsed for compatibility.
     pub tcp_port: u16,
-    /// Worker threads serving HTTP requests (default `30`, at least 1).
+    /// Worker threads serving HTTP requests (default `30`, at least 1, at
+    /// most 1 048 575 — see [`HttpOptions::threads`]).
     pub thread_num: usize,
     /// Maximum number of databases (default `100`).
     pub max_database_num: usize,
@@ -555,7 +556,8 @@ pub struct GStoreConfig {
     /// *(Rust extension)* Maximum requests served on one connection (default `100`).
     pub keep_alive_max: usize,
     /// *(Rust extension)* Accepted connections that may wait for a free worker
-    /// before the server stops accepting (default `128`).
+    /// before the server stops accepting (default `128`, at most 8 388 608 —
+    /// see [`HttpOptions::queue_len`]).
     pub queue_size: usize,
     /// *(Rust extension)* CORS processing: answer `OPTIONS` preflights and
     /// send `Access-Control-Allow-Origin` — to the origins of

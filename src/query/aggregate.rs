@@ -1,0 +1,1036 @@
+//! Aggregation and sorting without full-materialization costs (the IMDb
+//! benchmark follow-up).
+//!
+//! The evaluator in [`engine`](super) answers an aggregate query by
+//! materializing every WHERE solution, grouping them, computing each
+//! group's aggregates and sorting the group rows. This module, a child
+//! module of the evaluator like `topk` (source `src/query/aggregate.rs`),
+//! takes work out of those steps. Like `topk`, it changes the work a query
+//! does, never its answer: every query returns exactly the rows the plain
+//! evaluation returns, in the same order — ties included — so switching the
+//! [`TopKOptions`] off changes no result.
+//!
+//! # Counts without the solutions
+//!
+//! A SELECT whose only results are counts — every projection is
+//! `(COUNT(*) AS ?x)` (without `DISTINCT`) or `(COUNT([DISTINCT] ?v) AS
+//! ?x)` over a variable, and the query has no `GROUP BY`, `HAVING`,
+//! `ORDER BY`, trailing `VALUES` or projected graph function — shows no
+//! solution, only how many there are. It is counted without storing a
+//! solution:
+//!
+//! * when every projection is `COUNT(*)`, one triple pattern `?s <p> ?o`
+//!   (two different variables): the store's exact count of `<p>`'s triples
+//!   (`TripleSource::count_so_by_p`, contract C1), when it is below 2³¹
+//!   (`EXACT_COUNT_LIMIT`). The on-disk store keeps a predicate's count in
+//!   32 bits that saturate at `u32::MAX` (an unknown count), and a
+//!   transaction's overlay adjusts a saturated count by its own deletes and
+//!   inserts; a count below 2³¹ is exact unless a transaction deleted more
+//!   than 2³¹ triples of the predicate. Above it the solutions are
+//!   streamed, as below. An unknown predicate counts 0;
+//! * when every projection is `COUNT(*)`, `?s ?p ?o` (three different
+//!   variables): the store's triple count (`TripleSource::triple_count`),
+//!   exact in every store;
+//! * anything else: the WHERE solutions are streamed one at a time
+//!   (`stream_pattern`, the executor of `LIMIT` / `ASK` / `EXISTS`) and
+//!   counted — the same solutions as the full evaluation, never stored;
+//!   `COUNT(?v)` and `COUNT(DISTINCT ?v)` count them as below (a
+//!   `DISTINCT` count keeps the set of the distinct ids it saw, dictionary
+//!   ids in a bitmap per id range — an `IdSet`). The
+//!   count polls the cancel flag every 1024 solutions, and the streaming
+//!   executor at every BGP step; property paths hand out their copies, each
+//!   charged to the path budget, as in the full evaluation.
+//!
+//! All three are governed by [`TopKOptions::early_termination`]; with it off
+//! (and under [`TopKOptions::NONE`]) the solutions are materialized and
+//! counted as before. What the two executors do differently and the answer
+//! does not show cannot be observed here: the memory the solutions would
+//! take, or which blank-node labels `BNODE()` mints for them.
+//!
+//! # `COUNT(?v)` on ids
+//!
+//! `COUNT(?v)` and `COUNT(DISTINCT ?v)` over a variable count the ids the
+//! variable is bound to instead of decoding each into a value, on entity /
+//! literal columns and on predicate columns alike. A solution counts when
+//! the variable is bound to an id that names a term: every dictionary id a
+//! solution holds does (a failed dictionary read fails the whole query,
+//! contract C2), a synthetic id (a computed term) when the query's interner
+//! holds it — what decoding it would find. `DISTINCT` compares terms as the
+//! plain evaluation does: entity/literal ids as they are (one id per term),
+//! predicate-column ids by the term they name, a synthetic predicate-column
+//! id mapped to the dictionary's predicate id of its term when there is
+//! one. The count's own id is memoized per value for the evaluator
+//! (`Extras::ints`), so groups with equal counts intern one term.
+//!
+//! # `GROUP BY` keys
+//!
+//! Solutions are numbered by group in one pass, with a key of plain ids —
+//! one `Option<u32>` per `GROUP BY` expression, the variable's id or the id
+//! of the expression's value, as before — hashed by `FxHasher` without
+//! building a key vector per solution for one or two keys; the groups keep
+//! the order in which their first solutions appear and each its solutions
+//! in solution order, so every aggregate sees what it saw before.
+//!
+//! # `ORDER BY` keys computed once
+//!
+//! `sort_solutions` (the solutions of a query without grouping, and group
+//! rows) evaluates each row's keys once, row after row and key after key as
+//! before. A key that is a bare variable depends only on the variable's id:
+//! it is computed once per distinct id (a `KeyMemo`) and the distinct keys
+//! are ranked, so rows compare integer ranks; other keys are compared as
+//! values. The rows are then sorted by their keys and, last, their position
+//! — a total order, so an unstable sort gives exactly the stable sort's
+//! order.
+//!
+//! A sort of [`BULK_SORT_ROWS`] rows or more over an out-of-core dictionary
+//! decodes those per-id keys without caching what it reads: the dictionary
+//! does not admit the strings to its term cache
+//! ([`Dictionary::term_uncached`]) and the query's id memo is read but not
+//! filled. Such a sort decodes each distinct id once (its key is then kept
+//! in the `KeyMemo` while the sort runs), so caching its reads saved the
+//! sort nothing, while it left one small block per term in the cache,
+//! between the blocks the query frees: what fragmented the heap behind
+//! K.9's case B. The decoded value is the same, and so is the order.
+//!
+//! The cost is a second read where the sorted rows are then written out
+//! with the key's column (a result that projects it): the result's strings
+//! are read again (in id order, through the cache) and cached then, as
+//! before, so those terms are decoded twice and stay cached all the same (a
+//! repeated sort finds them there). A sort whose keys are not written out
+//! reads them from the pages each time it runs, where the cache could have
+//! kept them (within its budget). Measured on the benchmark kit's Stream
+//! layout, neither made a big sort slower: sorts without `LIMIT` of about a
+//! million rows, by a projected and by an unprojected key, and of about
+//! 940,000 group rows written out, ran about 10 to 30 % faster than with
+//! the cached decode, on a fresh server and when repeated.
+//!
+//! # The best group rows in a heap
+//!
+//! An aggregate query with `ORDER BY` and `LIMIT` (and no `DISTINCT`) keeps
+//! only the best `OFFSET + LIMIT` group rows in a bounded heap, ranked by
+//! their keys and then by their position among the group rows — the first
+//! `OFFSET + LIMIT` rows of the full sort. Every group row is still
+//! computed (aggregates, `HAVING`, SELECT expressions, a trailing `VALUES`),
+//! but the keys are computed lazily: a row is compared with the worst row
+//! kept one key at a time, and a later key is only computed while the
+//! earlier ones tie — so a row that loses on its first key never computes
+//! the others (a bare variable's key comes from a `KeyMemo`). Only keys
+//! whose evaluation has no effect besides their value may be skipped like
+//! that (`order_key_is_pure`): a query with a key that contains `EXISTS`,
+//! an IRI call (an XSD cast such as `xsd:integer(?x)`, a user function or a
+//! legacy `rs:` function), a bare legacy graph built-in, a registered user
+//! function, `BNODE`, `RAND`, `UUID`, `STRUUID`, an aggregate, a graph
+//! function or a PFN call sorts all rows.
+//! Since every group row is computed anyway, the heap only pays when it
+//! keeps few of them (round-1 review: it was 2–3.5× slower than the sort
+//! when it kept a large share): it is not used when `OFFSET + LIMIT` keeps
+//! every possible row (the groups times the trailing `VALUES` rows, if any),
+//! nor above 1024 rows unless it keeps at most an eighth of the possible
+//! rows (`group_heap_pays`). [`TopKOptions::bounded_heap`] governs it, and
+//! [`EvalStats::heap_topk`] counts it.
+//!
+//! Without the heap, a query with `LIMIT` and no `DISTINCT` projects only
+//! the first `OFFSET + LIMIT` group rows, once they are in their final
+//! order: one group row gives one result row, so `LIMIT` would cut the
+//! rows after them. With `DISTINCT` every group row is projected, since
+//! which rows are duplicates depends on all of them.
+//!
+//! The streaming executor's heap for `ORDER BY … LIMIT` without grouping
+//! (`topk`) keeps its best solutions in the same structure when every key
+//! is pure, so a solution that loses on its first key is never asked for
+//! the others (`ORDER BY DESC(?votes) ?title LIMIT k` decodes a title only
+//! for a solution tied on the votes). It keeps no `KeyMemo` there: the
+//! solutions are not stored, and a memo would grow with the distinct ids
+//! instead of with `k`.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::Hash;
+use std::ops::ControlFlow;
+
+use super::*;
+use crate::parser::sparql::RS_FUNCTIONS;
+use crate::query::value::{order_key_tuple, OrderKey};
+use crate::store::EXACT_COUNT_LIMIT;
+
+/// Above this many rows, the group heap is used only when it keeps at most
+/// `1 / HEAP_SHARE` of the possible rows ([`group_heap_pays`]).
+const HEAP_SMALL: usize = 1024;
+
+/// See [`HEAP_SMALL`].
+const HEAP_SHARE: usize = 8;
+
+/// How often (in solutions) a streamed count polls the cancel flag.
+const COUNT_POLL: u64 = 1024;
+
+/// From this many rows on, a sort over an out-of-core dictionary decodes
+/// its bare variables' keys without caching them (see the module docs).
+const BULK_SORT_ROWS: usize = 4096;
+
+/// How many ids of each dictionary range an [`IdSet`] keeps in its bitmap
+/// (at most 32 MiB each); larger ones go to its hash set.
+const ID_BITMAP_LIMIT: u32 = 1 << 28;
+
+/// The distinct ids a streamed `COUNT(DISTINCT ?v)` has seen. The
+/// dictionary numbers its entity (and predicate) ids from 0 and its literal
+/// ids from `LITERAL_FIRST_ID`, densely: each range is a bitmap, indexed by
+/// the id's offset in it, so an insert touches one bit of a compact map —
+/// a hash set of millions of ids misses the cache on almost every insert,
+/// as a scan hands a column's ids out of order. Other ids (synthetic ones,
+/// and offsets from [`ID_BITMAP_LIMIT`] on) are kept in a hash set.
+#[derive(Default)]
+struct IdSet {
+    maps: [Vec<u64>; 2],
+    others: HashSet<u32, FxBuildHasher>,
+}
+
+impl IdSet {
+    /// Add `id`; whether it was not in the set yet.
+    fn insert(&mut self, id: u32) -> bool {
+        let (range, offset) = (id / LITERAL_FIRST_ID, id % LITERAL_FIRST_ID);
+        if range > 1 || offset >= ID_BITMAP_LIMIT {
+            return self.others.insert(id);
+        }
+        let map = &mut self.maps[range as usize];
+        let (word, bit) = ((offset / 64) as usize, 1u64 << (offset % 64));
+        if word >= map.len() {
+            map.resize((word + 1).next_power_of_two(), 0);
+        }
+        let new = map[word] & bit == 0;
+        map[word] |= bit;
+        new
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests evaluate on this thread with the plain algorithms this
+    /// module replaces (kept in `aggregate_tests.rs`): the reference of the
+    /// equivalence tests.
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread evaluates with the plain algorithms (tests only).
+fn plain() -> bool {
+    #[cfg(test)]
+    if PLAIN.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
+/// One projection of a query whose only results are counts (see
+/// [`count_items`]).
+#[derive(Clone, Copy)]
+enum CountItem {
+    /// `COUNT(*)`: every solution.
+    Star,
+    /// `COUNT([DISTINCT] ?v)` over the variable in column `col` (`None`: a
+    /// variable the pattern never binds, which counts nothing).
+    Var { col: Option<usize>, distinct: bool },
+}
+
+/// The projections of `q` when its only results are counts — every
+/// projection is `(COUNT(*) AS ?x)` (without `DISTINCT`) or
+/// `(COUNT([DISTINCT] ?v) AS ?x)` over a variable, each under an alias of
+/// its own, and the query has no `GROUP BY`, `HAVING`, `ORDER BY` or
+/// trailing `VALUES` (see the module docs); `None` for any other query.
+/// (Two projections under one alias share its column in the plain
+/// evaluation, which shows the last one's value twice.)
+fn count_items(q: &SelectQuery, layout: &VarLayout) -> Option<Vec<CountItem>> {
+    let Projection::Items(items) = &q.projection else {
+        return None;
+    };
+    if items.is_empty()
+        || !q.group_by.is_empty()
+        || !q.having.is_empty()
+        || !q.order_by.is_empty()
+        || q.values.is_some()
+    {
+        return None;
+    }
+    let mut aliases = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let SelectItem::Expr(
+            Expr::Aggregate {
+                func: AggFunc::Count,
+                distinct,
+                arg,
+                ..
+            },
+            alias,
+        ) = it
+        else {
+            return None;
+        };
+        if !aliases.insert(alias) {
+            return None;
+        }
+        out.push(match arg.as_deref() {
+            None if !*distinct => CountItem::Star,
+            Some(Expr::Var(v)) => CountItem::Var {
+                col: layout.index.get(v).copied(),
+                distinct: *distinct,
+            },
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+/// Whether the best `k` of at most `possible` group rows are worth a heap
+/// (see the module docs).
+fn group_heap_pays(k: usize, possible: usize) -> bool {
+    k < possible && (k <= HEAP_SMALL || k <= possible / HEAP_SHARE)
+}
+
+/// The groups of an aggregate query's solutions
+/// ([`Evaluator::group_solutions`]), in the order their first solutions
+/// appear: group `g` holds the solutions `members[starts[g]..starts[g + 1]]`
+/// (indices, ascending).
+pub(super) struct Groups {
+    members: Vec<usize>,
+    starts: Vec<usize>,
+}
+
+impl Groups {
+    /// The number of groups.
+    pub(super) fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// The solutions of group `g`, in solution order.
+    pub(super) fn members(&self, g: usize) -> &[usize] {
+        &self.members[self.starts[g]..self.starts[g + 1]]
+    }
+}
+
+/// Number the keys `keys` yields by group (first appearance first) into
+/// `gid`; returns the number of groups.
+fn number_groups<K: Hash + Eq>(keys: impl Iterator<Item = K>, gid: &mut Vec<usize>) -> usize {
+    let mut seen: HashMap<K, usize, FxBuildHasher> = HashMap::default();
+    for key in keys {
+        let next = seen.len();
+        gid.push(*seen.entry(key).or_insert(next));
+    }
+    seen.len()
+}
+
+/// How one `ORDER BY` key of a row is found.
+enum KeySource<'e> {
+    /// A bare variable: its key depends only on the id in column `col`
+    /// (memoized per id, see [`KeyMemo`]).
+    Column { col: usize, is_pred: bool },
+    /// Anything else: evaluated per row.
+    Expr(&'e Expr),
+}
+
+/// Where each `ORDER BY` key of a row in `layout` comes from.
+fn key_sources<'e>(order_by: &'e [OrderCondition], layout: &VarLayout) -> Vec<KeySource<'e>> {
+    order_by
+        .iter()
+        .map(|cond| match &cond.expr {
+            Expr::Var(v) => match layout.index.get(v) {
+                Some(&col) => KeySource::Column {
+                    col,
+                    is_pred: layout.is_pred[col],
+                },
+                None => KeySource::Expr(&cond.expr),
+            },
+            e => KeySource::Expr(e),
+        })
+        .collect()
+}
+
+/// The keys of one variable column, computed once per id: id (or unbound)
+/// → position in `keys`.
+#[derive(Default)]
+struct KeyMemo {
+    index: HashMap<Option<u32>, usize, FxBuildHasher>,
+    keys: Vec<OrderKey>,
+}
+
+/// One `ORDER BY` key, in its direction.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Dir {
+    Asc(OrderKey),
+    Desc(Reverse<OrderKey>),
+}
+
+impl Dir {
+    fn new(key: OrderKey, descending: bool) -> Dir {
+        if descending {
+            Dir::Desc(Reverse(key))
+        } else {
+            Dir::Asc(key)
+        }
+    }
+
+    /// How a row whose key is `key` (in the same direction) compares with
+    /// the row holding `self`, reversed: `Less` when it comes first.
+    fn compare(&self, key: &OrderKey) -> Ordering {
+        match self {
+            Dir::Asc(k) => key.cmp(k),
+            Dir::Desc(Reverse(k)) => k.cmp(key),
+        }
+    }
+}
+
+/// A row kept by a [`TopRows`] heap: ordered by its keys, then by arrival.
+struct Ranked {
+    key: Vec<Dir>,
+    seq: u64,
+    row: Binding,
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+/// The best `k` rows by pure `ORDER BY` keys, ties in arrival order, with
+/// the keys computed lazily (see the module docs).
+pub(super) struct TopRows<'q> {
+    k: usize,
+    order_by: &'q [OrderCondition],
+    sources: Vec<KeySource<'q>>,
+    /// One per key when a bare variable's keys are memoized per id (group
+    /// rows), none when they are computed per row (streamed solutions).
+    memos: Option<Vec<KeyMemo>>,
+    heap: BinaryHeap<Ranked>,
+    seq: u64,
+}
+
+impl TopRows<'_> {
+    /// The rows kept, best first.
+    pub(super) fn into_rows(self) -> Vec<Binding> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|r| r.row)
+            .collect()
+    }
+}
+
+/// A key of a candidate row, as computed so far: memoized or its own.
+enum Got {
+    Memo(usize),
+    Own(OrderKey),
+}
+
+/// Where [`Evaluator::eval_aggregation`] puts its group rows (see
+/// [`Evaluator::group_rows`]).
+pub(super) enum GroupRows<'q> {
+    /// Every row, sorted at the end when the query has an `ORDER BY`.
+    All(Vec<Binding>),
+    /// The best `OFFSET + LIMIT` rows.
+    Best(Box<TopRows<'q>>),
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    // ---- counts without the solutions ------------------------------------
+
+    /// The one result row of a query whose only results are counts
+    /// ([`count_items`]): every count from the store or from the streamed
+    /// solutions (see the module docs); `None` when `q` is not such a query
+    /// or early termination is off.
+    pub(super) fn count_only_row(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Result<Option<Binding>> {
+        if !self.topk.early_termination || plain() {
+            return Ok(None);
+        }
+        let Some(items) = count_items(q, layout) else {
+            return Ok(None);
+        };
+        let stored = if items.iter().all(|it| matches!(it, CountItem::Star)) {
+            self.store_count(pattern)
+        } else {
+            None
+        };
+        let counts = match stored {
+            Some(n) => vec![n; items.len()],
+            None => self.stream_counts(&items, pattern, layout),
+        };
+        // A cancelled stream stops early: report it, never a short count.
+        self.check_cancel()?;
+        Ok(Some(
+            counts
+                .into_iter()
+                .map(|n| Some(self.int_id(n as i64)))
+                .collect(),
+        ))
+    }
+
+    /// Count the solutions of `pattern` for each of `items` as the
+    /// streaming executor hands them out, storing none: `COUNT(*)` every
+    /// solution, `COUNT(?v)` those binding `?v` to an id that names a term,
+    /// `COUNT(DISTINCT ?v)` the distinct terms — as
+    /// [`count_var`](Self::count_var) counts a group's solutions.
+    fn stream_counts(
+        &self,
+        items: &[CountItem],
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Vec<u64> {
+        self.bump(|s| s.streamed += 1);
+        let mut counts = vec![0u64; items.len()];
+        let mut seen: Vec<IdSet> = items.iter().map(|_| IdSet::default()).collect();
+        let mut n = 0u64;
+        let _ = self.stream_pattern(pattern, layout, &mut |b| {
+            for (i, item) in items.iter().enumerate() {
+                match *item {
+                    CountItem::Star => counts[i] += 1,
+                    CountItem::Var { col: None, .. } => {}
+                    CountItem::Var {
+                        col: Some(col),
+                        distinct,
+                    } => {
+                        let Some(id) = b.get(col).copied().flatten() else {
+                            continue;
+                        };
+                        if !self.id_names_a_term(id) {
+                            continue;
+                        }
+                        if !distinct {
+                            counts[i] += 1;
+                            continue;
+                        }
+                        let key = if layout.is_pred[col] {
+                            self.predicate_term_id(id)
+                        } else {
+                            id
+                        };
+                        if seen[i].insert(key) {
+                            counts[i] += 1;
+                        }
+                    }
+                }
+            }
+            n += 1;
+            if n.is_multiple_of(COUNT_POLL) && self.cancelled() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        counts
+    }
+
+    /// The exact number of solutions of `pattern` from the store's counts,
+    /// for the shapes the module docs list; `None` for any other.
+    fn store_count(&self, pattern: &GraphPattern) -> Option<u64> {
+        let GraphPattern::Bgp(tps) = pattern else {
+            return None;
+        };
+        let [tp] = tps.as_slice() else {
+            return None;
+        };
+        fn var(pt: &PatternTerm) -> Option<&str> {
+            match pt {
+                PatternTerm::Var(v) => Some(v.as_str()),
+                PatternTerm::Term(_) => None,
+            }
+        }
+        match (var(&tp.subject), var(&tp.predicate), var(&tp.object)) {
+            (Some(s), Some(p), Some(o)) if s != p && s != o && p != o => {
+                Some(self.store.triple_count())
+            }
+            (Some(s), None, Some(o)) if s != o => {
+                // A predicate that is not an IRI of the dictionary matches
+                // nothing (as `compile_pattern` finds).
+                let Some(pred) = self.pred_id_of(&tp.predicate) else {
+                    return Some(0);
+                };
+                let n = self.store.count_so_by_p(pred);
+                (n < EXACT_COUNT_LIMIT).then_some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// The id of the integer `n` (`xsd:integer`), memoized for the
+    /// evaluator: what [`value_to_id`](Self::value_to_id) gives, without
+    /// building and looking up the term again for a value seen before.
+    pub(super) fn int_id(&self, n: i64) -> u32 {
+        if plain() {
+            return self.value_to_id(&Value::Int(n));
+        }
+        if let Some(&id) = self.extras.borrow().ints.get(&n) {
+            return id;
+        }
+        let id = self.value_to_id(&Value::Int(n));
+        self.extras.borrow_mut().ints.insert(n, id);
+        id
+    }
+
+    // ---- COUNT(?v) --------------------------------------------------------
+
+    /// `COUNT(?v)` / `COUNT(DISTINCT ?v)` over a group's solutions, counted
+    /// on ids (see the module docs): the id of the count (`None` only in the
+    /// tests' plain evaluation, which decodes).
+    pub(super) fn count_var(
+        &self,
+        var: &str,
+        distinct: bool,
+        sols: &[&Binding],
+        layout: &VarLayout,
+    ) -> Option<u32> {
+        if plain() {
+            return None;
+        }
+        let n = match layout.index.get(var) {
+            None => 0,
+            Some(&col) => {
+                let ids = sols
+                    .iter()
+                    .filter_map(|b| b.get(col).copied().flatten())
+                    .filter(|&id| self.id_names_a_term(id));
+                if !distinct {
+                    ids.count()
+                } else if !layout.is_pred[col] {
+                    let mut seen: HashSet<u32, FxBuildHasher> = HashSet::default();
+                    ids.filter(|&id| seen.insert(id)).count()
+                } else {
+                    let mut seen: HashSet<u32, FxBuildHasher> = HashSet::default();
+                    ids.filter(|&id| seen.insert(self.predicate_term_id(id)))
+                        .count()
+                }
+            }
+        };
+        Some(self.int_id(n as i64))
+    }
+
+    /// Whether a bound id names a term (decoding it would find one): every
+    /// dictionary id a solution holds, a synthetic id when the interner
+    /// holds it (see the module docs).
+    fn id_names_a_term(&self, id: u32) -> bool {
+        !is_synth(id) || self.extras.borrow().term(id).is_some()
+    }
+
+    /// One id per term for a predicate column's id: a dictionary predicate
+    /// id as it is, a synthetic one as the dictionary's predicate id of its
+    /// term when there is one.
+    fn predicate_term_id(&self, id: u32) -> u32 {
+        if !is_synth(id) {
+            return id;
+        }
+        let term = self.extras.borrow().term(id).cloned();
+        match term {
+            Some(t @ Term::Iri(_)) => self.dict.predicate_id(&t.dict_key()).unwrap_or(id),
+            _ => id,
+        }
+    }
+
+    // ---- GROUP BY -----------------------------------------------------------
+
+    /// Group `solutions` by the values of `group_by` (see the module docs):
+    /// one group of every solution — also of none — without `GROUP BY`.
+    pub(super) fn group_solutions(
+        &self,
+        solutions: &[Binding],
+        group_by: &[Expr],
+        layout: &VarLayout,
+    ) -> Groups {
+        #[cfg(test)]
+        if plain() {
+            return self.plain_group_solutions(solutions, group_by, layout);
+        }
+        let n = solutions.len();
+        if group_by.is_empty() {
+            return Groups {
+                members: (0..n).collect(),
+                starts: vec![0, n],
+            };
+        }
+        // A plain variable keys by its bound term itself (RDF term
+        // identity, in the variable's own id space); an expression by its
+        // computed value.
+        let cols: Vec<Option<Option<usize>>> = group_by
+            .iter()
+            .map(|e| match e {
+                Expr::Var(v) => Some(layout.index.get(v).copied()),
+                _ => None,
+            })
+            .collect();
+        let key = |b: &Binding, j: usize| -> Option<u32> {
+            match cols[j] {
+                Some(col) => col.and_then(|c| b[c]),
+                None => self
+                    .eval_value(&group_by[j], b, layout)
+                    .map(|v| self.value_to_id(&v)),
+            }
+        };
+        let mut gid = Vec::with_capacity(n);
+        let groups = match group_by.len() {
+            1 => number_groups(solutions.iter().map(|b| key(b, 0)), &mut gid),
+            2 => number_groups(solutions.iter().map(|b| (key(b, 0), key(b, 1))), &mut gid),
+            k => number_groups(
+                solutions
+                    .iter()
+                    .map(|b| (0..k).map(|j| key(b, j)).collect::<Vec<_>>()),
+                &mut gid,
+            ),
+        };
+        let mut starts = vec![0usize; groups + 1];
+        for &g in &gid {
+            starts[g + 1] += 1;
+        }
+        for g in 0..groups {
+            starts[g + 1] += starts[g];
+        }
+        let mut next = starts.clone();
+        let mut members = vec![0usize; n];
+        for (i, &g) in gid.iter().enumerate() {
+            members[next[g]] = i;
+            next[g] += 1;
+        }
+        Groups { members, starts }
+    }
+
+    // ---- ORDER BY ------------------------------------------------------------
+
+    /// Whether evaluating `e` has no effect besides its value, so that a
+    /// key may be computed later or not at all (the group heap's lazy
+    /// keys): variables, constants, the operators and the built-ins — not
+    /// `EXISTS` (it evaluates a pattern, which can fail the query), an IRI
+    /// call (an XSD cast, a user function or a legacy `rs:` function), a
+    /// bare legacy graph built-in, a user function, `BNODE`, `RAND`, `UUID`
+    /// or `STRUUID`, an aggregate, a graph function or a PFN call.
+    pub(super) fn order_key_is_pure(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(_) | Expr::Const(_) => true,
+            Expr::Or(a, b) | Expr::And(a, b) | Expr::Arith(_, a, b) | Expr::Compare(_, a, b) => {
+                self.order_key_is_pure(a) && self.order_key_is_pure(b)
+            }
+            Expr::Not(a) | Expr::Unary(_, a) => self.order_key_is_pure(a),
+            Expr::In { expr, list, .. } => {
+                self.order_key_is_pure(expr) && list.iter().all(|x| self.order_key_is_pure(x))
+            }
+            Expr::Builtin(name, args) => {
+                let upper = name.to_ascii_uppercase();
+                !matches!(upper.as_str(), "BNODE" | "RAND" | "UUID" | "STRUUID")
+                    && !RS_FUNCTIONS.contains(&upper.as_str())
+                    && self.functions.get(name).is_none()
+                    && args.iter().all(|x| self.order_key_is_pure(x))
+            }
+            Expr::Exists(..)
+            | Expr::Aggregate { .. }
+            | Expr::IriCall { .. }
+            | Expr::Pfn { .. }
+            | Expr::GraphFn { .. } => false,
+        }
+    }
+
+    /// The key of `id` (unbound: `None`) in a memoized column: its
+    /// position in `memo`. `bulk`: decoded without caching (see the module
+    /// docs).
+    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool, bulk: bool) -> usize {
+        if let Some(&i) = memo.index.get(&id) {
+            return i;
+        }
+        let value = id.and_then(|id| {
+            if bulk {
+                self.id_to_value_bulk(id, is_pred)
+            } else {
+                self.id_to_value(id, is_pred)
+            }
+        });
+        let key = order_key_tuple(&value);
+        let i = memo.keys.len();
+        memo.keys.push(key);
+        memo.index.insert(id, i);
+        i
+    }
+
+    /// Sort `solutions` by `order_by` (stable: ties keep their order), each
+    /// key computed once (see the module docs) — never inside the
+    /// comparator: re-evaluating there would cost `O(n log n)` evaluations
+    /// and, for a non-deterministic key such as `ORDER BY RAND()`, make the
+    /// comparator inconsistent, which the standard sorts may answer with a
+    /// panic.
+    pub(super) fn sort_solutions(
+        &self,
+        solutions: &mut [Binding],
+        order_by: &[OrderCondition],
+        layout: &VarLayout,
+    ) {
+        #[cfg(test)]
+        if plain() {
+            return self.plain_sort_solutions(solutions, order_by, layout);
+        }
+        /// One key column: memo positions (ranks once sorted) or keys.
+        enum Col {
+            Memo(KeyMemo, Vec<usize>),
+            Keys(Vec<OrderKey>),
+        }
+        let n = solutions.len();
+        let bulk = n >= BULK_SORT_ROWS && self.dict.is_disk_backed();
+        let sources = key_sources(order_by, layout);
+        let mut cols: Vec<Col> = sources
+            .iter()
+            .map(|s| match s {
+                KeySource::Column { .. } => Col::Memo(KeyMemo::default(), Vec::with_capacity(n)),
+                KeySource::Expr(_) => Col::Keys(Vec::with_capacity(n)),
+            })
+            .collect();
+        // Row after row, key after key — the order the plain sort evaluated
+        // them in, which matters for a key with effects (`BNODE()`).
+        for b in solutions.iter() {
+            for (src, col) in sources.iter().zip(&mut cols) {
+                match (src, col) {
+                    (&KeySource::Column { col, is_pred }, Col::Memo(memo, at)) => {
+                        let id = b.get(col).copied().flatten();
+                        at.push(self.memo_key(memo, id, is_pred, bulk));
+                    }
+                    (KeySource::Expr(e), Col::Keys(keys)) => {
+                        keys.push(order_key_tuple(&self.eval_value(e, b, layout)));
+                    }
+                    _ => unreachable!("a key column matches its source"),
+                }
+            }
+        }
+        // A memoized column's keys become dense ranks (equal keys, equal
+        // rank), so rows compare integers.
+        for col in &mut cols {
+            if let Col::Memo(memo, at) = col {
+                let mut by_key: Vec<usize> = (0..memo.keys.len()).collect();
+                by_key.sort_unstable_by(|&a, &b| memo.keys[a].cmp(&memo.keys[b]));
+                let mut rank = vec![0usize; memo.keys.len()];
+                for w in 1..by_key.len() {
+                    let (prev, this) = (by_key[w - 1], by_key[w]);
+                    rank[this] = rank[prev] + usize::from(memo.keys[prev] != memo.keys[this]);
+                }
+                for r in at.iter_mut() {
+                    *r = rank[*r];
+                }
+            }
+        }
+        let mut perm: Vec<usize> = (0..n).collect();
+        // Keys, then the position: a total order, so the unstable sort
+        // gives the stable sort's order.
+        perm.sort_unstable_by(|&a, &b| {
+            for (col, cond) in cols.iter().zip(order_by) {
+                let ord = match col {
+                    Col::Memo(_, rank) => rank[a].cmp(&rank[b]),
+                    Col::Keys(keys) => keys[a].cmp(&keys[b]),
+                };
+                let ord = if cond.descending { ord.reverse() } else { ord };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.cmp(&b)
+        });
+        let sorted: Vec<Binding> = perm
+            .iter()
+            .map(|&i| std::mem::take(&mut solutions[i]))
+            .collect();
+        for (slot, b) in solutions.iter_mut().zip(sorted) {
+            *slot = b;
+        }
+    }
+
+    // ---- group rows -------------------------------------------------------------
+
+    /// Where an aggregate query's group rows go: the best `OFFSET + LIMIT`
+    /// rows in a heap when the module docs' conditions hold — `groups` is the
+    /// number of groups, so the query has at most `groups` × its trailing
+    /// `VALUES` rows — else all of them.
+    pub(super) fn group_rows<'q>(
+        &self,
+        q: &SelectQuery,
+        order_by: &'q [OrderCondition],
+        glayout: &VarLayout,
+        groups: usize,
+    ) -> GroupRows<'q> {
+        let heap = match q.limit {
+            Some(limit)
+                if !order_by.is_empty() && !q.distinct && self.topk.bounded_heap && !plain() =>
+            {
+                let k = q.offset.unwrap_or(0).saturating_add(limit);
+                let values = q.values.as_ref().map_or(1, |(_, rows)| rows.len());
+                let possible = groups.saturating_mul(values);
+                (group_heap_pays(k, possible)
+                    && order_by.iter().all(|o| self.order_key_is_pure(&o.expr)))
+                .then_some(k)
+            }
+            _ => None,
+        };
+        match heap {
+            Some(k) => {
+                self.bump(|s| s.heap_topk += 1);
+                GroupRows::Best(Box::new(self.top_rows(k, order_by, glayout, true)))
+            }
+            None => GroupRows::All(Vec::new()),
+        }
+    }
+
+    /// An empty heap of the best `k` rows of `layout` by `order_by`, whose
+    /// keys must all be pure ([`order_key_is_pure`](Self::order_key_is_pure));
+    /// `memoize`: compute a bare variable's key once per id.
+    pub(super) fn top_rows<'q>(
+        &self,
+        k: usize,
+        order_by: &'q [OrderCondition],
+        layout: &VarLayout,
+        memoize: bool,
+    ) -> TopRows<'q> {
+        TopRows {
+            k,
+            order_by,
+            sources: key_sources(order_by, layout),
+            memos: memoize.then(|| order_by.iter().map(|_| KeyMemo::default()).collect()),
+            heap: BinaryHeap::with_capacity(k.min(HEAP_SMALL) + 1),
+            seq: 0,
+        }
+    }
+
+    /// Add the next group row.
+    pub(super) fn push_group_row(
+        &self,
+        rows: &mut GroupRows<'_>,
+        row: Binding,
+        glayout: &VarLayout,
+    ) {
+        match rows {
+            GroupRows::All(all) => all.push(row),
+            GroupRows::Best(top) => self.push_top(top, row, glayout),
+        }
+    }
+
+    /// The group rows in their final order: sorted by `order_by` (all of
+    /// them, or the best ones the heap kept).
+    pub(super) fn finish_group_rows(
+        &self,
+        rows: GroupRows<'_>,
+        order_by: &[OrderCondition],
+        glayout: &VarLayout,
+    ) -> Vec<Binding> {
+        match rows {
+            GroupRows::All(mut all) => {
+                if !order_by.is_empty() {
+                    self.sort_solutions(&mut all, order_by, glayout);
+                }
+                all
+            }
+            GroupRows::Best(top) => top.into_rows(),
+        }
+    }
+
+    /// The `j`-th key of `row`, computed (or found in its memo).
+    fn top_key(
+        &self,
+        sources: &[KeySource<'_>],
+        memos: &mut Option<Vec<KeyMemo>>,
+        j: usize,
+        row: &Binding,
+        layout: &VarLayout,
+    ) -> Got {
+        let id = |col: usize| row.get(col).copied().flatten();
+        match (&sources[j], memos) {
+            (&KeySource::Column { col, is_pred }, Some(memos)) => {
+                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred, false))
+            }
+            (&KeySource::Column { col, is_pred }, None) => Got::Own(order_key_tuple(
+                &id(col).and_then(|id| self.id_to_value(id, is_pred)),
+            )),
+            (KeySource::Expr(e), _) => Got::Own(order_key_tuple(&self.eval_value(e, row, layout))),
+        }
+    }
+
+    /// The key a [`top_key`](Self::top_key) result stands for.
+    fn got_key<'k>(memos: &'k Option<Vec<KeyMemo>>, j: usize, got: &'k Got) -> &'k OrderKey {
+        match (got, memos) {
+            (Got::Own(k), _) => k,
+            (Got::Memo(i), Some(memos)) => &memos[j].keys[*i],
+            (Got::Memo(_), None) => unreachable!("a memoized key without memos"),
+        }
+    }
+
+    /// Offer `row` to the heap: kept if it is among the best `k` so far,
+    /// its keys computed only as far as the comparison with the worst row
+    /// kept needs them (see the module docs).
+    pub(super) fn push_top(&self, top: &mut TopRows<'_>, row: Binding, layout: &VarLayout) {
+        let TopRows {
+            k,
+            order_by,
+            sources,
+            memos,
+            heap,
+            seq,
+        } = top;
+        let this = *seq;
+        *seq += 1;
+        if *k == 0 {
+            return;
+        }
+        let mut got: Vec<Got> = Vec::with_capacity(order_by.len());
+        if heap.len() >= *k {
+            let Some(worst) = heap.peek() else {
+                return;
+            };
+            let mut ord = Ordering::Equal;
+            for j in 0..order_by.len() {
+                let key = self.top_key(sources, memos, j, &row, layout);
+                ord = worst.key[j].compare(Self::got_key(memos, j, &key));
+                got.push(key);
+                if ord != Ordering::Equal {
+                    break;
+                }
+            }
+            // A tie on every key loses: it arrived later.
+            if ord != Ordering::Less {
+                return;
+            }
+        }
+        for j in got.len()..order_by.len() {
+            let key = self.top_key(sources, memos, j, &row, layout);
+            got.push(key);
+        }
+        let key: Vec<Dir> = got
+            .into_iter()
+            .zip(order_by.iter())
+            .enumerate()
+            .map(|(j, (g, cond))| {
+                let k = match g {
+                    Got::Own(k) => k,
+                    memoized => Self::got_key(memos, j, &memoized).clone(),
+                };
+                Dir::new(k, cond.descending)
+            })
+            .collect();
+        let entry = Ranked {
+            key,
+            seq: this,
+            row,
+        };
+        if heap.len() < *k {
+            heap.push(entry);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            *worst = entry;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "aggregate_tests.rs"]
+mod tests;

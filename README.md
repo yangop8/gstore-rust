@@ -155,8 +155,10 @@ optimizer and a VS-tree signature filter.
   literals are validated and compare by value; a byte-bounded query cache;
   gStore's `CONTAINALL` / `CONTAINANY`.
 * **Top-K and early termination** — `LIMIT` / `ASK` / `EXISTS` stop as soon as
-  they have their answer, `ORDER BY … LIMIT` uses a bounded heap or upstream's
-  DP-B enumeration, with exactly the rows of a full evaluation.
+  they have their answer (reading each pattern's triples lazily, so they read
+  only as far as they go; `ASK { ?s ?p ?o }` answers from the triple count),
+  `ORDER BY … LIMIT` uses a bounded heap or upstream's DP-B enumeration, with
+  exactly the rows of a full evaluation.
 * **RDF input formats** — N-Triples, Turtle, N-Quads, TriG, RDF/XML, and
   (dependency-free, common-subset) **JSON-LD** and **RDFa**; detected by file
   extension, read by one streaming import pipeline with upstream's tolerant
@@ -365,7 +367,11 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   and bounded caches in memory; Materialize stays the default because Stream
   is still slower on queries with large results (see
   [Performance](#performance)). Both modes read and write the same
-  `kvstore.kv`, so a directory can be opened in either, in turn.
+  `kvstore.kv`, so a directory can be opened in either, in turn. `gadd`
+  and `gsub` are the exception: they open an on-disk database in Stream
+  mode unless `GSTORE_DISK_QUERY_MODE` names a mode
+  (`GSTORE_DISK_QUERY_MODE=memory` for Materialize, their earlier default;
+  see [`docs/DEPLOY.md`](docs/DEPLOY.md)).
 * **RocksDB statements are crash-atomic.** Every SPARQL UPDATE request
   (`INSERT DATA`, `DELETE` / `INSERT … WHERE`, `LOAD`, `CLEAR`, `DROP`,
   `ADD` / `COPY` / `MOVE`) and every import of `gadd`, `gsub` and `/api`
@@ -613,6 +619,15 @@ W3C-style subset in `tests/w3c/` pins each rule (see
 * **Output.** N-Triples output (CONSTRUCT / DESCRIBE answers, exports, TSV)
   escapes every term, so a stored term can never end its line and forge a
   statement; the XML results format stays well-formed XML 1.0.
+* **Errors of evaluations that are skipped.** An `OPTIONAL` whose left side
+  has no solution does not evaluate its right side (nor does one nested in
+  another `OPTIONAL`'s right side whose left solutions are all incompatible
+  with the outer left side), and a `FILTER` conjunct that is not checked
+  inside the BGP's joins (an `EXISTS`, or one mentioning a variable the BGP
+  does not bind) runs only on the solutions the other conjuncts let
+  through (`false && error` is `false`). So an error only such a right side
+  or conjunct would raise (a failing or denied `SERVICE`, an exceeded path
+  budget) is not reported for those solutions, by either executor.
 * **Known gaps.** `DESCRIBE` describes a resource by the triples it is the
   subject of — not a Concise Bounded Description: blank-node objects are
   not followed, incoming triples and named graphs are not described. A
@@ -816,10 +831,18 @@ in [`docs/DEPLOY.md`](docs/DEPLOY.md#secure-defaults-and-upstream-compat-switche
   before it, obs-fold, and control characters (other than tab) in a request
   line, header or chunk line are answered `400` and the connection closed.
   No known upstream client sends any of them.
-* **Keep-alive under load.** While connections wait for a worker, a
-  response says `Connection: close` and the connection closes after it; an
-  idle kept-alive connection yields its worker to a waiting one after a
-  1 ms look for a request already on its way.
+* **Keep-alive under load.** While the worker pool is saturated — more
+  connections wait for a worker than workers are idle or leaving (their
+  connection closing) to take them — a response says `Connection: close`
+  and the connection closes after it, and an idle kept-alive connection
+  yields its worker after a short look for a request already on its way
+  (a 1 ms socket read timeout, which Linux rounds up to a few ms) if the
+  pool is still saturated then. One connection closes per waiting one: a
+  connection closing for a waiting one counts its worker leaving at once,
+  and so does a response closing its connection anyway (the client's
+  `Connection: close`, the request limit). A waiting connection may then
+  wait for that response to be written. A connection waiting while idle
+  workers are about to take it closes nothing.
 * **Status codes** (REST and the single-database server, the same on every
   endpoint): `400` a syntax or evaluation error; `409` a lock another
   process holds (a database directory or a paged file) or a transaction
@@ -985,7 +1008,7 @@ query mode it was opened in.
 |-----|---------|---------|
 | `disk_query_mode` | `memory` | how an on-disk database answers queries: `memory` (Materialize) or `stream` |
 | `disk_cache_mb` | `16` | MiB of page cache per on-disk database |
-| `dict_cache_mb` | `80` | MiB a Stream-mode database's dictionary may cache (four fifths id → term, one fifth term → id) |
+| `dict_cache_mb` | `80` | MiB a Stream-mode database's dictionary may cache (four fifths id → term, one fifth term → id, split three to one between found keys and keys remembered as absent) |
 | `vstree_on_open` | `off` | build the VS-tree when a database is opened without a fresh one (RocksDB; a Stream-mode database whose `vstree.kv` is stale) instead of querying without it until `rebuild_index` |
 | `default_layout` | unset (`snapshot`) | the layout `gbuild`, REST `/build` and `/api build` create when the request names none: `snapshot`, `disk` or `rocksdb` |
 | `rocksdb_block_cache_mb` | `256` | MiB of the block cache a RocksDB database shares across its column families; `0` = RocksDB's own default (32 MiB per column family) |

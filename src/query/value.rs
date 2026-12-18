@@ -644,6 +644,15 @@ fn apply_f64(op: ArithOp, x: f64, y: f64) -> f64 {
 /// (unbound <) blank nodes < IRIs < literals; numbers and strings by value.
 /// Used on `Option<Value>` where `None` is "unbound".
 pub fn order_key(v: &Option<Value>) -> impl Ord {
+    order_key_tuple(v)
+}
+
+/// The key [`order_key`] compares, as a nameable type (the evaluator keeps
+/// keys in memos and heaps): `(group, number, exact integer, text)`.
+pub(crate) type OrderKey = (u8, OrdF64, i128, String);
+
+/// [`order_key`]'s key as an [`OrderKey`].
+pub(crate) fn order_key_tuple(v: &Option<Value>) -> OrderKey {
     // Returns (group, num, int, text) — compared lexicographically by derive(Ord).
     // group: 0 unbound, 1 blank, 2 iri, 3 numeric, 4 boolean, 5 string/other.
     // `int` is an exact i128 tie-breaker so integers beyond f64's 2^53 exact range
