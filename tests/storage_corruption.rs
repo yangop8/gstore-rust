@@ -14,7 +14,9 @@
 //!   cycles was followed for up to 4 GiB);
 //! - a damaged node of an out-of-core VS-tree makes the tree filter nothing
 //!   (sound), so queries still answer correctly — it used to panic or
-//!   overflow the stack.
+//!   overflow the stack;
+//! - a damaged leaf of a triple index fails the insert or delete that would
+//!   write it, and the write leaves no trace — it used to panic.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -286,4 +288,57 @@ fn a_damaged_vstree_kv_node_filters_nothing_and_queries_stay_correct() {
             assert_eq!(rows(&mut db, q), expected, "{mode:?} {policy:?}");
         }
     }
+}
+
+#[test]
+fn a_write_to_a_damaged_index_leaf_is_an_error_and_leaves_no_trace() {
+    let tmp = TempDir::new("spo_leaf");
+    let path = tmp.0.join("kvstore.kv");
+    let triple = |s: u32, o: u32| {
+        Triple::new(
+            Term::iri(format!("http://ex/s{s:03}")),
+            Term::iri("http://ex/p"),
+            Term::iri(format!("http://ex/o{o}")),
+        )
+    };
+    const N: u32 = 150;
+    {
+        let mut ds = DiskStore::open(&path, 64).unwrap();
+        for i in 0..N {
+            ds.insert_triple(&triple(i, i % 3)).unwrap();
+        }
+        ds.flush().unwrap();
+    }
+    let whole = fs::read(&path).unwrap();
+    // The root of the first index (subject, predicate, object) is one leaf of
+    // 16 bytes an entry. The second entry's key length is wrong: a search near
+    // the other end of the leaf never looks at it.
+    let root = u64::from_le_bytes(whole[16..24].try_into().unwrap()) as usize;
+    let leaf = root * PAGE_SIZE;
+    assert_eq!(whole[leaf], 1, "a leaf");
+    assert_eq!(whole[leaf + 5..leaf + 7], (N as u16).to_le_bytes());
+    assert_eq!(whole[leaf + 23..leaf + 25], 12u16.to_le_bytes());
+    for len in [4000u16, 11, 13, u16::MAX] {
+        let mut bytes = whole.clone();
+        bytes[leaf + 23..leaf + 25].copy_from_slice(&len.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let mut ds = DiskStore::open(&path, 64).unwrap();
+        let near_the_end = triple(N - 2, (N - 2) % 3);
+        let e = ds.delete_triple(&near_the_end).unwrap_err();
+        assert!(e.to_string().contains("corrupt B+ tree page"), "{len}: {e}");
+        let e = ds.insert_triple(&triple(N - 2, N)).unwrap_err();
+        assert!(e.to_string().contains("corrupt B+ tree page"), "{len}: {e}");
+        assert_eq!(ds.triple_count(), u64::from(N));
+        // Nothing of the two writes reaches the file.
+        ds.flush().unwrap();
+        drop(ds);
+        let after = fs::read(&path).unwrap();
+        assert!(after[PAGE_SIZE..] == bytes[PAGE_SIZE..], "{len}: pages");
+    }
+    // The control: the same writes to the intact file.
+    fs::write(&path, &whole).unwrap();
+    let mut ds = DiskStore::open(&path, 64).unwrap();
+    assert!(ds.delete_triple(&triple(N - 2, (N - 2) % 3)).unwrap());
+    assert!(ds.insert_triple(&triple(N - 2, N)).unwrap());
+    assert_eq!(ds.triple_count(), u64::from(N));
 }
