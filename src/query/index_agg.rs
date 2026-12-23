@@ -35,10 +35,10 @@
 //! * the counts of a predicate whose count is not below 2³¹
 //!   (`EXACT_COUNT_LIMIT`): the on-disk store keeps it in 32 bits that
 //!   saturate at `u32::MAX`, and a transaction adjusts a saturated count;
-//! * a distinct count that a transaction's changes make the store look up
-//!   more than [`STAT_PROBE_LIMIT`] keys for
-//!   ([`TripleSource::distinct_stat_probes`]): the lookups cannot be
-//!   cancelled, the streamed count can.
+//! * a distinct count for which the store has to look at more than
+//!   [`STAT_PROBE_LIMIT`] keys ([`TripleSource::distinct_stat_probes`]): the
+//!   ones a transaction changed, or, over shards, the lists they gather.
+//!   That work cannot be cancelled, the streamed count can.
 //!
 //! # `OPTIONAL`s that change no count
 //!
@@ -56,8 +56,10 @@
 //! The rule takes the `OPTIONAL`s off the end of the WHERE clause one at a
 //! time until one does not qualify; what is left is counted from the store
 //! when it is one triple pattern, else streamed. Conditions on the query are
-//! checked before any statistic is read. An `OPTIONAL` with a `FILTER` stays,
-//! and so does one that binds a variable that occurs anywhere else.
+//! checked before any statistic is read, and what a statistic costs before
+//! it is read: a few solutions of `L` are looked up faster than a list is
+//! gathered from shards. An `OPTIONAL` with a `FILTER` stays, and so does one
+//! that binds a variable that occurs anywhere else.
 //!
 //! # `GROUP BY` one variable of one triple pattern
 //!
@@ -110,9 +112,9 @@ use super::key_order::{order_by_keys, order_ties, RowKeys};
 use super::*;
 use crate::store::{DistinctStat, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
 
-/// The most keys a distinct-value statistic may look up for a transaction's
-/// changes to be used ([`TripleSource::distinct_stat_probes`]): nothing polls
-/// the cancel flag between the lookups.
+/// The most keys a store may have to look at for a distinct-value statistic
+/// to be used ([`TripleSource::distinct_stat_probes`]): nothing polls the
+/// cancel flag between them.
 pub(super) const STAT_PROBE_LIMIT: u64 = 4096;
 
 /// Objects are counted in a table indexed by id when the dictionary has at
@@ -299,8 +301,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         Some(self.compile_pattern(tp, layout))
     }
 
-    /// Whether the store answers the distinct-value statistics `stats` with
-    /// few enough lookups ([`STAT_PROBE_LIMIT`]).
+    /// Whether the store answers the distinct-value statistics `stats` from
+    /// few enough keys ([`STAT_PROBE_LIMIT`]).
     fn stats_are_cheap(&self, stats: &[DistinctStat]) -> bool {
         let probes = stats
             .iter()
@@ -362,6 +364,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
             })
             .collect::<Option<_>>()?;
+        let mut stats: Vec<DistinctStat> = Vec::new();
+        for c in &counts {
+            if let StoredCount::Distinct(stat) = *c {
+                if !stats.contains(&stat) {
+                    stats.push(stat);
+                }
+            }
+        }
+        if !self.stats_are_cheap(&stats) {
+            return None;
+        }
         // The number of triples; `None` for a predicate whose statistics may
         // not be exact.
         let triples = match (plan.s, plan.p, plan.o) {
@@ -376,17 +389,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             _ => self.store.triple_count(),
         };
-        let mut stats: Vec<DistinctStat> = Vec::new();
-        for c in &counts {
-            if let StoredCount::Distinct(stat) = *c {
-                if !stats.contains(&stat) {
-                    stats.push(stat);
-                }
-            }
-        }
-        if !self.stats_are_cheap(&stats) {
-            return None;
-        }
         self.bump(|s| s.index_counts += 1);
         Some(
             counts
@@ -466,8 +468,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         } else {
             DistinctStat::ObjectsOf(p)
         };
+        if !self.stats_are_cheap(&[stat]) {
+            return false;
+        }
         let n = self.store.count_so_by_p(p);
-        n < EXACT_COUNT_LIMIT && self.stats_are_cheap(&[stat]) && self.distinct_stat(stat) == n
+        n < EXACT_COUNT_LIMIT && self.distinct_stat(stat) == n
     }
 
     // ---- GROUP BY over one pattern ---------------------------------------

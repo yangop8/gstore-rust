@@ -297,11 +297,13 @@ pub trait TripleSource {
         read_scope::true_on_read_error(|| !self.so_by_p(pred).is_empty())
     }
 
-    /// How many keys the store would look up, one after the other, to answer
-    /// the distinct-value statistic `stat` now: 0 for a store that maintains
-    /// it. The view of a transaction's changes adjusts its base's statistic
-    /// by a lookup per changed key, once until the next change; such a run of
-    /// lookups cannot be cancelled. A hint: it never changes the answer.
+    /// How many keys the store would look at to answer the distinct-value
+    /// statistic `stat` now: 0 for a store that maintains it. The view of a
+    /// transaction's changes adjusts its base's statistic by a lookup per
+    /// changed key, once until the next change; a store over shards gathers
+    /// their keys, and answers with an upper bound of their number. Neither
+    /// can be cancelled. A hint, itself cheap to give: it never changes the
+    /// answer.
     fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
         let _ = stat;
         0

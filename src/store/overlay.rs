@@ -1044,7 +1044,9 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
     }
 
     fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
-        self.base.distinct_stat_probes(stat) + self.overlay.delta_probes(stat)
+        self.base
+            .distinct_stat_probes(stat)
+            .saturating_add(self.overlay.delta_probes(stat))
     }
 
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {

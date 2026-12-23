@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
+use crate::cluster::ShardedStore;
 use crate::dict::{Dictionary, DiskTermSource};
 use crate::model::IdTriple;
 use crate::parser::sparql::parse;
@@ -191,6 +192,43 @@ fn groups_of_one_pattern_come_from_the_index() {
     match eval(&dict, &store, &q, TopKOptions::ALL).0.unwrap() {
         QueryResult::Select(set) => assert!(set.rows.is_empty()),
         r => panic!("{r:?}"),
+    }
+}
+
+/// Over shards a distinct-value statistic is a list to gather: it answers a
+/// count, or takes an `OPTIONAL` away, only while the list is short. (A
+/// single left solution would else have the whole predicate gathered.)
+#[test]
+fn long_lists_are_not_gathered_for_a_count() {
+    for (objects, taken) in [(40, true), (STAT_PROBE_LIMIT as usize + 1, false)] {
+        let (dict, store) = data(401, objects, |_| 1);
+        let shards = ShardedStore::from_store(3, &store);
+        // (query, whether a statistic answers it over shards, and whether
+        // one takes its OPTIONAL away)
+        let queries = [
+            ("(COUNT(DISTINCT ?o) AS ?n) { ?s :p ?o }", taken, false),
+            ("(COUNT(?o) AS ?n) { ?s :p ?o }", true, false),
+            (
+                "(COUNT(*) AS ?n) { :s0 :other ?c OPTIONAL { ?x :p ?c } }",
+                taken,
+                taken,
+            ),
+        ];
+        for (q, counted, skipped) in queries {
+            let q = format!("SELECT {q}");
+            let full = eval(&dict, &store, &q, TopKOptions::NONE).0;
+            let (got, stats) = eval(&dict, &shards, &q, TopKOptions::ALL);
+            assert_eq!(got, full, "{q}");
+            assert_eq!(
+                (stats.index_counts, stats.skipped_optionals),
+                (counted.into(), skipped.into()),
+                "{objects} objects: {q}"
+            );
+            // A store that maintains its statistics always uses them.
+            let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+            assert_eq!(got, full, "{q}");
+            assert_eq!(stats.index_counts, 1, "{objects} objects: {q}");
+        }
     }
 }
 

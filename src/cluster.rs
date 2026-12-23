@@ -174,7 +174,7 @@ use crate::model::IdTriple;
 use crate::parser::sparql;
 use crate::query::{Evaluator, QueryResult};
 use crate::rpc::{self, Request, Response};
-use crate::store::{TripleSource, TripleStore};
+use crate::store::{DistinctStat, TripleSource, TripleStore};
 
 /// A triple set partitioned across `N` [`TripleStore`] shards by
 /// `hash(subject) % N`, queried by scatter-gather. Implements [`TripleSource`]
@@ -202,6 +202,18 @@ fn sort_dedup<T: Ord>(mut v: Vec<T>) -> Vec<T> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// [`TripleSource::distinct_stat_probes`] of a store that gathers a
+/// distinct-value statistic from its shards' key lists: at most a key per
+/// triple. The few predicates are not counted: any other way to find them
+/// reads the whole store.
+fn gathered_keys<S: TripleSource>(store: &S, stat: DistinctStat) -> u64 {
+    match stat {
+        DistinctStat::Subjects | DistinctStat::Objects => store.triple_count(),
+        DistinctStat::Predicates => 0,
+        DistinctStat::SubjectsOf(p) | DistinctStat::ObjectsOf(p) => store.count_so_by_p(p),
+    }
 }
 
 impl ShardedStore {
@@ -391,6 +403,14 @@ impl TripleSource for ShardedStore {
     fn pred_card(&self, pred: PredId) -> usize {
         // Triple counts partition cleanly → sum is correct.
         self.shards.iter().map(|s| s.pred_card(pred)).sum()
+    }
+
+    fn count_so_by_p(&self, pred: PredId) -> u64 {
+        self.pred_card(pred) as u64
+    }
+
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        gathered_keys(self, stat)
     }
 
     fn pred_distinct_subj(&self, pred: PredId) -> usize {
@@ -1245,6 +1265,12 @@ impl<T: TryTripleSource + ?Sized> TripleSource for Checked<'_, T> {
     }
     fn pred_card(&self, pred: PredId) -> usize {
         self.guard(|s| s.try_pred_card(pred))
+    }
+    fn count_so_by_p(&self, pred: PredId) -> u64 {
+        self.pred_card(pred) as u64
+    }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        gathered_keys(self, stat)
     }
     fn pred_distinct_subj(&self, pred: PredId) -> usize {
         self.guard(|s| s.try_pred_distinct_subj(pred))
@@ -4797,6 +4823,11 @@ mod tests {
             assert_eq!(sharded.subs_by_p(p), base.subs_by_p(p), "subs_by_p({p})");
             assert_eq!(sharded.objs_by_p(p), base.objs_by_p(p), "objs_by_p({p})");
             assert_eq!(sharded.pred_card(p), base.pred_card(p), "pred_card({p})");
+            assert_eq!(
+                sharded.count_so_by_p(p),
+                TripleSource::count_so_by_p(&base, p),
+                "count_so_by_p({p})"
+            );
             assert_eq!(
                 sharded.pred_distinct_subj(p),
                 base.pred_distinct_subj(p),
