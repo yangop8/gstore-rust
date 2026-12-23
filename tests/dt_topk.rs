@@ -1027,8 +1027,9 @@ fn the_bound_skips_the_joins_of_rows_that_cannot_win() {
         ("?i :val ?v . ?i :link ?n", "STRLEN(STR(?i)) ?v", 1600),
         ("?i :val ?v . ?i :link ?n", "(?v * 3 + 1) ?n", 500),
         ("?i :val ?v . ?i :link ?n", "xsd:decimal(?v) ?n", 500),
-        // FILTER: pushed, and left for the complete solutions
-        ("?i :val ?v . ?i :link ?n FILTER(?v > 10)", "?v", 500),
+        // FILTER: pushed (the first step's 2000 rows are counted before it),
+        // and left for the complete solutions
+        ("?i :val ?v . ?i :link ?n FILTER(?v > 10)", "?v", 2100),
         (
             "?i :val ?v . ?i :link ?n FILTER(EXISTS { ?n :name ?m })",
             "?v",
@@ -1115,6 +1116,28 @@ fn the_bound_reaches_the_left_side_and_the_start_rows() {
     assert!(full.bgp_bindings >= 10_000, "{full:?}");
     // The first step gives all 2000 items, the second their values.
     assert!(opt.bgp_bindings <= 2100, "{opt:?}");
+}
+
+/// A solution the FILTER conjuncts of the same step drop costs no look at its
+/// key: a selective FILTER is cheaper than a key per value it is asked for.
+#[test]
+fn the_bound_is_checked_on_what_the_filters_let_through() {
+    let data = items(3000, 2);
+    for (w, order) in [
+        ("?i :group ?g FILTER(?g = 3)", "?i"),
+        ("?i :group ?g FILTER(?g IN (3, 4))", "?i"),
+        ("?i :group ?g . ?i :link ?n FILTER(?g = 3)", "?i ?n"),
+        ("?i :val ?v . ?i :link ?n FILTER(?v < 90)", "STR(?i)"),
+        ("GRAPH :g { ?i :group ?g FILTER(?g = 3) }", "?i"),
+    ] {
+        let (_, opt) = compare(
+            &data,
+            &format!("SELECT * WHERE {{ {w} }} ORDER BY {order} LIMIT 5"),
+        );
+        assert!(opt.bound_checked > 0, "{w}: {opt:?}");
+        // At most 200 items pass, with two links each.
+        assert!(opt.bound_checked <= 400, "{w}: {opt:?}");
+    }
 }
 
 /// Where the bound would change an answer, or a check would save nothing,

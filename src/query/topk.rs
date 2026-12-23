@@ -1190,9 +1190,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
         let checks = sched.map_or(&[][..], |s| s.at_step(depth));
-        // (A triple the bound excludes is one the scan handed out: the scan's
-        // own poll sees it.)
+        // The bound is checked after the conjuncts of the same step: those cost
+        // no more than without a bound, and a row they drop needs no key.
+        // (A triple it excludes is one the scan handed out: the scan's own
+        // poll sees it.)
         let here = bound.filter(|b| b.depth == depth);
+        let excluded = |s, o| here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o)));
         // Rows a pushed conjunct drops do not reach the next step's
         // cancellation check: they poll it themselves (as the scan does
         // after every `SCAN_POLL`-th triple it hands out).
@@ -1202,7 +1205,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
                 return GO;
             }
-            if here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o))) {
+            if checks.is_empty() && excluded(s, o) {
                 return GO;
             }
             let mut nb = binding.clone();
@@ -1217,6 +1220,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         if dropped.is_multiple_of(1024) && self.cancelled() {
                             return STOP;
                         }
+                        return GO;
+                    }
+                    if excluded(s, o) {
                         return GO;
                     }
                 }
@@ -1252,7 +1258,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let empty = Binding::unbound(layout.len());
                 let s_cands = slot_candidates(&plan.s, &p.cands);
                 let o_cands = slot_candidates(&plan.o, &p.cands);
-                let bound = bound.and_then(|b| b.at_leaf(plan));
+                // (After the conjuncts, as in `stream_left_deep`.)
+                let here = bound.and_then(|b| b.at_leaf(plan));
+                let excluded =
+                    |s, o| here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o)));
                 // Rows a pushed conjunct drops poll the cancellation
                 // check themselves (the sink polls the others).
                 let mut dropped = 0usize;
@@ -1260,7 +1269,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
                         return GO;
                     }
-                    if bound.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o))) {
+                    if checks.is_none() && excluded(s, o) {
                         return GO;
                     }
                     let mut nb = empty.clone();
@@ -1275,6 +1284,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                                 if dropped.is_multiple_of(1024) && self.cancelled() {
                                     return STOP;
                                 }
+                                return GO;
+                            }
+                            if excluded(s, o) {
                                 return GO;
                             }
                         }
@@ -1307,10 +1319,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     });
                     probe.for_each_compatible(&lb, &mut |m| {
                         self.note_bindings(1);
-                        let within = here.is_none_or(|(key, var)| {
+                        let within = |(key, var): (_, usize)| {
                             m[var].is_none_or(|id| self.bound_admits(key, id))
-                        });
-                        if within && checks.is_none_or(|s| self.node_holds(s, mask, &m)) {
+                        };
+                        if checks.is_none_or(|s| self.node_holds(s, mask, &m))
+                            && here.is_none_or(within)
+                        {
                             return sink(m);
                         }
                         dropped += 1;
