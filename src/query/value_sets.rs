@@ -169,9 +169,10 @@ impl ValueSetAccount {
             .saturating_sub(self.early.get())
     }
 
-    fn gave_up(&self, attempt: u64) -> bool {
+    /// (The key `attempt` is made once there is one to compare it with.)
+    fn gave_up(&self, attempt: impl Fn() -> u64) -> bool {
         let given_up = self.given_up.borrow();
-        given_up.len() >= GIVEN_UP || given_up.contains(&attempt)
+        given_up.len() >= GIVEN_UP || (!given_up.is_empty() && given_up.contains(&attempt()))
     }
 }
 
@@ -214,7 +215,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if tested.is_empty() {
             return PreparedBgp::Plan(plan);
         }
-        let attempt = attempt(&plan.plans, &tested, wanted.is_some());
+        let attempt = || attempt(&plan.plans, &tested, wanted.is_some());
         if !always && self.value_sets.gave_up(attempt) {
             return PreparedBgp::Plan(plan);
         }
@@ -257,7 +258,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // (The caller reports it.)
             Some(Stop::Cancelled) => {}
             None if !cut => {
-                self.value_sets.given_up.borrow_mut().insert(attempt);
+                self.value_sets.given_up.borrow_mut().insert(attempt());
             }
             None => {}
         }
