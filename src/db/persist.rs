@@ -1669,7 +1669,8 @@ impl Database {
         let rocks =
             RocksStore::open_with(&rocks_dir, &crate::backend::rocks::RocksTuning::default())?;
         let (dict, named, name) = if rocks.get_meta(rocks_layout::LAYOUT_KEY)?.is_some() {
-            let dict = rocks_layout::dictionary_from_terms(rocks.load_terms()?)?;
+            let terms = rocks.terms_as(|key| Arc::from(key))?;
+            let dict = rocks_layout::dictionary_from_terms(terms)?;
             let named = rocks_layout::named_from_quads(rocks.quads()?);
             let name = match rocks.get_meta(rocks_layout::NAME_KEY)? {
                 Some(n) => String::from_utf8_lossy(&n).into_owned(),
@@ -3077,6 +3078,7 @@ pub(crate) mod restore_probe {
 mod rocks_layout {
     use std::collections::{BTreeMap, HashSet};
     use std::path::Path;
+    use std::sync::Arc;
 
     use super::{fsutil, Meta, DICT_FILE, LEGACY_SUFFIX, META_FILE, NAMED_FILE};
     use crate::backend::rocks::{RocksStore, TermSpace};
@@ -3187,7 +3189,7 @@ mod rocks_layout {
     }
 
     /// Rebuild the in-memory dictionary from the `dict` CF, keeping every id
-    /// exactly as stored ([`Dictionary::from_slots`]). Gaps (ids freed by
+    /// exactly as stored ([`Dictionary::from_shared`]). Gaps (ids freed by
     /// reclamation, or interned but never used by a persisted triple) become
     /// free ids; a term stored under two ids is refused.
     ///
@@ -3198,10 +3200,10 @@ mod rocks_layout {
     /// ~100 GB and abort the process (review db#18); it now fails the open
     /// as a corrupt dictionary.
     pub(super) fn dictionary_from_terms(
-        terms: Vec<(TermSpace, u32, String)>,
+        terms: Vec<(TermSpace, u32, Arc<str>)>,
     ) -> Result<Dictionary> {
         use crate::dict::{ENTITY_ID_LIMIT, LITERAL_INDEX_LIMIT, PREDICATE_ID_LIMIT};
-        let mut slots: [Vec<Option<String>>; 3] = Default::default();
+        let mut slots: [Vec<Option<Arc<str>>>; 3] = Default::default();
         for (space, id, key) in terms {
             let (i, first, limit) = match space {
                 TermSpace::Entity => (0, 0, ENTITY_ID_LIMIT),
@@ -3238,7 +3240,7 @@ mod rocks_layout {
             v.push(Some(key));
         }
         let [ent, lit, pred] = slots;
-        Dictionary::from_slots(ent, lit, pred)
+        Dictionary::from_shared(ent, lit, pred)
             .map_err(|e| GStoreError::Database(format!("corrupt RocksDB dictionary: {e}")))
     }
 
