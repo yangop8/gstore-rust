@@ -565,13 +565,10 @@ impl IdTable {
         self.len += 1;
     }
 
-    /// Add `s` at vector slot `slot` unless an equal string is already
-    /// indexed (`false` then): one probe of the run does both.
-    fn insert_unique(&mut self, s: &str, slot: u32, strings: &[Option<Arc<str>>]) -> bool {
-        if (self.len + 1) * TABLE_LOAD_DEN > self.slots.len() * TABLE_LOAD_NUM {
-            self.grow();
-        }
-        let h = self.hash(s);
+    /// Add `s`, whose hash is `h`, at vector slot `slot` unless an equal string
+    /// is already indexed (`false` then): one probe of the run does both. The
+    /// table must have room for it.
+    fn insert_hashed(&mut self, h: u32, s: &str, slot: u32, strings: &[Option<Arc<str>>]) -> bool {
         let mask = self.mask();
         let mut i = h as usize & mask;
         loop {
@@ -589,6 +586,39 @@ impl IdTable {
             }
             i = (i + 1) & mask;
         }
+    }
+
+    /// The table of `strings`, `live` of which are not holes. `Err` with the
+    /// first slot whose string an earlier slot holds too.
+    ///
+    /// Where a string belongs in the table is random: in a table larger than the
+    /// processor's caches every look at such a place is a miss, and one insert
+    /// after the other waits for each in turn. So the places of a batch of
+    /// strings are looked at first, in a loop that does nothing else: there the
+    /// processor waits for many of them at the same time.
+    fn of(strings: &[Option<Arc<str>>], live: usize) -> std::result::Result<IdTable, usize> {
+        const BATCH: usize = 64;
+        let mut table = IdTable::with_capacity(live);
+        let Some(mask) = table.slots.len().checked_sub(1) else {
+            return Ok(table);
+        };
+        let mut hashes = [0u32; BATCH];
+        for (batch, first) in strings.chunks(BATCH).zip((0..).step_by(BATCH)) {
+            for (hash, s) in hashes.iter_mut().zip(batch) {
+                *hash = s.as_ref().map_or(0, |s| table.hash(s));
+            }
+            let places = hashes[..batch.len()].iter().map(|&h| h as usize & mask);
+            std::hint::black_box(places.fold(0, |seen, i| seen ^ table.slots[i]));
+            for (i, s) in batch.iter().enumerate() {
+                if let Some(s) = s {
+                    let slot = first + i;
+                    if !table.insert_hashed(hashes[i], s, slot as u32, strings) {
+                        return Err(slot);
+                    }
+                }
+            }
+        }
+        Ok(table)
     }
 
     fn place(&mut self, h: u32, slot: u32) {
@@ -898,27 +928,12 @@ impl Interner {
         }
     }
 
-    /// Build an interner holding exactly `slots` (index → term; `None` is a
-    /// hole): holes become free, trailing holes are trimmed, a term stored
-    /// twice is refused.
-    fn from_slots<S: AsRef<str>>(slots: Vec<Option<S>>) -> std::result::Result<Interner, String> {
-        let mut strings: Vec<Option<Arc<str>>> = Vec::with_capacity(slots.len());
-        let mut live = 0usize;
-        for s in slots {
-            if s.is_some() {
-                live += 1;
-            }
-            strings.push(s.map(|s| Arc::from(s.as_ref())));
-        }
-        Interner::assemble(strings, live, &[])
-    }
-
-    /// The common tail of loading: index the strings, check them and the
+    /// Build an interner holding exactly `strings` (index → term; `None` is a
+    /// hole), the common tail of loading: index the strings, check them and the
     /// persisted free list, and normalize (every hole free, trailing holes
-    /// trimmed).
+    /// trimmed). A term stored twice is refused.
     fn assemble(
         mut strings: Vec<Option<Arc<str>>>,
-        live: usize,
         persisted_free: &[u32],
     ) -> std::result::Result<Interner, String> {
         // A free list naming an index twice is corrupt (no writer ever
@@ -938,22 +953,13 @@ impl Interner {
             strings.pop();
         }
         strings.shrink_to_fit();
-        let mut table = IdTable::with_capacity(live);
-        let mut free = BTreeSet::new();
-        for (slot, s) in strings.iter().enumerate() {
-            match s {
-                Some(s) => {
-                    if !table.insert_unique(s, slot as u32, &strings) {
-                        return Err(format!(
-                            "corrupt dictionary: term {s:?} is stored under two ids"
-                        ));
-                    }
-                }
-                None => {
-                    free.insert(slot as u32);
-                }
-            }
-        }
+        let holes = strings.iter().zip(0u32..).filter(|(s, _)| s.is_none());
+        let free: BTreeSet<u32> = holes.map(|(_, slot)| slot).collect();
+        let live = strings.len() - free.len();
+        let table = IdTable::of(&strings, live).map_err(|twice| {
+            let term = strings[twice].as_deref().unwrap_or_default();
+            format!("corrupt dictionary: term {term:?} is stored under two ids")
+        })?;
         Ok(Interner {
             data: Arc::new(InternerData {
                 strings,
@@ -1099,8 +1105,7 @@ impl Assembler {
                 self.strings.len()
             ));
         }
-        let live = self.forward.len();
-        Interner::assemble(self.strings, live, &free)
+        Interner::assemble(self.strings, &free)
     }
 }
 
@@ -1481,6 +1486,20 @@ impl Dictionary {
         lit: Vec<Option<S>>,
         pred: Vec<Option<S>>,
     ) -> Result<Dictionary> {
+        let shared = |slots: Vec<Option<S>>| -> Vec<Option<Arc<str>>> {
+            let share = |s: Option<S>| s.map(|s| Arc::from(s.as_ref()));
+            slots.into_iter().map(share).collect()
+        };
+        Dictionary::from_shared(shared(ent), shared(lit), shared(pred))
+    }
+
+    /// [`from_slots`](Self::from_slots) of strings in the form the dictionary
+    /// keeps them in: nothing is copied.
+    pub(crate) fn from_shared(
+        ent: Vec<Option<Arc<str>>>,
+        lit: Vec<Option<Arc<str>>>,
+        pred: Vec<Option<Arc<str>>>,
+    ) -> Result<Dictionary> {
         let bound = |space: Space, n: usize| -> Result<()> {
             let ok = match space {
                 Space::Entity => n as u64 <= u64::from(ENTITY_ID_LIMIT),
@@ -1499,8 +1518,7 @@ impl Dictionary {
         bound(Space::Entity, ent.len())?;
         bound(Space::Literal, lit.len())?;
         bound(Space::Predicate, pred.len())?;
-        let build =
-            |slots: Vec<Option<S>>| Interner::from_slots(slots).map_err(GStoreError::Database);
+        let build = |strings| Interner::assemble(strings, &[]).map_err(GStoreError::Database);
         let mut d = Dictionary {
             entities: build(ent)?,
             literals: build(lit)?,
@@ -2183,7 +2201,6 @@ impl Dictionary {
         let mut out = Dictionary::new();
         for space in Space::ALL {
             let mut strings: Vec<Option<Arc<str>>> = Vec::new();
-            let mut live = 0usize;
             let first = space.first_id();
             let mut failed = None;
             self.for_each_term(space, first, |id, key| {
@@ -2194,7 +2211,6 @@ impl Dictionary {
                 }
                 strings.resize(idx as usize, None);
                 strings.push(Some(Arc::from(key)));
-                live += 1;
                 ControlFlow::Continue(())
             })?;
             if let Some(id) = failed {
@@ -2203,7 +2219,7 @@ impl Dictionary {
                     space.name()
                 )));
             }
-            let interner = Interner::assemble(strings, live, &[]).map_err(GStoreError::Database)?;
+            let interner = Interner::assemble(strings, &[]).map_err(GStoreError::Database)?;
             match space {
                 Space::Entity => out.entities = interner,
                 Space::Literal => out.literals = interner,
@@ -3319,6 +3335,55 @@ mod tests {
         assert_eq!(d.intern_literal("\"k\""), LITERAL_FIRST_ID);
         // A term stored twice is refused.
         assert!(Dictionary::from_slots(vec![some("<a>"), some("<a>")], vec![], vec![]).is_err());
+    }
+
+    /// The table of many strings at once is the table of inserting them one by
+    /// one: it finds each, and names the first string that is there already,
+    /// wherever the first of the two is.
+    #[test]
+    fn a_table_of_many_strings_finds_each_and_the_first_repeated_one() {
+        let shared = |n: usize| Some(Arc::<str>::from(format!("<http://ex/{n}>")));
+        for len in [0, 1, 2, 63, 64, 65, 127, 128, 129, 1000] {
+            // Every seventh slot is a hole, but never the last.
+            let hole = |i: usize| i % 7 == 3 && i + 1 < len;
+            let strings: Vec<_> = (0..len)
+                .map(|i| if hole(i) { None } else { shared(i) })
+                .collect();
+            let live = strings.iter().flatten().count();
+            let table = IdTable::of(&strings, live).unwrap();
+            assert_eq!(table.len, live);
+            assert_eq!(table.slots.len(), IdTable::with_capacity(live).slots.len());
+            for (i, s) in strings.iter().enumerate() {
+                let Some(s) = s else { continue };
+                assert_eq!(table.find(s, &strings), Some(i as u32), "{i} of {len}");
+            }
+            assert_eq!(table.find("<http://ex/>", &strings), None);
+            // Repeat the string of `from` at `to`, and one more after it.
+            let places = [
+                (0, 1),
+                (0, 2),
+                (1, 63),
+                (0, 64),
+                (62, 65),
+                (70, 126),
+                (0, 999),
+            ];
+            for (from, to) in places.into_iter().filter(|&(_, to)| to < len) {
+                let mut twice = strings.clone();
+                twice[from] = shared(from);
+                twice[to] = shared(from);
+                twice[len - 1] = shared(from);
+                let live = twice.iter().flatten().count();
+                assert_eq!(IdTable::of(&twice, live).err(), Some(to), "{from}, {to}");
+                let error = Interner::assemble(twice, &[]).unwrap_err();
+                assert_eq!(
+                    error,
+                    format!(
+                        "corrupt dictionary: term \"<http://ex/{from}>\" is stored under two ids"
+                    )
+                );
+            }
+        }
     }
 
     #[test]

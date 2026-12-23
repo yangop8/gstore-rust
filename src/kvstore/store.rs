@@ -2536,7 +2536,8 @@ impl DiskStore {
         let ent = load_slots(&self.id2entity, &pager, entities)?;
         let lit = load_slots(&self.id2literal, &pager, literals)?;
         let pred = load_slots(&self.id2predicate, &pager, preds)?;
-        Dictionary::from_slots(ent, lit, pred)
+        drop(pager);
+        Dictionary::from_shared(ent, lit, pred)
     }
 
     /// Get (building once, then reusing) the out-of-core, read-only
@@ -2940,13 +2941,16 @@ fn with_hint<T>(hint: u64) -> Vec<T> {
     v
 }
 
-/// The strings of `arr`'s keys `0..n`, by key (`None` for an empty slot).
-fn load_slots(arr: &IvArray, pager: &Pager, n: u32) -> Result<Vec<Option<String>>> {
-    let mut out: Vec<Option<String>> = Vec::new();
-    let _ = out.try_reserve_exact(n as usize);
+/// The strings of `arr`'s keys `0..n`, by key (`None` for an empty slot), as an
+/// in-memory dictionary keeps them. Bytes that are not UTF-8 are replaced.
+fn load_slots(arr: &IvArray, pager: &Pager, n: u32) -> Result<Vec<Option<Arc<str>>>> {
+    let mut out: Vec<Option<Arc<str>>> = with_hint(n.into());
     arr.for_each_range(pager, 0, n, |k, b| {
         out.resize(k as usize, None);
-        out.push(Some(String::from_utf8_lossy(b).into_owned()));
+        out.push(Some(match std::str::from_utf8(b) {
+            Ok(s) => Arc::from(s),
+            Err(_) => Arc::from(String::from_utf8_lossy(b)),
+        }));
         ControlFlow::Continue(())
     })?;
     Ok(out)
