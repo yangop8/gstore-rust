@@ -1400,7 +1400,9 @@ fn a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off() {
                 assert_eq!(got.0.get(&x), want.0.get(&x), "{what}");
                 assert_eq!(got.0.get(&x).map(|set| set.len()), Some(20), "{what}");
                 assert_eq!(got.1, want.1, "the plan differs: {what}");
-                // A store on disk lends the set it was listed to the next query.
+                // A store lends the set it was listed to the next query.
+                let (again, _) = prepared_under(&d, &store, tree, tps, &layout, VsPolicy::Auto);
+                assert!(Arc::ptr_eq(&again.unwrap().0[&x], &got.0[&x]), "{what}");
                 let [first, again] = [(); 2]
                     .map(|()| prepared_under(&d, &on_disk, tree, tps, &layout, VsPolicy::Auto));
                 assert_eq!((first.1, again.1), (st, st), "{what}");

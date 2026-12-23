@@ -757,6 +757,21 @@ impl TripleSource for TripleStore {
     fn pair_list_cost(&self, _pred: PredId) -> Option<u64> {
         Some(0)
     }
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        _price: u64,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        if let Some(set) = self.data.entity_sets.get(bits) {
+            return set;
+        }
+        let mut set = list();
+        set.shrink_to_fit();
+        let set = Arc::new(set);
+        self.data.entity_sets.put(bits, &set);
+        set
+    }
     fn has_subject(&self, sub: EntityLiteralId) -> bool {
         !TripleStore::po_by_s(self, sub).is_empty()
     }
@@ -871,6 +886,9 @@ struct StoreData {
     /// The distinct objects of predicates that have few, listed once.
     #[serde(skip)]
     object_lists: ObjectLists,
+    /// The entities with the predicate bits of queries, listed once.
+    #[serde(skip)]
+    entity_sets: EntitySets,
 }
 
 /// The distinct objects of the predicates with few of them for their
@@ -972,6 +990,77 @@ impl std::fmt::Debug for ObjectLists {
     }
 }
 
+/// The sets [`TripleSource::listed_entities`] made for the queries that asked
+/// for them, by their predicate bits; any change of the store drops them all.
+/// As with [`ObjectLists`], a copy of the indexes takes them along, the lock
+/// is not held while a set is made, and after a panic under it the sets are
+/// not used again.
+///
+/// Bounded by [`ENTITY_SETS_BYTES`]; when a set would exceed it, the others
+/// are dropped.
+#[derive(Default)]
+struct EntitySets(Mutex<EntitySetsInner>);
+
+#[derive(Default, Clone)]
+struct EntitySetsInner {
+    sets: HashMap<Signature, Arc<Vec<EntityLiteralId>>>,
+    /// The bytes the sets are charged ([`EntitySets::cost`]).
+    bytes: usize,
+}
+
+/// The most bytes the [`EntitySets`] of one store may take together.
+const ENTITY_SETS_BYTES: usize = 32 << 20;
+
+impl EntitySets {
+    /// What an entry of capacity `ids` costs: they, and the entry around them.
+    fn cost(ids: usize) -> usize {
+        ids * std::mem::size_of::<EntityLiteralId>() + 256
+    }
+
+    fn get(&self, bits: &Signature) -> Option<Arc<Vec<EntityLiteralId>>> {
+        self.0.lock().ok()?.sets.get(bits).cloned()
+    }
+
+    fn put(&self, bits: &Signature, set: &Arc<Vec<EntityLiteralId>>) {
+        let cost = EntitySets::cost(set.capacity());
+        let Ok(mut inner) = self.0.lock() else {
+            return;
+        };
+        if cost > ENTITY_SETS_BYTES || inner.sets.contains_key(bits) {
+            return;
+        }
+        if inner.bytes + cost > ENTITY_SETS_BYTES {
+            *inner = EntitySetsInner::default();
+        }
+        inner.bytes += cost;
+        inner.sets.insert(*bits, Arc::clone(set));
+    }
+
+    /// The store changes.
+    fn clear(&mut self) {
+        if let Ok(inner) = self.0.get_mut() {
+            if !inner.sets.is_empty() {
+                *inner = EntitySetsInner::default();
+            }
+        }
+    }
+}
+
+impl Clone for EntitySets {
+    fn clone(&self) -> EntitySets {
+        EntitySets(Mutex::new(
+            self.0.lock().map(|inner| inner.clone()).unwrap_or_default(),
+        ))
+    }
+}
+
+impl std::fmt::Debug for EntitySets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sets = self.0.lock().map_or(0, |inner| inner.sets.len());
+        f.debug_struct("EntitySets").field("sets", &sets).finish()
+    }
+}
+
 /// The serialized form of a [`TripleStore`] (its four index fields, as
 /// derived before the statistics existed); read back through `From`, which
 /// recomputes the statistics.
@@ -993,6 +1082,7 @@ impl From<TripleStoreData> for StoreData {
             triple_count: d.triple_count,
             pred_stats: BTreeMap::new(),
             object_lists: ObjectLists::default(),
+            entity_sets: EntitySets::default(),
         };
         store.recompute_pred_stats();
         store
@@ -1370,6 +1460,7 @@ impl StoreData {
         if new_object {
             self.object_lists.forget(pred);
         }
+        self.entity_sets.clear();
         self.triple_count += 1;
         true
     }
@@ -1401,6 +1492,7 @@ impl StoreData {
         if last_object {
             self.object_lists.forget(pred);
         }
+        self.entity_sets.clear();
         self.prune_empty(sub, pred, obj);
         self.triple_count -= 1;
         true
@@ -1412,6 +1504,7 @@ impl StoreData {
     /// [`insert`](Self::insert) of each. `triples` is left sorted by
     /// `(pred, sub, obj)`.
     fn insert_new(&mut self, triples: &mut [IdTriple]) {
+        self.entity_sets.clear();
         let mut run: Vec<(u32, u32)> = Vec::new();
         for group in triples.chunk_by(|a, b| a.sub == b.sub) {
             let list = self.s2po.entry(group[0].sub).or_default();
@@ -1453,6 +1546,7 @@ impl StoreData {
     /// [`remove`](Self::remove) of each. `triples` is left sorted by
     /// `(pred, sub, obj)`.
     fn remove_present(&mut self, triples: &mut [IdTriple]) {
+        self.entity_sets.clear();
         let mut run: Vec<(u32, u32)> = Vec::new();
         for group in triples.chunk_by(|a, b| a.sub == b.sub) {
             let sub = group[0].sub;
@@ -1550,6 +1644,7 @@ impl StoreData {
         }
         self.pred_stats = stats;
         self.object_lists = ObjectLists::default();
+        self.entity_sets = EntitySets::default();
     }
 
     /// See [`TripleStore::bulk_load`].
@@ -2289,6 +2384,80 @@ mod tests {
         assert!(copy.get(198).is_none());
         copy.put(7, &ids);
         assert!(copy.get(7).is_some());
+    }
+
+    /// The sets of entities with some predicate bits are those of the store
+    /// they are asked of: whatever changes it drops them, in it alone.
+    #[test]
+    fn remembered_entity_sets_follow_every_change() {
+        let bits = |p: PredId| {
+            let mut bits = Signature::new();
+            bits.encode_query_edge(Some(p), None, crate::signature::EdgeDir::Out);
+            bits
+        };
+        // The subjects of `p`, and whether they were listed again.
+        let ask = |s: &TripleStore, p: PredId| {
+            let mut made = false;
+            let set = s.listed_entities(&bits(p), 0, &mut || {
+                made = true;
+                s.subs_by_p(p)
+            });
+            assert_eq!(*set, s.subs_by_p(p));
+            made
+        };
+        let mut s = TripleStore::new();
+        s.bulk_load((0..100).map(|i| IdTriple::new(i, i % 3, 7)));
+        assert!(ask(&s, 1) && ask(&s, 2) && !ask(&s, 1) && !ask(&s, 2));
+        assert!(ask(&s, 9) && !ask(&s, 9), "an empty set as well");
+        let before = s.clone();
+        let many = [IdTriple::new(500, 1, 8), IdTriple::new(501, 1, 8)];
+        type Change<'a> = &'a dyn Fn(&mut TripleStore);
+        let changes: [(&str, Change<'_>); 5] = [
+            ("insert", &|s| assert!(s.insert(IdTriple::new(400, 1, 8)))),
+            ("remove", &|s| assert!(s.remove(IdTriple::new(400, 1, 8)))),
+            ("insert many", &|s| {
+                assert_eq!(s.insert_many(&many), [true, true]);
+            }),
+            ("remove many", &|s| {
+                assert_eq!(s.remove_many(&many), [true, true]);
+            }),
+            ("bulk load", &|s| s.bulk_load([IdTriple::new(600, 1, 8)])),
+        ];
+        for (what, change) in changes {
+            change(&mut s);
+            assert!(ask(&s, 1), "{what}");
+            assert!(!ask(&s, 1), "{what}: remembered again");
+        }
+        assert!(!s.insert(IdTriple::new(600, 1, 8)));
+        assert!(!ask(&s, 1), "nothing changed");
+        assert!(!ask(&before, 1), "the copy has its own");
+    }
+
+    #[test]
+    fn remembered_entity_sets_are_bounded() {
+        let sets = EntitySets::default();
+        let bits = |p: PredId| {
+            let mut bits = Signature::new();
+            bits.encode_query_edge(Some(p % 10), None, crate::signature::EdgeDir::Out);
+            bits.encode_query_edge(Some(p / 10), None, crate::signature::EdgeDir::In);
+            bits
+        };
+        let set = Arc::new(vec![1u32; 1 << 21]);
+        for p in 0..100 {
+            sets.put(&bits(p), &set);
+            assert!(sets.get(&bits(p)).is_some());
+            let inner = sets.0.lock().unwrap();
+            assert!(inner.bytes <= ENTITY_SETS_BYTES);
+            assert_eq!(
+                inner.bytes,
+                inner.sets.len() * EntitySets::cost(set.capacity())
+            );
+        }
+        // One that is too long is not kept, and the others stay.
+        let left = sets.0.lock().unwrap().sets.len();
+        sets.put(&bits(5), &Arc::new(vec![1u32; 1 << 23]));
+        assert!(sets.get(&bits(5)).is_none());
+        assert_eq!(sets.0.lock().unwrap().sets.len(), left);
     }
 
     #[test]
