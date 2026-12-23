@@ -12,9 +12,9 @@ No answer, order of solutions, file format, option or public API changes.
   Everything else, valid or not, is left to the general reader, which stays
   the only definition of the language and words every error. The shortcut
   works for such statements in Turtle and TriG files too (outside graph
-  blocks, without a base IRI). A document it has nothing for is looked at
-  less and less often and pays under one percent of the reader's
-  instructions for it.
+  blocks, without a base IRI). Where statements are of both kinds, most
+  plain ones are still taken; a document without any is looked at less and
+  less often and is read in the same time as before.
 - **All reads of the Turtle reader go through one function**, which records
   the end of the input and an I/O error once for both ways of reading, so a
   source that fails once and then reports its end cannot pass for a complete
@@ -31,11 +31,16 @@ No answer, order of solutions, file format, option or public API changes.
   files**, so the kernel's read-ahead works. The first join-heavy queries
   after a start with a cold page cache take a third to two fifths of the time.
   Queries whose pages are in memory do not change.
+- The build of the index of a small dictionary (up to some thousand terms)
+  whose strings are random characters takes up to a quarter longer, at most
+  a few tenths of a millisecond; with ordinary text it is faster at every
+  size.
 - Tests: the reader with the shortcut on and off over random and damaged
   documents, buffer ends anywhere and a source that fails once at every
   offset (`src/parser/stream_tests/plain.rs`); the index of random
   dictionaries against its definition, and a bound on the allocations of a
-  build (`tests/string_index_build_work.rs`).
+  build (`tests/string_index_build_work.rs`); the RocksDB options file
+  records the open option (`tests/rocksdb_checkpoint_resources.rs`).
 
 ## GAP_PLAN status line
 
@@ -73,22 +78,37 @@ row:
 | `--disk`, load 9 to 10, final code | 89.7 s (75.6 s) | 44.1 s (32.4 s) | 687 / 686 MiB |
 | snapshot | 126.6 s | 73.3 s | 2720 / 2718 MiB |
 
-The first and the last row were measured before two small changes to the
-reader (its retry rule and `decode_one`), which leave the instructions for
-plain statements as they were.
+The rows were measured before the last changes to the reader (when it tries
+the shortcut, and how it decodes characters of several bytes), which leave
+the instructions for plain statements as they were.
 
 The store files are byte-identical to the kit's on both sides (`meta.bin` of
 the snapshot holds the database's name and differs for that reason on both).
 
-Instructions of the reader alone (callgrind, synthetic documents of 40 000
-statements):
+The reader alone, on synthetic documents of 60 000 statements read through
+a 64 KiB buffer (base and branch in one process, both Rust 1.99.1;
+instructions from callgrind, time as the least of 15 alternating runs, load
+about 9):
 
-| document | base | branch |
-|---|---|---|
-| plain N-Triples | 687 M | 95 M |
-| prefixed names | 560 M | 563 M (+0.6 %) |
-| `;` lists | 582 M | 588 M (+0.9 %) |
-| escapes and blank nodes | 685 M | 691 M (+0.9 %) |
+| document | instructions, base | branch | time, branch / base |
+|---|---|---|---|
+| plain N-Triples | 716 M | 116 M | 0.18 |
+| every tenth statement with an escape, random order | | | 0.29 |
+| every other one | 734 M | 449 M | 0.67 |
+| three in four | 743 M | 612 M | 0.88 |
+| nine in ten | | | 1.02 |
+| blank node subjects | 647 M | 641 M | 1.03 |
+| prefixed names | 677 M | 671 M | 1.04 |
+| `;` lists | 1 012 M | 1 001 M | 1.04 |
+| `;` lists of Chinese text | | | 1.04 |
+| plain statements inside TriG graph blocks | | | 1.01 |
+
+The documents the shortcut has nothing for take one percent fewer
+instructions; over the builds compared, with small changes elsewhere in the
+reader, their times moved between 0.99 and 1.07, so the last rows say "no
+change" and not more. A regular
+document of eight statements with an escape for each plain one, the worst
+found, stood at 1.03 to 1.06.
 
 First q18 after a start, snapshot layout (`devcheck.py`, alternating):
 base 5.4 s and 4.6 s, branch 2.8 s and 1.7 s; warm medians 72 to 98 ms on
@@ -96,6 +116,17 @@ both sides; server peak RSS 3421 / 3417 MiB. The index build alone, in one
 process on the kit's dictionary, four runs per side, interleaved, load 7 to
 11: base 3.8 to 4.7 s, branch 1.7 to 2.5 s; peak RSS 1452 / 1434 MiB. A digest
 over all its lists is the same on both sides.
+
+The same build on synthetic dictionaries, branch / base, least of 15
+alternating runs (5 for the largest):
+
+| terms | labels of words and a number | random ASCII letters | random Chinese characters |
+|---|---|---|---|
+| 64 | 0.64 | 1.04 | 1.12 |
+| 1 000 | 0.62 | 1.27 (1.1 ms instead of 0.9 ms) | 1.10 |
+| 5 000 | 0.45 | 1.05 | 1.01 |
+| 50 000 | 0.34 | 0.71 | 0.72 |
+| 500 000 | 0.39 | 0.57 | 0.49 |
 
 Cold RocksDB: page cache dropped before each run, a fresh server, two runs
 per side, alternating, load 1 to 4; every answer checked:
