@@ -77,10 +77,16 @@
 //! solution in the WHERE solution sequence, which is what the full path's
 //! stable sort does. With `DISTINCT`, the heap holds the best distinct
 //! projected rows, each ranked by its best occurrence. Without `DISTINCT`,
-//! when no key has an effect besides its value (no `EXISTS`, IRI call,
+//! when no key has an effect besides its value (no `EXISTS`, user function,
 //! `BNODE`, `RAND`, … — see the `aggregate` module), a solution's keys are
 //! computed lazily: a later key only while the earlier ones tie with the
 //! worst solution kept.
+//!
+//! Once the heap is full, the first key of the worst row it keeps bounds the
+//! pattern below it: a partial solution whose first key is already strictly
+//! worse is dropped where the plan binds the key's variable, before the rest
+//! of the pattern is evaluated for it (module `key_bound`, which says when
+//! and why no row and no tie changes).
 //!
 //! # DP-B
 //!
@@ -147,8 +153,9 @@
 //! # Cancellation and memory
 //!
 //! The streaming executor polls the cancel flag at every BGP step, after
-//! every 1024th triple a pattern's scan reads and at every filtered
-//! solution, DP-B before every match; a cancelled query still reports
+//! every 1024th triple a pattern's scan reads, at every filtered solution
+//! and after every 1024th row a heap's bound drops outside a scan, DP-B
+//! before every match; a cancelled query still reports
 //! [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
 //! Streaming a BGP holds no candidate list (a backend's lazy scan holds what
 //! it reads at once: the on-disk store one predicate's pairs, or a run of
@@ -162,7 +169,9 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::ControlFlow;
 
+use super::key_bound::{Bound, Derived, HeapBound, KeyBound, StepBound};
 use super::*;
+use crate::query::value::{order_key_tuple, OrderKey};
 
 /// Which of the `LIMIT` / `ORDER BY` / `ASK` optimizations an
 /// [`Evaluator`] may use ([`Evaluator::with_topk_options`]). All are on by
@@ -297,6 +306,14 @@ pub struct EvalStats {
     /// evaluation calls ([`Evaluator::evaluate`],
     /// [`Evaluator::eval_update_modify`]) that ran them.
     pub join_probe_rows: u64,
+    /// Partial solutions whose first `ORDER BY` key was compared with that of
+    /// the worst solution a full top-k heap keeps, before the rest of the
+    /// pattern was evaluated for them.
+    pub bound_checked: u64,
+    /// The [`bound_checked`](EvalStats::bound_checked) ones that were dropped
+    /// there: strictly worse, so no solution extending them can be among the
+    /// OFFSET+LIMIT best.
+    pub bound_dropped: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -405,7 +422,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return self.store.triple_count() > 0;
         }
         let mut found = false;
-        let _ = self.stream_pattern(gp, layout, &mut |_| {
+        let _ = self.stream_pattern(gp, layout, None, &mut |_| {
             found = true;
             STOP
         });
@@ -428,7 +445,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         self.bump(|s| s.streamed += 1);
         let mut found = false;
-        let _ = self.stream_pattern(gp, layout, &mut |b| {
+        let _ = self.stream_pattern(gp, layout, None, &mut |b| {
             if accept(&b) {
                 found = true;
                 STOP
@@ -453,7 +470,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.bump(|s| s.streamed += 1);
         let mut out = Vec::new();
         if n > 0 {
-            let _ = self.stream_pattern(gp, layout, &mut |b| {
+            let _ = self.stream_pattern(gp, layout, None, &mut |b| {
                 out.push(b);
                 if out.len() >= n {
                     STOP
@@ -469,38 +486,48 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// order [`eval_pattern`](Self::eval_pattern) returns them, until `sink`
     /// stops (or cancellation, which the caller reports). See the module docs
     /// for how far each kind of pattern streams.
+    ///
+    /// `bound`: the solutions go to a top-k heap, and those its bound
+    /// excludes may be left out ([`key_bound`](super::key_bound) says which
+    /// operators pass it on). Any other caller passes `None`.
     pub(super) fn stream_pattern(
         &self,
         gp: &GraphPattern,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         match gp {
             GraphPattern::Empty => sink(Binding::unbound(layout.len())),
-            GraphPattern::Bgp(tps) => self.stream_bgp(tps, layout, &HashMap::new(), sink),
+            GraphPattern::Bgp(tps) => self.stream_bgp(tps, layout, &HashMap::new(), bound, sink),
             GraphPattern::Union(a, b) => {
-                self.stream_pattern(a, layout, sink)?;
-                self.stream_pattern(b, layout, sink)
+                self.stream_pattern(a, layout, bound, sink)?;
+                self.stream_pattern(b, layout, bound, sink)
             }
             // The conjuncts of a FILTER over a BGP (or over BINDs over one)
             // are checked inside the BGP, as the materializing executor
             // does (`filter_push`).
             GraphPattern::Filter(filters, inner) => {
-                self.stream_filter(filters, inner, layout, sink)
+                self.stream_filter(filters, inner, layout, bound, sink)
             }
             GraphPattern::Join(_, _) => {
                 let mut conjuncts = Vec::new();
                 flatten_join(gp, &mut conjuncts);
-                self.stream_join(&conjuncts, layout, sink)
+                self.stream_join(&conjuncts, layout, bound, sink)
             }
             GraphPattern::LeftJoin(a, b, filters) => {
                 let avars = pattern_vars(a, layout);
+                // The heap's bound for the left side only: a right solution
+                // left out would leave its left solution unmatched.
+                let bound = bound
+                    .filter(|_| self.filters_are_skippable(filters))
+                    .map(Bound::below_work);
                 // A property path of the right side whose end point the
                 // left side binds: walked from each left solution's value
                 // (as the materializing executor does, in the same order).
                 if let Some(group) = self.bound_right(b, &avars, layout) {
                     let mut probes: Option<Vec<JoinProbe<'_>>> = None;
-                    return self.stream_pattern(a, layout, &mut |l| {
+                    return self.stream_pattern(a, layout, bound, &mut |l| {
                         let probes = probes
                             .get_or_insert_with(|| self.path_join_probes(&group, &avars, layout));
                         let mut matched = false;
@@ -527,7 +554,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .filter(|v| avars.contains(v))
                     .collect();
                 let mut right = OptionalRight::Unset;
-                self.stream_pattern(a, layout, &mut |l| {
+                self.stream_pattern(a, layout, bound, &mut |l| {
                     if let OptionalRight::Unset = right {
                         right = self.optional_right(b, &avars, &hint, layout);
                     }
@@ -555,7 +582,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             // depth first from `l` (see `sip`).
                             let before = self.stats().bgp_bindings;
                             let mut found = Vec::new();
-                            self.stream_left_deep(plan, None, 0, l.clone(), &mut |m| {
+                            self.stream_left_deep(plan, None, None, 0, l.clone(), &mut |m| {
                                 found.push(m);
                                 GO
                             })?;
@@ -607,12 +634,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .collect();
                 if shared.is_empty() {
                     // No shared variable: MINUS removes nothing.
-                    return self.stream_pattern(a, layout, sink);
+                    return self.stream_pattern(a, layout, bound, sink);
                 }
                 // The right side, hashed on the shared variables (review
                 // sparqlconf#2: this was a scan of it per left solution).
                 let mut right: Option<(Vec<Binding>, RowIndex)> = None;
-                self.stream_pattern(a, layout, &mut |l| {
+                // As for OPTIONAL, the left side only.
+                let bound = bound.map(Bound::below_work);
+                self.stream_pattern(a, layout, bound, &mut |l| {
                     let (rows, index) = right.get_or_insert_with(|| {
                         let rows = self.eval_pattern(b, layout);
                         let index = RowIndex::new(&rows, &shared);
@@ -627,13 +656,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphPattern::Extend(inner, var, expr) => {
                 let vi = layout.index[var];
-                self.stream_pattern(inner, layout, &mut |mut b| {
+                let bind = Derived {
+                    col: vi,
+                    expr,
+                    layout,
+                };
+                let mut below = None;
+                let bound = self.bound_below_bind(bound, bind, inner, &mut below);
+                self.stream_pattern(inner, layout, bound, &mut |mut b| {
                     // As the materializing executor's `BIND`.
                     self.bind_one(&mut b, vi, expr, layout);
                     sink(b)
                 })
             }
-            GraphPattern::Graph(g, inner) => self.stream_graph(g, inner, layout, sink),
+            GraphPattern::Graph(g, inner) => self.stream_graph(g, inner, layout, bound, sink),
             // A path's pairs are walked in full (their counts), but their
             // copies are handed out one at a time.
             GraphPattern::Path(p) => {
@@ -665,11 +701,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         g: &GraphTerm,
         inner: &GraphPattern,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         let Some(named) = self.named else {
             return GO;
         };
+        // (The sub-evaluators share the dictionary and the computed terms, all
+        // the bound's keys are read from.)
         match g {
             GraphTerm::Iri(iri) => {
                 let Some(gid) = self.dict.entity_id(&Term::iri(iri.clone()).dict_key()) else {
@@ -678,7 +717,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 match named.get(&gid) {
                     Some(gstore) => self
                         .graph_sub_evaluator(gstore, named)
-                        .stream_pattern(inner, layout, sink),
+                        .stream_pattern(inner, layout, bound, sink),
                     None => GO,
                 }
             }
@@ -686,7 +725,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let vi = layout.index[v];
                 for (&gid, gstore) in named {
                     let sub = self.graph_sub_evaluator(gstore, named);
-                    sub.stream_pattern(inner, layout, &mut |mut b| {
+                    sub.stream_pattern(inner, layout, bound, &mut |mut b| {
                         // A solution binding ?g itself must bind it to this
                         // graph (review query#3 / sparqlconf#1).
                         if !self.graph_name_agrees(b[vi], gid, layout.is_pred[vi]) {
@@ -713,10 +752,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         conjuncts: &[&GraphPattern],
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         if let Some(group) = PathJoin::new(conjuncts, layout) {
-            return self.stream_path_join(&group, layout, sink);
+            return self.stream_path_join(&group, layout, bound, sink);
         }
         let mut plan = self.join_plan(conjuncts, layout);
         let Some((&first, rest)) = plan.order.split_first() else {
@@ -752,8 +792,30 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
             }
         }
+        self.join_start(start, bound, &mut |b| join_dfs(&probes, b, sink))
+    }
+
+    /// Join the rows `start` a group of conjuncts starts with, in turn, by
+    /// `join`, without those `bound` excludes.
+    fn join_start(
+        &self,
+        start: Vec<Binding>,
+        bound: Option<Bound<'_>>,
+        join: &mut dyn FnMut(Binding) -> Flow,
+    ) -> Flow {
+        // Rows left out poll the cancellation check themselves.
+        let mut dropped = 0usize;
         for b in start {
-            join_dfs(&probes, b, sink)?;
+            if let Some((bound, id)) = bound.and_then(|x| Some((x, b[x.var()]?))) {
+                if !self.bound_admits(bound.key(), id) {
+                    dropped += 1;
+                    if dropped.is_multiple_of(1024) && self.cancelled() {
+                        return STOP;
+                    }
+                    continue;
+                }
+            }
+            join(b)?;
         }
         GO
     }
@@ -852,6 +914,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         group: &PathJoin<'_>,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         let (mut rows, steps) = self.path_join_plan(group, layout);
@@ -890,10 +953,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
             }
         }
-        for b in start {
-            self.path_join_dfs(&probes, layout, b, sink)?;
-        }
-        GO
+        self.join_start(start, bound, &mut |b| {
+            self.path_join_dfs(&probes, layout, b, sink)
+        })
     }
 
     /// Join `b` with each step of a [`PathJoin`] in turn, depth first (as
@@ -995,24 +1057,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         tps: &[TriplePattern],
         layout: &VarLayout,
         str_constraints: &HashMap<usize, Vec<String>>,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         self.stream_prepared_bgp(
             self.prepare_bgp(tps, layout, str_constraints),
             layout,
             None,
+            bound,
             sink,
         )
     }
 
     /// Stream a prepared BGP as [`run_bgp_with`](Self::run_bgp_with) runs
     /// it: the conjuncts `filter` pushes into it are checked as soon as
-    /// their variables are bound, before going deeper (`filter_push`).
+    /// their variables are bound, before going deeper (`filter_push`), and so
+    /// is `bound` ([`key_bound`](super::key_bound)).
     pub(super) fn stream_prepared_bgp(
         &self,
         prepared: PreparedBgp,
         layout: &VarLayout,
         filter: Option<&BgpFilter<'_>>,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         match prepared {
@@ -1027,7 +1093,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             PreparedBgp::Plan(p) => {
                 // A mixed variable in predicate position: the left-deep order
                 // with id translation, as `eval_bgp_constrained` runs it.
-                // Nothing is pushed into such a BGP.
+                // Nothing is pushed into such a BGP, and no bound checked.
                 let mixed = mixed_slots(&p.plans, layout);
                 if !mixed.is_empty() {
                     let mut caches = MixedCaches::default();
@@ -1049,10 +1115,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .filter(|f| !f.is_inert())
                     .map(|f| f.schedule(&p.plans, &p.exec, layout));
                 match &p.exec.tree {
-                    Some(tree) => self.stream_join_tree(tree, &p, sched.as_ref(), layout, sink),
+                    Some(tree) => {
+                        self.stream_join_tree(tree, &p, sched.as_ref(), bound, layout, sink)
+                    }
                     None => self.stream_left_deep(
                         &p,
                         sched.as_ref(),
+                        bound.and_then(|b| b.in_steps(&p)),
                         0,
                         Binding::unbound(layout.len()),
                         sink,
@@ -1098,11 +1167,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The left-deep pipeline, depth first: extend `binding` by the
     /// `depth`-th pattern of the plan, one candidate at a time, checking
     /// the FILTER conjuncts `sched` places after that step before going
-    /// deeper.
+    /// deeper, and `bound` on the triples of the step it names.
     pub(super) fn stream_left_deep(
         &self,
         p: &BgpPlan,
         sched: Option<&Schedule<'_>>,
+        bound: Option<StepBound<'_>>,
         depth: usize,
         binding: Binding,
         sink: &mut Sink<'_>,
@@ -1120,6 +1190,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
         let checks = sched.map_or(&[][..], |s| s.at_step(depth));
+        // The bound is checked after the conjuncts of the same step: those cost
+        // no more than without a bound, and a row they drop needs no key.
+        // (A triple it excludes is one the scan handed out: the scan's own
+        // poll sees it.)
+        let here = bound.filter(|b| b.depth == depth);
+        let excluded = |s, o| here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o)));
         // Rows a pushed conjunct drops do not reach the next step's
         // cancellation check: they poll it themselves (as the scan does
         // after every `SCAN_POLL`-th triple it hands out).
@@ -1127,6 +1203,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `STOP` when the sink stopped or a cancel cut the scan short.
         self.scan_candidates(&binding, plan, s_cands, o_cands, &mut |s, pr, o| {
             if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
+                return GO;
+            }
+            if checks.is_empty() && excluded(s, o) {
                 return GO;
             }
             let mut nb = binding.clone();
@@ -1143,8 +1222,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                         return GO;
                     }
+                    if excluded(s, o) {
+                        return GO;
+                    }
                 }
-                self.stream_left_deep(p, sched, depth + 1, nb, sink)?;
+                self.stream_left_deep(p, sched, bound, depth + 1, nb, sink)?;
             }
             GO
         })
@@ -1153,12 +1235,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// A bushy plan (see [`eval_join_tree`](Self::eval_join_tree)): stream
     /// the left operand, probe the right one, materialized on first use.
     /// The FILTER conjuncts `sched` places at a node are checked on its
-    /// rows before they go on (`filter_push`), as `eval_join_tree` does.
+    /// rows before they go on (`filter_push`), as `eval_join_tree` does;
+    /// `bound` is checked at the leaf or the join of the streamed path that
+    /// brings its variable.
     fn stream_join_tree(
         &self,
         tree: &JoinTree,
         p: &BgpPlan,
         sched: Option<&Schedule<'_>>,
+        bound: Option<Bound<'_>>,
         layout: &VarLayout,
         sink: &mut Sink<'_>,
     ) -> Flow {
@@ -1173,11 +1258,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let empty = Binding::unbound(layout.len());
                 let s_cands = slot_candidates(&plan.s, &p.cands);
                 let o_cands = slot_candidates(&plan.o, &p.cands);
+                // (After the conjuncts, as in `stream_left_deep`.)
+                let here = bound.and_then(|b| b.at_leaf(plan));
+                let excluded =
+                    |s, o| here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o)));
                 // Rows a pushed conjunct drops poll the cancellation
                 // check themselves (the sink polls the others).
                 let mut dropped = 0usize;
                 self.scan_candidates(&empty, plan, s_cands, o_cands, &mut |s, pr, o| {
                     if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
+                        return GO;
+                    }
+                    if checks.is_none() && excluded(s, o) {
                         return GO;
                     }
                     let mut nb = empty.clone();
@@ -1194,6 +1286,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                                 }
                                 return GO;
                             }
+                            if excluded(s, o) {
+                                return GO;
+                            }
                         }
                         sink(nb)?;
                     }
@@ -1206,11 +1301,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .into_iter()
                     .filter(|v| lv.contains(v))
                     .collect();
+                let (below, here) = match bound {
+                    Some(b) if lv.contains(&b.var()) => (Some(b.below_work()), None),
+                    Some(b) => (None, b.at_join().map(|key| (key, b.var()))),
+                    None => (None, None),
+                };
                 let mut right: Option<Probe> = None;
-                // Joined rows a pushed conjunct drops poll the cancellation
-                // check themselves (the sink polls the others).
+                // Joined rows a pushed conjunct or the bound drops poll the
+                // cancellation check themselves (the sink polls the others).
                 let mut dropped = 0usize;
-                self.stream_join_tree(l, p, sched, layout, &mut |lb| {
+                self.stream_join_tree(l, p, sched, below, layout, &mut |lb| {
                     let probe = right.get_or_insert_with(|| {
                         Probe::new(
                             self.eval_join_tree(r, &p.plans, &p.cands, layout, sched).0,
@@ -1219,16 +1319,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     });
                     probe.for_each_compatible(&lb, &mut |m| {
                         self.note_bindings(1);
-                        match checks {
-                            Some(sched) if !self.node_holds(sched, mask, &m) => {
-                                dropped += 1;
-                                if dropped.is_multiple_of(1024) && self.cancelled() {
-                                    return STOP;
-                                }
-                                GO
-                            }
-                            _ => sink(m),
+                        let within = |(key, var): (_, usize)| {
+                            m[var].is_none_or(|id| self.bound_admits(key, id))
+                        };
+                        if checks.is_none_or(|s| self.node_holds(s, mask, &m))
+                            && here.is_none_or(within)
+                        {
+                            return sink(m);
                         }
+                        dropped += 1;
+                        if dropped.is_multiple_of(1024) && self.cancelled() {
+                            return STOP;
+                        }
+                        GO
                     })
                 })
             }
@@ -1266,7 +1369,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // in the full path (review query#6 / sparqlconf#6).
             let exprs = OrderCtx::new(layout, &q.order_by, Some(&q.projection));
             if k > 0 {
-                let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+                let _ = self.stream_pattern(pattern, layout, None, &mut |mut b| {
                     self.order_extend(&exprs, &mut b);
                     match self.project_items(&b, &exprs.full, layout.len(), q, result_vars) {
                         Ok(row) => {
@@ -1372,7 +1475,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// The sort key of an (extended) solution: one [`order_key`] per
+    /// The sort key of an (extended) solution: one [`order_key_tuple`] per
     /// `ORDER BY` condition, descending ones reversed — compared
     /// lexicographically, as [`sort_solutions`](Self::sort_solutions) does.
     fn sort_key(
@@ -1380,11 +1483,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         order_by: &[OrderCondition],
         b: &Binding,
         layout: &VarLayout,
-    ) -> Vec<Dir<impl Ord>> {
+    ) -> Vec<Dir<OrderKey>> {
         order_by
             .iter()
             .map(|cond| {
-                let k = order_key(&self.eval_value(&cond.expr, b, layout));
+                let k = order_key_tuple(&self.eval_value(&cond.expr, b, layout));
                 if cond.descending {
                     Dir::Desc(Reverse(k))
                 } else {
@@ -1405,19 +1508,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> Vec<Binding> {
         // Keys without effects are computed lazily: a later key only while
         // the earlier ones tie with the worst solution kept (module
-        // `aggregate`). Any other key is computed for every solution.
-        if ctx.order_by.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+        // `aggregate`), and bound the pattern once the heap is full (module
+        // `key_bound`). Any other key is computed for every solution.
+        if ctx.order_by.iter().all(|o| self.expr_is_skippable(&o.expr)) {
             let mut top = self.top_rows(k, ctx.order_by, &ctx.full, false);
-            let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+            self.stream_bounded(pattern, layout, ctx, true, &mut |mut b, worst| {
                 self.order_extend(ctx, &mut b);
-                self.push_top(&mut top, b, &ctx.full);
+                let kept = self.push_top(&mut top, b, &ctx.full);
+                if let Some(worst) = worst {
+                    worst.follow(kept, || top.worst_first_key());
+                }
                 GO
             });
             return top.into_rows();
         }
         let mut heap = BinaryHeap::with_capacity(k.min(1024) + 1);
         let mut seq = 0u64;
-        let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+        let _ = self.stream_pattern(pattern, layout, None, &mut |mut b| {
             self.order_extend(ctx, &mut b);
             let entry = Ranked {
                 key: self.sort_key(ctx.order_by, &b, &ctx.full),
@@ -1435,6 +1542,38 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             GO
         });
         heap.into_sorted_vec().into_iter().map(|r| r.item).collect()
+    }
+
+    /// Stream the solutions of `pattern` to `sink`, the filling of a heap
+    /// ordered by `ctx`'s keys, with the bound that follows the heap `sink`
+    /// fills ([`key_bound`](super::key_bound)): solutions it excludes are left
+    /// out. No bound — every solution arrives — where that module's
+    /// conditions do not hold or, without `allowed`, a condition of the caller.
+    fn stream_bounded(
+        &self,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+        ctx: &OrderCtx<'_>,
+        allowed: bool,
+        sink: &mut dyn FnMut(Binding, Option<&HeapBound<'_>>) -> Flow,
+    ) {
+        let root = allowed
+            .then(|| self.heap_bound_root(ctx.order_by, &ctx.aliases, &ctx.full, layout.len()))
+            .flatten();
+        let (Some((var, derived)), Some(first)) = (root, ctx.order_by.first()) else {
+            let _ = self.stream_pattern(pattern, layout, None, &mut |b| sink(b, None));
+            return;
+        };
+        let worst = HeapBound::new(first, &ctx.full);
+        let key = KeyBound::new(&worst, var, derived);
+        let _ = self.stream_pattern(pattern, layout, Some(Bound::new(&key)), &mut |b| {
+            sink(b, Some(&worst))
+        });
+        let (checked, dropped) = worst.counts();
+        self.bump(|s| {
+            s.bound_checked = s.bound_checked.wrapping_add(checked);
+            s.bound_dropped = s.bound_dropped.wrapping_add(dropped);
+        });
     }
 
     /// `SELECT DISTINCT … ORDER BY … LIMIT`: the `k` best distinct projected
@@ -1455,7 +1594,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut rank = HashMap::new();
         let mut seq = 0u64;
         let mut failed = None;
-        let _ = self.stream_pattern(pattern, layout, &mut |mut b| {
+        // Every solution is projected here, so what the projection evaluates
+        // must be skippable too for the heap to bound the pattern.
+        let skippable = match &q.projection {
+            Projection::All => true,
+            Projection::Items(items) => items.iter().all(|it| match it {
+                SelectItem::Expr(e, _) => self.expr_is_skippable(e),
+                SelectItem::Var(_) => true,
+            }),
+        };
+        self.stream_bounded(pattern, layout, ctx, skippable, &mut |mut b, worst| {
             self.order_extend(ctx, &mut b);
             let key = std::rc::Rc::new(self.sort_key(ctx.order_by, &b, &ctx.full));
             let row = match self.project_items(&b, &ctx.full, layout.len(), q, result_vars) {
@@ -1467,28 +1615,33 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             };
             let this = (key, seq);
             seq += 1;
-            match rank.get(&row) {
+            let better = match rank.get(&row) {
                 // A later occurrence only matters with a strictly better key.
                 Some(old) if this < *old => {
                     best.remove(old);
-                    best.insert(this.clone(), row.clone());
-                    rank.insert(row, this);
+                    true
                 }
-                Some(_) => {}
-                None if best.len() < k => {
-                    best.insert(this.clone(), row.clone());
-                    rank.insert(row, this);
-                }
-                None => {
-                    if let Some(entry) = best.last_entry() {
-                        if this < *entry.key() {
-                            let evicted = entry.remove();
-                            rank.remove(&evicted);
-                            best.insert(this.clone(), row.clone());
-                            rank.insert(row, this);
-                        }
+                Some(_) => false,
+                None if best.len() < k => true,
+                None => match best.last_entry() {
+                    Some(entry) if this < *entry.key() => {
+                        let evicted = entry.remove();
+                        rank.remove(&evicted);
+                        true
                     }
-                }
+                    _ => false,
+                },
+            };
+            if better {
+                best.insert(this.clone(), row.clone());
+                rank.insert(row, this);
+            }
+            if let Some(worst) = worst {
+                worst.follow(better, || {
+                    let ((key, _), _) = best.last_key_value().filter(|_| best.len() >= k)?;
+                    let (Dir::Asc(first) | Dir::Desc(Reverse(first))) = key.first()?;
+                    Some(first)
+                });
             }
             GO
         });
@@ -2874,6 +3027,139 @@ mod tests {
         out
     }
 
+    /// Run `stream` with a bound on `?var` that excludes every value, and
+    /// return how many it checked. With `cancel`, the first key is a function
+    /// that raises the evaluator's cancel flag when the first value is
+    /// checked.
+    fn all_excluded(
+        (d, s): &(Dictionary, TripleStore),
+        layout: &VarLayout,
+        var: &str,
+        cancel: bool,
+        stream: &dyn Fn(&Evaluator<'_, TripleStore>, Bound<'_>) -> Flow,
+    ) -> u64 {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let raise = std::sync::Arc::clone(&flag);
+        let mut functions = crate::query::FunctionRegistry::new();
+        functions.register("STOP", move |_| {
+            raise.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(Value::Bool(true))
+        });
+        let ev = Evaluator::new(d, s)
+            .with_functions(functions)
+            .with_cancel(flag);
+        let key = if cancel { "STOP(?v)" } else { "?v" }.replace("?v", &format!("?{var}"));
+        let q = format!("SELECT * WHERE {{ ?s ?p ?o }} ORDER BY {key}");
+        let Query::Select(q) = parse(&q).unwrap() else {
+            panic!("{q}")
+        };
+        let heap = HeapBound::new(&q.order_by[0], layout);
+        // No value, which sorts before any.
+        let unbound = order_key_tuple(&None);
+        heap.follow(true, || Some(&unbound));
+        let key = KeyBound::new(&heap, layout.index[var], Vec::new());
+        let flow = stream(&ev, Bound::new(&key).below_work());
+        assert_eq!(flow.is_break(), cancel);
+        let (checked, dropped) = heap.counts();
+        assert_eq!(dropped, checked);
+        checked
+    }
+
+    /// The loops that drop rows without handing any on see a cancellation
+    /// soon: over the start rows of a group, and over the rows a join of a
+    /// bushy plan brings the bound's variable to.
+    #[test]
+    fn rows_the_bound_drops_poll_the_cancellation() {
+        let gp = bgp("?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?d . ?d :p0 ?e");
+        let layout = VarLayout::build(&gp);
+        let data = graph(12, 300, 3);
+
+        let mut row = Binding::unbound(layout.len());
+        row[layout.index["a"]] = Some(1);
+        let start = |ev: &Evaluator<'_, TripleStore>, bound: Bound<'_>| {
+            ev.join_start(vec![row.clone(); 5000], Some(bound), &mut |b| {
+                panic!("joined {b:?}")
+            })
+        };
+        assert_eq!(all_excluded(&data, &layout, "a", false, &start), 5000);
+        assert_eq!(all_excluded(&data, &layout, "a", true, &start), 1024);
+
+        // ?e comes from the right side of the last join.
+        let bushy = |ev: &Evaluator<'_, TripleStore>, bound: Bound<'_>| {
+            let (plans, cands) = compiled(ev, &gp, &layout);
+            let tree = join(join(leaf(0), leaf(1)), join(leaf(2), leaf(3)));
+            let p = BgpPlan {
+                plans,
+                cands,
+                exec: ExecPlan {
+                    order: vec![0, 1, 2, 3],
+                    tree: Some(tree.clone()),
+                },
+            };
+            ev.stream_join_tree(&tree, &p, None, Some(bound), &layout, &mut |b| {
+                panic!("joined {b:?}")
+            })
+        };
+        assert!(all_excluded(&data, &layout, "e", false, &bushy) > 5000);
+        assert_eq!(all_excluded(&data, &layout, "e", true, &bushy), 1024);
+    }
+
+    /// In a bushy plan the bound is checked at the leaf or the join of the
+    /// streamed path that brings its variable, wherever that is: exactly the
+    /// rows whose key is not worse remain, in order.
+    #[test]
+    fn bushy_plans_drop_the_excluded_rows_only() {
+        let gp = bgp("?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?d . ?d :p0 ?e");
+        let layout = VarLayout::build(&gp);
+        let trees = [
+            join(join(leaf(0), leaf(1)), join(leaf(2), leaf(3))),
+            join(leaf(2), join(leaf(0), join(leaf(3), leaf(1)))),
+            join(join(leaf(3), leaf(2)), join(leaf(1), leaf(0))),
+        ];
+        for seed in 0..4 {
+            let (d, s) = graph(9, 60, seed);
+            let ev = Evaluator::new(&d, &s);
+            let worst = order_key_tuple(&Some(Value::Iri("http://ex/e4".into())));
+            for tree in &trees {
+                let (plans, cands) = compiled(&ev, &gp, &layout);
+                let full = ev.eval_join_tree(tree, &plans, &cands, &layout, None).0;
+                let p = BgpPlan {
+                    plans,
+                    cands,
+                    exec: ExecPlan {
+                        order: vec![0, 1, 2, 3],
+                        tree: Some(tree.clone()),
+                    },
+                };
+                for var in ["a", "b", "c", "d", "e"] {
+                    let v = layout.index[var];
+                    let q = format!("SELECT * WHERE {{ ?s ?p ?o }} ORDER BY ?{var}");
+                    let Query::Select(q) = parse(&q).unwrap() else {
+                        panic!("{q}")
+                    };
+                    let heap = HeapBound::new(&q.order_by[0], &layout);
+                    heap.follow(true, || Some(&worst));
+                    let key = KeyBound::new(&heap, v, Vec::new());
+                    let kept: Vec<Binding> = full
+                        .iter()
+                        .filter(|b| {
+                            let value = b[v].and_then(|id| ev.id_to_value(id, false));
+                            order_key_tuple(&value) <= worst
+                        })
+                        .cloned()
+                        .collect();
+                    assert!(kept.len() < full.len());
+                    let bound = Bound::new(&key).below_work();
+                    let streamed = collect(|sink| {
+                        ev.stream_join_tree(tree, &p, None, Some(bound), &layout, sink)
+                    });
+                    assert_eq!(streamed, kept, "?{var}, {tree:?}");
+                    assert!(heap.counts().1 > 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn plans_stream_in_the_materialized_order_and_positions_agree() {
         let gp = bgp("?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?d . ?d :p0 ?e");
@@ -2897,7 +3183,8 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                 };
-                let streamed = collect(|sink| ev.stream_join_tree(&tree, &p, None, &layout, sink));
+                let streamed =
+                    collect(|sink| ev.stream_join_tree(&tree, &p, None, None, &layout, sink));
                 assert_eq!(streamed, full, "{tree:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
                 assert!(pos.windows(2).all(|w| w[0] < w[1]), "{tree:?}");
@@ -2920,7 +3207,7 @@ mod tests {
                     },
                 };
                 let streamed = collect(|sink| {
-                    ev.stream_left_deep(&p, None, 0, Binding::unbound(layout.len()), sink)
+                    ev.stream_left_deep(&p, None, None, 0, Binding::unbound(layout.len()), sink)
                 });
                 assert_eq!(streamed, full, "{order:?}");
                 let pos = ev.solution_positions(&p, &full, layout.len()).unwrap();
@@ -2995,9 +3282,11 @@ mod tests {
                     tree: None,
                 },
             };
-            let left_deep = collect(|sink| ev.stream_left_deep(&bp, None, 0, empty.clone(), sink));
+            let left_deep =
+                collect(|sink| ev.stream_left_deep(&bp, None, None, 0, empty.clone(), sink));
             assert_eq!(left_deep, want, "left-deep, round {round}");
-            let tree = collect(|sink| ev.stream_join_tree(&leaf(0), &bp, None, &layout, sink));
+            let tree =
+                collect(|sink| ev.stream_join_tree(&leaf(0), &bp, None, None, &layout, sink));
             assert_eq!(tree, want, "join-tree leaf, round {round}");
         }
     }
