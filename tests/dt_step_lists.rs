@@ -1,6 +1,7 @@
 //! Data test: a join step that finds its rows' objects in the predicate's
-//! pair list, read once, in place of a look-up per row
-//! (`src/query/list_step.rs`) changes no answer.
+//! pair list, read once, or their subjects in a walk through the predicate by
+//! object, in place of a look-up per row (`src/query/list_step.rs`) changes no
+//! answer.
 //!
 //! Random queries over random data (fixed seeds): stars, chains and cycles of
 //! triple patterns whose later steps start from many or few rows, with
@@ -8,8 +9,8 @@
 //! same variable at both ends, and FILTERs on the objects of a step; alone,
 //! below OPTIONAL, UNION, MINUS, EXISTS, GRAPH and sub-SELECTs, with LIMIT,
 //! ORDER BY and GROUP BY. Every query must give the same rows in the same order
-//! with a look-up per row ([`StepLists::Off`]), by default and with a list
-//! wherever the pattern allows it ([`StepLists::Always`]), and by the streaming
+//! with a look-up per row ([`StepLists::Off`]), by default and with a list or a
+//! walk wherever the pattern allows it ([`StepLists::Always`]), and by the streaming
 //! executor, on every storage layout — in memory, the on-disk store in
 //! Materialize and in Stream mode, and RocksDB with `--features rocksdb` —
 //! also inside an open transaction and after rolling it back, and over the
@@ -190,10 +191,25 @@ const STEPS: &[(&str, &str, &str)] = &[
     (":next", "?a", "isIRI(?a)"),
 ];
 
-/// A basic graph pattern of two to four steps around `?i`, and one beyond.
+/// A basic graph pattern of two to four steps around `?i`, and one beyond;
+/// one in five is entered from the far end, so that a step finds subjects.
 fn patterns(rng: &mut Rng) -> String {
     let mut out = Vec::new();
     let mut tests = Vec::new();
+    if rng.chance(20) {
+        let ends = [
+            "?a :name ?m . ?i :maker ?a .",
+            "?g :label ?l . ?i :tag ?g .",
+            "?n0 :note ?n . ?i :next ?n0 .",
+            "?i :next ?i . ?h :next ?i .",
+        ];
+        out.push(rng.pick(&ends).to_string());
+        if rng.chance(50) {
+            let (p, o, _) = STEPS[rng.below(4)];
+            out.push(format!("?i {p} {o} ."));
+        }
+        return out.join(" ");
+    }
     match rng.below(6) {
         0 => out.push("?i :year 1975 .".to_string()),
         1 => out.push(format!("?i :maker :m{} .", rng.below(MAKERS))),
@@ -258,14 +274,15 @@ impl Drop for Unforce {
     }
 }
 
-/// `q` over `store`, and in how many of its steps a list was read.
+/// `q` over `store`, and in how many of its steps a list was read and a
+/// predicate walked by object.
 fn run<S: TripleSource>(
     db: &Database,
     store: &S,
     q: &str,
     mode: StepLists,
     streaming: bool,
-) -> (Result<QueryResult, String>, u64) {
+) -> (Result<QueryResult, String>, [u64; 2]) {
     let _mode = step_lists_on_this_thread(mode);
     let _unforce = Unforce;
     force_streaming_on_this_thread(streaming);
@@ -275,22 +292,22 @@ fn run<S: TripleSource>(
         TopKOptions::NONE
     });
     let rows = ev.evaluate(&parse(q).unwrap()).map_err(|e| e.to_string());
-    (rows, ev.stats().step_lists)
+    (rows, [ev.stats().step_lists, ev.stats().step_walks])
 }
 
 /// Every query in every mode, over `store`, against the look-ups. Returns how
-/// many had rows and read a list ([`StepLists::Always`]), and how many read
-/// one by default.
+/// many had rows and read a list, and walked a predicate by object, first in
+/// the mode [`StepLists::Always`], then by default.
 fn check<S: TripleSource>(
     db: &Database,
     store: &S,
     state: &str,
     queries: &[String],
-) -> (usize, usize) {
-    let (mut listed, mut by_default) = (0, 0);
+) -> [[usize; 2]; 2] {
+    let mut counts = [[0; 2]; 2];
     for q in queries {
         let (reference, none) = run(db, store, q, StepLists::Off, false);
-        assert_eq!(none, 0, "{q}");
+        assert_eq!(none, [0, 0], "{q}");
         let some = match &reference {
             Ok(QueryResult::Select(rs)) => !rs.rows.is_empty(),
             other => panic!("{state}: {other:?}: {q}"),
@@ -300,23 +317,21 @@ fn check<S: TripleSource>(
             (StepLists::Always, false),
             (StepLists::Always, true),
         ] {
-            let (rows, lists) = run(db, store, q, mode, streaming);
+            let (rows, used) = run(db, store, q, mode, streaming);
             assert!(
                 rows == reference,
                 "{state}: {mode:?}, streaming {streaming} differs: {q}"
             );
-            if !streaming {
-                let n = usize::from(some && lists > 0);
-                if mode == StepLists::Auto {
-                    by_default += n;
-                } else {
-                    listed += n;
+            if !streaming && some {
+                let of_mode = &mut counts[usize::from(mode == StepLists::Auto)];
+                for (count, n) in of_mode.iter_mut().zip(used) {
+                    *count += usize::from(n > 0);
                 }
             }
         }
     }
-    eprintln!("{state}: lists in {listed} queries, by default in {by_default}");
-    (listed, by_default)
+    eprintln!("{state}: queries with [lists, walks]: {counts:?} (always, by default)");
+    counts
 }
 
 #[test]
@@ -332,13 +347,16 @@ fn pair_lists_give_the_rows_of_the_look_ups_on_every_layout() {
         let see = |db: &Database, state: &str, queries: &[String]| {
             check(db, db.backend(), &format!("{layout}, {state}"), queries)
         };
-        let (listed, by_default) = see(&db, "committed", &queries);
+        let [[listed, walked], by_default] = see(&db, "committed", &queries);
         assert!(listed > queries.len() / 3, "{listed} queries read a list");
         // (In memory each row is looked up.)
         if matches!(layout, "stream" | "rocksdb") {
-            assert!(by_default > queries.len() / 10, "{by_default} by default");
+            assert!(walked > queries.len() / 10, "{walked} queries walked");
+            let [lists, walks] = by_default;
+            assert!(lists > queries.len() / 10, "{lists} lists by default");
+            assert!(walks > queries.len() / 20, "{walks} walks by default");
         } else {
-            assert_eq!(by_default, 0, "{layout}: in memory");
+            assert_eq!((walked, by_default), (0, [0, 0]), "{layout}: in memory");
         }
         db.begin().unwrap();
         for u in &updates {
@@ -349,9 +367,10 @@ fn pair_lists_give_the_rows_of_the_look_ups_on_every_layout() {
         see(&db, "rolled back", &queries[..20]);
         if layout == "memory" {
             let shards = ShardedStore::from_triples(3, TripleSource::iter_all(db.backend()));
-            let (listed, by_default) = check(&db, &shards, "over shards", &queries);
+            let [[listed, _], by_default] = check(&db, &shards, "over shards", &queries);
             assert!(listed > queries.len() / 4, "{listed} queries read a list");
-            assert!(by_default > queries.len() / 10, "{by_default} by default");
+            assert!(by_default[0] > queries.len() / 10, "{by_default:?}");
+            assert_eq!(by_default[1], 0, "no walk by object");
         }
     }
 }

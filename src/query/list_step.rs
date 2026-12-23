@@ -27,8 +27,8 @@
 //! * It is 0 otherwise: the store is in memory, and rows are looked up.
 //! * There is none: the triples lie on shards, and a list is gathered from all
 //!   of them. So is the answer to each look-up, over the network a request to
-//!   every shard for each row anew. From [`MIN_SHARD_ROWS`] rows on the length
-//!   of the list is asked for, and it is weighed as one that has to be read.
+//!   every shard for each row anew. From [`MANY_ROWS`] rows on the length of
+//!   the list is asked for, and it is weighed as one that has to be read.
 //!
 //! The list is held for the time of the step, in place of any pairs of its
 //! own: nothing is collected from it, so what a step holds besides its rows is
@@ -39,6 +39,16 @@
 //! from it takes a search from the root of the index and, out of core, a page
 //! of its own: ten times as long and more ([`NEAR`], [`FAR`]).
 //!
+//! # By object
+//!
+//! Where `?o` is bound and `?s` is free, each row takes the subjects of its
+//! object, and a store that hands a predicate's triples out in the order of
+//! their objects ([`TripleSource::by_object`]) is walked: from one object to
+//! the next one up it goes on from where it is, and needs no list. That is so
+//! from [`MANY_ROWS`] rows on, for each row whose object is not before the one
+//! of a row above; the others are looked up, and so are all where `?s` has a
+//! candidate set, which may be shorter than an object's subjects.
+//!
 //! The streaming executor (`topk`) goes depth first, one row at a time, and
 //! keeps its look-ups; it gives the same sequence.
 
@@ -46,6 +56,7 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::*;
+use crate::store::ByObject;
 
 /// The fewest rows a list is asked for: fewer are looked up before the store
 /// has said what the list would cost.
@@ -67,11 +78,16 @@ const FAR: u64 = 8;
 const LIST_LIMIT: u64 = 1 << 27;
 
 /// The fewest rows for which a store over shards is asked how long the list
-/// is (a question to every shard, as each look-up is), and what a pair gathered
-/// from them costs in the unit of [`TripleSource::pair_list_cost`]: it is
-/// copied and sorted.
-const MIN_SHARD_ROWS: usize = 64;
-const GATHERED_PAIR: u64 = 20;
+/// is (a question to every shard, as each look-up is), and for which a walk by
+/// object is opened.
+const MANY_ROWS: usize = 64;
+
+/// What a pair gathered from shards costs in the unit of
+/// [`TripleSource::pair_list_cost`]: it is copied from its shard and sorted.
+/// Measured with 2 to 8 shards in one process, where a look-up of a subject far
+/// from the last one took as long as 8 to 18 pairs. Over the network it takes
+/// much longer; nothing tells the two apart.
+const GATHERED_PAIR: u64 = 64;
 
 /// The rows between two polls of the cancel flag where each row is a look-up,
 /// and the rows and pairs between two where none is.
@@ -82,14 +98,14 @@ const POLL: usize = 1024;
 /// the whole list.
 const STEPS: usize = 32;
 
-/// Whether steps read pair lists on this thread
+/// Whether steps read pair lists, or walk a predicate by object, on this thread
 /// ([`step_lists_on_this_thread`]). A test and benchmark hook, not an API.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepLists {
     /// Never: each row is looked up.
     Off,
-    /// Where a list costs less than the look-ups (the default).
+    /// Where that costs less than the look-ups (the default).
     Auto,
     /// Wherever the pattern allows it, on any store, at any cost.
     Always,
@@ -208,6 +224,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return next;
             }
         }
+        if let Some(walk) = self.walk_by_object(rows, plan, cands) {
+            self.bump(|s| s.step_walks += 1);
+            return self.extend_by_object(rows, plan, cands, checks, walk);
+        }
         let mut next = NewRows::new(self, checks);
         for (i, row) in rows.iter().enumerate() {
             // Once per batch of rows, so one huge step (a cross product)
@@ -291,6 +311,94 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         Some(next.finish())
     }
 
+    /// [`extend_rows`](Self::extend_rows) by `?s <p> ?o`, whose `?o` every row
+    /// binds and whose `?s` is free and has no candidate set, through `walk`,
+    /// the triples of `<p>` by object.
+    fn extend_by_object(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        checks: Option<Checks<'_>>,
+        mut walk: Box<dyn ByObject + '_>,
+    ) -> Option<Vec<Binding>> {
+        let mut next = NewRows::new(self, checks);
+        // The object the walk came to last, and its subjects: as many as the
+        // new rows of the first row that has it.
+        let (mut last, mut subjects) = (None, Vec::new());
+        let mut scanned = 0usize;
+        for (i, row) in rows.iter().enumerate() {
+            if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
+                return None;
+            }
+            let object = slot_known(&plan.o, row);
+            let Some(o) = object.filter(|_| object >= last) else {
+                // Behind the walk.
+                self.extend(row, plan, cands, &mut next.rows);
+                next.check();
+                continue;
+            };
+            if object != last {
+                last = object;
+                subjects.clear();
+                let mut from = Some((o, 0));
+                while let Some((found, s)) = from.and_then(|from| walk.seek(from)) {
+                    if found != o {
+                        break;
+                    }
+                    subjects.push(s);
+                    if subjects.len().is_multiple_of(POLL) && self.cancelled() {
+                        return None;
+                    }
+                    from = s.checked_add(1).map(|s| (o, s));
+                }
+            }
+            let before = next.rows.len();
+            for (i, &s) in subjects.iter().enumerate() {
+                if i % POLL == POLL - 1 && self.cancelled() {
+                    return None;
+                }
+                let mut new = row.clone();
+                if unify(&mut new, &plan.s, s) {
+                    next.rows.push(new);
+                }
+            }
+            scanned += subjects.len();
+            self.note_bindings(next.rows.len() - before);
+            next.check();
+        }
+        self.note_scanned(scanned);
+        Some(next.finish())
+    }
+
+    /// The triples of the predicate by object, if the step `plan` of `rows` is
+    /// to walk through them (see the module docs).
+    fn walk_by_object(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+    ) -> Option<Box<dyn ByObject + '_>> {
+        let (Slot::Var(s), &Slot::Const(p), Slot::Var(o)) = (&plan.s, &plan.p, &plan.o) else {
+            return None;
+        };
+        let few = match MODE.try_with(Cell::get).unwrap_or(StepLists::Auto) {
+            StepLists::Off => return None,
+            StepLists::Auto => MANY_ROWS,
+            StepLists::Always => 1,
+        };
+        let first = rows.first()?;
+        let mirrored = first[*o].is_some() && first[*s].is_none();
+        if !mirrored
+            || rows.len() < few
+            || plain_plans()
+            || slot_candidates(&plan.s, cands).is_some()
+        {
+            return None;
+        }
+        self.store.by_object(p)
+    }
+
     /// The predicate whose pair list is to be read for the step `plan` of
     /// `rows`; `None`: each row is looked up (see the module docs).
     fn list_to_read(&self, rows: &[Binding], plan: &PatPlan) -> Option<PredId> {
@@ -311,7 +419,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let cost = match self.store.pair_list_cost(p) {
             Some(0) => return self.dict.is_disk_backed().then_some(p),
             Some(cost) => cost,
-            None if rows.len() < MIN_SHARD_ROWS => return None,
+            None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
         (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)

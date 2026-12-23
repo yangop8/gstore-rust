@@ -127,6 +127,79 @@ impl TripleSource for Priced<'_> {
     }
 }
 
+/// A store that has its triples by object, and counts the look-ups of an
+/// object's subjects and the moves of its walks. Raises the flag, if there is
+/// one, at the 100th move.
+struct ByObjects<'c> {
+    store: &'c TripleStore,
+    lookups: Cell<u64>,
+    moves: Cell<u64>,
+    flag: Option<Arc<AtomicBool>>,
+}
+
+struct Walk<'c> {
+    of: &'c ByObjects<'c>,
+    triples: Vec<(u32, u32)>,
+    from: (u32, u32),
+}
+
+impl ByObject for Walk<'_> {
+    fn step_cost(&self) -> u64 {
+        1
+    }
+    fn seek_cost(&self) -> u64 {
+        1
+    }
+    fn seek(&mut self, from: (u32, u32)) -> Option<(u32, u32)> {
+        assert!(
+            from >= self.from,
+            "backwards from {:?}: {from:?}",
+            self.from
+        );
+        self.from = from;
+        add_one(&self.of.moves);
+        if let (100, Some(flag)) = (self.of.moves.get(), &self.of.flag) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let at = self.triples.partition_point(|&t| t < from);
+        self.triples.get(at).copied()
+    }
+}
+
+impl TripleSource for ByObjects<'_> {
+    forward! {
+        exists(s: u32, p: u32, o: u32) -> bool;
+        po_by_s(s: u32) -> Vec<(u32, u32)>;
+        o_by_sp(s: u32, p: u32) -> Vec<u32>;
+        p_by_so(s: u32, o: u32) -> Vec<u32>;
+        ps_by_o(o: u32) -> Vec<(u32, u32)>;
+        so_by_p(p: u32) -> Vec<(u32, u32)>;
+        subs_by_p(p: u32) -> Vec<u32>;
+        objs_by_p(p: u32) -> Vec<u32>;
+        subject_keys() -> Vec<u32>;
+        object_keys() -> Vec<u32>;
+        triple_count() -> u64;
+        distinct_subjects() -> usize;
+        distinct_objects() -> usize;
+        num_predicates() -> usize;
+        pred_card(p: u32) -> usize;
+        pred_distinct_subj(p: u32) -> usize;
+        pred_distinct_obj(p: u32) -> usize;
+        iter_all() -> Vec<IdTriple>;
+    }
+    fn s_by_po(&self, p: u32, o: u32) -> Vec<u32> {
+        add_one(&self.lookups);
+        TripleSource::s_by_po(self.store, p, o)
+    }
+    fn by_object(&self, p: u32) -> Option<Box<dyn ByObject + '_>> {
+        let pairs = TripleSource::so_by_p(self.store, p);
+        let mut triples: Vec<(u32, u32)> = pairs.into_iter().map(|(s, o)| (o, s)).collect();
+        triples.sort_unstable();
+        let (of, from) = (self, (0, 0));
+        Some(Box::new(Walk { of, triples, from }))
+    }
+}
+
 /// The predicate of all tests, and objects out of the way of the subjects.
 const P: PredId = 3;
 const OBJECTS: u32 = 1 << 20;
@@ -218,6 +291,7 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     // (The first row counts as far from the one before it.)
     let next = |cost: u64, far: u64| (cost - far).div_ceil(NEAR) as usize + 1;
     let (far, again) = (FAR * 64, cost / 5 * 2);
+    let gathered = u64::from(PAIRS) * GATHERED_PAIR;
     for (what, kind, apart, neighbours) in [
         ("in memory", MEMORY, never, never),
         ("a cached list", disk(0), MIN_ROWS, MIN_ROWS),
@@ -235,7 +309,12 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
             next(cost, FAR * 16),
         ),
         ("a list too long", disk(LIST_LIMIT + 1), never, never),
-        ("shards", shards, scattered(cost, far), next(cost, far)),
+        (
+            "shards",
+            shards,
+            scattered(gathered, far),
+            next(gathered, far),
+        ),
     ] {
         for (spread, least) in [(true, apart), (false, neighbours)] {
             // (7,919 is prime: every subject once, each far from the last.)
@@ -284,6 +363,81 @@ fn a_step_from_a_list_stops_when_cancelled() {
         let cut = go(&hubs, cached, &rows, StepLists::Auto, true);
         assert_eq!(cut.lists, 1, "{what}");
         assert!(cut.rows.is_none(), "{what}: the step ran to its end");
+    }
+}
+
+/// A step that finds the subjects of its rows' objects walks from object to
+/// object where they ascend, and looks up the ones behind it: the rows are the
+/// ones of the look-ups. Not for few rows, and not where the subjects have a
+/// candidate set. It polls the cancel flag, among many rows and in one object.
+#[test]
+fn a_walk_by_object_follows_the_rows_that_ascend() {
+    // Object o has o % 4 subjects; the last one has many.
+    let (last, hub) = (OBJECTS + 1000, 5000);
+    let store = store(
+        (0..1000)
+            .flat_map(|o| (0..o % 4).map(move |s| (s * 7 + o, o)))
+            .chain((0..hub).map(|s| (s, 1000))),
+    );
+    let dict = Dictionary::new();
+    let plan = PatPlan {
+        s: Slot::Var(1),
+        p: Slot::Const(P),
+        o: Slot::Var(0),
+    };
+    let go = |objects: &[u32], cands: &Candidates, mode: StepLists, cancel: bool| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let priced = ByObjects {
+            store: &store,
+            lookups: Cell::new(0),
+            moves: Cell::new(0),
+            flag: cancel.then(|| Arc::clone(&flag)),
+        };
+        let ev = Evaluator::new(&dict, &priced).with_cancel(flag);
+        let _mode = step_lists_on_this_thread(mode);
+        let rows = ev.extend_rows(&rows(objects.iter().copied()), &plan, cands, None);
+        let walks = ev.stats().step_walks;
+        (rows, walks, priced.lookups.get(), priced.moves.get())
+    };
+    let free = Candidates::default();
+    let few: Candidates = [(1, vec![3, 10, 24])].into_iter().collect();
+    let up: Vec<u32> = (0..200).map(|i| OBJECTS + i * 3).collect();
+    let twice: Vec<u32> = up.iter().flat_map(|&o| [o, o]).collect();
+    let down: Vec<u32> = up.iter().rev().copied().collect();
+    let mut dips = up.clone();
+    dips[50] = OBJECTS + 7;
+    dips[199] = OBJECTS + 7;
+    let n = up.len() as u64;
+    for (what, objects, cands, walks, lookups) in [
+        ("up", &up[..], &free, 1, 0),
+        ("each twice", &twice, &free, 1, 0),
+        ("two go back", &dips, &free, 1, 2),
+        ("down", &down, &free, 1, n - 1),
+        ("up, just enough", &up[..MANY_ROWS], &free, 1, 0),
+        (
+            "too few",
+            &up[..MANY_ROWS - 1],
+            &free,
+            0,
+            MANY_ROWS as u64 - 1,
+        ),
+        ("candidates", &up, &few, 0, n),
+    ] {
+        let off = go(objects, cands, StepLists::Off, false);
+        assert_eq!((off.1, off.2), (0, objects.len() as u64), "{what}");
+        let auto = go(objects, cands, StepLists::Auto, false);
+        assert_eq!((auto.1, auto.2), (walks, lookups), "{what}");
+        assert!(auto.0.is_some() && auto.0 == off.0, "{what}");
+    }
+    // The flag goes up at the 100th move.
+    let long: Vec<u32> = (0..1000).map(|o| OBJECTS + o).collect();
+    let hubs = vec![last; MANY_ROWS];
+    for (what, objects, most) in [("rows", &long, 400), ("one object", &hubs, 1200)] {
+        let whole = go(objects, &free, StepLists::Auto, false);
+        assert!(whole.0.is_some() && whole.3 > 2000, "{what}: {}", whole.3);
+        let cut = go(objects, &free, StepLists::Auto, true);
+        assert!(cut.0.is_none(), "{what}: the step ran to its end");
+        assert!(cut.3 < most, "{what}: {} moves", cut.3);
     }
 }
 
