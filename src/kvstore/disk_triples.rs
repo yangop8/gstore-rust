@@ -81,7 +81,7 @@ use crate::store::{
 
 use super::list_cache::{pair_list, CachedList, ListCache, ListKey, Listed, LIST_CACHE_MIN_LEN};
 use super::pager::{FailureFlag, Pager};
-use super::store::{DiskStore, WalkEnd, PAIR_READ_COST, TRIPLE_PASS};
+use super::store::{DiskStore, WalkEnd, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -1926,6 +1926,7 @@ fn disk_triples_are_send_and_sync() {
 #[cfg(test)]
 mod tests {
     use super::super::list_cache::{LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD};
+    use super::super::store::PAIR_READ_COST;
     use super::*;
     use crate::store::list_account::PAIR_READ_AGAIN_COST;
     use crate::store::read_scope::ReadScope;
