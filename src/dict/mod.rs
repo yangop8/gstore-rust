@@ -1479,8 +1479,7 @@ impl Dictionary {
     /// `ent[i]` is entity `i`, `lit[i]` literal `LITERAL_FIRST_ID + i`,
     /// `pred[i]` predicate `i`; `None` is a hole. Holes become free ids
     /// (reused lowest first), trailing holes are dropped, and a term listed
-    /// twice in one space is refused. The loader of every layout that keeps
-    /// ids with gaps (RocksDB's `dict` CF, a `kvstore.kv` with freed ids).
+    /// twice in one space is refused.
     pub fn from_slots<S: AsRef<str>>(
         ent: Vec<Option<S>>,
         lit: Vec<Option<S>>,
@@ -1494,7 +1493,8 @@ impl Dictionary {
     }
 
     /// [`from_slots`](Self::from_slots) of strings in the form the dictionary
-    /// keeps them in: nothing is copied.
+    /// keeps them in: nothing is copied. The loader of every layout that keeps
+    /// ids with gaps (RocksDB's `dict` CF, a `kvstore.kv` with freed ids).
     pub(crate) fn from_shared(
         ent: Vec<Option<Arc<str>>>,
         lit: Vec<Option<Arc<str>>>,
