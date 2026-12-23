@@ -50,7 +50,7 @@
 //! * from an index of the **subjects with their counts**, where the store
 //!   has one ([`TripleSource::subject_runs`]) and the objects do not matter:
 //!   it, too, says which subject comes next, and nothing is read whole;
-//! * by a **lookup** per subject reached (`count_o_by_sp`, `o_by_sp`, or an
+//! * by a **lookup** per subject reached (its objects by `o_by_sp`, or an
 //!   `exists` per value of a shared object), charged [`LOOKUP_COST`] list
 //!   entries each. The first pattern asked hears of every subject of the
 //!   walk, and the one after it of those the first one has. Where their

@@ -55,11 +55,11 @@
 //!
 //! The rule takes the `OPTIONAL`s off the end of the WHERE clause one at a
 //! time until one does not qualify; what is left is counted from the store
-//! when it is one triple pattern or a star (below), else streamed. Conditions on the query are
-//! checked before any statistic is read, and what a statistic costs before
-//! it is read: a few solutions of `L` are looked up faster than a list is
-//! gathered from shards. An `OPTIONAL` with a `FILTER` stays, and so does one
-//! that binds a variable that occurs anywhere else.
+//! when it is one triple pattern or a star (below), else streamed.
+//! Conditions on the query are checked before any statistic is read, and what
+//! a statistic costs before it is read: a few solutions of `L` are looked up
+//! faster than a list is gathered from shards. An `OPTIONAL` with a `FILTER`
+//! stays, and so does one that binds a variable that occurs anywhere else.
 //!
 //! When every count is `DISTINCT`, an `OPTIONAL` of one pattern whose own
 //! variable is not counted changes none of them, however often it matches: it

@@ -20,9 +20,12 @@
   list where the store holds it (in memory, or cached by the on-disk store),
   from an index of its subjects with their counts where the store has one
   (RocksDB, new) and the objects do not matter, and otherwise by a lookup per
-  subject — or its list is read first, when the lookups would cost, or have
-  cost, as much. The lists read for one count are bounded (about 16 million
-  pairs, 128 MiB, on disk). Two predicates that share hardly a subject cost a
+  subject — or its list is read, at once when the known number of lookups
+  would cost more, else when they have cost as much. The on-disk store asks
+  the full price of a list the first time, and less than half of it from the
+  second query on (until the store changes) if its list cache will keep it.
+  The lists read for one count are bounded (about 7 million pairs, 54 MiB, on
+  disk). Two predicates that share hardly a subject cost a
   few binary searches, or index seeks, when their subjects lie apart in the
   id order; where they are interleaved the walk visits each subject of the
   smaller one.
@@ -32,9 +35,6 @@
 - No order changes. The plan a counted star would have had is still the plan
   of a later BGP with the same patterns in the same query (it decides the
   order of that one's solutions).
-- The number of entries under a key prefix (`BTree::count_prefix`, the
-  on-disk store's `count_o_by_sp` and its like) looks for the end of the run
-  from its start instead of in the whole leaf.
 - A damaged page that such a count used to read, and no longer reads, no
   longer fails that query (as for the counts of one pattern).
 - In a transaction, the on-disk store takes the pair list of a predicate the
