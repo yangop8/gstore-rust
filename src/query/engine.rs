@@ -208,10 +208,10 @@ use crate::model::{Term, Triple};
 use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
-use crate::store::read_scope::note_read_error;
-use crate::store::{TripleSource, TripleStore};
+use crate::store::read_scope::{self, note_read_error};
+use crate::store::{IdVisitor, TripleSource, TripleStore};
 
-use super::candidates::{self, Candidates};
+use super::candidates::{self, Candidates, MergeCursor};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
@@ -286,6 +286,14 @@ mod filter_push;
 #[doc(hidden)]
 pub use filter_push::{filter_pushdown_on_this_thread, FilterPushdown, FilterPushdownGuard};
 use filter_push::{BgpFilter, Schedule};
+
+// Value sets: the values a pushed FILTER admits for a variable, found before
+// the BGP runs, cut the candidate sets its plan starts from. A child module so
+// it can drive the private BGP machinery.
+#[path = "value_sets.rs"]
+mod value_sets;
+#[doc(hidden)]
+pub use value_sets::{value_sets_on_this_thread, ValueSets, ValueSetsGuard};
 
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -404,13 +412,29 @@ impl SeedOccurrences {
 }
 
 /// Keep the members of `set` that `members` holds (both sorted, distinct):
-/// a binary search per member of a set much smaller than `members`, else
-/// one merge pass over both.
+/// a binary search per member of the one that is much smaller than the other,
+/// else one merge pass over both.
 fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     let (n, m) = (set.len(), members.len());
-    let log_m = (usize::BITS - m.leading_zeros()) as usize;
-    if n.saturating_mul(log_m) < n + m {
+    let searches = |of: usize, among: usize| {
+        let depth = (usize::BITS - among.leading_zeros()) as usize;
+        of < among && of.saturating_mul(depth) < n + m
+    };
+    if searches(n, m) {
         set.retain(|x| members.binary_search(x).is_ok());
+        return;
+    }
+    if searches(m, n) {
+        // The members found so far take the places before `kept`; what may
+        // still be found lies behind them, in order.
+        let mut kept = 0;
+        for &x in members {
+            if set[kept..].binary_search(&x).is_ok() {
+                set[kept] = x;
+                kept += 1;
+            }
+        }
+        set.truncate(kept);
         return;
     }
     let mut j = 0;
@@ -993,8 +1017,22 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// computed matters (`ASK`, `EXISTS`, a qualifying `SELECT DISTINCT`):
     /// then a property path hands each `(start, end)` pair out once,
     /// whatever its number of routes. Shared with `GRAPH` sub-evaluators;
-    /// a sub-`SELECT` decides for itself (see [`PathSetMode`]).
+    /// a sub-`SELECT` decides for itself (see [`ModeGuard`]).
     path_sets: Rc<std::cell::Cell<bool>>,
+    /// The caller of the streaming executor may stop early: after how many
+    /// solutions at the soonest (`ASK`, `EXISTS`: the first; `LIMIT` without
+    /// `ORDER BY`: the last it returns). `None`: it reads every solution.
+    /// Work that pays only when all of them are read — reading a whole list
+    /// where lookups would do, preparing a restriction — is kept small for
+    /// a caller that may stop. Set with [`wanting`](Self::wanting) by whoever
+    /// consumes the solutions; what is evaluated in full before the first
+    /// solution goes out (the materializing operators) does not look at it,
+    /// and a sub-`SELECT` decides for itself. Shared with `GRAPH`
+    /// sub-evaluators.
+    wanted: Rc<std::cell::Cell<Option<usize>>>,
+    /// What turning FILTERs into value sets has cost this query (module
+    /// `value_sets`). Shared with `GRAPH` sub-evaluators.
+    value_sets: Rc<value_sets::ValueSetAccount>,
 }
 
 /// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
@@ -1322,6 +1360,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: PATH_MAX_DUPLICATES,
             path_duplicates: Rc::default(),
             path_sets: Rc::default(),
+            wanted: Rc::default(),
+            value_sets: Rc::default(),
         }
     }
 
@@ -1663,6 +1703,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.note_settings();
         let _probes = self.count_join_probes();
         self.ctx.begin_execution();
+        self.value_sets.begin_execution();
         self.check_cancel()?;
         self.check_calls(query)?;
         let result = match query {
@@ -1861,6 +1902,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.note_settings();
         let _probes = self.count_join_probes();
         self.ctx.begin_execution();
+        self.value_sets.begin_execution();
         self.check_pattern_calls(pattern)?;
         let layout = VarLayout::build(pattern);
         let sols = self.eval_pattern(pattern, &layout);
@@ -2096,6 +2138,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // does; the guard restores the enclosing mode).
         let _path_sets =
             self.path_set_mode(self.select_wants_path_sets(q, has_agg, !gfns.is_empty()));
+        // Its solutions are read to the end unless a fast path below says
+        // otherwise, wherever a sub-SELECT stands.
+        let _all = self.wanting(None);
         // A trailing `VALUES` block joins the solutions before the SELECT
         // expressions, ORDER BY and projection (§18.2.4.3): without grouping
         // that is a join with the WHERE pattern; after grouping it joins the
@@ -3373,11 +3418,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Make the solutions computed while the returned guard lives handed
     /// out by path pair (`sets`) or by route (see [`PathSetMode`]).
-    fn path_set_mode(&self, sets: bool) -> PathSetMode {
-        PathSetMode {
-            prev: self.path_sets.replace(sets),
-            cell: Rc::clone(&self.path_sets),
-        }
+    fn path_set_mode(&self, sets: bool) -> ModeGuard<bool> {
+        ModeGuard::set(&self.path_sets, sets)
+    }
+
+    /// Say how many of the solutions streamed while the returned guard lives
+    /// are wanted before their reader may stop, `None` for all of them (the
+    /// one flag "the caller may stop early", see the field `wanted`).
+    fn wanting(&self, solutions: Option<usize>) -> ModeGuard<Option<usize>> {
+        ModeGuard::set(&self.wanted, solutions)
+    }
+
+    /// After how many solutions the reader of the streamed solutions may
+    /// stop; `None`: it reads all of them ([`wanting`](Self::wanting)).
+    fn wanted(&self) -> Option<usize> {
+        self.wanted.get()
     }
 
     /// Whether the solutions of SELECT `q` only matter as distinct rows, so
@@ -3881,6 +3936,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: self.path_max_duplicates,
             path_duplicates: Rc::clone(&self.path_duplicates),
             path_sets: Rc::clone(&self.path_sets),
+            wanted: Rc::clone(&self.wanted),
+            value_sets: Rc::clone(&self.value_sets),
         }
     }
 
@@ -4418,7 +4475,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         filter: Option<&BgpFilter<'_>>,
     ) -> Vec<Binding> {
-        let (plans, candidates, plan) = match prepared {
+        let (plans, candidates, plan, known) = match prepared {
             PreparedBgp::Empty => return Vec::new(),
             PreparedBgp::Identity => {
                 let identity = Binding::unbound(layout.len());
@@ -4428,7 +4485,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 return vec![identity];
             }
-            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec),
+            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec, p.known),
         };
 
         // A mixed variable in predicate position (see `VarLayout::pred_alias`)
@@ -4448,7 +4505,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         let sched = filter
             .filter(|f| !f.is_inert())
-            .map(|f| f.schedule(&plans, &plan, layout));
+            .map(|f| f.schedule(&plans, &plan, &known, layout));
         if let Some(tree) = &plan.tree {
             // Bushy execution: build each side independently, then hash-join.
             let (sols, _vars) =
@@ -4656,6 +4713,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             plans,
             cands: candidates,
             exec: plan,
+            known: Vec::new(),
         })
     }
 
@@ -5330,159 +5388,353 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let s_cands = slot_candidates(&plan.s, cands);
         let o_cands = slot_candidates(&plan.o, cands);
         // The scan polls the cancel flag (review robust#5): the caller turns
-        // the cut-short output into Cancelled.
-        let _ = self.scan_candidates(binding, plan, s_cands, o_cands, &mut |s, p, o| {
-            // VS-tree filter: an entity variable's value must be a candidate.
-            if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
-                let mut nb = binding.clone();
-                if unify(&mut nb, &plan.s, s)
-                    && unify(&mut nb, &plan.p, p)
-                    && unify(&mut nb, &plan.o, o)
-                {
-                    out.push(nb);
-                }
+        // the cut-short output into Cancelled. It hands out candidates only,
+        // and is read to its end here.
+        let _ = self.scan_candidates(binding, plan, s_cands, o_cands, None, &mut |s, p, o| {
+            let mut nb = binding.clone();
+            if unify(&mut nb, &plan.s, s)
+                && unify(&mut nb, &plan.p, p)
+                && unify(&mut nb, &plan.o, o)
+            {
+                out.push(nb);
             }
             ControlFlow::Continue(())
         });
         self.note_bindings(out.len() - before);
     }
 
-    /// The triples of [`candidate_triples`](Self::candidate_triples), handed
-    /// to `f` one at a time until it breaks (`Break` then), for a caller
-    /// that keeps only triples whose subject is in `s_cands` and object in
-    /// `o_cands` (`None` = unconstrained): a predicate scan (`? p ?`) whose
-    /// subject or object variable has a candidate set much smaller than the
-    /// predicate is answered by looking each candidate up instead of
-    /// scanning the predicate, and so is the all-variable scan (`? ? ?`)
-    /// against the whole store. Exactly the scanned triples that pass the
-    /// candidate filter are handed out (possibly with others the caller then
-    /// drops), in the same order (`(s, o)` for a predicate scan, `(p, s, o)`
-    /// for the whole store), so solutions and their order are unchanged.
+    /// The triples of [`candidate_triples`](Self::candidate_triples) whose
+    /// subject is in `s_cands` and whose object is in `o_cands` (`None` =
+    /// unconstrained), in the same order, handed to `f` one at a time until
+    /// it breaks (`Break` then). How they are found depends on the sets
+    /// (ascending, as the store's lists are); what is handed out does not:
+    ///
+    /// * The variable of a pattern whose other two positions are constants
+    ///   (`?v p o`, `s p ?v`) had its set cut by that very list
+    ///   (`candidates::generate_noting`; whatever refines a set afterwards
+    ///   only removes members), so the set's members are the matches: no
+    ///   list is read and no triple looked up. Only such a set may be passed
+    ///   with such a pattern.
+    /// * A predicate scan (`? p ?`) is answered by looking each candidate up
+    ///   when they are few against the predicate's triples, and so is an
+    ///   all-variable scan (`? ? ?`) against the whole store. For subjects of
+    ///   a predicate "few" depends on `wanted`: a caller that reads the scan
+    ///   to its end (`None`) looks up at most one subject per
+    ///   [`scan_per_lookup`](TripleSource::scan_per_lookup) triples (beyond
+    ///   that, merging the predicate's list with the set costs less), one that
+    ///   may stop after fewer solutions than the predicate has triples up to
+    ///   one per [`CANDIDATE_LOOKUP_FACTOR`]: a store may have to read a whole
+    ///   predicate before its first triple. Where few subjects and few objects
+    ///   are candidates, a caller of the first kind gets the objects' lists if
+    ///   these are short ([`lists_are_short`](Self::lists_are_short)): the
+    ///   subjects may well have been made of them (`query::value_sets`).
+    /// * A list ascending in a variable with a set is merged with the set,
+    ///   and left at the set's last member.
+    /// * Any other triple is tested against the sets.
     ///
     /// The store is read through its lazy scans
     /// ([`TripleSource::for_each_triple`] and the other `for_each_*`), so a
     /// caller that stops early (the streaming executor of `ASK`, `EXISTS`,
     /// `LIMIT`) reads only as far as it went; and the cancel flag is polled
-    /// after every [`SCAN_POLL`]-th triple handed out (and every
-    /// [`SCAN_POLL`]-th candidate a restricted all-variable scan looks up),
-    /// so even one unbounded scan stops soon after a cancel (`Break`; the
-    /// caller reports it).
+    /// at every [`SCAN_POLL`]-th triple or candidate looked at, handed out
+    /// or not, so even one unbounded scan stops soon after a cancel
+    /// (`Break`; the caller reports it).
     pub(super) fn scan_candidates(
         &self,
         binding: &Binding,
         plan: &PatPlan,
         s_cands: Option<&[u32]>,
         o_cands: Option<&[u32]>,
+        wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let mut handed = 0usize;
-        let f = &mut |s: u32, p: PredId, o: u32| {
-            f(s, p, o)?;
-            handed += 1;
-            if handed.is_multiple_of(SCAN_POLL) && self.cancelled() {
+        let looked_at = std::cell::Cell::new(0usize);
+        let step = || {
+            looked_at.set(looked_at.get() + 1);
+            if looked_at.get().is_multiple_of(SCAN_POLL) && self.cancelled() {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         };
+        let flow = self.scan_candidates_with(binding, plan, s_cands, o_cands, wanted, &step, f);
+        self.note_scanned(looked_at.get());
+        flow
+    }
+
+    /// Whether reading the subjects of `objects` under `p` costs less than
+    /// looking `subjects` subjects up: few lists, of few entries together. The
+    /// store counts no further than that; one that does not count within a
+    /// bound (over shards) says no. `Break`: `step` did.
+    fn lists_are_short(
+        &self,
+        p: PredId,
+        objects: &[u32],
+        subjects: usize,
+        step: &dyn Fn() -> ControlFlow<()>,
+    ) -> ControlFlow<(), bool> {
+        /// Entries read and sorted, or a fraction of a count and a list, in
+        /// the time of a lookup.
+        const PER_LOOKUP: usize = 4;
+        if objects.len().saturating_mul(PER_LOOKUP) > subjects {
+            return ControlFlow::Continue(false);
+        }
+        let mut left = subjects.saturating_mul(PER_LOOKUP) as u64;
+        for &o in objects {
+            step()?;
+            match self.store.count_s_by_po_within(p, o, left) {
+                Some(n) if n <= left => left -= n,
+                _ => return ControlFlow::Continue(false),
+            }
+        }
+        ControlFlow::Continue(true)
+    }
+
+    /// [`scan_candidates`](Self::scan_candidates), calling `step` before each
+    /// triple and each candidate it looks at.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_candidates_with(
+        &self,
+        binding: &Binding,
+        plan: &PatPlan,
+        s_cands: Option<&[u32]>,
+        o_cands: Option<&[u32]>,
+        wanted: Option<usize>,
+        step: &dyn Fn() -> ControlFlow<()>,
+        f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        const DONE: ControlFlow<()> = ControlFlow::Continue(());
+        if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
+            return self.scan_triples(binding, plan, &mut |s, p, o| {
+                step()?;
+                if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
+                    f(s, p, o)?;
+                }
+                DONE
+            });
+        }
+        // The set's members are the matches of a constant edge.
+        let edge = |s: u32, p: PredId, o: u32| {
+            debug_assert!(
+                read_scope::true_on_read_error(|| self.store.exists(s, p, o)),
+                "a candidate that a constant edge of its variable does not allow"
+            );
+            (s, p, o)
+        };
+        match (&plan.s, &plan.p, &plan.o) {
+            (Slot::Var(v), &Slot::Const(p), &Slot::Const(o)) => {
+                if let Some(set) = s_cands {
+                    let Some(s) = binding[*v] else {
+                        for &s in set {
+                            step()?;
+                            let (s, p, o) = edge(s, p, o);
+                            f(s, p, o)?;
+                        }
+                        return DONE;
+                    };
+                    if !in_candidates(s_cands, s) {
+                        return DONE;
+                    }
+                    let (s, p, o) = edge(s, p, o);
+                    return f(s, p, o);
+                }
+            }
+            (&Slot::Const(s), &Slot::Const(p), Slot::Var(v)) => {
+                if let Some(set) = o_cands {
+                    let Some(o) = binding[*v] else {
+                        for &o in set {
+                            step()?;
+                            let (s, p, o) = edge(s, p, o);
+                            f(s, p, o)?;
+                        }
+                        return DONE;
+                    };
+                    if !in_candidates(o_cands, o) {
+                        return DONE;
+                    }
+                    let (s, p, o) = edge(s, p, o);
+                    return f(s, p, o);
+                }
+            }
+            _ => {}
+        }
         let known = (
             slot_known(&plan.s, binding),
             slot_known(&plan.p, binding),
             slot_known(&plan.o, binding),
         );
-        // One constant end and a variable end with few candidates: test each
-        // candidate (ascending) instead of reading the list — the same
-        // triples in the same (ascending) order, the list filtered by the
-        // candidates. "Few": a lookup per candidate (`LOOKUP_COST` list
-        // entries each) costs less than the predicate's average list. Only
-        // for an end that is a constant of the pattern: then the variable is
-        // unbound once per scan, not once per row of an outer binding.
-        match (known, &plan.s, &plan.o) {
-            _ if plain_plans() => {}
-            ((None, Some(p), Some(o)), _, Slot::Const(_)) if s_cands.is_some() => {
-                let avg = self.store.pred_card(p) / self.store.pred_distinct_obj(p).max(1);
-                if let Some(subjects) = s_cands.filter(|c| few_candidates(c.len(), avg)) {
+        match known {
+            // One end is known: the other's list, ascending. With a constant
+            // end (and a predicate the outer rows bind, else it was answered
+            // above) few candidates are looked up instead: they are the same
+            // for every row, and each row would read a list.
+            (None, Some(p), Some(o)) => {
+                // (The statistics are not asked for each outer row: a store over
+                // shards gathers the predicate's objects for them.)
+                let few = |c: &&[u32]| {
+                    matches!(plan.o, Slot::Const(_)) && {
+                        let avg = self.store.pred_card(p) / self.store.pred_distinct_obj(p).max(1);
+                        few_candidates(c.len(), avg)
+                    }
+                };
+                if let Some(subjects) = s_cands.filter(few) {
                     for &s in subjects {
+                        step()?;
                         if self.store.exists(s, p, o) {
                             f(s, p, o)?;
                         }
                     }
-                    return ControlFlow::Continue(());
+                    return DONE;
                 }
+                let list = |visit: &mut IdVisitor<'_>| self.store.for_each_s_by_po(p, o, visit);
+                merge_list((o, o_cands), s_cands, list, step, &mut |s| f(s, p, o))
             }
-            ((Some(s), Some(p), None), Slot::Const(_), _) if o_cands.is_some() => {
-                let avg = self.store.pred_card(p) / self.store.pred_distinct_subj(p).max(1);
-                if let Some(objects) = o_cands.filter(|c| few_candidates(c.len(), avg)) {
+            (Some(s), Some(p), None) => {
+                let few = |c: &&[u32]| {
+                    matches!(plan.s, Slot::Const(_)) && {
+                        let avg = self.store.pred_card(p) / self.store.pred_distinct_subj(p).max(1);
+                        few_candidates(c.len(), avg)
+                    }
+                };
+                if let Some(objects) = o_cands.filter(few) {
                     for &o in objects {
+                        step()?;
                         if self.store.exists(s, p, o) {
                             f(s, p, o)?;
                         }
                     }
-                    return ControlFlow::Continue(());
+                    return DONE;
+                }
+                let list = |visit: &mut IdVisitor<'_>| self.store.for_each_o_by_sp(s, p, visit);
+                merge_list((s, s_cands), o_cands, list, step, &mut |o| f(s, p, o))
+            }
+            (None, Some(p), None) => {
+                let card = self.store.pred_card(p);
+                let reads_all = !wanted.is_some_and(|n| n < card);
+                let per_subject = if reads_all {
+                    self.store.scan_per_lookup()
+                } else {
+                    CANDIDATE_LOOKUP_FACTOR
+                };
+                let few = |c: &[u32], factor: usize| c.len().saturating_mul(factor) < card;
+                let few_objects = o_cands.filter(|c| few(c, CANDIDATE_LOOKUP_FACTOR));
+                let mut few_subjects = s_cands.filter(|c| few(c, per_subject));
+                if let (true, Some(subjects), Some(objects)) =
+                    (reads_all, few_subjects, few_objects)
+                {
+                    if self.lists_are_short(p, objects, subjects.len(), step)? {
+                        few_subjects = None;
+                    }
+                }
+                if let Some(subjects) = few_subjects {
+                    // Ascending subjects, each with its ascending objects: the
+                    // `(s, o)` order of `so_by_p`.
+                    for &s in subjects {
+                        step()?;
+                        self.store.for_each_o_by_sp(s, p, &mut |o| {
+                            step()?;
+                            if in_candidates(o_cands, o) {
+                                f(s, p, o)?;
+                            }
+                            DONE
+                        })?;
+                    }
+                    return DONE;
+                }
+                if let Some(objects) = few_objects {
+                    let mut out = Vec::new();
+                    for &o in objects {
+                        step()?;
+                        let list =
+                            |visit: &mut IdVisitor<'_>| self.store.for_each_s_by_po(p, o, visit);
+                        merge_list((o, None), s_cands, list, step, &mut |s| {
+                            out.push((s, o));
+                            DONE
+                        })?;
+                    }
+                    // Back into `so_by_p`'s `(s, o)` order.
+                    out.sort_unstable();
+                    for (s, o) in out {
+                        step()?;
+                        f(s, p, o)?;
+                    }
+                    return DONE;
+                }
+                let mut subjects = s_cands.map(MergeCursor::new);
+                let mut past_last = false;
+                let flow = self.store.for_each_so_by_p(p, &mut |s, o| {
+                    step()?;
+                    match subjects.as_mut().map_or(Some(true), |c| c.seek(s)) {
+                        Some(true) if in_candidates(o_cands, o) => f(s, p, o)?,
+                        Some(_) => {}
+                        None => {
+                            past_last = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    DONE
+                });
+                if past_last {
+                    DONE
+                } else {
+                    flow
                 }
             }
-            _ => {}
-        }
-        if let (None, Some(p), None) = known {
-            let card = self.store.pred_card(p);
-            let small = |c: &[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < card;
-            if let Some(subjects) = s_cands.filter(|c| small(c)) {
-                // Ascending subjects, each with its ascending objects: the
-                // `(s, o)` order of `so_by_p`.
-                for &s in subjects {
-                    self.store.for_each_o_by_sp(s, p, &mut |o| f(s, p, o))?;
-                }
-                return ControlFlow::Continue(());
-            }
-            if let Some(objects) = o_cands.filter(|c| small(c)) {
+            (None, None, None) => {
+                // `?s ?p ?o` with few subject (or object) candidates — a
+                // restricted all-variable pattern such as `OPTIONAL { ?m ?p ?o }`:
+                // each candidate's triples, sorted back into `iter_all`'s
+                // `(p, s, o)` order, instead of reading every triple of the store
+                // and filtering them (round-1 review of sip-join: 260 ms and
+                // 317 MiB for one candidate on 27.7 M triples). Without candidates
+                // the store's `triple_count` is not asked for: on a cluster it is
+                // a call to every shard.
+                let total = usize::try_from(self.store.triple_count()).unwrap_or(usize::MAX);
+                let few = |c: &&[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < total;
                 let mut out = Vec::new();
-                for &o in objects {
-                    out.extend(self.store.s_by_po(p, o).into_iter().map(|s| (s, o)));
+                if let Some(subjects) = s_cands.filter(few) {
+                    for &s in subjects {
+                        step()?;
+                        for (p, o) in self.store.po_by_s(s) {
+                            step()?;
+                            if in_candidates(o_cands, o) {
+                                out.push((s, p, o));
+                            }
+                        }
+                    }
+                } else if let Some(objects) = o_cands.filter(few) {
+                    for &o in objects {
+                        step()?;
+                        for (p, s) in self.store.ps_by_o(o) {
+                            step()?;
+                            if in_candidates(s_cands, s) {
+                                out.push((s, p, o));
+                            }
+                        }
+                    }
+                } else {
+                    return self.store.for_each_triple(&mut |t| {
+                        step()?;
+                        if in_candidates(s_cands, t.sub) && in_candidates(o_cands, t.obj) {
+                            f(t.sub, t.pred, t.obj)?;
+                        }
+                        DONE
+                    });
                 }
-                // Back into `so_by_p`'s `(s, o)` order.
-                out.sort_unstable();
-                for (s, o) in out {
+                out.sort_unstable_by_key(|&(s, p, o)| (p, s, o));
+                for (s, p, o) in out {
+                    step()?;
                     f(s, p, o)?;
                 }
-                return ControlFlow::Continue(());
+                DONE
             }
-        }
-        if matches!(known, (None, None, None)) && (s_cands.is_some() || o_cands.is_some()) {
-            // `?s ?p ?o` with few subject (or object) candidates — a
-            // restricted all-variable pattern such as `OPTIONAL { ?m ?p ?o }`:
-            // each candidate's triples, sorted back into `iter_all`'s
-            // `(p, s, o)` order, instead of reading every triple of the store
-            // and filtering them (round-1 review of sip-join: 260 ms and
-            // 317 MiB for one candidate on 27.7 M triples). Without candidates
-            // the store's `triple_count` is not asked for: on a cluster it is
-            // a call to every shard.
-            let total = usize::try_from(self.store.triple_count()).unwrap_or(usize::MAX);
-            let small = |c: &[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < total;
-            let mut out = Vec::new();
-            if let Some(subjects) = s_cands.filter(|c| small(c)) {
-                for (i, &s) in subjects.iter().enumerate() {
-                    if (i + 1).is_multiple_of(SCAN_POLL) && self.cancelled() {
-                        // Reported by the caller's `check_cancel`.
-                        return ControlFlow::Break(());
-                    }
-                    out.extend(self.store.po_by_s(s).into_iter().map(|(p, o)| (s, p, o)));
+            _ => self.scan_triples(binding, plan, &mut |s, p, o| {
+                step()?;
+                if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
+                    f(s, p, o)?;
                 }
-            } else if let Some(objects) = o_cands.filter(|c| small(c)) {
-                for (i, &o) in objects.iter().enumerate() {
-                    if (i + 1).is_multiple_of(SCAN_POLL) && self.cancelled() {
-                        return ControlFlow::Break(());
-                    }
-                    out.extend(self.store.ps_by_o(o).into_iter().map(|(p, s)| (s, p, o)));
-                }
-            } else {
-                return self.scan_triples(binding, plan, f);
-            }
-            out.sort_unstable_by_key(|&(s, p, o)| (p, s, o));
-            for (s, p, o) in out {
-                f(s, p, o)?;
-            }
-            return ControlFlow::Continue(());
+                DONE
+            }),
         }
-        self.scan_triples(binding, plan, f)
     }
 
     /// The `(s, p, o)` triples that may extend `binding` by `plan`, in the
@@ -8546,15 +8798,24 @@ type CountedPairs = Vec<((u32, u32), u64)>;
 /// [`CountedPairs`] shared by a memo's users.
 type PathPairs = Rc<CountedPairs>;
 
-/// While it lives, the solutions an evaluator computes hand each property
-/// path pair out once ([`Evaluator::path_set_mode`]); dropping it restores
-/// the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
-struct PathSetMode {
-    cell: Rc<std::cell::Cell<bool>>,
-    prev: bool,
+/// While it lives, an evaluator computes solutions in the mode it set
+/// ([`Evaluator::path_set_mode`], [`Evaluator::wanting`]); dropping it
+/// restores the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
+struct ModeGuard<T: Copy> {
+    cell: Rc<std::cell::Cell<T>>,
+    prev: T,
 }
 
-impl Drop for PathSetMode {
+impl<T: Copy> ModeGuard<T> {
+    fn set(cell: &Rc<std::cell::Cell<T>>, mode: T) -> ModeGuard<T> {
+        ModeGuard {
+            prev: cell.replace(mode),
+            cell: Rc::clone(cell),
+        }
+    }
+}
+
+impl<T: Copy> Drop for ModeGuard<T> {
     fn drop(&mut self) {
         self.cell.set(self.prev);
     }
@@ -9059,11 +9320,50 @@ fn in_candidates(set: Option<&[u32]>, value: u32) -> bool {
     set.is_none_or(|list| list.binary_search(&value).is_ok())
 }
 
+/// The members of an ascending `list` of a pattern with one end known that
+/// are in `set` (`None` = all), handed to `f` until it breaks (`Break`
+/// then). The list is left at the set's last member, and read not at all
+/// past its first entry when the known end, `end.0`, is not in its own set
+/// `end.1`. `step` is called for each entry (see
+/// [`Evaluator::scan_candidates`]).
+fn merge_list(
+    end: (u32, Option<&[u32]>),
+    set: Option<&[u32]>,
+    list: impl FnOnce(&mut IdVisitor<'_>) -> ControlFlow<()>,
+    step: &dyn Fn() -> ControlFlow<()>,
+    f: &mut dyn FnMut(u32) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut members = set.map(MergeCursor::new);
+    let mut first = true;
+    let mut left = false;
+    let flow = list(&mut |v| {
+        step()?;
+        if std::mem::take(&mut first) && !in_candidates(end.1, end.0) {
+            left = true;
+            return ControlFlow::Break(());
+        }
+        match members.as_mut().map_or(Some(true), |m| m.seek(v)) {
+            Some(true) => f(v)?,
+            Some(false) => {}
+            None => {
+                left = true;
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if left {
+        ControlFlow::Continue(())
+    } else {
+        flow
+    }
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Tests turn the constant-star plan and the candidate tests of
-    /// `scan_candidates` off on this thread, to compare with the plain
-    /// optimizer and scans.
+    /// Tests turn the constant-star plan and everything `scan_candidates`
+    /// does with candidate sets but testing each triple off on this thread,
+    /// to compare with the plain optimizer and scans.
     static PLAIN_PLANS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests make `scan_candidates` look every candidate up.
     static ALWAYS_LOOK_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -9127,11 +9427,14 @@ fn constant_star(plans: &[PatPlan]) -> bool {
 }
 
 /// A predicate scan is replaced by candidate lookups when the candidates
-/// number less than `1 / CANDIDATE_LOOKUP_FACTOR` of the predicate's triples.
+/// number less than `1 / CANDIDATE_LOOKUP_FACTOR` of the predicate's triples
+/// — for subject candidates and a caller that reads the whole scan, what the
+/// store says ([`TripleSource::scan_per_lookup`]; see
+/// [`Evaluator::scan_candidates`]).
 const CANDIDATE_LOOKUP_FACTOR: usize = 8;
 
 /// A pattern's scan ([`Evaluator::scan_candidates`]) polls the cancel flag
-/// after every `SCAN_POLL`-th triple it hands out.
+/// at every `SCAN_POLL`-th triple or candidate it looks at.
 const SCAN_POLL: usize = 1024;
 
 /// Result rows materialized per dictionary prefetch (see `eval_select`).
@@ -11168,6 +11471,10 @@ mod gfun_engine_tests {
         assert_eq!(XsdCast::from_iri(&format!("{XSD_NS}Integer")), None);
     }
 }
+
+#[cfg(test)]
+#[path = "candidate_scan_tests.rs"]
+mod candidate_scan_tests;
 
 #[cfg(test)]
 #[path = "vs_policy_tests.rs"]

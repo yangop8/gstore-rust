@@ -231,6 +231,27 @@ impl TripleSource for DiskSource<'_> {
         Some(or_report(self.store.try_object_counts(pred)))
     }
 
+    // The bounded reads: a failed one is reported, and no answer.
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        let n = self.store.try_count_s_by_po_within(pred, obj, limit);
+        or_report(n.map(Some))
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        let n = self.store.try_count_o_by_sp_within(sub, pred, limit);
+        or_report(n.map(Some))
+    }
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        if !self.store.lists_objects_within(pred, max_ids, budget) {
+            return None;
+        }
+        or_report(self.store.try_objs_by_p(pred).map(Some))
+    }
+
     // A full scan reads a predicate, or a run of small ones, at a time, as far
     // as the visitor goes (`DiskStore::try_for_each_triple`); the other lazy
     // scans keep the defaults (their lists are read whole and sorted anyway,
@@ -1688,6 +1709,40 @@ impl TripleSource for DiskTriples {
     /// the `ListCache`.
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         read!(self, None, |s| s.object_counts(pred, first_subs))
+    }
+
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        read!(self, None, |s| s.count_s_by_po_within(pred, obj, limit))
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        read!(self, None, |s| s.count_o_by_sp_within(sub, pred, limit))
+    }
+    /// A list the `ListCache` holds costs its copy only; one read for the
+    /// caller goes there as [`objs_by_p`](TripleSource::objs_by_p)'s does.
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        if !self.readable() {
+            return None;
+        }
+        if let Some(overlay) = self.overlay() {
+            let base = DiskSource::new(&self.store);
+            return OverlayView::new(&base, overlay).objs_by_p_within(pred, max_ids, budget);
+        }
+        let ids = self.store.pred_object_count(pred);
+        if ids > max_ids {
+            return None;
+        }
+        let cached = ids as u64 <= budget
+            && ids >= LIST_CACHE_MIN_LEN
+            && self
+                .list_cache()
+                .get(self.epoch(), ListKey::ObjsByP(pred))
+                .is_some();
+        (cached || self.store.objs_by_p_cost(pred) <= budget).then(|| self.objs_by_p(pred))
     }
 
     // Lazy scans. Through the overlay while a transaction holds changes

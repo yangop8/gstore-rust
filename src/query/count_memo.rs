@@ -65,6 +65,21 @@ impl<'s, S: TripleSource> CountMemo<'s, S> {
         self.counts.borrow_mut().insert(key, len);
     }
 
+    /// The bounded count of `key`: from its memo, else the store's. That one
+    /// is not noted: whoever asks for bounded counts (the weighing of an
+    /// access path) asks for many, each once.
+    fn memo_within(
+        &self,
+        key: (Count, u32, u32),
+        limit: u64,
+        count: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        match self.counts.borrow().get(&key) {
+            Some(&n) => Some(n.min(limit.saturating_add(1))),
+            None => count(),
+        }
+    }
+
     fn memo(&self, key: (Count, u32, u32), count: impl FnOnce() -> u64) -> u64 {
         if let Some(&n) = self.counts.borrow().get(&key) {
             return n;
@@ -213,6 +228,27 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         self.inner.object_counts(pred, first_subs)
     }
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        self.memo_within((Count::SByPo, pred, obj), limit, || {
+            self.inner.count_s_by_po_within(pred, obj, limit)
+        })
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        self.memo_within((Count::OBySp, sub, pred), limit, || {
+            self.inner.count_o_by_sp_within(sub, pred, limit)
+        })
+    }
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        self.inner.objs_by_p_within(pred, max_ids, budget)
+    }
+    fn scan_per_lookup(&self) -> usize {
+        self.inner.scan_per_lookup()
+    }
 }
 
 #[cfg(test)]
@@ -303,6 +339,18 @@ mod tests {
             }];
             Some(ObjectCounts { runs, first_subs })
         }
+        fn count_s_by_po_within(&self, p: u32, o: u32, limit: u64) -> Option<u64> {
+            (p != 4).then_some(u64::from(p * o) + limit)
+        }
+        fn count_o_by_sp_within(&self, s: u32, p: u32, limit: u64) -> Option<u64> {
+            (p != 4).then_some(u64::from(s) + limit)
+        }
+        fn objs_by_p_within(&self, p: u32, max_ids: usize, budget: u64) -> Option<Vec<u32>> {
+            (p != 4).then(|| vec![p, max_ids as u32, budget as u32])
+        }
+        fn scan_per_lookup(&self) -> usize {
+            17
+        }
     }
 
     /// The methods with a correct default a wrapper would only be slow with
@@ -326,6 +374,13 @@ mod tests {
                 assert_eq!(counts, src.object_counts(3, first_subs));
                 assert!(counts.is_some());
             }
+            assert_eq!(wrapper.count_s_by_po_within(3, 8, 70), Some(94));
+            assert_eq!(wrapper.count_s_by_po_within(4, 8, 70), None);
+            assert_eq!(wrapper.count_o_by_sp_within(6, 3, 70), Some(76));
+            assert_eq!(wrapper.count_o_by_sp_within(6, 4, 70), None);
+            assert_eq!(wrapper.objs_by_p_within(3, 8, 70), Some(vec![3, 8, 70]));
+            assert_eq!(wrapper.objs_by_p_within(4, 8, 70), None);
+            assert_eq!(wrapper.scan_per_lookup(), 17);
         };
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();
@@ -363,6 +418,11 @@ mod tests {
             assert_eq!(memo.count_s_by_po(1, 4), 0);
         }
         assert_eq!(src.asked.get(), 3, "each count asked once");
+        // A bounded count comes from the memo when it is there.
+        assert_eq!(memo.count_s_by_po_within(0, 9, 5), Some(2));
+        assert_eq!(memo.count_s_by_po_within(0, 9, 1), Some(2));
+        assert_eq!(memo.count_s_by_po_within(0, 9, 0), Some(1));
+        assert_eq!(memo.count_s_by_po_within(3, 9, 5), Some(32), "the store's");
         // A noted list length answers without asking.
         memo.note(ConstEdge::SubjOf(0, 7), 0);
         assert_eq!(memo.count_s_by_po(0, 7), 0);

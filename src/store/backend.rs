@@ -238,6 +238,39 @@ impl TripleSource for Backend {
         backend_dispatch!(self, s, TripleSource::object_counts(s, pred, first_subs))
     }
 
+    // ---- bounded reads: dispatched, so a variant's own is used -------------
+
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::count_s_by_po_within(s, pred, obj, limit)
+        )
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::count_o_by_sp_within(s, sub, pred, limit)
+        )
+    }
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::objs_by_p_within(s, pred, max_ids, budget)
+        )
+    }
+
+    fn scan_per_lookup(&self) -> usize {
+        backend_dispatch!(self, s, TripleSource::scan_per_lookup(s))
+    }
+
     // ---- lazy scans: dispatched, so a variant's lazy override is used ------
 
     fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {

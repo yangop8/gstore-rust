@@ -74,6 +74,16 @@
 //! `= <iri>`, `sameTerm`, `IN` over such) compares ids and reads no string
 //! at all. The verdict is that of the expression in every case.
 //!
+//! # Before the joins
+//!
+//! What the conjuncts of one variable admit is often known without reading a
+//! triple: the ids an equality admits, or the few values the variable has at
+//! all, each tested once. Module `value_sets` cuts the start of the plan to
+//! them ([`Evaluator::cut_to_values`]) — after the plan is chosen, so that the
+//! solutions keep their order — and where it found *all* values that pass,
+//! membership stands for the variable's conjuncts here
+//! ([`BgpFilter::schedule`]).
+//!
 //! # Filter estimates
 //!
 //! The pushed conjuncts that compare a BGP variable with a constant (`=`,
@@ -312,14 +322,48 @@ impl BgpFilter<'_> {
         }
     }
 
+    /// The variables of entities and literals that a pushed conjunct mentions
+    /// alone, by slot, each with those conjuncts.
+    pub(super) fn tests_of_one_variable(&self, layout: &VarLayout) -> Vec<(usize, Vec<&Expr>)> {
+        let mut tests: Vec<(usize, Vec<&Expr>)> = Vec::new();
+        for (c, vars) in &self.pushed {
+            let &[v] = vars.as_slice() else { continue };
+            if layout.is_pred[v] {
+                continue;
+            }
+            match tests.iter_mut().find(|(w, _)| *w == v) {
+                Some((_, of_v)) => of_v.push(c),
+                None => tests.push((v, vec![c])),
+            }
+        }
+        tests.sort_by_key(|(v, _)| *v);
+        tests
+    }
+
     /// Where each pushed conjunct is checked under the plan `exec` of the
-    /// compiled patterns `plans` (see the [module docs](self)).
+    /// compiled patterns `plans` (see the [module docs](self)). Where the
+    /// values that pass all conjuncts of a variable are `known`, membership
+    /// stands for those conjuncts, checked once.
     pub(super) fn schedule<'b>(
         &'b self,
         plans: &[PatPlan],
         exec: &ExecPlan,
+        known: &[(usize, Vec<u32>)],
         layout: &'b VarLayout,
     ) -> Schedule<'b> {
+        let checks: Vec<LazyCheck> = self.pushed.iter().map(|_| LazyCheck::default()).collect();
+        // The conjuncts of a known variable after the first need no check.
+        let mut settled = vec![false; self.pushed.len()];
+        for (v, ids) in known {
+            let of_v = (0..self.pushed.len()).filter(|&c| self.pushed[c].1 == [*v]);
+            for (i, c) in of_v.enumerate() {
+                if i == 0 {
+                    let _ = checks[c].check.set(Check::Is(*v, IdSet::new(ids)));
+                } else {
+                    settled[c] = true;
+                }
+            }
+        }
         let verdicts = self
             .pushed
             .iter()
@@ -334,7 +378,7 @@ impl BgpFilter<'_> {
             steps: Vec::new(),
             nodes: Vec::new(),
             verdicts: RefCell::new(verdicts),
-            checks: self.pushed.iter().map(|_| LazyCheck::default()).collect(),
+            checks,
         };
         if self.pushed.is_empty() {
             return sched;
@@ -342,14 +386,16 @@ impl BgpFilter<'_> {
         match &exec.tree {
             Some(tree) => {
                 for (c, (_, vars)) in self.pushed.iter().enumerate() {
-                    place_in_tree(tree, plans, vars, c, &mut sched.nodes);
+                    if !settled[c] {
+                        place_in_tree(tree, plans, vars, c, &mut sched.nodes);
+                    }
                 }
                 sched.nodes.sort_unstable();
             }
             None => {
                 sched.steps = vec![Vec::new(); exec.order.len()];
                 let mut bound: Vec<usize> = Vec::new();
-                let mut placed = vec![false; self.pushed.len()];
+                let mut placed = settled;
                 for (k, &pi) in exec.order.iter().enumerate() {
                     for v in optimizer::plan_vars(&plans[pi]) {
                         if !bound.contains(&v) {
@@ -415,7 +461,7 @@ fn covers(tree: &JoinTree, plans: &[PatPlan], vars: &[usize]) -> bool {
 }
 
 /// The leaves of `tree`, left to right.
-fn tree_leaf_list(tree: &JoinTree, out: &mut Vec<usize>) {
+pub(super) fn tree_leaf_list(tree: &JoinTree, out: &mut Vec<usize>) {
     match tree {
         JoinTree::Leaf(i) => out.push(*i),
         JoinTree::Join(l, r) => {
@@ -458,8 +504,8 @@ pub(super) struct Schedule<'b> {
 enum Check {
     /// Any other conjunct: evaluated as it is.
     General,
-    /// The variable of this slot has one of these ids (ascending).
-    Is(usize, Vec<u32>),
+    /// The variable of this slot has one of these ids.
+    Is(usize, IdSet),
     /// `?v op value` for the variable of this slot, or `value op ?v`.
     Compare {
         var: usize,
@@ -467,6 +513,35 @@ enum Check {
         value: Value,
         value_first: bool,
     },
+}
+
+/// Ids to look for once per solution. (A binary search takes a jump that the
+/// CPU cannot foresee for each halving: from a few ids on, a hash probe is
+/// cheaper.)
+enum IdSet {
+    /// At most [`FEW_IDS`].
+    Few(Vec<u32>),
+    Many(HashSet<u32, FxBuildHasher>),
+}
+
+const FEW_IDS: usize = 8;
+
+impl IdSet {
+    fn new(ids: &[u32]) -> IdSet {
+        if ids.len() <= FEW_IDS {
+            IdSet::Few(ids.to_vec())
+        } else {
+            IdSet::Many(ids.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            IdSet::Few(ids) => ids.contains(&id),
+            IdSet::Many(ids) => ids.contains(&id),
+        }
+    }
 }
 
 /// After how many evaluations a pushed conjunct is compiled: a schedule that
@@ -678,9 +753,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// remembered verdict when it has one ([`Verdicts`]), else by its
     /// compiled form ([`Check`]).
     fn pushed_holds(&self, sched: &Schedule<'_>, c: usize, b: &Binding) -> bool {
-        // (Not worth remembering: the search is as cheap.)
+        // (Not worth remembering: the test is as cheap.)
         if let Some(Check::Is(v, ids)) = sched.checks[c].check.get() {
-            return b[*v].is_some_and(|id| ids.binary_search(&id).is_ok());
+            return b[*v].is_some_and(|id| ids.contains(id));
         }
         let key = match &sched.verdicts.borrow()[c] {
             Verdicts::By(v, seen) => match b.get(*v).copied().flatten() {
@@ -718,9 +793,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             lazy.check
                 .get_or_init(|| self.compile_check(conjunct, sched.layout))
         };
+        self.holds_by(check, conjunct, b, sched.layout)
+    }
+
+    /// Whether `conjunct` holds on `b`, by its `check`.
+    fn holds_by(&self, check: &Check, conjunct: &Expr, b: &Binding, layout: &VarLayout) -> bool {
         match check {
-            Check::General => self.eval_ebv(conjunct, b, sched.layout) == Some(true),
-            Check::Is(v, ids) => b[*v].is_some_and(|id| ids.binary_search(&id).is_ok()),
+            Check::General => self.eval_ebv(conjunct, b, layout) == Some(true),
+            Check::Is(v, ids) => b[*v].is_some_and(|id| ids.contains(id)),
             Check::Compare {
                 var,
                 op,
@@ -740,12 +820,35 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
+    /// Whether all of `conjuncts`, pushed ones, hold on a solution of
+    /// `layout`, for a caller with about `n` solutions to test.
+    pub(super) fn test_of_values<'t>(
+        &'t self,
+        conjuncts: &'t [&'t Expr],
+        n: usize,
+        layout: &'t VarLayout,
+    ) -> impl Fn(&Binding) -> bool + 't {
+        let compiled = |&c: &&'t Expr| {
+            let check = if n > COMPILE_AFTER as usize {
+                self.compile_check(c, layout)
+            } else {
+                Check::General
+            };
+            (c, check)
+        };
+        let checks: Vec<(&Expr, Check)> = conjuncts.iter().map(compiled).collect();
+        move |b| {
+            let mut checks = checks.iter();
+            checks.all(|(c, check)| self.holds_by(check, c, b, layout))
+        }
+    }
+
     /// The compiled form of a pushed conjunct over solutions of `layout`. The
     /// variables of a pushed conjunct are bound by a scan before it is
     /// checked: their ids are the dictionary's, never a computed term's.
     fn compile_check(&self, conjunct: &Expr, layout: &VarLayout) -> Check {
         if let Some((v, ids)) = self.equal_ids(conjunct, layout) {
-            return Check::Is(v, ids);
+            return Check::Is(v, IdSet::new(&ids));
         }
         if let Expr::Compare(op, a, b) = conjunct {
             for (var, value, value_first) in [(a, b, false), (b, a, true)] {
@@ -958,18 +1061,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         (!below.is_empty()).then_some((below, above))
     }
 
-    /// Prepare the BGP `tps` under the pushdown `bf` (its estimates), as the
-    /// full evaluation does; `restricted`: see
-    /// [`prepare_bgp_for`](Self::prepare_bgp_for).
-    pub(super) fn prepare_filtered_bgp(
+    /// Prepare the BGP `tps` under the pushdown `bf`: with its estimates, and
+    /// its candidates cut to the values it admits (module `value_sets`), for
+    /// a reader that may stop after `wanted` solutions (`None`: that reads
+    /// all).
+    fn prepare_filtered_bgp(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
         str_constraints: &HashMap<usize, Vec<String>>,
         bf: &BgpFilter<'_>,
-        restricted: bool,
+        wanted: Option<usize>,
     ) -> PreparedBgp {
-        self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, restricted)
+        let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
+        self.cut_to_values(prepared, bf, layout, wanted)
     }
 
     /// The pushdown of the FILTER expressions `filters` directly over the
@@ -999,7 +1104,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // Mandatory-substring constraints (CONTAINS/STRSTARTS/…)
                 // prune candidates through the StringIndex before the join.
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, None);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
                 self.retain_rest(&mut rows, &bf, layout);
                 rows
@@ -1041,7 +1146,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, false);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, None);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
                 self.retain_rest(&mut rows, &bf, layout);
                 rows
@@ -1083,7 +1188,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, self.wanted());
                 let bound = below_rest(bound, &bf);
                 self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
@@ -1186,7 +1291,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, false);
+                let prepared =
+                    self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, self.wanted());
                 let bound = below_rest(bound, &bf);
                 self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
@@ -1243,6 +1349,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> Vec<Binding> {
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
         let prepared = self.prepare_bgp_restricted(tps, layout, &cons, &bf.estimates, r);
+        // (After `r`: a small set of it leaves nothing to save.)
+        let prepared = self.cut_to_values(prepared, &bf, layout, None);
         let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
         self.retain_rest(&mut rows, &bf, layout);
         rows

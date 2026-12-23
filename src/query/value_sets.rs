@@ -1,0 +1,942 @@
+//! Value sets: what a FILTER says about one variable of a BGP, known before
+//! the BGP runs and handed to the plan as candidate sets.
+//!
+//! `?m :year ?y . ?m :title ?t FILTER(?y = 1975)` reads every `:year` to find
+//! the few that pass, although the values that pass are known first: the ids
+//! of the terms an equality admits, or those of the predicate's distinct
+//! objects (a few hundred years) on which the FILTER holds. From there the
+//! store's lists lead to the subjects that have such a value. Module
+//! `filter_push` checks the conjuncts where their variables are bound; this
+//! one cuts the *start* of the plan to the rows that can pass them.
+//!
+//! # Answers and order
+//!
+//! The plan is chosen before, without a look at the sets, and is not touched:
+//! only candidate sets ([`cands`](super::topk::BgpPlan::cands)) are cut, as
+//! `sip` cuts them. Each set put there holds every value its variable has in a
+//! solution that passes the FILTER:
+//!
+//! * the ids of the terms an equality admits ([`Evaluator::equal_ids`]);
+//! * the values that pass the variable's conjuncts out of a superset of its
+//!   values: its candidate set, or the distinct objects of a predicate `q`
+//!   it is an object of (`?s q ?v`; the store's list is complete);
+//! * for the variable at the other end of a pattern, all neighbours of a set's
+//!   members (`(w, q, v)` is stored in a solution, and `v` is in the set).
+//!
+//! The executors read each pattern's triples in one order and drop those
+//! outside the sets, so a set that lacks only values of dropped solutions
+//! gives the same solutions, with the same multiplicity, in the same order. A
+//! set is used only when it is finished: a cancelled query leaves the ones it
+//! was making.
+//!
+//! # What it may cost
+//!
+//! Costs are counted in entries of a posting list handed out (a store lookup
+//! is [`LOOKUP_COST`] of them). What sets can save is the scans the plan
+//! starts with ([`Starts::cost`]): their rows, and for a variable bound later
+//! a lookup for each row. Preparing the sets of a query may cost half of that,
+//! and one step of it a part of what is still to save then, less the share of
+//! the rows that the step lets pass. A plan that starts with few rows is left
+//! alone. Before the neighbours of a set are read they are counted with a limit
+//! ([`TripleSource::count_s_by_po_within`]): a value most subjects have costs
+//! no more than one few have. Stores over shards decline these counts, and list
+//! no objects: there only an equality with one value is used, at the end of a
+//! pattern the plan starts with.
+//!
+//! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
+//! of the start only: what sets cost for all such readers of a query together
+//! is bounded ([`EARLY_WORK`], and a start row for every solution wanted), so
+//! that an `EXISTS` asked for each solution cannot add up; and where a good
+//! share of the values tested passes, the first rows will do, and the sets are
+//! left there ([`EARLY_ROW`]). A FILTER whose sets did not help is not tried
+//! again in the query.
+
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+
+use super::filter_push::BgpFilter;
+use super::topk::PreparedBgp;
+use super::*;
+
+/// Whether FILTERs are turned into value sets on this thread
+/// ([`value_sets_on_this_thread`]). A test and benchmark hook, not an API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSets {
+    /// Never (the behaviour before).
+    Off,
+    /// Where they are cheap for what they can save (the default).
+    Auto,
+    /// Wherever a set can be made, at any cost.
+    Always,
+}
+
+thread_local! {
+    /// See [`value_sets_on_this_thread`].
+    static MODE: Cell<ValueSets> = const { Cell::new(ValueSets::Auto) };
+}
+
+/// Set the [`ValueSets`] mode of this thread until the returned guard is
+/// dropped (the previous mode is then restored). A test hook: the
+/// differential tests compare the modes.
+#[doc(hidden)]
+pub fn value_sets_on_this_thread(mode: ValueSets) -> ValueSetsGuard {
+    ValueSetsGuard {
+        previous: MODE.with(|m| m.replace(mode)),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Restores the previous [`ValueSets`] mode of this thread when dropped
+/// ([`value_sets_on_this_thread`]). The guard is `!Send`: dropped on another
+/// thread it would restore that thread's mode.
+#[doc(hidden)]
+#[must_use = "the mode is restored when the guard is dropped"]
+pub struct ValueSetsGuard {
+    previous: ValueSets,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ValueSetsGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        let _ = MODE.try_with(|m| m.set(previous));
+    }
+}
+
+/// The [`ValueSets`] mode of this thread.
+fn mode() -> ValueSets {
+    MODE.try_with(Cell::get).unwrap_or(ValueSets::Auto)
+}
+
+/// The cost of a row of the plan's first scan: read, bound, checked.
+const ROW: u64 = 8;
+/// What a row of the first scan costs that a conjunct of the variables bound
+/// there drops, and one that is looked up in the next pattern first.
+const ROWS: [u64; 2] = [ROW, ROW + LOOKUP_COST];
+/// The cost of one distinct value read from the dictionary and tested.
+const DECODE: u64 = 128;
+/// The cost of using one member of a set: its neighbours counted, then read.
+const MEMBER: u64 = 2 * LOOKUP_COST;
+/// A plan whose first scans cost less is left alone.
+const LEAST_START: u64 = 1024 * ROW;
+/// What preparing sets may cost for all the readers of a query together that
+/// may stop early.
+const EARLY_WORK: u64 = 65_536;
+/// The cost of a row of the first scan for a reader that may stop early, with
+/// the lookups of the other patterns; what sets save it is a part of the rows
+/// that hold the solutions it wants.
+const EARLY_ROW: u64 = 32;
+/// The cost of one neighbour read into a set, where one list gives them all;
+/// those of more are sorted ([`Reduction::per_neighbour`]).
+const NEIGHBOUR: u64 = 3;
+/// The most neighbours read for one set (64 MiB of ids).
+const MOST_NEIGHBOURS: u64 = 1 << 24;
+/// "No limit" ([`ValueSets::Always`]), with room for sums.
+const NO_LIMIT: u64 = u64::MAX / 16;
+/// The most FILTERs remembered as not worth another try; past them nothing
+/// new is tried.
+const GIVEN_UP: usize = 1024;
+
+/// The ids of the values a variable can have in the solutions a FILTER keeps,
+/// ascending, by the variable's slot: a solution with any other value fails
+/// one of the variable's conjuncts, or a pattern.
+pub(super) type KnownValues = Vec<(usize, Vec<u32>)>;
+
+/// What value sets have cost a query, and where they did not help. Shared with
+/// `GRAPH` sub-evaluators.
+#[derive(Default)]
+pub(super) struct ValueSetAccount {
+    /// Units spent for readers that may stop early.
+    early: Cell<u64>,
+    /// The FILTERs over BGPs ([`attempt`]) whose sets cut nothing.
+    given_up: RefCell<HashSet<u64, FxBuildHasher>>,
+}
+
+impl ValueSetAccount {
+    /// A new query starts.
+    pub(super) fn begin_execution(&self) {
+        self.early.set(0);
+        self.given_up.borrow_mut().clear();
+    }
+
+    /// What is left for a reader that wants `solutions` before it may stop.
+    fn early_left(&self, solutions: usize) -> u64 {
+        EARLY_WORK
+            .saturating_add((solutions as u64).saturating_mul(ROW))
+            .saturating_sub(self.early.get())
+    }
+
+    /// (The key `attempt` is made once there is one to compare it with.)
+    fn gave_up(&self, attempt: impl Fn() -> u64) -> bool {
+        let given_up = self.given_up.borrow();
+        given_up.len() >= GIVEN_UP || (!given_up.is_empty() && given_up.contains(&attempt()))
+    }
+}
+
+/// Why the making of value sets ended before its end.
+enum Stop {
+    /// A variable has no value left: the BGP has no solution the FILTER keeps.
+    Empty,
+    /// The query was cancelled.
+    Cancelled,
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// The prepared BGP with its candidate sets cut to the values that the
+    /// conjuncts `bf` pushes admit (see the [module docs](self)); its plan is
+    /// the same. `wanted`: after how many solutions their reader may stop
+    /// ([`Evaluator::wanting`]), `None` when it reads all.
+    pub(super) fn cut_to_values(
+        &self,
+        prepared: PreparedBgp,
+        bf: &BgpFilter<'_>,
+        layout: &VarLayout,
+        wanted: Option<usize>,
+    ) -> PreparedBgp {
+        let PreparedBgp::Plan(mut plan) = prepared else {
+            return prepared;
+        };
+        let mode = mode();
+        if mode == ValueSets::Off || plain_plans() {
+            return PreparedBgp::Plan(plan);
+        }
+        let always = mode == ValueSets::Always;
+        let most = match wanted {
+            Some(solutions) if !always => self.value_sets.early_left(solutions),
+            _ => NO_LIMIT,
+        };
+        if most < MEMBER {
+            return PreparedBgp::Plan(plan);
+        }
+        let tested = bf.tests_of_one_variable(layout);
+        if tested.is_empty() {
+            return PreparedBgp::Plan(plan);
+        }
+        let attempt = || attempt(&plan.plans, &tested, wanted.is_some());
+        if !always && self.value_sets.gave_up(attempt) {
+            return PreparedBgp::Plan(plan);
+        }
+        // (The store is asked last, and only for the size of the start: an
+        // `EXISTS` comes here for each solution, a `GRAPH ?g` for each graph,
+        // and a store over shards asks all of them.)
+        let starts = Starts::of(&plan.plans, &plan.exec, self.store);
+        let cost = starts.cost(ROW, &plan.cands);
+        if cost < LEAST_START && !always {
+            return PreparedBgp::Plan(plan);
+        }
+
+        let whole = ROWS.map(|row| starts.cost(row, &plan.cands));
+        let mut r = Reduction {
+            ev: self,
+            layout,
+            distance: starts.distances(&plan.plans, layout.len()),
+            plans: &plan.plans,
+            cands: &mut plan.cands,
+            known: &mut plan.known,
+            whole,
+            most,
+            spent: 0,
+            starts,
+            wanted: wanted.filter(|_| !always),
+            always,
+        };
+        let stop = r.run(&tested).err();
+        let (spent, cut) = (r.spent, r.starts.cost(ROW, r.cands) < cost);
+        self.bump(|s| {
+            s.value_set_work = s.value_set_work.saturating_add(spent);
+            s.value_sets += u64::from(cut);
+        });
+        if wanted.is_some() {
+            let early = &self.value_sets.early;
+            early.set(early.get().saturating_add(spent));
+        }
+        match stop {
+            Some(Stop::Empty) => return PreparedBgp::Empty,
+            // (The caller reports it.)
+            Some(Stop::Cancelled) => {}
+            None if !cut => {
+                self.value_sets.given_up.borrow_mut().insert(attempt());
+            }
+            None => {}
+        }
+        PreparedBgp::Plan(plan)
+    }
+
+    /// The members of `ids` on which all of `tests`, conjuncts of the one
+    /// variable of slot `v`, hold.
+    fn values_passing(
+        &self,
+        ids: Vec<u32>,
+        v: usize,
+        tests: &[&Expr],
+        layout: &VarLayout,
+    ) -> std::result::Result<Vec<u32>, Stop> {
+        let test = self.test_of_values(tests, ids.len(), layout);
+        let mut row = Binding::unbound(layout.len());
+        let mut passing = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            if i % SCAN_POLL == SCAN_POLL - 1 && self.cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            row[v] = Some(id);
+            if test(&row) {
+                passing.push(id);
+            }
+        }
+        Ok(passing)
+    }
+}
+
+/// The scans a plan starts with: its first pattern, or every leaf of a bushy
+/// plan.
+struct Starts<'p> {
+    scans: Vec<StartScan<'p>>,
+}
+
+struct StartScan<'p> {
+    /// Which pattern of the plan it is.
+    at: usize,
+    pattern: &'p PatPlan,
+    /// The triples of its predicate, or of the store; `None` for a pattern
+    /// with a constant end.
+    card: Option<u64>,
+    /// The triples that have a candidate as their object, once counted.
+    counted: Option<u64>,
+}
+
+impl StartScan<'_> {
+    /// What the scan costs at least under the candidates `cands`, at `row` a
+    /// row: a row per triple, or a lookup and a row per candidate where that
+    /// is less. A pattern with a constant end hands out the candidates of its
+    /// variable; one without a variable end is not counted.
+    fn cost(&self, row: u64, cands: &Candidates) -> u64 {
+        let members = |slot: &Slot| slot_candidates(slot, cands).map(|c| c.len() as u64);
+        let (s, o) = (members(&self.pattern.s), members(&self.pattern.o));
+        let rows = |n: u64| n.saturating_mul(row);
+        let Some(card) = self.card else {
+            return rows(s.or(o).unwrap_or(0));
+        };
+        if let Some(counted) = self.counted {
+            return rows(counted.min(s.unwrap_or(card)));
+        }
+        [s, o]
+            .into_iter()
+            .flatten()
+            .map(|n| n.saturating_mul(LOOKUP_COST + row))
+            .fold(rows(card), u64::min)
+    }
+
+    fn binds(&self, v: usize) -> bool {
+        [&self.pattern.s, &self.pattern.o]
+            .iter()
+            .any(|slot| matches!(slot, Slot::Var(x) if *x == v))
+    }
+
+    /// Whether a set of the values of `v` always helps the scan: `v` is its
+    /// subject, or its only variable. (The subjects of a set of objects may be
+    /// as many as the predicate has.)
+    fn starts_from(&self, v: usize) -> bool {
+        matches!(self.pattern.s, Slot::Var(x) if x == v) || (self.card.is_none() && self.binds(v))
+    }
+}
+
+impl<'p> Starts<'p> {
+    fn of<S: TripleSource>(plans: &'p [PatPlan], exec: &ExecPlan, store: &S) -> Starts<'p> {
+        let mut leaves = Vec::new();
+        match &exec.tree {
+            Some(tree) => filter_push::tree_leaf_list(tree, &mut leaves),
+            None => leaves.extend(exec.order.first()),
+        }
+        let scan = |at: usize| {
+            let pattern = &plans[at];
+            let card = match (pattern.s, pattern.p, pattern.o) {
+                (Slot::Var(_), Slot::Const(p), Slot::Var(_)) => Some(store.pred_card(p) as u64),
+                (Slot::Var(_), Slot::Var(_), Slot::Var(_)) => Some(store.triple_count()),
+                _ => None,
+            };
+            StartScan {
+                at,
+                pattern,
+                card,
+                counted: None,
+            }
+        };
+        Starts {
+            scans: leaves.into_iter().map(scan).collect(),
+        }
+    }
+
+    /// What the scans cost at least under the candidates `cands`, at `row` a
+    /// row ([`StartScan::cost`]).
+    fn cost(&self, row: u64, cands: &Candidates) -> u64 {
+        self.cost_of(|_| true, row, cands)
+    }
+
+    /// [`cost`](Self::cost) of the scans `which` picks.
+    fn cost_of(&self, which: impl Fn(&StartScan<'_>) -> bool, row: u64, cands: &Candidates) -> u64 {
+        let scans = self.scans.iter().filter(|s| which(s));
+        scans.fold(0, |sum, s| sum.saturating_add(s.cost(row, cands)))
+    }
+
+    /// Per slot, how many patterns with a constant predicate lie between the
+    /// variable and the start of the plan (`usize::MAX`: no way there).
+    fn distances(&self, plans: &[PatPlan], slots: usize) -> Vec<usize> {
+        let mut distance = vec![usize::MAX; slots];
+        let mut reached = VecDeque::new();
+        for scan in &self.scans {
+            for slot in [scan.pattern.s, scan.pattern.o] {
+                if let Slot::Var(v) = slot {
+                    if distance[v] != 0 {
+                        distance[v] = 0;
+                        reached.push_back(v);
+                    }
+                }
+            }
+        }
+        while let Some(v) = reached.pop_front() {
+            for link in plans.iter().filter_map(|p| Link::from(v, p)) {
+                if distance[link.to] == usize::MAX {
+                    distance[link.to] = distance[v] + 1;
+                    reached.push_back(link.to);
+                }
+            }
+        }
+        distance
+    }
+}
+
+/// A pattern with a constant predicate between two variables, seen from one.
+#[derive(Clone, Copy)]
+struct Link {
+    pred: PredId,
+    /// The variable it is seen from.
+    from: usize,
+    /// The variable at the other end.
+    to: usize,
+    /// `from` is the object.
+    from_object: bool,
+}
+
+impl Link {
+    fn from(v: usize, pattern: &PatPlan) -> Option<Link> {
+        let (Slot::Var(s), Slot::Const(pred), Slot::Var(o)) = (pattern.s, pattern.p, pattern.o)
+        else {
+            return None;
+        };
+        let (to, from_object) = match (s == v, o == v) {
+            (false, true) => (s, true),
+            (true, false) => (o, false),
+            _ => return None,
+        };
+        Some(Link {
+            pred,
+            from: v,
+            to,
+            from_object,
+        })
+    }
+}
+
+/// The making of value sets for one plan.
+struct Reduction<'r, 'a, S: TripleSource> {
+    ev: &'r Evaluator<'a, S>,
+    layout: &'r VarLayout,
+    plans: &'r [PatPlan],
+    starts: Starts<'r>,
+    /// Per slot, its distance from the start ([`Starts::distances`]).
+    distance: Vec<usize>,
+    /// The plan's candidate sets: only finished sets are put there.
+    cands: &'r mut Candidates,
+    known: &'r mut KnownValues,
+    /// What the start of the plan cost before, by [`ROWS`].
+    whole: [u64; 2],
+    /// What may be spent at most, whatever there is to save.
+    most: u64,
+    spent: u64,
+    /// After how many solutions the reader may stop, if it may
+    /// (`None` in [`ValueSets::Always`]).
+    wanted: Option<usize>,
+    /// [`ValueSets::Always`].
+    always: bool,
+}
+
+type Made<T> = std::result::Result<T, Stop>;
+
+/// How many neighbours a set has along a [`Link`].
+#[derive(Clone, Copy)]
+struct Weight {
+    /// With duplicates: the triples of the predicate that have a member.
+    found: u64,
+    /// All triples of the predicate.
+    all: u64,
+}
+
+impl<S: TripleSource> Reduction<'_, '_, S> {
+    /// Make the sets of the variables `tested` (each with its conjuncts) and
+    /// carry them towards the start of the plan.
+    fn run(&mut self, tested: &[(usize, Vec<&Expr>)]) -> Made<()> {
+        // Equalities first: they cost a few lookups, and where they leave the
+        // plan few rows to start with, the values of the other variables are
+        // not worth testing.
+        let mut sets = Vec::new();
+        let mut others = Vec::new();
+        for (v, tests) in tested {
+            match self.equal_values(*v, tests)? {
+                Some(ids) => sets.push((*v, ids)),
+                None => others.push((*v, tests)),
+            }
+        }
+        self.carry(sets)?;
+        let mut sets = Vec::new();
+        for (v, tests) in others {
+            if !self.always && self.starts.cost(ROW, self.cands) < LEAST_START {
+                return Ok(());
+            }
+            if let Some(ids) = self.tested_values(v, tests)? {
+                sets.push((v, ids));
+            }
+        }
+        self.carry(sets)
+    }
+
+    /// Cut the scans the plan starts with to `sets`, and to what they lead to.
+    fn carry(&mut self, mut sets: Vec<(usize, Vec<u32>)>) -> Made<()> {
+        for (v, ids) in &sets {
+            self.cut_starts_from(*v, ids)?;
+        }
+        let plans = self.plans;
+        while !sets.is_empty() {
+            let mut steps = Vec::new();
+            for (v, ids) in &sets {
+                for (at, pattern) in plans.iter().enumerate() {
+                    let Some(link) = Link::from(*v, pattern) else {
+                        continue;
+                    };
+                    // To the start, or closer to it each time, so this ends.
+                    let to = self.distance[link.to];
+                    if to != 0 && to >= self.distance[*v] {
+                        continue;
+                    }
+                    if let Some(weight) = self.weigh(ids, at, link)? {
+                        steps.push((weight, at, link, ids.as_slice()));
+                    }
+                }
+            }
+            // The fewest triples first: what they leave makes the others
+            // cheaper to use, or not worth it.
+            steps.sort_by_key(|&(weight, at, link, _)| (weight.found, at, link.from));
+            let mut reached = Vec::new();
+            for (weight, at, link, ids) in steps {
+                if let Some(found) = self.follow(ids, weight, at, link)? {
+                    if self.distance[link.to] != 0 {
+                        reached.push((link.to, found));
+                    }
+                }
+            }
+            sets = reached;
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, units: u64) {
+        self.spent = self.spent.saturating_add(units);
+    }
+
+    /// What a step along `link`, pattern `at`, may cost at most ([`Self::step`]).
+    /// The scan of a pattern the plan starts with is sure to be spared what the
+    /// other end's set lacks, so half of that; else it is a guess, and a
+    /// quarter.
+    fn worth(&self, at: usize, link: Link) -> u64 {
+        let part = if self.starts_at(at) { 2 } else { 4 };
+        self.step(link.from, link.to, part)
+    }
+
+    /// What the next step for the sets of the variable of slot `v` may cost:
+    /// one in `part` of what cutting the scans the plan starts with to them can
+    /// save — those that bind `to`, if that is a variable they bind — while all
+    /// steps together stay below half of what there was to save.
+    fn step(&self, v: usize, to: usize, part: u64) -> u64 {
+        if self.always {
+            return NO_LIMIT;
+        }
+        let late = usize::from(self.distance[v] != 0);
+        let save = if self.distance[to] == 0 {
+            let binds = |s: &StartScan<'_>| s.binds(to);
+            self.starts.cost_of(binds, ROWS[late], self.cands)
+        } else {
+            self.starts.cost(ROWS[late], self.cands)
+        };
+        let most = (self.whole[late] / 2).min(self.most);
+        (save / part).min(most.saturating_sub(self.spent))
+    }
+
+    /// The values of the variable of slot `v` that all of `tests`, its
+    /// conjuncts, admit, if one of them is an equality (or a choice of them).
+    fn equal_values(&mut self, v: usize, tests: &[&Expr]) -> Made<Option<Vec<u32>>> {
+        let mut equal: Option<Vec<u32>> = None;
+        let mut untested = Vec::new();
+        for &test in tests {
+            let lookups = constants(test).saturating_mul(MEMBER);
+            let ids = if lookups <= self.step(v, v, 4) {
+                self.ev.equal_ids(test, self.layout)
+            } else {
+                None
+            };
+            match ids {
+                Some((_, ids)) => {
+                    self.charge(lookups);
+                    match &mut equal {
+                        Some(both) => retain_sorted(both, &ids),
+                        None => equal = Some(ids),
+                    }
+                }
+                None => untested.push(test),
+            }
+        }
+        let Some(mut ids) = equal else {
+            return Ok(None);
+        };
+        if let Some(cands) = self.cands.get(&v) {
+            retain_sorted(&mut ids, cands);
+        }
+        self.keep_passing(v, ids, &untested).map(Some)
+    }
+
+    /// The values of the variable of slot `v` on which all of `tests`, its
+    /// conjuncts, hold — or, when there are too many to test, the candidates
+    /// it has, if they are few enough to look up. `None` when no such set is
+    /// known.
+    fn tested_values(&mut self, v: usize, tests: &[&Expr]) -> Made<Option<Vec<u32>>> {
+        let Some(ids) = self.values_to_test(v) else {
+            // (Candidates of a substring index, or of other patterns.)
+            let most = self.step(v, v, 4) / MEMBER;
+            let few = |c: &&Vec<u32>| c.len() as u64 <= most;
+            return Ok(self.cands.get(&v).filter(few).cloned());
+        };
+        let all = ids.len();
+        let ids = self.keep_passing(v, ids, tests)?;
+        let enough = self.early_reads(all as u64, ids.len() as u64);
+        self.most = self.most.min(self.spent.saturating_add(enough));
+        Ok(Some(ids))
+    }
+
+    /// What a reader that may stop early is likely to pay without sets where
+    /// one row in `all / passing` passes; no limit for one that reads all.
+    fn early_reads(&self, all: u64, passing: u64) -> u64 {
+        self.wanted.map_or(NO_LIMIT, |solutions| {
+            let rows = (solutions as u64).saturating_mul(all / passing.max(1));
+            rows.saturating_mul(EARLY_ROW)
+        })
+    }
+
+    /// Those of `ids`, values of the variable of slot `v`, that pass its
+    /// conjuncts `untested`; all its other conjuncts hold on them.
+    fn keep_passing(&mut self, v: usize, ids: Vec<u32>, untested: &[&Expr]) -> Made<Vec<u32>> {
+        let ids = if untested.is_empty() {
+            ids
+        } else {
+            self.charge((ids.len() as u64).saturating_mul(DECODE));
+            self.ev.values_passing(ids, v, untested, self.layout)?
+        };
+        if ids.is_empty() {
+            return Err(Stop::Empty);
+        }
+        self.known.push((v, ids.clone()));
+        Ok(ids)
+    }
+
+    /// Every value of the variable of slot `v`, if testing them all is cheap:
+    /// its candidates, or the objects of a predicate it is an object of.
+    fn values_to_test(&mut self, v: usize) -> Option<Vec<u32>> {
+        let store = self.ev.store;
+        let worth = self.step(v, v, 4);
+        let affordable = usize::try_from(worth / DECODE).unwrap_or(usize::MAX);
+        let candidates = self.cands.get(&v).map(Vec::len);
+        // (The statistic is not asked for: a store over shards would gather
+        // the list for it, and list nothing.)
+        let mut most = candidates.map_or(affordable, |n| affordable.min(n.saturating_sub(1)));
+        let mut fewest = None;
+        for link in self.plans.iter().filter_map(|p| Link::from(v, p)) {
+            if !link.from_object {
+                continue;
+            }
+            let budget = worth / 2;
+            if let Some(objects) = store.objs_by_p_within(link.pred, most, budget) {
+                self.charge((store.pred_card(link.pred) as u64).min(budget) / 4);
+                most = objects.len().saturating_sub(1);
+                fewest = Some(objects);
+            }
+        }
+        match (fewest, self.cands.get(&v)) {
+            (Some(mut objects), cands) => {
+                if let Some(cands) = cands {
+                    retain_sorted(&mut objects, cands);
+                }
+                Some(objects)
+            }
+            (None, Some(cands)) if cands.len() <= affordable => Some(cands.clone()),
+            _ => None,
+        }
+    }
+
+    /// Cut the candidates of the variable of slot `v` to `ids`.
+    fn cut(&mut self, v: usize, ids: &[u32]) -> Made<()> {
+        let set = match self.cands.entry(v) {
+            Entry::Occupied(e) => {
+                let set = e.into_mut();
+                retain_sorted(set, ids);
+                set
+            }
+            Entry::Vacant(e) => e.insert(ids.to_vec()),
+        };
+        if set.is_empty() {
+            return Err(Stop::Empty);
+        }
+        Ok(())
+    }
+
+    /// Cut the scans that start from the variable of slot `v` to `ids`.
+    fn cut_starts_from(&mut self, v: usize, ids: &[u32]) -> Made<()> {
+        if self.starts.scans.iter().any(|s| s.starts_from(v)) {
+            self.cut(v, ids)?;
+        }
+        Ok(())
+    }
+
+    /// How many neighbours `ids` have along `link`, pattern `at`, with
+    /// duplicates: counted no further than reading them is worth, and `None`
+    /// past that.
+    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Option<Weight>> {
+        let store = self.ev.store;
+        let members = (ids.len() as u64).saturating_mul(MEMBER);
+        let worth = self.worth(at, link);
+        if members > worth {
+            return Ok(None);
+        }
+        let start = self.starts.scans.iter().find(|s| s.at == at);
+        let all = start.and_then(|s| s.card);
+        let all = all.unwrap_or_else(|| store.pred_card(link.pred) as u64);
+        let most = if self.always {
+            MOST_NEIGHBOURS
+        } else {
+            // As far as reading what is counted can pay ([`Self::follow`]), and
+            // no further than half of the predicate: that is no selection.
+            let all = all.max(1);
+            let each = self.per_neighbour(ids.len(), all, at) + worth / all;
+            ((worth - members) / each).min(all / 2).min(MOST_NEIGHBOURS)
+        };
+        let mut total = 0u64;
+        for (i, &id) in ids.iter().enumerate() {
+            if i % SCAN_POLL == SCAN_POLL - 1 && self.ev.cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            self.charge(LOOKUP_COST);
+            let limit = most - total;
+            let n = if link.from_object {
+                store.count_s_by_po_within(link.pred, id, limit)
+            } else {
+                store.count_o_by_sp_within(id, link.pred, limit)
+            };
+            let Some(n) = n else {
+                // A store that does not count within a limit: one list of the
+                // predicate stands for the scan that would read it whole.
+                if let (true, true, &[_]) = (link.from_object, self.starts_at(at), ids) {
+                    self.cut(link.from, ids)?;
+                }
+                return Ok(None);
+            };
+            self.charge(n);
+            if n > limit {
+                return Ok(None);
+            }
+            total += n;
+        }
+        Ok(Some(Weight { found: total, all }))
+    }
+
+    /// Cut the candidates of the variable at the other end of `link`, pattern
+    /// `at`, to the neighbours of `ids`, which [`weigh`](Self::weigh) counted,
+    /// if that is still worth it. The set, if it got smaller.
+    fn follow(
+        &mut self,
+        ids: &[u32],
+        weight: Weight,
+        at: usize,
+        link: Link,
+    ) -> Made<Option<Vec<u32>>> {
+        let to = link.to;
+        let Weight { found: n, all } = weight;
+        let members = (ids.len() as u64).saturating_mul(LOOKUP_COST);
+        let cost = members.saturating_add(n.saturating_mul(self.per_neighbour(ids.len(), n, at)));
+        let worth = self.worth(at, link);
+        // Of the rows that could be saved, the share that is not in the set.
+        let kept = u128::from(worth) * u128::from(n) / u128::from(all.max(1));
+        let saved = worth.saturating_sub(u64::try_from(kept).unwrap_or(u64::MAX));
+        if cost > saved.min(self.early_reads(all, n)) && !self.always {
+            return Ok(None);
+        }
+        self.charge(cost);
+        let mut found = self.read(ids, link)?;
+        let before = self.cands.get(&to);
+        if let Some(before) = before {
+            retain_sorted(&mut found, before);
+        }
+        let smaller = before.is_none_or(|before| found.len() < before.len());
+        if smaller {
+            self.cut(to, &found)?;
+        }
+        if link.from_object {
+            if let Some(scan) = self.starts.scans.iter_mut().find(|s| s.at == at) {
+                // Now known to have few subjects: the scan may start from them.
+                scan.counted = Some(n);
+                self.cut(link.from, ids)?;
+            }
+        }
+        Ok(smaller.then_some(found))
+    }
+
+    /// The cost of each of up to `n` neighbours that a set of `lists` members
+    /// has in pattern `at`: read, and sorted when they come from more than one
+    /// list — both once more by the scan, if the plan starts with that pattern
+    /// (it reads the lists again, for the same triples in subject order).
+    fn per_neighbour(&self, lists: usize, n: u64, at: usize) -> u64 {
+        let sorted = if lists > 1 {
+            u64::from(n.max(1).ilog2()) / 2
+        } else {
+            0
+        };
+        let times = 1 + u64::from(self.starts_at(at));
+        times * (NEIGHBOUR + sorted)
+    }
+
+    /// Whether the plan starts with a scan of pattern `at`.
+    fn starts_at(&self, at: usize) -> bool {
+        self.starts.scans.iter().any(|s| s.at == at)
+    }
+
+    /// The neighbours of `ids` along `link`, ascending and distinct.
+    fn read(&self, ids: &[u32], link: Link) -> Made<Vec<u32>> {
+        let (ev, store) = (self.ev, self.ev.store);
+        let mut found = Vec::new();
+        let mut looked_at = 0usize;
+        let mut step = || {
+            looked_at += 1;
+            if looked_at.is_multiple_of(SCAN_POLL) && ev.cancelled() {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+        for &id in ids {
+            let visit: &mut IdVisitor<'_> = &mut |x| {
+                step()?;
+                found.push(x);
+                ControlFlow::Continue(())
+            };
+            let flow = if link.from_object {
+                store.for_each_s_by_po(link.pred, id, visit)
+            } else {
+                store.for_each_o_by_sp(id, link.pred, visit)
+            };
+            if flow.is_break() || step().is_break() {
+                return Err(Stop::Cancelled);
+            }
+        }
+        if ids.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
+        Ok(found)
+    }
+}
+
+/// How many constants `e` holds where [`Evaluator::equal_ids`] looks them up.
+fn constants(e: &Expr) -> u64 {
+    match e {
+        Expr::Const(_) => 1,
+        Expr::Compare(_, a, b) | Expr::Or(a, b) => constants(a) + constants(b),
+        Expr::In { list, .. } => list.len() as u64,
+        Expr::Builtin(_, args) => args.iter().map(constants).sum(),
+        _ => 0,
+    }
+}
+
+/// A key for trying the FILTER conjuncts `tested` over the patterns `plans`.
+/// For a reader that may stop `early` the constants do not count: an `EXISTS`
+/// asked for each solution has that solution's values in its patterns and
+/// conjuncts.
+fn attempt(plans: &[PatPlan], tested: &[(usize, Vec<&Expr>)], early: bool) -> u64 {
+    let mut h = FxHasher::default();
+    early.hash(&mut h);
+    for p in plans {
+        for (slot, counts) in [(p.s, !early), (p.p, true), (p.o, !early)] {
+            match slot {
+                Slot::Const(id) if counts => (0u8, id).hash(&mut h),
+                Slot::Const(_) => 1u8.hash(&mut h),
+                Slot::Var(v) => (2u8, v).hash(&mut h),
+            }
+        }
+    }
+    for (v, tests) in tested {
+        (*v, tests.len()).hash(&mut h);
+        for test in tests {
+            hash_expr(test, !early, &mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Hash the structure of a pushed conjunct, with its `constants` or without.
+fn hash_expr(e: &Expr, constants: bool, h: &mut FxHasher) {
+    std::mem::discriminant(e).hash(h);
+    match e {
+        Expr::Var(name) => name.hash(h),
+        Expr::Const(t) if constants => t.hash(h),
+        Expr::Or(a, b) | Expr::And(a, b) => {
+            hash_expr(a, constants, h);
+            hash_expr(b, constants, h);
+        }
+        Expr::Not(a) => hash_expr(a, constants, h),
+        Expr::Unary(op, a) => {
+            std::mem::discriminant(op).hash(h);
+            hash_expr(a, constants, h);
+        }
+        Expr::Compare(op, a, b) => {
+            std::mem::discriminant(op).hash(h);
+            hash_expr(a, constants, h);
+            hash_expr(b, constants, h);
+        }
+        Expr::Arith(op, a, b) => {
+            std::mem::discriminant(op).hash(h);
+            hash_expr(a, constants, h);
+            hash_expr(b, constants, h);
+        }
+        Expr::In {
+            expr,
+            list,
+            negated,
+        } => {
+            negated.hash(h);
+            hash_expr(expr, constants, h);
+            list.len().hash(h);
+            for e in list {
+                hash_expr(e, constants, h);
+            }
+        }
+        Expr::Builtin(name, args) | Expr::IriCall { iri: name, args } => {
+            name.hash(h);
+            args.len().hash(h);
+            for e in args {
+                hash_expr(e, constants, h);
+            }
+        }
+        // (Not pushed, but for a constant left out above.)
+        Expr::Const(_)
+        | Expr::Exists(..)
+        | Expr::Aggregate { .. }
+        | Expr::GraphFn { .. }
+        | Expr::Pfn { .. } => {}
+    }
+}

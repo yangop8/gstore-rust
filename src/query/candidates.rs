@@ -345,6 +345,80 @@ fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+/// A position in an ascending, duplicate-free set that only moves forward:
+/// membership tests of ascending values, each a few comparisons when the
+/// members and the values lie close together, about a binary search of the
+/// set when they do not.
+pub(crate) struct MergeCursor<'c> {
+    set: &'c [u32],
+    /// The first member not yet passed.
+    at: usize,
+    /// The last step went further than [`NEAR`]: the next one starts with
+    /// the binary search.
+    far: bool,
+}
+
+/// How far ahead a [`MergeCursor`] looks by doubling steps before it
+/// searches the set.
+const NEAR: usize = 32;
+
+impl<'c> MergeCursor<'c> {
+    pub(crate) fn new(set: &'c [u32]) -> MergeCursor<'c> {
+        // (The first value can lie anywhere.)
+        MergeCursor {
+            set,
+            at: 0,
+            far: true,
+        }
+    }
+
+    /// Whether `v`, which must not be smaller than any value sought before,
+    /// is a member; `None` when neither it nor any larger value is.
+    #[inline]
+    pub(crate) fn seek(&mut self, v: u32) -> Option<bool> {
+        match self.set.get(self.at) {
+            None => None,
+            Some(&m) if m >= v => Some(m == v),
+            Some(_) => self.advance(v),
+        }
+    }
+
+    /// [`seek`](Self::seek) past the member at `at`, which is smaller than `v`.
+    fn advance(&mut self, v: u32) -> Option<bool> {
+        let near = if self.far { None } else { self.search_near(v) };
+        // The search of the whole set, not of what is left: its first probes
+        // are the same members each time, which stay in the CPU's caches. For
+        // the many short lists of an outer row each, spread over a large set,
+        // nothing else counts.
+        let next = near.unwrap_or_else(|| self.set.partition_point(|&m| m < v));
+        self.far = next - self.at > NEAR;
+        self.at = next;
+        self.set.get(next).map(|&m| m == v)
+    }
+
+    /// The place of the first member not smaller than `v`, if the doubling
+    /// steps come past it.
+    fn search_near(&self, v: u32) -> Option<usize> {
+        // Every member before `low` is smaller than `v`.
+        let mut low = self.at + 1;
+        let mut ahead = 1;
+        while ahead <= NEAR {
+            let probe = low + ahead - 1;
+            match self.set.get(probe) {
+                Some(&m) if m < v => {
+                    low = probe + 1;
+                    ahead *= 2;
+                }
+                _ => {
+                    let high = probe.min(self.set.len());
+                    return Some(low + self.set[low..high].partition_point(|&m| m < v));
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +604,42 @@ mod tests {
         assert_eq!(sorted_intersect(&small, &a), vec![0, 15, 990, 999]);
         assert_eq!(sorted_intersect(&a, &small), vec![0, 15, 990, 999]);
         assert!(sorted_intersect(&[], &a).is_empty());
+    }
+
+    #[test]
+    fn a_merge_cursor_agrees_with_a_binary_search() {
+        let mut state = 0xA5_u64;
+        let mut next = move |n: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % u64::from(n)) as u32
+        };
+        for round in 0..400 {
+            // Dense against sparse, both ways, with runs and long gaps.
+            let mut ids = |step: u32| -> Vec<u32> {
+                let mut at = 0;
+                let mut out = Vec::new();
+                for _ in 0..next(300) {
+                    at += 1 + next(step) + if next(40) == 0 { next(20_000) } else { 0 };
+                    out.push(at);
+                }
+                out
+            };
+            let set = ids([1, 3, 50, 4000][round % 4]);
+            let values = ids([1, 3, 50, 4000][round / 4 % 4]);
+            let mut cursor = MergeCursor::new(&set);
+            for &v in &values {
+                // (A value may come again: a subject with several objects.)
+                for _ in 0..=v % 3 {
+                    let want = match set.last() {
+                        Some(&last) if v <= last => Some(set.binary_search(&v).is_ok()),
+                        _ => None,
+                    };
+                    assert_eq!(cursor.seek(v), want, "{v} in {set:?}");
+                }
+            }
+        }
     }
 
     #[test]

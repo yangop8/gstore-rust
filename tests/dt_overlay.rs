@@ -208,6 +208,41 @@ fn check_same<A: TripleSource, B: TripleSource>(got: &A, want: &B, ctx: &str) {
             }
         }
     }
+
+    // The bounded reads: exact up to the limit, one past it for any more; the
+    // list only when it is short enough.
+    for limit in [0, 1, 2, 5, u64::MAX] {
+        let within = |n: u64| Some(n.min(limit.saturating_add(1)));
+        for p in 0..NP + 1 {
+            for &o in &objs {
+                assert_eq!(
+                    got.count_s_by_po_within(p, o, limit),
+                    within(want.count_s_by_po(p, o)),
+                    "{ctx}: count_s_by_po_within({p},{o},{limit})"
+                );
+            }
+            for s in 0..NS + 2 {
+                assert_eq!(
+                    got.count_o_by_sp_within(s, p, limit),
+                    within(want.count_o_by_sp(s, p)),
+                    "{ctx}: count_o_by_sp_within({s},{p},{limit})"
+                );
+            }
+        }
+    }
+    for p in 0..NP + 1 {
+        let list = want.objs_by_p(p);
+        let n = list.len();
+        assert_eq!(
+            got.objs_by_p_within(p, n, u64::MAX),
+            Some(list),
+            "{ctx}: objs_by_p_within({p})"
+        );
+        if n > 0 {
+            assert_eq!(got.objs_by_p_within(p, n - 1, u64::MAX), None);
+            assert_eq!(got.objs_by_p_within(p, n, 0), None);
+        }
+    }
 }
 
 /// The temp directories the current test thread made, removed when the

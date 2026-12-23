@@ -526,6 +526,24 @@ fn adjust(base: u64, removed: u64, added: u64) -> u64 {
     base.saturating_sub(removed) + added
 }
 
+/// [`adjust`] if it is at most `limit`, else `limit + 1`, from `base(most)`,
+/// the base's count bounded by `most` (`None`: the base does not count so).
+fn adjust_within(
+    base: impl FnOnce(u64) -> Option<u64>,
+    removed: u64,
+    added: u64,
+    limit: u64,
+) -> Option<u64> {
+    let over = limit.saturating_add(1);
+    let most = limit.saturating_add(removed);
+    let base = base(most)?;
+    Some(if base > most {
+        over
+    } else {
+        adjust(base, removed, added).min(over)
+    })
+}
+
 /// How a key's presence changes: `+1` if it appears, `-1` if it disappears.
 #[inline]
 fn presence_delta(base: u64, removed: u64, added: u64) -> i64 {
@@ -1063,6 +1081,64 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return None;
         }
         self.base.object_counts(pred, first_subs)
+    }
+
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        if !self.overlay.may_touch_object(obj) {
+            return self.base.count_s_by_po_within(pred, obj, limit);
+        }
+        adjust_within(
+            |most| self.base.count_s_by_po_within(pred, obj, most),
+            self.removed().count_s_by_po(pred, obj),
+            self.added().count_s_by_po(pred, obj),
+            limit,
+        )
+    }
+
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        if !self.overlay.may_touch_subject(sub) {
+            return self.base.count_o_by_sp_within(sub, pred, limit);
+        }
+        adjust_within(
+            |most| self.base.count_o_by_sp_within(sub, pred, most),
+            self.removed().count_o_by_sp(sub, pred),
+            self.added().count_o_by_sp(sub, pred),
+            limit,
+        )
+    }
+
+    fn scan_per_lookup(&self) -> usize {
+        self.base.scan_per_lookup()
+    }
+
+    /// The base's list with the changes merged in. A removed triple can take
+    /// its object off the list: whether a triple with that object is left is
+    /// a count of the base that stops after as many as were removed. All of
+    /// it is charged to `budget`.
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        if !self.touches_predicate(pred) {
+            return self.base.objs_by_p_within(pred, max_ids, budget);
+        }
+        let changed = self.added().pred_card(pred) + self.removed().pred_card(pred);
+        let maybe_gone = self.removed().pred_distinct_obj(pred);
+        let work = changed as u64 + maybe_gone as u64 * 64;
+        let budget = budget.checked_sub(work)?;
+        let base = self
+            .base
+            .objs_by_p_within(pred, max_ids.saturating_add(maybe_gone), budget)?;
+        let mut gone = Vec::new();
+        for o in self.removed().objs_by_p(pred) {
+            if self.count_s_by_po_within(pred, o, 0)? == 0 {
+                gone.push(o);
+            }
+        }
+        let objects = merge(base, &gone, &self.added().objs_by_p(pred));
+        (objects.len() <= max_ids).then_some(objects)
     }
 
     fn distinct_p_of_s(&self, sub: EntityLiteralId) -> u64 {

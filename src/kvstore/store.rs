@@ -1846,22 +1846,76 @@ impl DiskStore {
         Ok(keys.into_iter().map(|s| s as u32).collect())
     }
 
-    /// Distinct objects of predicate `p`, ascending (POS order needs no sort).
+    /// Distinct objects of predicate `p`, ascending (POS order needs no
+    /// sort): from each object's first key to the next object's by a search
+    /// from the root when the objects are few for the predicate's leaves,
+    /// else one pass over those leaves.
     pub fn try_objs_by_p(&self, p: PredId) -> io::Result<Vec<EntityLiteralId>> {
         let mut out: Vec<u32> = with_hint(self.stat(p).2.into());
-        io(scan_keys(
-            &self.pos,
-            &self.read_pager(),
-            &be32(p),
-            12,
-            |k| {
+        let pager = self.read_pager();
+        if !self.seeks_objects(p) {
+            io(self.pos.scan_runs_with(&pager, &be32(p), 8, |k, _| {
+                if k.len() != 12 {
+                    return Err(malformed("an index key has the wrong length"));
+                }
                 let o = id_at(k, 4);
                 if out.last() != Some(&o) {
                     out.push(o);
                 }
-            },
-        ))?;
+                Ok(())
+            }))?;
+            return Ok(out);
+        }
+        let mut cursor = io(self.pos.cursor_ge(&pager, &be32(p)))?;
+        let mut from = Some(0u32);
+        while let Some(next) = from {
+            let key = cat(p, next);
+            if !io(cursor.seek_in_leaf(&key))? {
+                cursor = io(self.pos.cursor_ge(&pager, &key))?;
+            }
+            let Some((k, _)) = io(cursor.next_entry(&pager))? else {
+                break;
+            };
+            if k.len() != 12 {
+                return io(Err(malformed("an index key has the wrong length")));
+            }
+            if id_at(k, 0) != p {
+                break;
+            }
+            let o = id_at(k, 4);
+            if o < next {
+                return io(Err(malformed("index keys out of order")));
+            }
+            out.push(o);
+            from = o.checked_add(1);
+        }
         Ok(out)
+    }
+
+    /// Whether [`try_objs_by_p`](Self::try_objs_by_p) searches for each
+    /// object of `p`: a search reads about as many pages as a thousand keys
+    /// of the predicate fill.
+    fn seeks_objects(&self, p: PredId) -> bool {
+        let (num, _, objects) = self.stat(p);
+        u64::from(objects) * 1024 < u64::from(num)
+    }
+
+    /// What [`try_objs_by_p`](Self::try_objs_by_p) costs for `p`, in entries
+    /// of a posting list handed out (a search counts as 64; a pass over
+    /// leaves looks at few keys of each).
+    pub(crate) fn objs_by_p_cost(&self, p: PredId) -> u64 {
+        let (num, _, objects) = self.stat(p);
+        if self.seeks_objects(p) {
+            u64::from(objects) * 64
+        } else {
+            u64::from(objects) + u64::from(num) / 4
+        }
+    }
+
+    /// Whether [`objs_by_p_within`](TripleSource::objs_by_p_within) lists
+    /// the objects of `p`.
+    pub(crate) fn lists_objects_within(&self, p: PredId, max_ids: usize, budget: u64) -> bool {
+        self.pred_object_count(p) <= max_ids && self.objs_by_p_cost(p) <= budget
     }
 
     /// The triples of predicate `p` counted by object, ascending: one pass
@@ -2087,6 +2141,31 @@ impl DiskStore {
     pub fn try_count_s_by_po(&self, p: PredId, o: EntityLiteralId) -> io::Result<u64> {
         self.count(&self.pos, &cat(p, o))
     }
+    fn count_within(&self, tree: &BTree, prefix: &[u8], limit: u64) -> io::Result<u64> {
+        io(tree.count_prefix_within(&self.read_pager(), prefix, limit))
+    }
+
+    /// [`try_count_o_by_sp`](Self::try_count_o_by_sp) if it is at most
+    /// `limit`, else `limit + 1`: stops reading once it is past `limit`.
+    pub fn try_count_o_by_sp_within(
+        &self,
+        s: EntityLiteralId,
+        p: PredId,
+        limit: u64,
+    ) -> io::Result<u64> {
+        self.count_within(&self.spo, &cat(s, p), limit)
+    }
+    /// [`try_count_s_by_po`](Self::try_count_s_by_po) if it is at most
+    /// `limit`, else `limit + 1`: stops reading once it is past `limit`.
+    pub fn try_count_s_by_po_within(
+        &self,
+        p: PredId,
+        o: EntityLiteralId,
+        limit: u64,
+    ) -> io::Result<u64> {
+        self.count_within(&self.pos, &cat(p, o), limit)
+    }
+
     /// `len(so_by_p(p))`, from the maintained statistics.
     pub fn try_count_so_by_p(&self, p: PredId) -> io::Result<u64> {
         Ok(u64::from(self.stat(p).0))
@@ -2649,6 +2728,19 @@ impl TripleSource for DiskStore {
     }
     fn object_counts(&self, p: u32, _first_subs: bool) -> Option<ObjectCounts> {
         self.try_object_counts(p).ok()
+    }
+    // (A failed bounded read is no answer.)
+    fn count_s_by_po_within(&self, p: u32, o: u32, limit: u64) -> Option<u64> {
+        self.try_count_s_by_po_within(p, o, limit).ok()
+    }
+    fn count_o_by_sp_within(&self, s: u32, p: u32, limit: u64) -> Option<u64> {
+        self.try_count_o_by_sp_within(s, p, limit).ok()
+    }
+    fn objs_by_p_within(&self, p: u32, max_ids: usize, budget: u64) -> Option<Vec<u32>> {
+        if !self.lists_objects_within(p, max_ids, budget) {
+            return None;
+        }
+        self.try_objs_by_p(p).ok()
     }
     fn distinct_p_of_s(&self, s: u32) -> u64 {
         DiskStore::distinct_p_of_s(self, s)
@@ -4209,6 +4301,58 @@ mod tests {
             assert_same_reads(&ds, &mem);
             cleanup(&path);
         }
+    }
+
+    /// The objects of a predicate with few of them for its triples are found
+    /// by searches, those of the others by a pass over its leaves: both give
+    /// the list, whatever the lengths of the objects' runs.
+    #[test]
+    fn the_objects_of_a_predicate_are_searched_for_when_they_are_few() {
+        let path = tmp("few_objects");
+        let mut ds = DiskStore::open(&path, 256).unwrap();
+        let id = |ds: &mut DiskStore, i: u32| ds.intern_entity(&format!("<e{i}>")).unwrap();
+        let ids: Vec<u32> = (0..12_000).map(|i| id(&mut ds, i)).collect();
+        for p in 0..3 {
+            ds.intern_predicate(&format!("<p{p}>")).unwrap();
+        }
+        let mut triples = Vec::new();
+        // p0 and p2: many objects. p1: one held by most subjects, several by
+        // one or a few (neighbours in one leaf), one by a thousand.
+        let hub = [ids[0], ids[5], ids[6], ids[7], ids[500], ids[11_999]];
+        for (i, &s) in ids.iter().enumerate() {
+            triples.push(IdTriple::new(s, 0, ids[(i * 7) % 6000]));
+            triples.push(IdTriple::new(s, 1, hub[4]));
+            triples.push(IdTriple::new(s, 2, s));
+            if i < 1000 {
+                triples.push(IdTriple::new(s, 1, hub[2]));
+            }
+        }
+        for (i, &o) in hub.iter().enumerate() {
+            triples.push(IdTriple::new(ids[i], 1, o));
+        }
+        let mut mem = TripleStore::new();
+        mem.bulk_load(triples.iter().copied());
+        for t in triples {
+            ds.insert_ids(t).unwrap();
+        }
+        assert!(!ds.seeks_objects(0) && ds.seeks_objects(1) && !ds.seeks_objects(2));
+        assert_eq!(ds.try_objs_by_p(1).unwrap(), hub);
+        for p in 0..4 {
+            let list = mem.objs_by_p(p);
+            assert_eq!(ds.try_objs_by_p(p).unwrap(), list, "objs_by_p({p})");
+            // Bounded: by the length of the list and by the work, which is
+            // small for the searches.
+            let cost = ds.objs_by_p_cost(p);
+            let within = |max_ids, budget| ds.objs_by_p_within(p, max_ids, budget);
+            assert_eq!(within(list.len(), cost), Some(list.clone()));
+            if !list.is_empty() {
+                assert_eq!(within(list.len() - 1, u64::MAX), None);
+                assert_eq!(within(list.len(), cost - 1), None);
+            }
+        }
+        assert_eq!(ds.objs_by_p_cost(1), 6 * 64);
+        drop(ds);
+        cleanup(&path);
     }
 
     /// The per-thread SPO leaf ([`SpoRun`]) answers point reads exactly as the

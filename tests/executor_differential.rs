@@ -35,7 +35,10 @@
 //! * `heap` — streaming plus the bounded-heap Top-K;
 //! * `dpb` — streaming plus DP-B forced ([`DpbMode::Always`]);
 //! * `auto` — the default options on the query as written (a `LIMIT`
-//!   streams, anything else does not).
+//!   streams, anything else does not);
+//! * `values`, `stream values` — the materializing evaluator and the
+//!   streaming executor with the values a FILTER admits handed to every plan
+//!   as candidate sets ([`ValueSets::Always`]).
 //!
 //! Answers are compared as bags of rows (SELECT, variables in head order),
 //! booleans (ASK), bags of triples (CONSTRUCT / DESCRIBE) or bags of quads
@@ -57,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use gstore::query::engine::force_streaming_on_this_thread;
+use gstore::query::engine::{force_streaming_on_this_thread, value_sets_on_this_thread, ValueSets};
 use gstore::query::{DpbMode, TopKOptions};
 use gstore::zipio::{write_export, ExportFormat};
 use gstore::{Database, DiskQueryMode, OpenOptions, QueryResult};
@@ -194,13 +197,16 @@ struct Setting {
     options: TopKOptions,
     /// Stream every SELECT / CONSTRUCT, not only those with a `LIMIT`.
     forced: bool,
+    /// The values a FILTER admits, found before the joins.
+    values: ValueSets,
 }
 
-const SETTINGS: [Setting; 5] = [
+const SETTINGS: [Setting; 7] = [
     Setting {
         name: "full",
         options: TopKOptions::NONE,
         forced: false,
+        values: ValueSets::Auto,
     },
     Setting {
         name: "stream",
@@ -210,6 +216,7 @@ const SETTINGS: [Setting; 5] = [
             dpb: DpbMode::Off,
         },
         forced: true,
+        values: ValueSets::Auto,
     },
     Setting {
         name: "heap",
@@ -219,6 +226,7 @@ const SETTINGS: [Setting; 5] = [
             dpb: DpbMode::Off,
         },
         forced: true,
+        values: ValueSets::Auto,
     },
     Setting {
         name: "dpb",
@@ -228,11 +236,25 @@ const SETTINGS: [Setting; 5] = [
             dpb: DpbMode::Always,
         },
         forced: true,
+        values: ValueSets::Auto,
     },
     Setting {
         name: "auto",
         options: TopKOptions::ALL,
         forced: false,
+        values: ValueSets::Auto,
+    },
+    Setting {
+        name: "values",
+        options: TopKOptions::NONE,
+        forced: false,
+        values: ValueSets::Always,
+    },
+    Setting {
+        name: "stream values",
+        options: TopKOptions::ALL,
+        forced: true,
+        values: ValueSets::Always,
     },
 ];
 
@@ -250,6 +272,7 @@ fn run(db: &mut Database, setting: Setting, text: &str) -> gstore::Result<QueryR
     db.set_topk_options(setting.options);
     let _unforce = Unforce;
     force_streaming_on_this_thread(setting.forced);
+    let _values = value_sets_on_this_thread(setting.values);
     db.query(text)
 }
 
@@ -996,7 +1019,7 @@ fn each_setting_takes_the_executor_it_names() {
         ev.evaluate(&query).unwrap();
         ev.stats()
     };
-    let [full, stream, heap, dpb, auto] = SETTINGS;
+    let [full, stream, heap, dpb, auto, ..] = SETTINGS;
     let plain = "PREFIX : <http://ex/> SELECT ?s WHERE { ?s :p ?o }";
     let sub = "PREFIX : <http://ex/> SELECT ?s WHERE { ?s :q ?t { SELECT ?t WHERE { ?t :p ?o } } }";
     let ordered = "PREFIX : <http://ex/> SELECT ?s WHERE { ?s :p ?o } ORDER BY DESC(?o)";

@@ -12,7 +12,9 @@
 //! unchanged ([`FilterPushdown::Push`]), the rows it gives with pushdown off
 //! in the same order — and with the filter estimates (the default, and
 //! without the scan bound) the same solutions, by the materializing and by
-//! the streaming executor in the same order.
+//! the streaming executor in the same order. Value sets, forced here, leave
+//! the plans alone and so the order (`tests/dt_value_sets.rs` has more of
+//! them).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gstore::db::LoadPolicy;
 use gstore::query::engine::{
-    filter_pushdown_on_this_thread, force_streaming_on_this_thread, FilterPushdown, TopKOptions,
+    filter_pushdown_on_this_thread, force_streaming_on_this_thread, value_sets_on_this_thread,
+    FilterPushdown, TopKOptions, ValueSets,
 };
 use gstore::{Database, DiskQueryMode, OpenOptions, QueryResult};
 
@@ -214,6 +217,13 @@ fn check(db: &mut Database, layout: Layout, state: &str) {
                     "{layout:?} {state}: {push:?}, streaming {streaming}: {q}"
                 );
             }
+            // (These data are too small for value sets by themselves.)
+            let _values = value_sets_on_this_thread(ValueSets::Always);
+            assert_eq!(
+                run(db, q, FilterPushdown::Push, streaming),
+                reference,
+                "{layout:?} {state}: value sets, streaming {streaming}: {q}"
+            );
         }
         let sliced = q.contains("LIMIT");
         for push in [FilterPushdown::On, FilterPushdown::Unbounded] {

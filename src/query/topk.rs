@@ -332,6 +332,16 @@ pub struct EvalStats {
     /// there: strictly worse, so no solution extending them can be among the
     /// OFFSET+LIMIT best.
     pub bound_dropped: u64,
+    /// Triples the scans of triple patterns read from the store's lists, and
+    /// members of candidate sets they looked up or handed out — whether or
+    /// not a solution came of them.
+    pub scanned: u64,
+    /// BGPs under a FILTER whose first scans were cut to the values the
+    /// FILTER admits, found beforehand.
+    pub value_sets: u64,
+    /// What finding such values cost, whether or not they were used, in
+    /// entries of a posting list (a lookup counts as 64).
+    pub value_set_work: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -374,6 +384,9 @@ pub(super) struct BgpPlan {
     pub(super) plans: Vec<PatPlan>,
     pub(super) cands: Candidates,
     pub(super) exec: ExecPlan,
+    /// The values the pushed FILTER conjuncts of a variable admit, where they
+    /// were found beforehand (`value_sets`).
+    pub(super) known: value_sets::KnownValues,
 }
 
 impl<'a, S: TripleSource> Evaluator<'a, S> {
@@ -422,6 +435,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
+    /// Count `n` triples and candidates a pattern's scan looked at.
+    pub(super) fn note_scanned(&self, n: usize) {
+        if n > 0 {
+            self.bump(|s| s.scanned += n as u64);
+        }
+    }
+
     // ---- early termination ---------------------------------------------
 
     /// Whether `gp` has a solution — for `ASK` and `EXISTS`: stops at the
@@ -432,6 +452,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
         // Only existence matters: a property path hands each pair out once.
         let _sets = self.path_set_mode(true);
+        let _first = self.wanting(Some(1));
         if !self.topk.early_termination {
             return !self.eval_pattern(gp, layout).is_empty();
         }
@@ -458,6 +479,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         accept: &dyn Fn(&Binding) -> bool,
     ) -> bool {
         let _sets = self.path_set_mode(true);
+        let _first = self.wanting(Some(1));
         if !self.topk.early_termination {
             return self.eval_pattern(gp, layout).iter().any(accept);
         }
@@ -486,6 +508,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return self.eval_pattern(gp, layout);
         }
         self.bump(|s| s.streamed += 1);
+        let _first = self.wanting(Some(n));
         let mut out = Vec::new();
         if n > 0 {
             let _ = self.stream_pattern(gp, layout, None, &mut |b| {
@@ -1131,7 +1154,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 let sched = filter
                     .filter(|f| !f.is_inert())
-                    .map(|f| f.schedule(&p.plans, &p.exec, layout));
+                    .map(|f| f.schedule(&p.plans, &p.exec, &p.known, layout));
                 match &p.exec.tree {
                     Some(tree) => {
                         self.stream_join_tree(tree, &p, sched.as_ref(), bound, layout, sink)
@@ -1202,9 +1225,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return STOP;
         }
         let plan = &p.plans[pi];
-        // As `extend`: the candidate sets are looked up once, and a small one
-        // turns a predicate scan into lookups (same triples, same order).
-        // The scan is lazy: it stops where the sink stops (or a cancel).
+        // As `extend`: the candidate sets are looked up once, and the scan
+        // hands out candidates only. It is lazy: it stops where the sink
+        // stops (or a cancel).
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
         let checks = sched.map_or(&[][..], |s| s.at_step(depth));
@@ -1216,13 +1239,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let excluded = |s, o| here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o)));
         // Rows a pushed conjunct drops do not reach the next step's
         // cancellation check: they poll it themselves (as the scan does
-        // after every `SCAN_POLL`-th triple it hands out).
+        // at every `SCAN_POLL`-th triple it looks at).
         let mut dropped = 0usize;
         // `STOP` when the sink stopped or a cancel cut the scan short.
-        self.scan_candidates(&binding, plan, s_cands, o_cands, &mut |s, pr, o| {
-            if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                return GO;
-            }
+        let wanted = self.wanted();
+        self.scan_candidates(&binding, plan, s_cands, o_cands, wanted, &mut |s, pr, o| {
             if checks.is_empty() && excluded(s, o) {
                 return GO;
             }
@@ -1283,10 +1304,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // Rows a pushed conjunct drops poll the cancellation
                 // check themselves (the sink polls the others).
                 let mut dropped = 0usize;
-                self.scan_candidates(&empty, plan, s_cands, o_cands, &mut |s, pr, o| {
-                    if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                        return GO;
-                    }
+                let wanted = self.wanted();
+                self.scan_candidates(&empty, plan, s_cands, o_cands, wanted, &mut |s, pr, o| {
                     if checks.is_none() && excluded(s, o) {
                         return GO;
                     }
@@ -1380,6 +1399,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return Ok(None);
             }
             self.bump(|s| s.streamed += 1);
+            let _first = self.wanting(Some(k));
             let mut rows = Vec::new();
             let mut seen = HashSet::new();
             let mut failed = None;
@@ -1773,9 +1793,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // Order as the full path: by the keys, ties by the position of the
         // match in the BGP's solution sequence.
         // The plan the executors run: with the estimates of the FILTER
-        // conjuncts pushed into the BGP (`filter_push`).
+        // conjuncts pushed into the BGP (`filter_push`). Not cut to the
+        // FILTER's values (`value_sets`): the positions count in the lists of
+        // the whole patterns.
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-        let PreparedBgp::Plan(bgp) = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false)
+        let PreparedBgp::Plan(bgp) = self.prepare_bgp_est(tps, layout, &cons, &bf.estimates, false)
         else {
             return Ok(None);
         };
@@ -3113,6 +3135,7 @@ mod tests {
                     order: vec![0, 1, 2, 3],
                     tree: Some(tree.clone()),
                 },
+                known: Vec::new(),
             };
             ev.stream_join_tree(&tree, &p, None, Some(bound), &layout, &mut |b| {
                 panic!("joined {b:?}")
@@ -3148,6 +3171,7 @@ mod tests {
                         order: vec![0, 1, 2, 3],
                         tree: Some(tree.clone()),
                     },
+                    known: Vec::new(),
                 };
                 for var in ["a", "b", "c", "d", "e"] {
                     let v = layout.index[var];
@@ -3200,6 +3224,7 @@ mod tests {
                         order: vec![0, 1, 2, 3],
                         tree: Some(tree.clone()),
                     },
+                    known: Vec::new(),
                 };
                 let streamed =
                     collect(|sink| ev.stream_join_tree(&tree, &p, None, None, &layout, sink));
@@ -3223,6 +3248,7 @@ mod tests {
                         order: order.to_vec(),
                         tree: None,
                     },
+                    known: Vec::new(),
                 };
                 let streamed = collect(|sink| {
                     ev.stream_left_deep(&p, None, None, 0, Binding::unbound(layout.len()), sink)
@@ -3299,6 +3325,7 @@ mod tests {
                     order: vec![0],
                     tree: None,
                 },
+                known: Vec::new(),
             };
             let left_deep =
                 collect(|sink| ev.stream_left_deep(&bp, None, None, 0, empty.clone(), sink));
