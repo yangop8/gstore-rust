@@ -125,14 +125,16 @@ value sets.)
   snapshot (0.20 → 0.28), not visible on the clock, and 1.3% for 1 in 3 on the
   snapshot. On the clock (three alternating rounds) no shape is slower on any
   of the three layouts beyond the noise.
-- Synthetic, 600,000 subjects, 3.6 million triples, counted to the end, warm
+- Synthetic, 600,000 subjects, 3.4 million triples, counted to the end, warm
   CPU time in ms on the snapshot, Stream and RocksDB, base → branch. One
   pattern under an equality that keeps 1 triple in 120: 7.7 → 0.3, 7.7 → 0.5,
   63 → 1.1; under a range that keeps 1 in 10: 9.2 → 4.8, 9.4 → 5.0, 63 → 12; 1
   in 3: 14.0 → 14.1, 13.9 → 14.2, 67 → 64. An `OPTIONAL` for 1 subject in 40:
   10 → 4.8, 25 → 5.1, 29 → 27. A join whose next variable has a class for each
-  outer row: 70 → 26, 206 → 50, 269 → 97. Of 40 shapes none was slower than the
-  base beyond the noise.
+  outer row: 70 → 26, 206 → 50, 269 → 97. Of 40 shapes on four layouts, the ones
+  slower than the base beyond the noise are an `ASK` and a `LIMIT 10` over a
+  range that nearly all pass, by less than 0.1 ms: that is the bound of what
+  sets may cost a reader that stops early.
 - Synthetic, 3,000 named graphs of 15 triples under one dictionary,
   `GRAPH ?g { … FILTER }`: 2 to 5% more CPU time than the base, about a tenth
   of a microsecond for each graph.
