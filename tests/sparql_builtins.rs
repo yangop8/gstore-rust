@@ -922,14 +922,16 @@ fn distinct_values(n: usize) -> Database {
 /// thousand times what COUNT without DISTINCT took. Each DISTINCT aggregate
 /// is compared with itself without DISTINCT: `COUNT(?o)` counts ids
 /// without evaluating anything, so `COUNT(DISTINCT STR(?o))`, which builds
-/// a string per value, is measured against `COUNT(STR(?o))`.
+/// a string per value, is measured against `COUNT(STR(?o))`. (The FILTER
+/// has the values counted: over one pattern alone the store's statistics
+/// answer.)
 #[test]
 fn distinct_aggregates_scale_linearly() {
     let (small, large) = (distinct_values(10_000), distinct_values(160_000));
     for (q, plain) in [
         (
-            "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
-            "SELECT (COUNT(?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",
+            "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o FILTER(BOUND(?o)) }",
+            "SELECT (COUNT(?o) AS ?c) WHERE { ?s <http://ex/v> ?o FILTER(BOUND(?o)) }",
         ),
         (
             "SELECT (GROUP_CONCAT(DISTINCT ?o) AS ?c) WHERE { ?s <http://ex/v> ?o }",

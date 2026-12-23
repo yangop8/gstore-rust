@@ -17,8 +17,10 @@
 //! * (a) `COUNT(*)` over a big OPTIONAL, streamed and materialized
 //!   (`TopKOptions::NONE`): the right side indexed in a `RowIndex`;
 //! * (b) `COUNT` / `SUM` over a sub-SELECT grouping many keys, ordered by
-//!   the count and cut to 40 % of the groups (the sort path, not the heap);
-//! * (c) a histogram: `GROUP BY` over few groups, ordered by the count;
+//!   the count and cut to 40 % of the groups (the sort path, not the heap),
+//!   with the solutions grouped and with the groups read from an index;
+//! * (c) a histogram: `GROUP BY` over few groups, ordered by the count, the
+//!   solutions grouped;
 //! * (d) `COUNT(DISTINCT *)` over the OPTIONAL of (a): the solutions and
 //!   the set of the distinct ones;
 //! * (e) a grouping whose group rows are wider than an inline row (one
@@ -199,9 +201,11 @@ enum Case {
     OptionalStreamed,
     /// (a), `TopKOptions::NONE`: the materializing `eval_left_join`.
     OptionalMaterialized,
-    /// (b).
+    /// (b), the solutions grouped.
     TopGroups,
-    /// (c).
+    /// (b), the groups read from an index.
+    IndexedTopGroups,
+    /// (c), the solutions grouped.
     Histogram,
     /// (d).
     DistinctStar,
@@ -209,10 +213,11 @@ enum Case {
     WideGroups,
 }
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 7] = [
     Case::OptionalStreamed,
     Case::OptionalMaterialized,
     Case::TopGroups,
+    Case::IndexedTopGroups,
     Case::Histogram,
     Case::DistinctStar,
     Case::WideGroups,
@@ -226,7 +231,7 @@ impl Case {
                  OPTIONAL { ?m <http://ex/r> ?x } }"
                     .to_string()
             }
-            Case::TopGroups => format!(
+            Case::TopGroups | Case::IndexedTopGroups => format!(
                 "SELECT (COUNT(*) AS ?n) (SUM(?c) AS ?s) WHERE {{ \
                  SELECT ?a (COUNT(?m) AS ?c) WHERE {{ ?m <http://ex/actor> ?a }} \
                  GROUP BY ?a ORDER BY DESC(?c) ?a LIMIT {} }}",
@@ -250,10 +255,15 @@ impl Case {
     }
 
     fn options(self) -> TopKOptions {
-        if self == Case::OptionalMaterialized {
-            TopKOptions::NONE
-        } else {
-            TopKOptions::ALL
+        match self {
+            Case::OptionalMaterialized => TopKOptions::NONE,
+            // Both group one pattern: without early termination by its
+            // solutions, not from an index.
+            Case::TopGroups | Case::Histogram => TopKOptions {
+                early_termination: false,
+                ..TopKOptions::ALL
+            },
+            _ => TopKOptions::ALL,
         }
     }
 
@@ -284,7 +294,7 @@ impl Case {
                     "{layout:?} {self:?}"
                 );
             }
-            Case::TopGroups => {
+            Case::TopGroups | Case::IndexedTopGroups => {
                 assert_eq!(rows.len(), 1, "{layout:?} {self:?}");
                 assert_eq!(int(&rows[0][0]), data.top_k as u64, "{layout:?} {self:?}");
                 assert_eq!(int(&rows[0][1]), data.top_sum, "{layout:?} {self:?}");
@@ -312,7 +322,7 @@ struct Bound {
     cached: isize,
 }
 
-/// The bounds, in the data's sizes: N = 20,000 subjects, R = 10,085 right
+/// The bounds. The data's sizes: N = 20,000 subjects, R = 10,085 right
 /// rows of (a), E = 60,389 rows and G = 15,057 groups of (b) (k = 6,022
 /// kept), H = 30,000 rows of (c), J = 90,391 rows of (e) (in N groups).
 /// Next to each line: the values measured on the code before the K.9
@@ -326,8 +336,7 @@ struct Bound {
 /// and about 100 cached terms; N / 16 is far below every count of rows a
 /// case holds (R, N, E, H, J), so a block per row, or per right key, fails
 /// it.
-fn bound(case: Case, data: &Data) -> Bound {
-    let g = data.groups as isize;
+fn bound(case: Case) -> Bound {
     let few = (N / 16 + 2000) as isize;
     // Kept after a query: its result, and on the disk Stream layout the
     // terms its decodes added to the dictionary's cache, which hold a
@@ -379,11 +388,21 @@ fn bound(case: Case, data: &Data) -> Bound {
         // projected (S4): the same peak, the sort keys' strings (15,256 /
         // 15,315-15,319 / 15,256 held, 15,249 / 15,247 / 15,249 freed),
         // G fewer allocations (76,011 / 92,586-92,589 / 76,011, were
-        // 91,070 / 107,644-107,649 / 91,070); same bound.
+        // 91,070 / 107,644-107,649 / 91,070); same bound. Sort keys in one
+        // buffer per key (`key_order`), not a string each: 204 / 265 / 204
+        // held, 197 / 195 / 197 freed; bound N / 16 + 2,000 freed.
         Case::TopGroups => Bound {
-            freed: g + 2000,
+            freed: few,
             left,
-            cached: g / 100,
+            cached: 100,
+        },
+        // (b) with the groups read from an index: no row per solution or
+        // group, but for the k projected ones (inline). 209 held, 202 freed
+        // on every layout; bound N / 16 + 2,000 freed.
+        Case::IndexedTopGroups => Bound {
+            freed: few,
+            left,
+            cached: 100,
         },
         // (c): the H rows of the pattern. Head 30,195 / 30,265-30,273 /
         // 30,195; on Stream its result's 24 terms (GENRES) cached. Since
@@ -429,13 +448,15 @@ fn bound(case: Case, data: &Data) -> Bound {
 /// binds at least two variables), wherever the row is kept (a block of
 /// its own or inline in its operator's buffer). (a) streamed holds the R
 /// right rows, materialized also the N left rows; (b) the E rows and (c)
-/// the H rows of their patterns. Run elsewhere, a case allocates only its
+/// the H rows of their patterns; (b) read from an index the G groups, at
+/// least an id and a count each. Run elsewhere, a case allocates only its
 /// parse and its result here: a few kilobytes, below every floor.
 fn floor(case: Case, data: &Data) -> usize {
     let rows = match case {
         Case::OptionalStreamed => data.right_rows,
         Case::OptionalMaterialized => N + data.right_rows,
         Case::TopGroups => data.actor_edges,
+        Case::IndexedTopGroups => data.groups / 2,
         Case::Histogram => data.genre_edges,
         Case::DistinctStar => data.optional_count as usize,
         Case::WideGroups => data.genre_actor_rows,
@@ -493,7 +514,7 @@ fn guard(layout: Layout) {
         );
     }
     for (case, s, admitted) in &measured {
-        let b = bound(*case, &data);
+        let b = bound(*case);
         let freed = s.small_peak_extra as isize - s.small_left;
         assert!(
             freed <= b.freed,
