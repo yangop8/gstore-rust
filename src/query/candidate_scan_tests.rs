@@ -432,7 +432,9 @@ fn the_reader_of_the_solutions_decides_about_lookups() {
     for q in [
         sum.clone(),
         best.clone(),
-        format!("SELECT (COUNT(DISTINCT ?v) AS ?n) WHERE {{ {values} }}"),
+        // (The FILTER keeps the count from being read off the runs of the
+        // subjects, which scans nothing.)
+        format!("SELECT (COUNT(DISTINCT ?v) AS ?n) WHERE {{ {values} FILTER(1 = 1) }}"),
         // More solutions wanted than there are values.
         format!("SELECT ?s WHERE {{ {values} }} LIMIT 6400"),
         // Sub-SELECTs that read everything, under a reader that stops.
