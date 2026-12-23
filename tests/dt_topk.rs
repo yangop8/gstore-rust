@@ -1194,9 +1194,9 @@ fn checks_that_drop_nothing_pause() {
         "SELECT * WHERE { ?i :val ?v OPTIONAL { ?i :nothing ?n } } ORDER BY DESC(?v) LIMIT 5",
     );
     assert_eq!(opt.bound_dropped, 0, "{opt:?}");
-    // Windows of 8192 checks, with pauses of 8192, 16384 and 32768 rows
+    // Windows of 1024 checks, with pauses of 8192, 16384 and 32768 rows
     // between them.
-    assert_eq!(opt.bound_checked, 3 * 8192, "{opt:?}");
+    assert_eq!(opt.bound_checked, 3 * 1024, "{opt:?}");
     // The other direction drops (nearly) all, and never pauses.
     let (_, opt) = compare(
         &data,

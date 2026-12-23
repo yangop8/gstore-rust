@@ -67,10 +67,13 @@
 //! The verdict is remembered per value for the first [`SEEN_MAX`] values:
 //! dropped ones as an id set (the bound never loosens, so a dropped value
 //! stays dropped), admitted ones with their key. Further values are decoded
-//! at each check, without being cached. A check that drops little — rows
-//! arriving in improving order, or a heap that keeps a large share — stops
-//! for a while after each [`WINDOW`] checks of which fewer than an eighth
-//! dropped, twice as long each time. Leaving a check out only costs work.
+//! at each check, without being cached. An admitted row's key is computed
+//! twice, here and in the heap, so checks that drop little — rows arriving in
+//! improving order, or a heap that keeps a large share — do not pay: after
+//! each [`WINDOW`] checks of which fewer than a quarter dropped they stop for
+//! a while, twice as long each time. Leaving a check out only costs work.
+//! The bound follows the heap only when a check has read it since
+//! ([`HeapBound::follow`]), so while they stop it costs nothing either.
 //! [`EvalStats::bound_checked`] and [`EvalStats::bound_dropped`] count.
 
 use std::cell::{Cell, RefCell};
@@ -84,10 +87,14 @@ use crate::query::value::{order_key_tuple, OrderKey};
 const SEEN_MAX: usize = 1 << 16;
 
 /// After how many checks a [`KeyBound`] looks at what they dropped.
-const WINDOW: u32 = 8192;
+const WINDOW: u32 = 1024;
 
 /// The least share of a window's checks that must drop: one in this many.
-const WINDOW_SHARE: u32 = 8;
+const WINDOW_SHARE: u32 = 4;
+
+/// How many rows are admitted unchecked after the first window that drops
+/// too little.
+const FIRST_PAUSE: u32 = 8 * WINDOW;
 
 /// The first `ORDER BY` key of the worst row a full heap keeps; none while
 /// the heap has room.
@@ -96,6 +103,10 @@ pub(super) struct HeapBound<'q> {
     key: &'q OrderCondition,
     layout: &'q VarLayout,
     worst: RefCell<Option<OrderKey>>,
+    /// Whether the heap's worst row has changed since `worst` was taken, and
+    /// whether `worst` has been read since.
+    changed: Cell<bool>,
+    read: Cell<bool>,
     checked: Cell<u64>,
     dropped: Cell<u64>,
 }
@@ -108,16 +119,28 @@ impl<'q> HeapBound<'q> {
             key,
             layout,
             worst: RefCell::new(None),
+            changed: Cell::new(false),
+            read: Cell::new(true),
             checked: Cell::new(0),
             dropped: Cell::new(0),
         }
     }
 
-    /// The heap is full and the first key of its worst row is `key` now.
-    pub(super) fn tighten(&self, key: &OrderKey) {
-        let mut worst = self.worst.borrow_mut();
-        if worst.as_ref().is_none_or(|w| w.cmp(key) != Ordering::Equal) {
-            *worst = Some(key.clone());
+    /// A solution went to the heap, which `kept` it or not; `worst` gives the
+    /// first key of the heap's worst row, once it is full. The key is only
+    /// taken when a check has read the last one: an older bound admits more,
+    /// never less.
+    pub(super) fn follow<'k>(&self, kept: bool, worst: impl FnOnce() -> Option<&'k OrderKey>) {
+        if kept {
+            self.changed.set(true);
+        }
+        if !self.changed.get() || !self.read.get() {
+            return;
+        }
+        if let Some(key) = worst() {
+            *self.worst.borrow_mut() = Some(key.clone());
+            self.changed.set(false);
+            self.read.set(false);
         }
     }
 
@@ -188,7 +211,7 @@ impl<'b> KeyBound<'b> {
             seen: RefCell::default(),
             window: Cell::new((0, 0)),
             pause: Cell::new(0),
-            next_pause: Cell::new(WINDOW),
+            next_pause: Cell::new(FIRST_PAUSE),
         }
     }
 
@@ -419,6 +442,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if bound.paused() {
             return true;
         }
+        bound.heap.read.set(true);
         let admitted = self.key_is_within(bound, id, worst);
         bound.note(admitted);
         admitted

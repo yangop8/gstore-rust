@@ -1500,10 +1500,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let mut top = self.top_rows(k, ctx.order_by, &ctx.full, false);
             self.stream_bounded(pattern, layout, ctx, true, &mut |mut b, worst| {
                 self.order_extend(ctx, &mut b);
-                if self.push_top(&mut top, b, &ctx.full) {
-                    if let (Some(worst), Some(key)) = (worst, top.worst_first_key()) {
-                        worst.tighten(key);
-                    }
+                let kept = self.push_top(&mut top, b, &ctx.full);
+                if let Some(worst) = worst {
+                    worst.follow(kept, || top.worst_first_key());
                 }
                 GO
             });
@@ -1532,8 +1531,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Stream the solutions of `pattern` to `sink`, the filling of a heap
-    /// ordered by `ctx`'s keys, with the bound `sink` tightens once the heap is
-    /// full ([`key_bound`](super::key_bound)): solutions it excludes are left
+    /// ordered by `ctx`'s keys, with the bound that follows the heap `sink`
+    /// fills ([`key_bound`](super::key_bound)): solutions it excludes are left
     /// out. No bound — every solution arrives — where that module's
     /// conditions do not hold or, without `allowed`, a condition of the caller.
     fn stream_bounded(
@@ -1602,29 +1601,33 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             };
             let this = (key, seq);
             seq += 1;
-            match rank.get(&row) {
+            let better = match rank.get(&row) {
                 // A later occurrence only matters with a strictly better key.
                 Some(old) if this < *old => {
                     best.remove(old);
+                    true
                 }
-                Some(_) => return GO,
-                None if best.len() < k => {}
+                Some(_) => false,
+                None if best.len() < k => true,
                 None => match best.last_entry() {
                     Some(entry) if this < *entry.key() => {
                         let evicted = entry.remove();
                         rank.remove(&evicted);
+                        true
                     }
-                    _ => return GO,
+                    _ => false,
                 },
+            };
+            if better {
+                best.insert(this.clone(), row.clone());
+                rank.insert(row, this);
             }
-            best.insert(this.clone(), row.clone());
-            rank.insert(row, this);
-            if best.len() >= k {
-                if let (Some(worst), Some(((key, _), _))) = (worst, best.last_key_value()) {
-                    if let Some(Dir::Asc(first) | Dir::Desc(Reverse(first))) = key.first() {
-                        worst.tighten(first);
-                    }
-                }
+            if let Some(worst) = worst {
+                worst.follow(better, || {
+                    let ((key, _), _) = best.last_key_value().filter(|_| best.len() >= k)?;
+                    let (Dir::Asc(first) | Dir::Desc(Reverse(first))) = key.first()?;
+                    Some(first)
+                });
             }
             GO
         });
@@ -3038,7 +3041,8 @@ mod tests {
         };
         let heap = HeapBound::new(&q.order_by[0], layout);
         // No value, which sorts before any.
-        heap.tighten(&order_key_tuple(&None));
+        let unbound = order_key_tuple(&None);
+        heap.follow(true, || Some(&unbound));
         let key = KeyBound::new(&heap, layout.index[var], Vec::new());
         let flow = stream(&ev, Bound::new(&key).below_work());
         assert_eq!(flow.is_break(), cancel);
@@ -3120,7 +3124,7 @@ mod tests {
                         panic!("{q}")
                     };
                     let heap = HeapBound::new(&q.order_by[0], &layout);
-                    heap.tighten(&worst);
+                    heap.follow(true, || Some(&worst));
                     let key = KeyBound::new(&heap, v, Vec::new());
                     let kept: Vec<Binding> = full
                         .iter()
