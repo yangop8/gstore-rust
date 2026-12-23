@@ -809,7 +809,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         // A memoized column's keys become dense ranks (equal keys, equal
-        // rank), so rows compare integers.
+        // rank), so rows compare integers. Equal is what the sort's `cmp`
+        // says, as in the heaps: two NaN keys (`xsd:double`, `xsd:float`)
+        // compare equal but are not `==`.
         for col in &mut cols {
             if let Col::Memo(memo, at) = col {
                 let mut by_key: Vec<usize> = (0..memo.keys.len()).collect();
@@ -817,7 +819,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut rank = vec![0usize; memo.keys.len()];
                 for w in 1..by_key.len() {
                     let (prev, this) = (by_key[w - 1], by_key[w]);
-                    rank[this] = rank[prev] + usize::from(memo.keys[prev] != memo.keys[this]);
+                    let differ = memo.keys[prev].cmp(&memo.keys[this]) != Ordering::Equal;
+                    rank[this] = rank[prev] + usize::from(differ);
                 }
                 for r in at.iter_mut() {
                     *r = rank[*r];

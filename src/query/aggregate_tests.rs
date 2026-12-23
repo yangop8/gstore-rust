@@ -445,6 +445,41 @@ fn the_fast_paths_return_the_plain_rows_in_the_plain_order() {
     assert!(checked > 1000, "{checked} runs compared");
 }
 
+/// Two NaN keys tie, whatever their datatypes: `ORDER BY` keeps such rows in
+/// solution order, sorted as a whole or by a heap. (The ranks of the full
+/// sort told `"NaN"^^xsd:double` and `"NaN"^^xsd:float` apart — NaN is not
+/// `==` to itself — and ordered the rows by them.)
+#[test]
+fn nan_keys_of_different_datatypes_tie() {
+    let (dict, store, named) = data(1, 40);
+    let nan = ["\"NaN\"^^xsd:double", "\"NaN\"^^xsd:float"];
+    let rows: String = (0..40)
+        .map(|i| {
+            let v = if i % 5 == 4 {
+                format!("{i}")
+            } else {
+                nan[i % 2].into()
+            };
+            format!("({v} {i}) ")
+        })
+        .collect();
+    for order in ["?v", "DESC(?v)", "?v DESC(?i)"] {
+        let q = |m: &str| {
+            format!("{PREFIX}SELECT ?i WHERE {{ VALUES (?v ?i) {{ {rows}}} }} ORDER BY {order}{m}")
+        };
+        for m in ["", " LIMIT 7", " LIMIT 39", " LIMIT 5 OFFSET 11"] {
+            let expected = {
+                let _plain = Plain::on();
+                run(&dict, &store, &named, &q(m), TopKOptions::NONE).0
+            };
+            for opts in SETTINGS {
+                let (got, _) = run(&dict, &store, &named, &q(m), opts);
+                assert_eq!(got, expected, "{opts:?}: ORDER BY {order}{m}");
+            }
+        }
+    }
+}
+
 /// The fast paths' work counters, on one dataset.
 fn stats_of(q: &str, opts: TopKOptions) -> (QueryResult, EvalStats) {
     let (dict, store, named) = data(7, 400);
