@@ -51,8 +51,8 @@
   unread rest would have raised (a property path's duplicate budget) no
   longer occurs.
 - The store over shards (`ShardedStore`) and the checked view of a cluster
-  answer `TripleSource::count_so_by_p` with the sum of the shards' counts;
-  before, they gathered the predicate's pair list for its length.
+  answer `TripleSource::count_so_by_p` as `pred_card`, from the shards'
+  counts; before, they gathered the predicate's pair list for its length.
 - API, additions only: provided methods `TripleSource::object_counts`,
   `with_so_by_p` and `distinct_stat_probes` with the types `ObjectCounts`,
   `ObjectRun`, `DistinctStat` and `PairListVisitor`; provided method
