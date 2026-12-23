@@ -1207,6 +1207,29 @@ fn no_bound_where_a_dropped_row_could_be_seen() {
     }
 }
 
+/// A key that is an expression is not computed at the check when the rest of
+/// the pattern loses most of the rows: without the bound it is computed for
+/// the few that reach the heap.
+#[test]
+fn an_expression_key_is_not_checked_for_rows_the_joins_lose() {
+    let data = items(4000, 2);
+    // (The FILTER keeps the links of one item in twenty: 11, 31, …)
+    let w = "?i :val ?v . ?i :link ?n FILTER(REGEX(STR(?n), \"[13579]1_[01]$\"))";
+    for (key, checked) in [("?i", true), ("REPLACE(STR(?i), \"i\", \"\")", false)] {
+        let q = format!("SELECT * WHERE {{ {w} }} ORDER BY {key} LIMIT 5");
+        let (_, opt) = compare(&data, &q);
+        assert_eq!(opt.heap_topk, 1, "{opt:?}");
+        assert_eq!(opt.bound_checked > 0, checked, "{key}: {opt:?}");
+    }
+    // Every item reaches the heap: the expression is checked.
+    let (_, opt) = compare(
+        &data,
+        "SELECT * WHERE { ?i :val ?v . ?i :link ?n } \
+         ORDER BY REPLACE(STR(?i), \"i\", \"\") LIMIT 5",
+    );
+    assert!(opt.bound_dropped > 2000, "{opt:?}");
+}
+
 /// Rows arriving in improving order: nothing can be dropped, so the checks
 /// pause, twice as long each time.
 #[test]

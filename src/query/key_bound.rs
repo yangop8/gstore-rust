@@ -76,6 +76,14 @@
 //! than a quarter dropped they stop for a while, twice as long each time.
 //! Leaving a check out only costs work.
 //!
+//! Without the bound, a key is computed for the rows that reach the heap
+//! only. When the steps after the check lose most of the rows, the check
+//! computes it for many more — no loss for a variable's value, which costs
+//! about what the next step's look-up does, but an expression (a `REPLACE`,
+//! say) can cost any multiple of that. So a key that is one is not checked
+//! when, by the time the heap was full, more than [`PASSED_PER_ARRIVAL`]
+//! rows had passed the check's place for each that reached the heap.
+//!
 //! The bound follows the heap only when a check has read it since
 //! ([`HeapBound::follow`]), so while they stop it costs nothing either.
 //! [`EvalStats::bound_checked`] and [`EvalStats::bound_dropped`] count.
@@ -100,6 +108,10 @@ const WINDOW: u32 = 1024;
 /// The least share of a window's checks that must drop: one in this many.
 const WINDOW_SHARE: u32 = 4;
 
+/// How many rows may pass the place of a check for each that reaches the
+/// heap, for the check to compute an expression.
+const PASSED_PER_ARRIVAL: u64 = 4;
+
 /// How many rows are admitted unchecked after the first window that drops
 /// too little.
 const FIRST_PAUSE: u32 = 8 * WINDOW;
@@ -115,6 +127,8 @@ pub(super) struct HeapBound<'q> {
     /// whether `worst` has been read since.
     changed: Cell<bool>,
     read: Cell<bool>,
+    /// The solutions that had gone to the heap when it was first full.
+    arrived: Cell<u64>,
     checked: Cell<u64>,
     dropped: Cell<u64>,
 }
@@ -129,6 +143,7 @@ impl<'q> HeapBound<'q> {
             worst: RefCell::new(None),
             changed: Cell::new(false),
             read: Cell::new(true),
+            arrived: Cell::new(0),
             checked: Cell::new(0),
             dropped: Cell::new(0),
         }
@@ -144,6 +159,9 @@ impl<'q> HeapBound<'q> {
         }
         if !self.changed.get() || !self.read.get() {
             return;
+        }
+        if self.worst.borrow().is_none() {
+            self.arrived.set(self.arrived.get() + 1);
         }
         if let Some(key) = worst() {
             *self.worst.borrow_mut() = Some(key.clone());
@@ -198,6 +216,8 @@ pub(super) struct KeyBound<'b> {
     /// empty when the key reads `var` itself.
     derived: Vec<Derived<'b>>,
     seen: RefCell<Seen>,
+    /// The rows admitted before the heap was full, until the first check.
+    passed: Cell<u64>,
     /// Checks and drops of the current window.
     window: Cell<(u32, u32)>,
     /// How many of the next rows are admitted unchecked, and how many after
@@ -219,6 +239,7 @@ impl<'b> KeyBound<'b> {
             var,
             derived,
             seen: RefCell::default(),
+            passed: Cell::new(0),
             window: Cell::new((0, 0)),
             pause: Cell::new(0),
             next_pause: Cell::new(FIRST_PAUSE),
@@ -228,6 +249,18 @@ impl<'b> KeyBound<'b> {
     /// Whether the key is the value of `var` itself, not an expression.
     fn is_value(&self) -> bool {
         self.derived.is_empty() && matches!(self.heap.key.expr, Expr::Var(_))
+    }
+
+    /// Whether the checks would compute an expression for many rows that do
+    /// not reach the heap (see the module docs, "Cost"): decided at the first
+    /// check, and then there are none.
+    fn is_dear(&self) -> bool {
+        let passed = self.passed.take();
+        let dear = passed > PASSED_PER_ARRIVAL * self.heap.arrived.get() && !self.is_value();
+        if dear {
+            self.pause.set(u32::MAX);
+        }
+        dear
     }
 
     /// Whether the next row is admitted without a check.
@@ -462,8 +495,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn check_bound(&self, bound: &KeyBound<'_>, id: u32) -> bool {
         let worst = bound.heap.worst.borrow();
         let Some(worst) = worst.as_ref() else {
+            bound.passed.set(bound.passed.get() + 1);
             return true;
         };
+        if bound.is_dear() {
+            return true;
+        }
         bound.heap.read.set(true);
         let admitted = self.key_is_within(bound, id, worst);
         bound.note(admitted);
