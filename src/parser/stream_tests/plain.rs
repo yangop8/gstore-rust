@@ -336,12 +336,13 @@ impl Read for FailsOnce<'_> {
 fn a_read_error_at_any_offset_ends_the_parse_with_that_error() {
     let doc = "<http://e/s> <http://e/p> \"é\"@en .\n\
                \n  <http://e/s> <http://e/p> <http://e/漢> .\r\n\
+               <http://e/s> <http://e/p> <http://e/o> .\u{a0}\n\
                @prefix p: <http://p/> .\n\
                p:s <http://e/p> \"1\"^^<http://e/t> .\n\
                <http://e/s> <http://e/p> \"last\" ."
         .as_bytes();
     let (whole, end, _) = read(doc, STRICT, false);
-    assert!(end.is_ok() && whole.len() == 4);
+    assert!(end.is_ok() && whole.len() == 5);
     for ok in 0..=doc.len() {
         for window in [1, 7, 48, DEFAULT_WINDOW] {
             for resume in [false, true] {
@@ -501,6 +502,7 @@ fn what_the_shortcut_leaves_to_the_general_reader() {
         "<http://e/s> <http://e/p> <http://e/o> ",
         "<http://e/s> <http://e/p> <http://e/o> .",
         "<http://e/s> <http://e/p> \"x\" .5",
+        "<http://e/s> <http://e/p> \"x\" .\u{a0}\n",
         "<http://e/s> <http://e/p> \"x\\n\" .\n",
         "<http://e/s> <http://e/p> \"\"\"x\"\"\" .\n",
         "<http://e/s> <http://e/p> \"a\nb\" .\n",

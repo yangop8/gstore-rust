@@ -316,9 +316,11 @@ fn skip_blanks(input: &[u8], at: usize) -> usize {
 /// with only blanks and tabs between the terms, no escape and no line break.
 /// `None` for everything else, valid or not — prefixed names, blank nodes,
 /// numbers, comments, invalid UTF-8, a language tag that is not one, a
-/// statement `input` does not hold to its end. That includes the byte after
-/// the `.`: a digit there makes it a number. So the general reader decides
-/// (and words the error) wherever there is anything to decide.
+/// statement `input` does not hold to its end. That includes the character
+/// after the `.`, which the general reader looks at too: a digit makes the
+/// `.` part of a number, and one of several bytes may be cut off by the end
+/// of `input`. So the general reader decides (and words the error) wherever
+/// there is anything to decide.
 ///
 /// The caller must have no base IRI in force. The terms are then the text
 /// between the delimiters, as [`Parser::parse_iriref`] and
@@ -378,7 +380,8 @@ fn plain_statement(input: &[u8]) -> Option<(Quad, usize)> {
         _ => return None,
     };
     let dot = skip_blanks(input, end);
-    if *input.get(dot)? != b'.' || input.get(dot + 1)?.is_ascii_digit() {
+    let after = *input.get(dot + 1)?;
+    if input[dot] != b'.' || !after.is_ascii() || after.is_ascii_digit() {
         return None;
     }
     // The delimiters are ASCII: they are boundaries of the text too.
