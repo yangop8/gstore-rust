@@ -9211,9 +9211,10 @@ pub fn string_index_builds() -> u64 {
 }
 
 /// [`dictionary_string_index`] for a request with a cancel flag: a raised
-/// `cancel` stops the build — checked every 1,024 terms —
-/// with [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index
-/// would help (see there).
+/// `cancel` stops the build — checked every 1,024 terms, and every 1,024
+/// lists while the index is put together from them — with
+/// [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index would
+/// help (see there).
 pub fn dictionary_string_index_cancellable(
     dict: &Dictionary,
     cancel: Option<&AtomicBool>,
