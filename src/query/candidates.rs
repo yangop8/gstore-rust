@@ -347,25 +347,27 @@ fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
 
 /// A position in an ascending, duplicate-free set that only moves forward:
 /// membership tests of ascending values, each a few comparisons when the
-/// members and the values lie close together, at most about a binary search
-/// of the rest of the set when they do not.
+/// members and the values lie close together, about a binary search of the
+/// set when they do not.
 pub(crate) struct MergeCursor<'c> {
-    /// The members not yet passed.
-    rest: &'c [u32],
+    set: &'c [u32],
+    /// The first member not yet passed.
+    at: usize,
     /// The last step went further than [`NEAR`]: the next one starts with
     /// the binary search.
     far: bool,
 }
 
 /// How far ahead a [`MergeCursor`] looks by doubling steps before it
-/// searches the rest of the set.
+/// searches the set.
 const NEAR: usize = 32;
 
 impl<'c> MergeCursor<'c> {
     pub(crate) fn new(set: &'c [u32]) -> MergeCursor<'c> {
         // (The first value can lie anywhere.)
         MergeCursor {
-            rest: set,
+            set,
+            at: 0,
             far: true,
         }
     }
@@ -374,38 +376,46 @@ impl<'c> MergeCursor<'c> {
     /// is a member; `None` when neither it nor any larger value is.
     #[inline]
     pub(crate) fn seek(&mut self, v: u32) -> Option<bool> {
-        match self.rest.first() {
+        match self.set.get(self.at) {
             None => None,
             Some(&m) if m >= v => Some(m == v),
             Some(_) => self.advance(v),
         }
     }
 
-    /// [`seek`](Self::seek) past the first member, which is smaller than `v`.
+    /// [`seek`](Self::seek) past the member at `at`, which is smaller than `v`.
     fn advance(&mut self, v: u32) -> Option<bool> {
+        let near = if self.far { None } else { self.search_near(v) };
+        // The search of the whole set, not of what is left: its first probes
+        // are the same members each time, which stay in the CPU's caches. For
+        // the many short lists of an outer row each, spread over a large set,
+        // nothing else counts.
+        let next = near.unwrap_or_else(|| self.set.partition_point(|&m| m < v));
+        self.far = next - self.at > NEAR;
+        self.at = next;
+        self.set.get(next).map(|&m| m == v)
+    }
+
+    /// The place of the first member not smaller than `v`, if the doubling
+    /// steps come past it.
+    fn search_near(&self, v: u32) -> Option<usize> {
         // Every member before `low` is smaller than `v`.
-        let mut low = 1;
-        let mut high = self.rest.len();
-        if !self.far {
-            let mut ahead = 1;
-            while ahead <= NEAR {
-                match self.rest.get(low + ahead - 1) {
-                    Some(&m) if m < v => {
-                        low += ahead;
-                        ahead *= 2;
-                    }
-                    Some(_) => {
-                        high = low + ahead - 1;
-                        break;
-                    }
-                    None => break,
+        let mut low = self.at + 1;
+        let mut ahead = 1;
+        while ahead <= NEAR {
+            let probe = low + ahead - 1;
+            match self.set.get(probe) {
+                Some(&m) if m < v => {
+                    low = probe + 1;
+                    ahead *= 2;
+                }
+                _ => {
+                    let high = probe.min(self.set.len());
+                    return Some(low + self.set[low..high].partition_point(|&m| m < v));
                 }
             }
         }
-        let skip = low + self.rest[low..high].partition_point(|&m| m < v);
-        self.far = skip > NEAR;
-        self.rest = &self.rest[skip..];
-        self.rest.first().map(|&m| m == v)
+        None
     }
 }
 

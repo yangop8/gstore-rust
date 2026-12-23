@@ -358,7 +358,7 @@ impl BgpFilter<'_> {
             let of_v = (0..self.pushed.len()).filter(|&c| self.pushed[c].1 == [*v]);
             for (i, c) in of_v.enumerate() {
                 if i == 0 {
-                    let _ = checks[c].check.set(Check::Is(*v, ids.clone()));
+                    let _ = checks[c].check.set(Check::Is(*v, IdSet::new(ids)));
                 } else {
                     settled[c] = true;
                 }
@@ -504,8 +504,8 @@ pub(super) struct Schedule<'b> {
 enum Check {
     /// Any other conjunct: evaluated as it is.
     General,
-    /// The variable of this slot has one of these ids (ascending).
-    Is(usize, Vec<u32>),
+    /// The variable of this slot has one of these ids.
+    Is(usize, IdSet),
     /// `?v op value` for the variable of this slot, or `value op ?v`.
     Compare {
         var: usize,
@@ -513,6 +513,35 @@ enum Check {
         value: Value,
         value_first: bool,
     },
+}
+
+/// Ids to look for once per solution. (A binary search takes a jump that the
+/// CPU cannot foresee for each halving: from a few ids on, a hash probe is
+/// cheaper.)
+enum IdSet {
+    /// At most [`FEW_IDS`].
+    Few(Vec<u32>),
+    Many(HashSet<u32, FxBuildHasher>),
+}
+
+const FEW_IDS: usize = 8;
+
+impl IdSet {
+    fn new(ids: &[u32]) -> IdSet {
+        if ids.len() <= FEW_IDS {
+            IdSet::Few(ids.to_vec())
+        } else {
+            IdSet::Many(ids.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            IdSet::Few(ids) => ids.contains(&id),
+            IdSet::Many(ids) => ids.contains(&id),
+        }
+    }
 }
 
 /// After how many evaluations a pushed conjunct is compiled: a schedule that
@@ -724,9 +753,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// remembered verdict when it has one ([`Verdicts`]), else by its
     /// compiled form ([`Check`]).
     fn pushed_holds(&self, sched: &Schedule<'_>, c: usize, b: &Binding) -> bool {
-        // (Not worth remembering: the search is as cheap.)
+        // (Not worth remembering: the test is as cheap.)
         if let Some(Check::Is(v, ids)) = sched.checks[c].check.get() {
-            return b[*v].is_some_and(|id| ids.binary_search(&id).is_ok());
+            return b[*v].is_some_and(|id| ids.contains(id));
         }
         let key = match &sched.verdicts.borrow()[c] {
             Verdicts::By(v, seen) => match b.get(*v).copied().flatten() {
@@ -771,7 +800,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn holds_by(&self, check: &Check, conjunct: &Expr, b: &Binding, layout: &VarLayout) -> bool {
         match check {
             Check::General => self.eval_ebv(conjunct, b, layout) == Some(true),
-            Check::Is(v, ids) => b[*v].is_some_and(|id| ids.binary_search(&id).is_ok()),
+            Check::Is(v, ids) => b[*v].is_some_and(|id| ids.contains(id)),
             Check::Compare {
                 var,
                 op,
@@ -819,7 +848,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// checked: their ids are the dictionary's, never a computed term's.
     fn compile_check(&self, conjunct: &Expr, layout: &VarLayout) -> Check {
         if let Some((v, ids)) = self.equal_ids(conjunct, layout) {
-            return Check::Is(v, ids);
+            return Check::Is(v, IdSet::new(&ids));
         }
         if let Expr::Compare(op, a, b) = conjunct {
             for (var, value, value_first) in [(a, b, false), (b, a, true)] {
