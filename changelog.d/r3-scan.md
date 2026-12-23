@@ -39,15 +39,13 @@
   and joins of a few rows, spent most of their time on listing them again.
   Which variables get a seed, the sets, the plans, the order of solutions and
   the counters of `query::vs_stats()` are as before.
-  - Stream: in the list cache, within its 32 MiB. Not while a transaction
-    holds changes, and not a set made while a read failed.
+  - Stream: in the list cache, with 16 MiB of their own beside the 32 MiB of
+    the posting lists, so that no list has to make room for a set. Not while a
+    transaction holds changes, and not a set made while a read failed.
   - Materialize: beside the in-memory indexes, at most 32 MiB; any change of
     a triple drops them.
-- **The list cache of the on-disk store drops what saves the least work for
-  its bytes**, not what was read first; among equals what was asked for least
-  recently; and what is no longer asked for loses rank in time. Queries over
-  more lists than fit it, in turn, used to push out everything with every
-  round.
+- **The list cache of the on-disk store drops what was asked for least
+  recently**, not what was read first.
 - No order changes: every solution order, also without `ORDER BY`, is that of
   the base.
 - A damaged page that such a scan used to read, and no longer reads, no longer
@@ -73,7 +71,9 @@ none
   the same).
 - `docs/STORAGE_BACKEND.md`, "惰性全扫描": with a reader that may stop, a walk
   over the subjects comes first (`store::list_account`), on both on-disk
-  stores; the list cache's order of dropping.
+  stores. The list of what a Stream database keeps in memory: up to 16 MiB of
+  candidate sets beside the 32 MiB of posting lists, and the least recently
+  used goes first.
 - `docs/REFACTOR_BACKLOG.md`: K.3, second item (a lazy `so_by_p` on Stream):
   done. K.1, second item (`ASK` pays the listing of its seed): the listing is
   paid once until the store changes; the walk without a seed was not built,
@@ -81,7 +81,8 @@ none
 - `docs/DEPLOY.md`:
   - Memory: Materialize holds up to 32 MiB of candidate sets per database
     beside its indexes (none for named graphs, which have no VS-tree). Stream
-    needs no more than before.
+    holds up to 16 MiB of them beside the 32 MiB of posting lists; its peak
+    over the kit's queries was lower than before.
   - RocksDB on a store larger than the page cache: files are opened without
     the advice of random reads since `r3-load`; measured on such a store now
     (below), it is as fast as with it, and reads more bytes from the device.
@@ -124,14 +125,18 @@ base → branch. RocksDB has no VS-tree.
 - Kit queries not in the table, all answers equal to the kit's: no change
   outside the noise on the three layouts. The snapshot layout uses none of
   this.
-- **All kit queries and six more in turn on one server, four rounds, on
-  Stream** (more lists than the cache holds): the sum of the warm medians
-  1,705 → 930 ms, of the first round 2,060 → 1,808; measured again under more
-  load 2,630 → 1,427. With the cache's order of before, seeds and pair lists
-  pushed each other out: a02 7.7 ms, x06 24, and q08 slower than the base (48
-  → 109); now 0.2, 0.2 and 23. Peak memory of the server 256 → 229 and 269 →
-  275 MiB. Materialize, the same: 779 → 537 and 784 → 492 ms, peak memory 2,830
-  → 2,827 and 2,703 → 2,726 MiB.
+- **All 38 kit queries in turn on one server, five rounds, on Stream** (more
+  lists than the cache holds), two servers each, processor time of the rounds
+  in ms: base 2,091 1,719 1,865 1,733 1,716 and 1,983 1,666 1,643 1,704 1,481;
+  branch 1,736 1,021 1,220 941 916 and 1,790 964 954 802 800. None of the
+  queries got slower outside the noise; peak memory of the server 292 → 233
+  MiB.
+- **Why the sets have a budget of their own, and the order is a plain one**:
+  with sets and lists in one budget, and what saves the most work kept
+  longest, a query whose two pair lists nearly fill it (q07) lost one of them
+  to its sets and to the subject lists those were made of, and stayed at 370
+  ms, warm, for 45 to 50 on the base and now. With 8 MiB for the sets q17 took
+  180 to 220 ms in the series, with 16 or 32 it takes 45.
 - What a query costs first moves between queries of such a series: where the
   first run of one used to read a whole list that the next one found in the
   cache, now the next one reads it (x07 after a05: 25 and 0.2 → 0.4 and 14).
