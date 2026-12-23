@@ -12,17 +12,22 @@
   triples and their order are the same. RocksDB did this for 64 subjects at
   most, whatever the reader wanted.
 - **What such walks may cost is bounded over a series of queries, too**
-  (`store::list_account`, private): the store keeps an account per predicate
-  until its contents change.
+  (`store::list_account`, private): the store keeps an account per predicate.
   - A list the list cache would keep (Stream, up to 32 MiB): the walks of
     all queries, and of all evaluations of an `EXISTS`, are added up, and when
     they have cost what the list does, it is read and kept: at most twice
     the price of the list, once. The lower price that a count over a star
-    pays for a list asked for the second time counts here as well.
+    pays for a list asked for the second time counts here as well. A change
+    of the store, which empties the cache, starts the sum again.
   - A list that is not kept (RocksDB; Stream above 32 MiB): only a walk that
     ended in the list after all is a loss. The losses are added up, less what
     walks that were stopped in time saved; above half a list no walk is made
     beyond the 64 subjects of before, and each list read wears off an eighth.
+    A change of the store does not make up for a loss.
+  - On RocksDB a walk also pays for the blocks it has to read, as the block
+    cache does not hold them (by RocksDB's own counter of the thread): the
+    subjects of a predicate that few have lie far apart, and each may cost a
+    block of its own.
 - A walk looks at the cancel flag at least every 1,024 subjects, also where it
   finds nothing to hand out. On the B+ tree store it gives up at once where
   a sample of the POS index says that the predicate's subjects start behind
@@ -137,8 +142,13 @@ base → branch. RocksDB has no VS-tree.
   cent of a predicate is walked until the walks have cost the list, and then
   buys it: ten runs of a `LIMIT 20000`, ms, 97 19 18 20 16 15 15 17 20 18 → 41
   26 28 25 91 18 18 17 17 17, together 254 → 296. That is the shape that loses
-  most; the bound is twice the first run. A workload that writes before each
-  such query pays for a walk or for the list every time.
+  most; the bound is twice the first run.
+- **A write before every query**, 250,000 subjects of synthetic data: `OFFSET n
+  LIMIT 1` with n at 20 and 90 % of a predicate, and an `ASK` that is false over
+  the third of the subjects that has another; mean processor time of 16
+  queries, ms: Stream, where a walk is made again after each write, 16 → 18, 36
+  → 37 and 46 → 48; RocksDB 44 → 38, 60 → 52 and 26 → 29 (41 → 61 at 20 % when a
+  write made up for the losses). A `LIMIT 5` on Stream 11 → 0.
 - RocksDB, `OFFSET n LIMIT 1` with n from 1 to 8.5 % of the pairs, six
   predicates: walks took 6 to 60 % of the time of the list. Past the budget the
   scans cost what they did, but for one in about four.
@@ -149,6 +159,12 @@ base → branch. RocksDB has no VS-tree.
   reads / without): q09 7.7 / 4.7, q16 3.9 / 4.5, a `LIMIT 20000` 98 / 74, against
   36 / 61, 40 / 35 and 260 / 224 with the 64 subjects of before; `?s ?p ?o
   LIMIT 100` 1.9 / 1.3 against 4,700 / 5,150.
+- The same for walks that end in the list, first runs, base → branch: an `ASK`
+  that is false over a predicate that few, scattered subjects have 53 to 185 →
+  83 to 162 ms, 1 → 2 MiB read from the device (36 MiB when the blocks were
+  not counted), over another one 199 to 228 → 158 to 203 ms, 2 → 5 MiB (13);
+  over `<name>` 3.3 → 2.9 to 4.0 s, 23 → 30 MiB. The runs after it: no
+  difference outside the noise, with a block cache of 16 MiB either.
 - **Scattered look-ups** (all triples of random subjects) on the same store,
   about 1 GB, with a block cache of 32 MiB and a cold start, without the
   advice / with it, two alternating rounds:
@@ -164,7 +180,9 @@ base → branch. RocksDB has no VS-tree.
 - 22,000 random queries (`ASK`, `LIMIT` / `OFFSET`, `EXISTS`, `OPTIONAL`,
   counts, top-k) on random data, with random updates in between, on Stream,
   Materialize and RocksDB: the bodies of base and branch are the same, byte
-  for byte.
+  for byte. So they are for some 80,000 more of other generators, with
+  transactions, named graphs, blank nodes, `NaN`, `GROUP BY` / `HAVING`, `MINUS`,
+  sub-queries and trailing `VALUES`.
 
 ## Requests/Not yet
 
@@ -181,6 +199,13 @@ base → branch. RocksDB has no VS-tree.
 - The listing itself is not faster: a write empties the list cache as a
   whole, so on Stream the first query after it lists its seeds again.
 - What a subject of a walk is valued at (`WALK_SEEK_COST` of `backend::rocks`,
-  the constants of `kvstore::store`) was measured with the files in memory.
-  From a cold disk a walk costs more against a list than they say; the kit's
-  cold runs above gained all the same.
+  the constants of `kvstore::store`) was measured with the files in memory. A
+  block that has to be read is charged like the pairs in one of the list's, on
+  both stores; but a walk reads its blocks here and there, a list in a row, so
+  that on a device with slow seeks a walk in vain may take more than the price
+  it is charged: once, as the loss is remembered on RocksDB, and the list kept
+  on Stream.
+- On Stream the sum of the walks starts again with every write, so a workload
+  that writes before each query may pay for a walk and for the list every
+  time: measured above.
+- A scan of `?s ?p ?o` walks only its first long predicate.
