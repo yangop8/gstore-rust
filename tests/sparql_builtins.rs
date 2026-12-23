@@ -21,13 +21,17 @@
 //! The spec-defined answers of these functions that do not depend on
 //! randomness are also cases of the W3C-style subset (`tests/w3c/`).
 
+#[path = "common/cpu_time.rs"]
+mod cpu_time;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use cpu_time::thread_cpu_time;
 use gstore::query::Evaluator;
 use gstore::{Database, GStoreError, QueryResult, ResultSet, Value};
 
@@ -885,15 +889,17 @@ fn distinct_aggregates_compare_terms() {
     );
 }
 
-/// The best times of two evaluations, each against a fresh evaluator (no
-/// query cache), run alternately so a change of the machine's load (other
-/// tests of this binary, other builds) hits both alike.
+/// The least CPU times of two evaluations on this thread, each against a
+/// fresh evaluator (no query cache), run alternately. Not the wall clock: on
+/// a busy machine (other tests of this binary, other builds) 160,000 values
+/// waited for a CPU again and again where 10,000 were done within one time
+/// slice, and the ratio of a linear evaluation went past its bound.
 fn best_pair(x: (&Database, &str), y: (&Database, &str)) -> (Duration, Duration) {
     let run = |(db, q): (&Database, &str)| {
         let parsed = gstore::parser::sparql::parse(q).expect("parse");
-        let t = Instant::now();
+        let t = thread_cpu_time();
         let r = Evaluator::new(db.dict(), db.store()).evaluate(&parsed);
-        let elapsed = t.elapsed();
+        let elapsed = thread_cpu_time().saturating_sub(t);
         assert!(r.is_ok(), "{q}: {r:?}");
         elapsed
     };

@@ -14,14 +14,18 @@
 //! are W3C-style cases under `tests/w3c/{optional-minus,graph,exists,
 //! projection,service}` (run by `tests/w3c_subset.rs`).
 
+#[path = "common/cpu_time.rs"]
+mod cpu_time;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use cpu_time::thread_cpu_time;
 use gstore::dict::Dictionary;
 use gstore::model::{IdTriple, Term};
 use gstore::parser::ntriples::parse_term;
@@ -216,35 +220,6 @@ fn join_data(n: usize) -> Data {
         }
     }
     Data::new(&quads)
-}
-
-/// The CPU time this thread has used: what an evaluation costs, whatever
-/// else the machine runs (wall time also counts the time the thread waits
-/// for a CPU, which on a busy machine hits a long run far more than a short
-/// one; round-3 review). Wall time where no per-thread clock is at hand.
-fn thread_cpu_time() -> Duration {
-    #[cfg(target_os = "linux")]
-    {
-        #[repr(C)]
-        struct Timespec {
-            tv_sec: std::ffi::c_long,
-            tv_nsec: std::ffi::c_long,
-        }
-        extern "C" {
-            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
-        }
-        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, writable timespec.
-        if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
-            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
-        }
-    }
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed()
 }
 
 /// The CPU time ([`thread_cpu_time`]) of one evaluation of `q` (an
