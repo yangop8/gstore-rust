@@ -287,6 +287,14 @@ mod filter_push;
 pub use filter_push::{filter_pushdown_on_this_thread, FilterPushdown, FilterPushdownGuard};
 use filter_push::{BgpFilter, Schedule};
 
+// Value sets: the values a pushed FILTER admits for a variable, found before
+// the BGP runs, cut the candidate sets its plan starts from. A child module so
+// it can drive the private BGP machinery.
+#[path = "value_sets.rs"]
+mod value_sets;
+#[doc(hidden)]
+pub use value_sets::{value_sets_on_this_thread, ValueSets, ValueSetsGuard};
+
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// `xsd:dayTimeDuration`, the datatype produced by `TIMEZONE()`.
@@ -404,13 +412,29 @@ impl SeedOccurrences {
 }
 
 /// Keep the members of `set` that `members` holds (both sorted, distinct):
-/// a binary search per member of a set much smaller than `members`, else
-/// one merge pass over both.
+/// a binary search per member of the one that is much smaller than the other,
+/// else one merge pass over both.
 fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     let (n, m) = (set.len(), members.len());
-    let log_m = (usize::BITS - m.leading_zeros()) as usize;
-    if n.saturating_mul(log_m) < n + m {
+    let searches = |of: usize, among: usize| {
+        let depth = (usize::BITS - among.leading_zeros()) as usize;
+        of < among && of.saturating_mul(depth) < n + m
+    };
+    if searches(n, m) {
         set.retain(|x| members.binary_search(x).is_ok());
+        return;
+    }
+    if searches(m, n) {
+        // The members found so far take the places before `kept`; what may
+        // still be found lies behind them, in order.
+        let mut kept = 0;
+        for &x in members {
+            if set[kept..].binary_search(&x).is_ok() {
+                set[kept] = x;
+                kept += 1;
+            }
+        }
+        set.truncate(kept);
         return;
     }
     let mut j = 0;
@@ -1006,6 +1030,9 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// and a sub-`SELECT` decides for itself. Shared with `GRAPH`
     /// sub-evaluators.
     wanted: Rc<std::cell::Cell<Option<usize>>>,
+    /// What turning FILTERs into value sets has cost this query (module
+    /// `value_sets`). Shared with `GRAPH` sub-evaluators.
+    value_sets: Rc<value_sets::ValueSetAccount>,
 }
 
 /// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
@@ -1334,6 +1361,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_duplicates: Rc::default(),
             path_sets: Rc::default(),
             wanted: Rc::default(),
+            value_sets: Rc::default(),
         }
     }
 
@@ -1675,6 +1703,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.note_settings();
         let _probes = self.count_join_probes();
         self.ctx.begin_execution();
+        self.value_sets.begin_execution();
         self.check_cancel()?;
         self.check_calls(query)?;
         let result = match query {
@@ -1873,6 +1902,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.note_settings();
         let _probes = self.count_join_probes();
         self.ctx.begin_execution();
+        self.value_sets.begin_execution();
         self.check_pattern_calls(pattern)?;
         let layout = VarLayout::build(pattern);
         let sols = self.eval_pattern(pattern, &layout);
@@ -3907,6 +3937,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_duplicates: Rc::clone(&self.path_duplicates),
             path_sets: Rc::clone(&self.path_sets),
             wanted: Rc::clone(&self.wanted),
+            value_sets: Rc::clone(&self.value_sets),
         }
     }
 
@@ -4444,7 +4475,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         filter: Option<&BgpFilter<'_>>,
     ) -> Vec<Binding> {
-        let (plans, candidates, plan) = match prepared {
+        let (plans, candidates, plan, known) = match prepared {
             PreparedBgp::Empty => return Vec::new(),
             PreparedBgp::Identity => {
                 let identity = Binding::unbound(layout.len());
@@ -4454,7 +4485,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 return vec![identity];
             }
-            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec),
+            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec, p.known),
         };
 
         // A mixed variable in predicate position (see `VarLayout::pred_alias`)
@@ -4474,7 +4505,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         let sched = filter
             .filter(|f| !f.is_inert())
-            .map(|f| f.schedule(&plans, &plan, layout));
+            .map(|f| f.schedule(&plans, &plan, &known, layout));
         if let Some(tree) = &plan.tree {
             // Bushy execution: build each side independently, then hash-join.
             let (sols, _vars) =
@@ -4682,6 +4713,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             plans,
             cands: candidates,
             exec: plan,
+            known: Vec::new(),
         })
     }
 

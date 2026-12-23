@@ -1,0 +1,634 @@
+//! Work-counter test: value sets (`src/query/value_sets.rs`) — the values a
+//! FILTER admits, found before the BGP runs and handed to its plan as
+//! candidate sets — read what they save, and cost next to nothing where they
+//! save nothing.
+//!
+//! No clocks: a store wrapper notes what is asked of the store, and
+//! `EvalStats` counts the triples the scans look at (`scanned`), the BGPs
+//! whose start was cut (`value_sets`) and what the sets cost
+//! (`value_set_work`, in entries of a list read). Every query gives the same
+//! rows in the same order without them. Rows on every storage layout:
+//! `tests/dt_value_sets.rs`.
+
+use std::cell::{Cell, RefCell};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use gstore::dict::Dictionary;
+use gstore::model::id::{EntityLiteralId, PredId};
+use gstore::model::{IdTriple, Term};
+use gstore::parser::sparql::parse;
+use gstore::query::engine::{
+    force_streaming_on_this_thread, value_sets_on_this_thread, TopKOptions, ValueSets,
+};
+use gstore::query::{Evaluator, QueryResult};
+use gstore::store::{IdVisitor, TripleSource, TripleStore};
+use gstore::GStoreError;
+
+const PREFIX: &str = "PREFIX : <http://ex/> ";
+
+fn iri(local: &str) -> Term {
+    Term::iri(format!("http://ex/{local}"))
+}
+
+fn lit(s: &str) -> Term {
+    Term::plain_literal(s)
+}
+
+fn int(n: usize) -> Term {
+    Term::typed_literal(n.to_string(), "http://www.w3.org/2001/XMLSchema#integer")
+}
+
+struct Data {
+    dict: Dictionary,
+    store: TripleStore,
+}
+
+impl Data {
+    fn new(triples: impl IntoIterator<Item = (Term, &'static str, Term)>) -> Data {
+        let mut dict = Dictionary::new();
+        let ids: Vec<IdTriple> = triples
+            .into_iter()
+            .map(|(s, p, o)| {
+                IdTriple::new(
+                    dict.intern_term(&s),
+                    dict.intern_predicate(&iri(p).dict_key()),
+                    dict.intern_term(&o),
+                )
+            })
+            .collect();
+        let mut store = TripleStore::new();
+        store.bulk_load(ids);
+        Data { dict, store }
+    }
+}
+
+/// What a query asked of its store.
+#[derive(Debug, Default, Clone)]
+struct Asked {
+    /// Bounded counts, and the entries they came to together.
+    counts: u64,
+    counted: u64,
+    /// Lists of a predicate's objects asked for, and given.
+    object_lists: u64,
+    object_lists_given: u64,
+    /// The longest list of subjects or objects read.
+    longest: u64,
+    /// All calls that read a list or a count.
+    calls: u64,
+}
+
+/// The store `inner`, noting what is asked of it.
+struct Probe<'a> {
+    inner: &'a TripleStore,
+    /// As the stores over shards: bounded counts and lists of a predicate's
+    /// objects are declined.
+    shards: bool,
+    asked: RefCell<Asked>,
+    /// Raised at the `trip`-th call (`0`: never).
+    flag: Arc<AtomicBool>,
+    trip: u64,
+    calls_after: Cell<u64>,
+}
+
+impl<'a> Probe<'a> {
+    fn new(inner: &'a TripleStore) -> Probe<'a> {
+        Probe {
+            inner,
+            shards: false,
+            asked: RefCell::default(),
+            flag: Arc::default(),
+            trip: 0,
+            calls_after: Cell::new(0),
+        }
+    }
+
+    fn note(&self, f: impl FnOnce(&mut Asked)) {
+        let mut asked = self.asked.borrow_mut();
+        f(&mut asked);
+        asked.calls += 1;
+        if asked.calls == self.trip {
+            self.flag.store(true, Ordering::SeqCst);
+        } else if self.trip != 0 && asked.calls > self.trip {
+            self.calls_after.set(self.calls_after.get() + 1);
+        }
+    }
+
+    fn list(&self, ids: Vec<u32>) -> Vec<u32> {
+        self.note(|a| a.longest = a.longest.max(ids.len() as u64));
+        ids
+    }
+
+    fn count(&self, n: Option<u64>) -> Option<u64> {
+        self.note(|a| {
+            a.counts += 1;
+            a.counted += n.unwrap_or(0);
+        });
+        n.filter(|_| !self.shards)
+    }
+}
+
+impl TripleSource for Probe<'_> {
+    fn exists(&self, s: EntityLiteralId, p: PredId, o: EntityLiteralId) -> bool {
+        TripleSource::exists(self.inner, s, p, o)
+    }
+    fn po_by_s(&self, s: EntityLiteralId) -> Vec<(PredId, EntityLiteralId)> {
+        TripleSource::po_by_s(self.inner, s)
+    }
+    fn o_by_sp(&self, s: EntityLiteralId, p: PredId) -> Vec<EntityLiteralId> {
+        self.list(TripleSource::o_by_sp(self.inner, s, p))
+    }
+    fn p_by_so(&self, s: EntityLiteralId, o: EntityLiteralId) -> Vec<PredId> {
+        TripleSource::p_by_so(self.inner, s, o)
+    }
+    fn ps_by_o(&self, o: EntityLiteralId) -> Vec<(PredId, EntityLiteralId)> {
+        TripleSource::ps_by_o(self.inner, o)
+    }
+    fn s_by_po(&self, p: PredId, o: EntityLiteralId) -> Vec<EntityLiteralId> {
+        self.list(TripleSource::s_by_po(self.inner, p, o))
+    }
+    fn so_by_p(&self, p: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
+        TripleSource::so_by_p(self.inner, p)
+    }
+    fn subs_by_p(&self, p: PredId) -> Vec<EntityLiteralId> {
+        TripleSource::subs_by_p(self.inner, p)
+    }
+    fn objs_by_p(&self, p: PredId) -> Vec<EntityLiteralId> {
+        TripleSource::objs_by_p(self.inner, p)
+    }
+    fn subject_keys(&self) -> Vec<EntityLiteralId> {
+        TripleSource::subject_keys(self.inner)
+    }
+    fn object_keys(&self) -> Vec<EntityLiteralId> {
+        TripleSource::object_keys(self.inner)
+    }
+    fn triple_count(&self) -> u64 {
+        TripleSource::triple_count(self.inner)
+    }
+    fn distinct_subjects(&self) -> usize {
+        TripleSource::distinct_subjects(self.inner)
+    }
+    fn distinct_objects(&self) -> usize {
+        TripleSource::distinct_objects(self.inner)
+    }
+    fn num_predicates(&self) -> usize {
+        TripleSource::num_predicates(self.inner)
+    }
+    fn pred_card(&self, p: PredId) -> usize {
+        TripleSource::pred_card(self.inner, p)
+    }
+    fn pred_distinct_subj(&self, p: PredId) -> usize {
+        TripleSource::pred_distinct_subj(self.inner, p)
+    }
+    fn pred_distinct_obj(&self, p: PredId) -> usize {
+        TripleSource::pred_distinct_obj(self.inner, p)
+    }
+    fn iter_all(&self) -> Vec<IdTriple> {
+        TripleSource::iter_all(self.inner)
+    }
+    fn count_s_by_po(&self, p: PredId, o: EntityLiteralId) -> u64 {
+        TripleSource::count_s_by_po(self.inner, p, o)
+    }
+    fn count_o_by_sp(&self, s: EntityLiteralId, p: PredId) -> u64 {
+        TripleSource::count_o_by_sp(self.inner, s, p)
+    }
+    fn count_s_by_po_within(&self, p: PredId, o: EntityLiteralId, limit: u64) -> Option<u64> {
+        self.count(self.inner.count_s_by_po_within(p, o, limit))
+    }
+    fn count_o_by_sp_within(&self, s: EntityLiteralId, p: PredId, limit: u64) -> Option<u64> {
+        self.count(self.inner.count_o_by_sp_within(s, p, limit))
+    }
+    fn objs_by_p_within(&self, p: PredId, max: usize, budget: u64) -> Option<Vec<u32>> {
+        let given = self
+            .inner
+            .objs_by_p_within(p, max, budget)
+            .filter(|_| !self.shards);
+        self.note(|a| {
+            a.object_lists += 1;
+            a.object_lists_given += u64::from(given.is_some());
+        });
+        given
+    }
+    fn for_each_s_by_po(
+        &self,
+        p: PredId,
+        o: EntityLiteralId,
+        f: &mut IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.s_by_po(p, o).into_iter().try_for_each(f)
+    }
+}
+
+/// Restores the thread's streaming hook — also when a query panics.
+struct Unforce;
+
+impl Drop for Unforce {
+    fn drop(&mut self) {
+        force_streaming_on_this_thread(false);
+    }
+}
+
+/// How a query went.
+struct Went {
+    rows: Vec<Vec<Option<String>>>,
+    scanned: u64,
+    value_sets: u64,
+    work: u64,
+    asked: Asked,
+}
+
+impl std::fmt::Debug for Went {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} rows, {} scanned, {} cut, work {}, {:?}",
+            self.rows.len(),
+            self.scanned,
+            self.value_sets,
+            self.work,
+            self.asked
+        )
+    }
+}
+
+fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, shards: bool) -> Went {
+    let query = parse(&format!("{PREFIX}{q}")).unwrap();
+    let _mode = value_sets_on_this_thread(mode);
+    let _unforce = Unforce;
+    force_streaming_on_this_thread(streaming);
+    let store = Probe {
+        shards,
+        ..Probe::new(&data.store)
+    };
+    let ev = Evaluator::new(&data.dict, &store).with_topk_options(if streaming {
+        TopKOptions::ALL
+    } else {
+        TopKOptions::NONE
+    });
+    let rows = match ev.evaluate(&query).unwrap() {
+        QueryResult::Select(rs) => rs.rows,
+        QueryResult::Ask(yes) => vec![vec![Some(yes.to_string())]],
+        other => panic!("{other:?}"),
+    };
+    let stats = ev.stats();
+    let asked = store.asked.borrow().clone();
+    Went {
+        rows,
+        scanned: stats.scanned,
+        value_sets: stats.value_sets,
+        work: stats.value_set_work,
+        asked,
+    }
+}
+
+/// `q` without value sets and with them (the default), by the materializing
+/// evaluator and by the streaming executor, over `data`: the same rows in the
+/// same order. Calls `check` with both.
+fn compare(data: &Data, q: &str, check: impl Fn(&Went, &Went)) {
+    for streaming in [false, true] {
+        let off = go(data, q, ValueSets::Off, streaming, false);
+        let on = go(data, q, ValueSets::Auto, streaming, false);
+        assert_eq!(on.rows, off.rows, "streaming {streaming}: {q}");
+        assert_eq!((off.value_sets, off.work), (0, 0), "{q}");
+        let always = go(data, q, ValueSets::Always, streaming, false);
+        assert_eq!(always.rows, off.rows, "always, streaming {streaming}: {q}");
+        eprintln!("{streaming} {q}\n {off:?}\n {on:?}\n {always:?}");
+        check(&off, &on);
+    }
+}
+
+const FILMS: usize = 20_000;
+
+/// 20,000 films with a year (100 of them), a title each, a director out of
+/// 2,000 with a name each, a kind (nineteen films in twenty have the same one
+/// of twenty) and a flag (two of them); one film in ten is on a list, one in
+/// a thousand on the short one.
+fn films() -> Data {
+    let films = (0..FILMS).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let kind = if f % 20 == 7 { f / 20 % 19 + 1 } else { 0 };
+        let mut t = vec![
+            (film.clone(), "year", int(1900 + f * 7 % 100)),
+            (film.clone(), "title", lit(&format!("T{f}"))),
+            (film.clone(), "director", iri(&format!("d{}", f % 2000))),
+            (film.clone(), "kind", iri(&format!("K{kind}"))),
+            (film.clone(), "flag", int(f % 2)),
+        ];
+        if f % 10 == 3 {
+            t.push((film.clone(), "list", iri(&format!("L{f}"))));
+        }
+        if f % 1000 == 3 {
+            t.push((film, "short", iri(&format!("L{f}"))));
+        }
+        t
+    });
+    let directors = (0..2000).map(|d| (iri(&format!("d{d}")), "name", lit(&format!("N{d}"))));
+    Data::new(films.chain(directors))
+}
+
+#[test]
+fn an_equality_starts_from_the_rows_it_keeps() {
+    let data = films();
+    for (q, rows) in [
+        // at the start, one pattern on, and two
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :year ?y FILTER(?t = \"T77\") }",
+            1,
+        ),
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :director ?d FILTER(?d = :d12) }",
+            10,
+        ),
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :director ?d FILTER(sameTerm(?d, :d12)) }",
+            10,
+        ),
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :director ?d FILTER(?d IN (:d12, :d13)) }",
+            20,
+        ),
+        (
+            "SELECT * WHERE { ?f :director ?d . ?d :name ?n . ?f :year ?y FILTER(?n = \"N12\") }",
+            10,
+        ),
+        // a value the store does not have
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :director ?d FILTER(?d = :nobody) }",
+            0,
+        ),
+        // the value of a conjunct next to it
+        (
+            "SELECT * WHERE { ?f :director ?d . ?f :year ?y \
+             FILTER(?d = :d12 && STR(?d) != \"\" && ?y != 1) }",
+            10,
+        ),
+    ] {
+        compare(&data, q, |off, on| {
+            assert_eq!(on.rows.len(), rows, "{q}");
+            assert!(on.scanned < 100, "{q}: {on:?}");
+            assert!(off.scanned >= 1000 || rows == 0, "{q}: {off:?}");
+            assert!(on.work < 4000, "{q}: {on:?}");
+        });
+    }
+}
+
+#[test]
+fn a_range_is_tested_once_for_each_value() {
+    let data = films();
+    for (q, rows) in [
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :title ?t FILTER(?y >= 1990 && ?y < 1993) }",
+            600,
+        ),
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :year ?y FILTER(?y = 1990 || STR(?y) = \"1901\") }",
+            400,
+        ),
+        // the narrower of two
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :flag ?g . ?f :title ?t FILTER(?y < 1902 && ?g > 0) }",
+            200,
+        ),
+    ] {
+        compare(&data, q, |off, on| {
+            assert_eq!(on.rows.len(), rows, "{q}");
+            assert_eq!(on.value_sets, 1, "{q}: {on:?}");
+            assert!(on.scanned < off.scanned * 3 / 4, "{q}: {on:?} vs {off:?}");
+            assert!(on.work < 50_000, "{q}: {on:?}");
+        });
+    }
+}
+
+/// The value is held by nearly every film, by half of them, or by most of
+/// those with one of twenty values: its films are counted no further than
+/// the plan is worth, and never read.
+/// Where a good share of the values passes, reading and sorting their subjects
+/// costs more than the rows it spares: they are counted, up to that share, and
+/// the plan is left as it is.
+#[test]
+fn a_range_that_keeps_a_good_share_is_not_read() {
+    let data = films();
+    for (range, share, cut) in [
+        ("?y < 1905", 5, true),
+        ("?y < 1908", 8, true),
+        ("?y < 1930", 30, false),
+        ("?y != 1930", 99, false),
+    ] {
+        for q in [
+            format!("SELECT ?f WHERE {{ ?f :year ?y . ?f :title ?t FILTER({range}) }}"),
+            format!("SELECT ?f WHERE {{ ?f :year ?y FILTER({range}) }}"),
+        ] {
+            compare(&data, &q, |off, on| {
+                assert_eq!(on.rows.len(), FILMS * share / 100, "{q}");
+                assert_eq!(on.value_sets, u64::from(cut), "{q}: {on:?}");
+                if cut {
+                    assert!(on.scanned * 3 < off.scanned, "{q}: {on:?} vs {off:?}");
+                } else {
+                    assert_eq!(on.scanned, off.scanned, "{q}");
+                    assert!(on.asked.longest <= 1, "{q}: {on:?}");
+                    assert!(on.asked.counted <= FILMS as u64 / 2 + 1, "{q}: {on:?}");
+                    assert!(on.work <= 40_000, "{q}: {on:?}");
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_value_most_subjects_have_is_counted_no_further_than_it_can_save() {
+    let data = films();
+    for filter in [
+        "?k = :K0",
+        "?k IN (:K0, :K1)",
+        "?k != :K3",
+        "?g = 1",
+        "?g < 1",
+        "?k = :K0 && ?g = 1",
+    ] {
+        let q = format!(
+            "SELECT * WHERE {{ ?f :list ?l . ?f :kind ?k . ?f :flag ?g FILTER({filter}) }}"
+        );
+        compare(&data, &q, |off, on| {
+            // (The start: 2,000 rows, each with a lookup, are 144,000 units: a
+            // quarter may be spent on a step, and half in all. A list of more
+            // than half of the predicate's triples is not read.)
+            assert!(on.work <= 40_000, "{q}: {on:?}");
+            assert!(on.asked.counted <= 20_002, "{q}: {on:?}");
+            assert!(on.asked.longest <= 10_000, "{q}: {on:?}");
+            assert!(on.scanned <= off.scanned, "{q}: {on:?} vs {off:?}");
+        });
+        // A plan that starts from many rows, all of which pass.
+        let q = format!(
+            "SELECT * WHERE {{ ?f :title ?t . ?f :kind ?k . ?f :flag ?g FILTER({filter}) }}"
+        );
+        compare(&data, &q, |_, on| {
+            assert!(on.work <= 80_000, "{q}: {on:?}");
+            assert!(on.asked.counted <= 40_000, "{q}: {on:?}");
+        });
+    }
+}
+
+#[test]
+fn a_plan_that_starts_from_few_rows_is_left_alone() {
+    let data = films();
+    for q in [
+        "SELECT * WHERE { :f7 :director ?d . ?d :name ?n FILTER(?n = \"N7\") }",
+        "SELECT * WHERE { ?f :director :d7 . ?f :title ?t . ?f :year ?y FILTER(?t = \"T7\") }",
+        "SELECT * WHERE { ?f :kind :K3 . ?f :year ?y FILTER(?y > 1950) }",
+        // nothing pushed for one variable
+        "SELECT * WHERE { ?f :year ?y . ?f :flag ?g FILTER(?y = ?g) }",
+    ] {
+        compare(&data, q, |_, on| {
+            let Asked {
+                counts,
+                object_lists,
+                ..
+            } = on.asked;
+            assert_eq!((on.work, counts, object_lists), (0, 0, 0), "{q}: {on:?}");
+        });
+    }
+}
+
+/// A reader that stops at its first rows finds them without sets as well, so
+/// what they cost is bounded: for a wide range, too, that they would have to
+/// be read for.
+#[test]
+fn an_early_stop_bounds_what_sets_may_cost() {
+    let data = films();
+    for (q, cuts) in [
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :year ?y FILTER(?y > 1901) } LIMIT 1",
+            false,
+        ),
+        (
+            "ASK { ?f :title ?t . ?f :year ?y FILTER(?y > 1901) }",
+            false,
+        ),
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :kind ?k FILTER(?k = :K0) } LIMIT 10",
+            false,
+        ),
+        // Few rows pass: finding the first one is the work, and sets do it.
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :year ?y FILTER(?t = \"T19000\") } LIMIT 1",
+            true,
+        ),
+        (
+            "ASK { ?f :year ?y . ?f :director ?d FILTER(?d = :d1999) }",
+            true,
+        ),
+    ] {
+        compare(&data, q, |off, on| {
+            assert_eq!(on.rows.len(), 1.max(off.rows.len()), "{q}");
+            assert!(on.work <= 70_000, "{q}: {on:?}");
+            if cuts {
+                assert!(on.scanned < 100, "{q}: {on:?} vs {off:?}");
+            }
+        });
+    }
+}
+
+/// `EXISTS` is asked for each solution: all its probes share one bound, and a
+/// FILTER whose sets did not help is not tried again.
+#[test]
+fn the_probes_of_an_exists_share_one_bound() {
+    let data = films();
+    // (`?x` is not bound outside: every probe starts from all titles.)
+    let q = |inner: &str, outer: &str| {
+        format!("SELECT ?l WHERE {{ ?f :{outer} ?l FILTER EXISTS {{ {inner} FILTER(?x != ?f) }} }}")
+    };
+    // Sets that cut nothing: one attempt, however many probes.
+    let none = "?x :title ?t . ?x :kind ?k FILTER(?k = :K0)";
+    let work = |inner: &str, outer: &str| {
+        let q = q(inner, outer);
+        let off = go(&data, &q, ValueSets::Off, true, false);
+        let on = go(&data, &q, ValueSets::Auto, true, false);
+        eprintln!("{q}\n {off:?}\n {on:?}");
+        assert_eq!(on.rows, off.rows, "{q}");
+        (on.rows.len(), on.work, on.asked)
+    };
+    let (few, once, _) = work(none, "short");
+    let (many, all, _) = work(none, "list");
+    assert!(many == 2000 && few == 20, "{few} and {many} probes");
+    assert!(all <= once.max(1) * 2, "{once} for {few}, {all} for {many}");
+    // Sets that help: all of them within the bound.
+    let some = "?x :title ?t . ?x :director ?d FILTER(?d = :d999)";
+    let (_, all, asked) = work(some, "list");
+    assert!((10_000..70_000).contains(&all), "{all}: {asked:?}");
+}
+
+/// Stores over shards gather a whole list for a count: there nothing is
+/// weighed twice, no list of objects is read, and only an equality with one
+/// value cuts the pattern the plan starts with.
+#[test]
+fn stores_over_shards_weigh_nothing() {
+    let data = films();
+    for (q, cut) in [
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :year ?y FILTER(?t = \"T77\") }",
+            true,
+        ),
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :year ?y FILTER(?t IN (\"T77\", \"T78\")) }",
+            false,
+        ),
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :title ?t FILTER(?y >= 1990 && ?y < 1993) }",
+            false,
+        ),
+        (
+            "SELECT * WHERE { ?f :title ?t . ?f :kind ?k FILTER(?k = :K0) }",
+            false,
+        ),
+    ] {
+        for streaming in [false, true] {
+            let off = go(&data, q, ValueSets::Off, streaming, true);
+            let on = go(&data, q, ValueSets::Auto, streaming, true);
+            assert_eq!(on.rows, off.rows, "{q}");
+            assert_eq!(on.asked.object_lists_given, 0, "{q}: {on:?}");
+            assert!(on.asked.counts <= 2, "{q}: {on:?}");
+            assert!(on.work < 1000, "{q}: {on:?}");
+            if cut {
+                assert!(on.scanned < 100, "{q}: {on:?}");
+            }
+            let always = go(&data, q, ValueSets::Always, streaming, true);
+            assert_eq!(always.rows, off.rows, "{q}");
+        }
+    }
+}
+
+/// A cancel is seen while the values are tested, counted and read, and the
+/// query fails with it: a set that was being made cuts nothing.
+#[test]
+fn a_cancelled_query_stops_making_sets() {
+    let data = films();
+    // 10,000 directors' worth of values: lists to count and to read.
+    let q = "SELECT * WHERE { ?f :year ?y . ?f :director ?d FILTER(STR(?d) != \"\") }";
+    let query = parse(&format!("{PREFIX}{q}")).unwrap();
+    let _mode = value_sets_on_this_thread(ValueSets::Always);
+    let run = |trip: u64| {
+        let store = Probe {
+            trip,
+            ..Probe::new(&data.store)
+        };
+        let ev = Evaluator::new(&data.dict, &store)
+            .with_topk_options(TopKOptions::NONE)
+            .with_cancel(Arc::clone(&store.flag));
+        let out = ev.evaluate(&query).map(|_| ());
+        let calls = store.asked.borrow().calls;
+        (out, calls, store.calls_after.get())
+    };
+    let (out, all, _) = run(0);
+    out.unwrap();
+    // A list of the objects, a count and a list for each of 2,000.
+    assert!(all > 4000, "{all} calls");
+    for trip in [1, 2, 500, 1500, 2100, 3000] {
+        let (out, _, after) = run(trip);
+        assert!(
+            matches!(out, Err(GStoreError::Cancelled)),
+            "{trip}: {out:?}"
+        );
+        assert!(after <= 1024, "{after} calls after a cancel at {trip}");
+    }
+}

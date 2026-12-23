@@ -336,6 +336,12 @@ pub struct EvalStats {
     /// members of candidate sets they looked up or handed out — whether or
     /// not a solution came of them.
     pub scanned: u64,
+    /// BGPs under a FILTER whose first scans were cut to the values the
+    /// FILTER admits, found beforehand.
+    pub value_sets: u64,
+    /// What finding such values cost, whether or not they were used, in
+    /// entries of a posting list (a lookup counts as 64).
+    pub value_set_work: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -378,6 +384,9 @@ pub(super) struct BgpPlan {
     pub(super) plans: Vec<PatPlan>,
     pub(super) cands: Candidates,
     pub(super) exec: ExecPlan,
+    /// The values the pushed FILTER conjuncts of a variable admit, where they
+    /// were found beforehand (`value_sets`).
+    pub(super) known: value_sets::KnownValues,
 }
 
 impl<'a, S: TripleSource> Evaluator<'a, S> {
@@ -1145,7 +1154,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 let sched = filter
                     .filter(|f| !f.is_inert())
-                    .map(|f| f.schedule(&p.plans, &p.exec, layout));
+                    .map(|f| f.schedule(&p.plans, &p.exec, &p.known, layout));
                 match &p.exec.tree {
                     Some(tree) => {
                         self.stream_join_tree(tree, &p, sched.as_ref(), bound, layout, sink)
@@ -1784,9 +1793,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // Order as the full path: by the keys, ties by the position of the
         // match in the BGP's solution sequence.
         // The plan the executors run: with the estimates of the FILTER
-        // conjuncts pushed into the BGP (`filter_push`).
+        // conjuncts pushed into the BGP (`filter_push`). Not cut to the
+        // FILTER's values (`value_sets`): the positions count in the lists of
+        // the whole patterns.
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-        let PreparedBgp::Plan(bgp) = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false)
+        let PreparedBgp::Plan(bgp) = self.prepare_bgp_est(tps, layout, &cons, &bf.estimates, false)
         else {
             return Ok(None);
         };
@@ -3124,6 +3135,7 @@ mod tests {
                     order: vec![0, 1, 2, 3],
                     tree: Some(tree.clone()),
                 },
+                known: Vec::new(),
             };
             ev.stream_join_tree(&tree, &p, None, Some(bound), &layout, &mut |b| {
                 panic!("joined {b:?}")
@@ -3159,6 +3171,7 @@ mod tests {
                         order: vec![0, 1, 2, 3],
                         tree: Some(tree.clone()),
                     },
+                    known: Vec::new(),
                 };
                 for var in ["a", "b", "c", "d", "e"] {
                     let v = layout.index[var];
@@ -3211,6 +3224,7 @@ mod tests {
                         order: vec![0, 1, 2, 3],
                         tree: Some(tree.clone()),
                     },
+                    known: Vec::new(),
                 };
                 let streamed =
                     collect(|sink| ev.stream_join_tree(&tree, &p, None, None, &layout, sink));
@@ -3234,6 +3248,7 @@ mod tests {
                         order: order.to_vec(),
                         tree: None,
                     },
+                    known: Vec::new(),
                 };
                 let streamed = collect(|sink| {
                     ev.stream_left_deep(&p, None, None, 0, Binding::unbound(layout.len()), sink)
@@ -3310,6 +3325,7 @@ mod tests {
                     order: vec![0],
                     tree: None,
                 },
+                known: Vec::new(),
             };
             let left_deep =
                 collect(|sink| ev.stream_left_deep(&bp, None, None, 0, empty.clone(), sink));
