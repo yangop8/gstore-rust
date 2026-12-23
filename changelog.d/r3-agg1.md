@@ -8,8 +8,8 @@
   end reads no triple any more; before, only `COUNT(*)` alone did. All
   counts of the query are answered that way or none. Streamed as before: a
   pattern that repeats a variable, a predicate with 2^31 triples or more,
-  and a distinct count in a transaction that changed more than 4,096 keys
-  of it.
+  and a distinct count for which the store has to look at more than 4,096
+  keys: those a transaction changed, or, over shards, the lists they gather.
 - **`OPTIONAL`s that cannot change a count are not evaluated**: at the end
   of the WHERE clause of such a query, `OPTIONAL { ?c <p> ?o }` with `?c`
   always bound, `?o` used nowhere else and at most one triple of `<p>` per
@@ -17,7 +17,9 @@
   given.
 - **`GROUP BY` one variable of one triple pattern reads the groups from an
   index**: `SELECT ?o (COUNT(*) AS ?n) { ?s <p> ?o } GROUP BY ?o`, the same
-  by `?s`, and `?s ?p ?o` by `?p`. Every aggregate must be a count of the
+  by `?s`, and `?s ?p ?o` by `?p` in a store with at least four triples per
+  predicate of its dictionary (a small named graph shares a large one, and
+  is scanned as before). Every aggregate must be a count of the
   group's rows, and `HAVING`, the projections and the `ORDER BY` keys pure
   expressions over the counts (the last two also over the grouping
   variable); any other query is evaluated as before. The rows and their
@@ -26,10 +28,12 @@
   are not computed**, for example the tie-breaking `?s` below a sum over the
   largest counts.
 - **Sorts compute a later key only for the rows that tie on the earlier
-  ones**, big sorts over an out-of-core dictionary read the terms in id
-  order, and group rows under a `LIMIT` without `DISTINCT` are ordered as
-  far as `OFFSET + LIMIT` only. A sort now polls the cancel flag; before, a
-  query could not be cancelled while it sorted.
+  ones**, rank the keys of a column that repeats few of them before they
+  order its rows, and read the terms in id order when a big sort runs over
+  an out-of-core dictionary; group rows under a `LIMIT` without `DISTINCT`
+  are ordered as far as `OFFSET + LIMIT` only. A sort now polls the cancel
+  flag; before, a query could not be cancelled while it sorted. A sort of
+  2^32 rows or more is refused with an error.
 - **Fix: ties between `NaN` keys.** `ORDER BY ?v` without `LIMIT` over
   `"NaN"^^xsd:double` and `"NaN"^^xsd:float` grouped the rows by datatype.
   They tie, so they keep the solution order, as they did with a `LIMIT`.
@@ -46,6 +50,9 @@
   sub-`SELECT` stops early: same number of rows, but an error that only the
   unread rest would have raised (a property path's duplicate budget) no
   longer occurs.
+- The store over shards (`ShardedStore`) and the checked view of a cluster
+  answer `TripleSource::count_so_by_p` with the sum of the shards' counts;
+  before, they gathered the predicate's pair list for its length.
 - API, additions only: provided methods `TripleSource::object_counts`,
   `with_so_by_p` and `distinct_stat_probes` with the types `ObjectCounts`,
   `ObjectRun`, `DistinctStat` and `PairListVisitor`; provided method
@@ -110,6 +117,16 @@ run / warm median in ms, base → branch; every answer equal to the kit's.
   rows whose second key every row needs: 3.09 → 3.11 billion (equal times).
   No kit query sorts enough rows to show it once the groups come from an
   index.
+- Synthetic data, instructions of the sort alone (callgrind, 20,000 rows),
+  base → branch: by an IRI with 2,000 different values in two namespaces
+  28.2 → 17.1 million; by a number with 100 different values 23.6 → 10.4; by
+  both 33.9 → 21.2; by a title, all different, 97.8 → 78.7.
+- Synthetic data, 2,000 named graphs of a few triples under a dictionary of
+  20,000 predicates, `GRAPH ?g { SELECT ?p (COUNT(*) AS ?n) … GROUP BY ?p }`:
+  about 10 ms on both (asking every predicate for its count, as the rule did
+  at first, took 140 to 230 ms). Looking at a sub-`SELECT` that no rule
+  takes costs a few thousand instructions, about a microsecond, per
+  evaluation: 12% more for these graphs of a few triples.
 - Small heap blocks held at once by the grouped, sorted case of
   `tests/alloc_blocks_per_solution.rs` (15,057 synthetic groups): about
   15,300 by the test's table → 204 (memory) and 265 (Stream).
