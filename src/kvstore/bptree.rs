@@ -66,6 +66,15 @@ fn corrupt(what: &str) -> GStoreError {
     GStoreError::Database(format!("corrupt B+ tree page: {what}"))
 }
 
+/// An entry whose recorded sizes are not those of its uniform node. (Out of
+/// line: the code that builds the message would keep the readers of keys and
+/// entries from being inlined into the loops they serve.)
+#[cold]
+#[inline(never)]
+fn odd_entry() -> GStoreError {
+    corrupt("entry size differs from its node's layout")
+}
+
 /// The `u16 LE` at `off`, bounds-checked.
 #[inline]
 fn read_u16_at(page: &[u8], off: usize) -> Result<usize> {
@@ -323,11 +332,13 @@ impl<'a> NodeView<'a> {
     /// Key `i` of a uniform node. The entry lies inside the page (layout
     /// detection checked `7 + count * stride`); its recorded key length is
     /// re-checked here, so a page that only looks uniform is an error.
-    #[inline]
+    // Always inlined: every search and scan of a tree reads its keys here, and
+    // as a call it costs more than the comparison it is made for.
+    #[inline(always)]
     fn ukey(&self, stride: usize, klen: usize, i: usize) -> Result<&'a [u8]> {
         let at = 7 + i * stride;
         if u16_in(self.page, at) != klen {
-            return Err(corrupt("entry size differs from its node's layout"));
+            return Err(odd_entry());
         }
         Ok(&self.page[at + 2..at + 2 + klen])
     }
@@ -343,7 +354,7 @@ impl<'a> NodeView<'a> {
     ) -> Result<(&'a [u8], &'a [u8])> {
         let at = 7 + i * stride;
         if u16_in(self.page, at) != klen || u16_in(self.page, at + 2 + klen) != vlen {
-            return Err(corrupt("entry size differs from its node's layout"));
+            return Err(odd_entry());
         }
         Ok((
             &self.page[at + 2..at + 2 + klen],
@@ -352,20 +363,20 @@ impl<'a> NodeView<'a> {
     }
 
     /// Leaf: the first index in `from + 1 .. to` whose key does not share the
-    /// first `len` bytes of the key at `from` (`to` when all do). The keys of
+    /// first `LEN` bytes of the key at `from` (`to` when all do). The keys of
     /// a node ascend, so those that share them follow each other: the end is
     /// found by doubling steps and a binary search, in about twice the
-    /// logarithm of the run's length.
-    fn run_end(
+    /// logarithm of the run's length. (`LEN` is a constant so that the
+    /// comparison is two loads and not a call of `memcmp`.)
+    fn run_end<const LEN: usize>(
         &self,
         stride: usize,
         klen: usize,
         from: usize,
         to: usize,
-        len: usize,
     ) -> Result<usize> {
-        let head = &self.ukey(stride, klen, from)?[..len];
-        let shares = |i: usize| -> Result<bool> { Ok(&self.ukey(stride, klen, i)?[..len] == head) };
+        let head = &self.ukey(stride, klen, from)?[..LEN];
+        let shares = |i: usize| -> Result<bool> { Ok(&self.ukey(stride, klen, i)?[..LEN] == head) };
         // `lo` shares the bytes; `hi` does not, or is `to`.
         let (mut lo, mut step) = (from, 1);
         let mut hi = loop {
@@ -687,7 +698,7 @@ impl LeafCursor {
         let key_at = |i: usize| -> Result<&[u8]> {
             let at = self.off + i * stride;
             if u16_in(page, at) != klen {
-                return Err(corrupt("entry size differs from its node's layout"));
+                return Err(odd_entry());
             }
             Ok(&page[at + 2..at + 2 + klen])
         };
@@ -738,7 +749,7 @@ impl LeafCursor {
             Layout::Uniform { stride, klen, vlen } => {
                 let at = self.off;
                 if u16_in(page, at) != klen || u16_in(page, at + 2 + klen) != vlen {
-                    return Err(corrupt("entry size differs from its node's layout"));
+                    return Err(odd_entry());
                 }
                 self.off += stride;
                 self.left -= 1;
@@ -1300,36 +1311,35 @@ impl BTree {
     }
 
     /// Visit the entries whose key starts with `prefix` as runs of keys that
-    /// share their first `len` bytes, in key order: `f(key, n)` for `n`
+    /// share their first `LEN` bytes, in key order: `f(key, n)` for `n`
     /// entries that follow each other, `key` the first of them. A run comes
     /// in several pieces, one after the other, where it crosses a leaf (and,
     /// on a leaf whose entries vary in size, entry by entry): the caller adds
     /// up the pieces whose keys share the bytes. On a uniform leaf (every
     /// fixed-width tree) only a few entries of a long run are looked at. A key
-    /// shorter than `len` is an error, as is an error `f` returns. Read-only.
-    pub(crate) fn scan_runs_with(
+    /// shorter than `LEN` is an error, as is an error `f` returns. Read-only.
+    pub(crate) fn scan_runs_with<const LEN: usize>(
         &self,
         pager: &Pager,
         prefix: &[u8],
-        len: usize,
         mut f: impl FnMut(&[u8], usize) -> Result<()>,
     ) -> Result<()> {
         let short = || corrupt("a key is shorter than the runs asked for");
         self.for_each_run_leaf(pager, prefix, |view, from, to| {
             if let Layout::Uniform { stride, klen, .. } = view.layout {
-                if klen < len {
+                if klen < LEN {
                     return Err(short());
                 }
                 let mut i = from.idx;
                 while i < to {
-                    let end = view.run_end(stride, klen, i, to, len)?;
+                    let end = view.run_end::<LEN>(stride, klen, i, to)?;
                     f(view.ukey(stride, klen, i)?, end - i)?;
                     i = end;
                 }
                 return Ok(ControlFlow::Continue(()));
             }
             let mut failed = None;
-            let flow = view.visit(from, to, &mut |k, _| match if k.len() < len {
+            let flow = view.visit(from, to, &mut |k, _| match if k.len() < LEN {
                 Err(short())
             } else {
                 f(k, 1)
@@ -2364,6 +2374,13 @@ mod tests {
     /// entries vary in size.
     #[test]
     fn scan_runs_with_counts_the_runs_of_a_scan() {
+        type OnRun<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<()>;
+        let runs = |t: &BTree, pg: &Pager, prefix: &[u8], len: usize, f: OnRun<'_>| match len {
+            4 => t.scan_runs_with::<4>(pg, prefix, f),
+            8 => t.scan_runs_with::<8>(pg, prefix, f),
+            12 => t.scan_runs_with::<12>(pg, prefix, f),
+            _ => t.scan_runs_with::<13>(pg, prefix, f),
+        };
         let path = tmp("scan_runs");
         let mut pg = Pager::open(&path, 32).unwrap();
         let mut rng = Rng(77);
@@ -2402,7 +2419,7 @@ mod tests {
                             }
                         }
                         let mut got: Vec<(Vec<u8>, usize)> = Vec::new();
-                        t.scan_runs_with(&pg, &prefix, len, |k, n| {
+                        runs(t, &pg, &prefix, len, &mut |k, n| {
                             match got.last_mut() {
                                 Some((head, m)) if head[..len] == k[..len] => *m += n,
                                 _ => got.push((k.to_vec(), n)),
@@ -2414,10 +2431,10 @@ mod tests {
                     }
                 }
                 // Longer than a key: an error, not a panic.
-                assert!(t.scan_runs_with(&pg, &[], 13, |_, _| Ok(())).is_err());
+                assert!(runs(t, &pg, &[], 13, &mut |_, _| Ok(())).is_err());
                 // An error of the visitor ends the scan.
                 let mut calls = 0;
-                let stopped = t.scan_runs_with(&pg, &[], 4, |_, _| {
+                let stopped = runs(t, &pg, &[], 4, &mut |_, _| {
                     calls += 1;
                     Err(corrupt("enough"))
                 });

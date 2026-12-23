@@ -1862,7 +1862,7 @@ impl DiskStore {
         let mut out: Vec<u32> = with_hint(self.stat(p).2.into());
         let pager = self.read_pager();
         if !self.seeks_objects(p) {
-            io(self.pos.scan_runs_with(&pager, &be32(p), 8, |k, _| {
+            io(self.pos.scan_runs_with::<8>(&pager, &be32(p), |k, _| {
                 if k.len() != 12 {
                     return Err(malformed("an index key has the wrong length"));
                 }
@@ -1934,7 +1934,7 @@ impl DiskStore {
         let mut runs: Vec<ObjectRun> = with_hint(self.stat(p).2.into());
         io(self
             .pos
-            .scan_runs_with(&self.read_pager(), &be32(p), 8, |k, n| {
+            .scan_runs_with::<8>(&self.read_pager(), &be32(p), |k, n| {
                 if k.len() != 12 {
                     return Err(malformed("an index key has the wrong length"));
                 }
