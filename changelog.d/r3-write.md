@@ -24,16 +24,21 @@
   the largest predicate id) and data that arrives in predicate order are
   sorted as before.
 - **The members of a large snapshot are decoded side by side**: dictionary,
-  triple store, named graphs and VS-tree, by the opening thread and up to
-  three more. While four threads are loading in the whole process, the opening
-  ones included, no more are started, however many databases a server opens at
-  once; an open that finds no place left, or a machine with one core, decodes
-  the members one after the other. A snapshot with less than 64 MiB beside its
+  triple store, named graphs and VS-tree, the largest by the opening thread
+  and the others by one to three more: as many as it takes that none has more
+  than a third more to do than the opening thread. There is one limit for the
+  process, not one for each open: no thread is started while four are decoding
+  large snapshots, the opening ones included, so a server never runs more than
+  three such threads however many databases it opens at once. (Opens of small
+  snapshots and of the other layouts, one thread each, are not counted.) An
+  open that finds no place left, or a machine with one core, decodes the
+  members one after the other. A snapshot with less than 64 MiB beside its
   largest member starts no thread. Of several unreadable members the same one
   is reported as before.
-- **The snapshot decoder reads integers from its buffer in place**, which the
-  compiler used to decide anew in every build: 6 % fewer instructions for an
-  open, and no longer 28 % more when it decides otherwise.
+- **The snapshot decoder reads integers from its buffer in place.** With the
+  standard reader that depended on the compiler, build by build: 6 % fewer
+  instructions for an open than before this change, and 28 % more in a build
+  that decided against it.
 - New test file `tests/update_order_layouts.rs`: updates along the keys,
   against them and at random leave the same data in memory and in both disk
   modes. The B+ tree's unit tests compare every page after every write with
@@ -49,12 +54,14 @@ none
 ## Docs notes
 
 - `docs/DEPLOY.md`, where the opening of databases is described: "Opening a
-  snapshot database with more than 64 MiB beside its largest file uses up to
-  four threads. A process that opens several databases at the same time starts
-  no more threads while four are loading, the opening ones included. There is
-  no setting for it. The peak memory of an
-  open grows by about 10 MiB, now and then by up to 80 MiB on a database that
-  takes 2.5 GiB (the allocator's areas of the additional threads)."
+  snapshot database with more than 64 MiB beside its largest file uses two to
+  four threads, depending on how evenly large its files are. A process that
+  opens several of them at the same time starts no more threads while four are
+  decoding, the opening ones included. There is no setting for it. The peak
+  memory of an open grows by a few per cent at most. With three or four
+  threads a process that opens and closes such a database again and again can
+  keep more freed memory than before (the allocator's areas of the additional
+  threads)."
 - `docs/DEPLOY.md`, damaged databases: an update that would write a damaged
   page of an index fails with "corrupt B+ tree page: ..." and changes nothing.
 - `docs/STORAGE_BACKEND.md`, the B+ tree: single inserts and deletes edit the
@@ -119,23 +126,38 @@ seconds; peak memory of base / branch:
 | snapshot, warm | 7.3 5.1 5.6 5.1 5.1 5.4 5.2 | 6.0 5.5 5.3 5.6 5.7 5.8 5.2 | 2531 / 2540 |
 | RocksDB, warm (same code: noise) | 4.3 4.3 | 3.2 3.3 | 1038 / 1037 |
 
-The warm snapshot open gains only from cores that are free. In one process,
-with three of the four cores taken by others: base 4.73 s (median of 12,
-quartiles 4.58 and 5.15), branch 4.61 s (of 48, 3.72 and 5.03). With the
-measured process at a higher priority than the others (`nice -n -10`), eight
-pairs: 6.62 s and 5.21 s, the branch ahead in every pair. It takes 6 % more
-CPU time.
+The snapshot rows were measured while three threads were started beside the
+opening one whatever the sizes of the members. The final rule starts one for
+this database, which is as fast and keeps less memory. In one process at
+`nice -n -10`, five opens each in turn, median seconds: base 5.6, three threads
+4.2, one thread 4.2. Highest resident memory of a process that opens and closes
+the database 4 to 9 times, MiB:
+
+| | base | three threads | one thread |
+|---|---|---|---|
+| first open | 2524 | 2533 | 2524 |
+| all opens on one thread | 2600 | 3114 | 2590 |
+| each open on a new thread | 2993 | 3289 | 2830 |
+
+The gain needs cores that are free: at the normal priority on the loaded
+machine the medians of the two sides were within 0.1 s of each other. The open
+takes about 6 % more CPU time.
 
 Snapshots of a synthetic data set, in one process, milliseconds, least and
-median: 100 000 entities (below the bound, no thread) 125 / 139 and 121 / 128;
-300 000 (70 MiB beside the largest member) 243 / 253–309 and 192–195 / 229–245;
-one million (245 MiB, three threads) 1151 / 1245 and 908 / 1110. A database of three triples
-opens with the same number of instructions (4.53 M for the whole `gquery`) and
-four more `stat` calls.
+median, base and branch: 100 000 entities (below the bound, no thread)
+125 / 139 and 121 / 128; before the final rule for the number of threads,
+300 000 entities (70 MiB beside the largest member) 243 / 253–309 and
+192–195 / 229–245, one million (245 MiB) 1151 / 1245 and 908 / 1110. Another
+data set of 600 000 entities (150 MiB, two threads beside the opening one by
+the final rule) on the loaded machine: 580 / 620 and 440 / 610, with a peak of
+376 and 396 MiB. A database of one or three triples opens with the same number
+of instructions within 1 % and four more `stat` calls.
 
 A bulk load of synthetic triples, branch / base: 0.62 to 0.82 with 20
 predicates in random order, from 1000 triples up; 1.0 for ascending input, one
-predicate, a predicate for each triple, large ids, and fewer triples.
+predicate, a predicate for each triple, large ids, and fewer triples. The worst
+shape is one that a comparison sort passes over once: objects that descend with
+ascending subjects were 1.3 times slower and are left to that sort now.
 
 `devcheck.py --all` on the snapshot layout and on disk in both modes: all 38
 answers as expected.
@@ -153,3 +175,5 @@ answers as expected.
   the next thing to try there; `LoadThreads::run` fits it as it is.
 - The warm snapshot open should be measured again on a quiet machine, for the
   tables of `docs/BENCHMARKS.md`.
+- Not measured: a snapshot opened with a cold page cache from a rotating disk,
+  where members read at the same time make the heads move between the files.
