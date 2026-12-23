@@ -364,6 +364,34 @@ impl<S: TripleSource + ?Sized> TripleSource for Probe<'_, S> {
             f(t)
         })
     }
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.lazy {
+            return each(self.so_by_p(pred), |(s, o)| f(s, o));
+        }
+        self.inner
+            .for_each_so_by_p_early(pred, reader, &mut |s, o| {
+                self.hand(1);
+                f(s, o)
+            })
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.lazy {
+            return each(self.iter_all(), f);
+        }
+        self.inner.for_each_triple_early(reader, &mut |t| {
+            self.hand(1);
+            f(t)
+        })
+    }
 }
 
 // ---- the lazy scans of every store ---------------------------------------------
@@ -894,6 +922,11 @@ const FIXED: &[&str] = &[
     "SELECT * WHERE { ?s ?p ?o } OFFSET 2390 LIMIT 20",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o }",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o } LIMIT 70",
+    "ASK { ?s <http://ex/dense> ?o }",
+    "ASK { ?s <http://ex/dense> ?o FILTER(isLiteral(?o)) }",
+    "ASK { ?s <http://ex/long> \"w700\" . ?s <http://ex/long> ?o }",
+    "SELECT ?x ?y WHERE { ?x <http://ex/p1> ?y FILTER EXISTS { ?s <http://ex/dense> ?o FILTER(?o = ?y) } }",
+    "SELECT ?x ?y WHERE { ?x <http://ex/p1> ?y FILTER NOT EXISTS { ?s <http://ex/dense> ?o FILTER(?o = ?y) } } LIMIT 9",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o } OFFSET 60 LIMIT 30",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o } OFFSET 2100 LIMIT 30",
     "SELECT ?s ?o WHERE { ?s <http://ex/long> ?o } LIMIT 900",
