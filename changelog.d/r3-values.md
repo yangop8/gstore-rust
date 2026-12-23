@@ -30,8 +30,11 @@
   in the order of the restricted end is merged with the set and left at its
   last member; the members of a set that a pattern with a constant end has cut
   already are handed out without a lookup each. The candidates of a predicate
-  are looked up one by one up to a 64th of its triples when everything is read,
-  and up to an eighth, as before, when the reader may stop early.
+  are looked up one by one up to a 64th of its triples when everything is read
+  (a 16th on RocksDB, where a triple of a scan costs more), and up to an
+  eighth, as before, when the reader may stop early. With candidates at both
+  ends of a predicate, the lists of the objects are read instead when they are
+  few and short.
 - These scans poll the cancel flag for each 1,024 triples looked at; before,
   a long run without a match in it was not interrupted.
 - A read error on a page that such a query no longer reads no longer fails
@@ -50,14 +53,15 @@
   searches from object to object instead of reading the whole predicate.
 - API, additions only: provided methods `TripleSource::count_s_by_po_within`,
   `count_o_by_sp_within` and `objs_by_p_within` (a store that cannot answer
-  within a bound says `None`); `DiskStore::try_count_s_by_po_within` and
+  within a bound says `None`), and `scan_per_lookup` (how many triples of a
+  predicate scan a lookup is worth); `DiskStore::try_count_s_by_po_within` and
   `try_count_o_by_sp_within`; `EvalStats` fields `scanned` (triples and
   candidates the scans looked at), `value_sets` (basic graph patterns whose
   start was cut) and `value_set_work` (what the sets cost, in list entries); the
   hidden test hook `ValueSets` / `value_sets_on_this_thread`.
 - New tests: `tests/dt_value_sets.rs` (random data and queries, value sets
   off, on and forced, both executors, every layout, inside a transaction and
-  after a rollback, named graphs), `tests/dt_value_sets_work.rs` (work
+  after a rollback, named graphs, shards), `tests/dt_value_sets_work.rs` (work
   counters: what the sets save and what they may cost),
   `query::engine::candidate_scan_tests`.
 
@@ -78,18 +82,22 @@ none
 ## Measured numbers
 
 IMDb kit, `gserver` release builds of base and branch by the same compiler
-(1.89, `rocksdb`), query cache off, base and branch servers alternating three
-times in one session, nine warm runs each. Other jobs kept the 4-vCPU machine
-loaded (load average 8 to 10). First run / warm median in ms, base → branch;
-every answer equal to the kit's, all bodies equal byte for byte.
+(1.89, `rocksdb`), query cache off, base and branch servers alternating twice in
+one session, five warm runs each. First run / warm median in ms, base →
+branch (the mean of the two rounds); every answer equal to the kit's.
 
 | query | memory (snapshot) | on disk, Stream | on disk, Materialize | RocksDB |
 |---|---|---|---|---|
-| x06 | 124 / 86 → 0.5 / 0.10 | 423 / 235 → 160 / 6.6 | 140 / 94 → 19 / 14 | 699 / 380 → 0.5 / 0.10 |
-| q06 | 35 / 35 → 14 / 3.4 | 155 / 90 → 72 / 13 | 48 / 48 → 17 / 12 | 229 / 132 → 36 / 16 |
-| q17 | 43 / 45 → 17 / 14 | 142 / 109 → 83 / 46 | 81 / 81 → 51 / 51 | 151 / 152 → 69 / 38 |
-| q18 | 1780 / 78 → 1673 / 25 | 245 / 203 → 169 / 151 | 1769 / 96 → 1747 / 38 | 1942 / 225 → 1991 / 121 |
-| q08 | 37 / 35 → 3.8 / 2.9 | 126 / 75 → 34 / 8.6 | 55 / 53 → 12 / 11 | 86 / 81 → 47 / 41 |
+| x06 | 98 / 89 → 0.5 / 0.2 | 403 / 239 → 118 / 6.8 | 112 / 99 → 15 / 9.5 | 706 / 383 → 1.0 / 0.2 |
+| q06 | 37 / 37 → 9.7 / 2.1 | 197 / 98 → 82 / 13 | 51 / 50 → 18 / 11 | 283 / 130 → 28 / 12 |
+| q17 | 44 / 45 → 14 / 12 | 164 / 117 → 91 / 47 | 85 / 85 → 50 / 50 | 157 / 150 → 66 / 40 |
+| q18 | 2141 / 80 → 1656 / 25 | 269 / 210 → 201 / 152 | 1954 / 100 → 1830 / 37 | 1988 / 223 → 1954 / 76 |
+| q08 | 41 / 38 → 4.4 / 3.4 | 127 / 76 → 38 / 9.2 | 56 / 56 → 12 / 11 | 96 / 84 → 76 / 41 |
+| q14 | 16 / 15 → 17 / 12 | 41 / 33 → 46 / 22 | 33 / 33 → 24 / 19 | 67 / 54 → 63 / 52 |
+
+(The instruction counts and the comparison of all kit queries below were
+taken before the last changes to the candidate scans and to the checks of
+value sets.)
 
 - Instructions of one warm request (callgrind, millions), base → branch.
   Snapshot: x06 441 → 0.16, q06 155 → 6.7, q17 189 → 59, q18 359 → 69, q08
@@ -117,8 +125,17 @@ every answer equal to the kit's, all bodies equal byte for byte.
   snapshot (0.20 → 0.28), not visible on the clock, and 1.3% for 1 in 3 on the
   snapshot. On the clock (three alternating rounds) no shape is slower on any
   of the three layouts beyond the noise.
+- Synthetic, 600,000 subjects, 3.6 million triples, counted to the end, warm
+  CPU time in ms on the snapshot, Stream and RocksDB, base → branch. One
+  pattern under an equality that keeps 1 triple in 120: 7.7 → 0.3, 7.7 → 0.5,
+  63 → 1.1; under a range that keeps 1 in 10: 9.2 → 4.8, 9.4 → 5.0, 63 → 12; 1
+  in 3: 14.0 → 14.1, 13.9 → 14.2, 67 → 64. An `OPTIONAL` for 1 subject in 40:
+  10 → 4.8, 25 → 5.1, 29 → 27. A join whose next variable has a class for each
+  outer row: 70 → 26, 206 → 50, 269 → 97. Of 40 shapes none was slower than the
+  base beyond the noise.
 - Synthetic, 3,000 named graphs of 15 triples under one dictionary,
-  `GRAPH ?g { … FILTER }`: up to 2% more instructions than the base.
+  `GRAPH ?g { … FILTER }`: 2 to 5% more CPU time than the base, about a tenth
+  of a microsecond for each graph.
 - `EXISTS` with a FILTER over the synthetic data, about 1,500 probes on
   Stream: 2.7 to 3.2 s on both, no difference outside the noise.
 
@@ -131,6 +148,6 @@ every answer equal to the kit's, all bodies equal byte for byte.
 - An `EXISTS` with an equality that is asked for each outer row uses value sets
   only until the query's bound for early readers is spent (a few hundred
   probes); the rest run as before.
-- The costs are the same for all stores. A lookup in memory is cheaper than
-  they say, so there the sets' gain is smaller near the limits (never a loss
-  in the shapes measured); a store-specific lookup cost would sharpen it.
+- What the sets may cost is reckoned the same for all stores (only the scans
+  ask the store what a lookup is worth). A lookup in memory is cheaper than
+  that, so there the sets' gain is smaller near the limits.
