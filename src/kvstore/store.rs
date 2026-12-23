@@ -526,6 +526,8 @@ impl DiskStore {
     /// A read-only view of this store's file (`path`) with a small page cache of
     /// its own, for a pass over a part of the file beside another thread's: on
     /// one pager the two would wait for each other's cache lock at every page.
+    /// It has the counts of the header but no statistics: a pass needs none, and
+    /// loading them takes a pass over all predicates.
     /// `None` if the file does not hold this store (it has pages that are not
     /// committed yet, or the path names another file) or cannot be opened once
     /// more; the pass can read this store then.
@@ -536,8 +538,9 @@ impl DiskStore {
         if self.read_pager().dirty_pages() > 0 || !path.is_file() {
             return None;
         }
-        let pager = Pager::open(path, CACHE_PAGES).ok()?;
-        let reader = DiskStore::with_pager(Arc::new(RwLock::new(pager)), true).ok()?;
+        let pager = Arc::new(RwLock::new(Pager::open(path, CACHE_PAGES).ok()?));
+        let mut reader = DiskStore::unread(Arc::clone(&pager), true);
+        reader.read_counts(&Pager::lock_read(&pager)).ok()?;
         let counts = |ds: &DiskStore| {
             let terms = (ds.entity_count, ds.literal_count, ds.pred_count);
             (ds.triple_count, ds.quad_count, terms)
@@ -552,7 +555,14 @@ impl DiskStore {
     }
 
     fn with_pager(pager: Arc<RwLock<Pager>>, read_only: bool) -> Result<DiskStore> {
-        let mut store = DiskStore {
+        let mut store = DiskStore::unread(pager, read_only);
+        store.refresh()?;
+        Ok(store)
+    }
+
+    /// A store over `pager` that has not read its counts and statistics.
+    fn unread(pager: Arc<RwLock<Pager>>, read_only: bool) -> DiskStore {
+        DiskStore {
             pager,
             // The triple and quad indexes hold fixed-width keys and empty
             // values, so their nodes are classified in O(1) and binary-searched.
@@ -586,16 +596,38 @@ impl DiskStore {
             version: AtomicU64::new(0),
             stats_rebuilt: false,
             quad_refs: None,
-        };
-        store.refresh()?;
-        Ok(store)
+        }
     }
 
     /// Re-read every counter from the header roots and reload the statistics
     /// mirror (`O(P)`). A writer's own counters are always current; this is for
     /// a read-only view catching up with its writer.
     pub fn refresh(&mut self) -> Result<()> {
-        let pager = Pager::lock_read(&self.pager);
+        let shared = Arc::clone(&self.pager);
+        let pager = Pager::lock_read(&shared);
+        self.read_counts(&pager)?;
+        let mut stats = vec![(0u32, 0u32, 0u32); self.pred_count as usize];
+        self.pred_stats
+            .for_each_range(&pager, 0, self.pred_count, |p, rec| {
+                if let Some(st) = decode_pred_stat(rec) {
+                    stats[p as usize] = st;
+                }
+                ControlFlow::Continue(())
+            })?;
+        self.nonempty_preds = stats.iter().filter(|s| s.0 > 0).count();
+        self.stats = stats;
+        self.stats_undo.clear();
+        self.quad_refs = None;
+        *self
+            .disk_dict
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Read every counter from the header roots of `pager`, this store's.
+    fn read_counts(&mut self, pager: &Pager) -> Result<()> {
         // The term counts are dense ids into the `id2*` arrays, so a count
         // past their capacity is a damaged header: fail here, before anything
         // is sized from it.
@@ -623,23 +655,6 @@ impl DiskStore {
         self.distinct_obj = pager.root(ROOT_DISTINCT_OBJ) as u32;
         self.quad_count = pager.root(ROOT_QUAD_COUNT);
         self.vstree_stale = pager.root(ROOT_VSTREE_STALE) != 0;
-        let mut stats = vec![(0u32, 0u32, 0u32); self.pred_count as usize];
-        self.pred_stats
-            .for_each_range(&pager, 0, self.pred_count, |p, rec| {
-                if let Some(st) = decode_pred_stat(rec) {
-                    stats[p as usize] = st;
-                }
-                ControlFlow::Continue(())
-            })?;
-        self.nonempty_preds = stats.iter().filter(|s| s.0 > 0).count();
-        self.stats = stats;
-        self.stats_undo.clear();
-        self.quad_refs = None;
-        *self
-            .disk_dict
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -4686,22 +4701,24 @@ mod tests {
         let cached = |ds: &DiskStore| ds.read_pager().cached_pages();
         let before = cached(&ds);
         let mut reader = ds.second_reader(&path).unwrap();
+        // The statistics, a pass over all predicates, are not read again.
+        assert_eq!(cached(&reader), 0);
         assert!(content(&reader) == want);
         assert_eq!(cached(&ds), before);
         assert!(cached(&reader) > before);
         assert!(reader.is_read_only());
         assert!(reader.insert_keys("<a>", "<b>", "<c>", false).is_err());
         drop(reader);
-        // What is not in the file yet is read from the store itself.
+        // What is not in the file yet, no reader finds there.
         assert!(ds.insert_keys("<a>", "<b>", "<c>", false).unwrap());
         assert!(ds.second_reader(&path).is_none());
         ds.commit().unwrap();
         assert_eq!(ds.second_reader(&path).unwrap().triple_count(), 6);
-        // And so is a store whose path names another file by now.
+        // Nor does it if the path names another file by now.
         let other = tmp("second_reader_other");
         drop(DiskStore::open(&other, 64).unwrap());
         assert!(ds.second_reader(&other).is_none());
-        // Nor is a file made where there is none.
+        // No file is made where there is none.
         cleanup(&other);
         assert!(ds.second_reader(&other).is_none());
         assert!(!other.exists());
