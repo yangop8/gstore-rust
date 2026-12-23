@@ -367,6 +367,38 @@ impl<'a> NodeView<'a> {
         self.search(key, false)
     }
 
+    /// [`lower_bound`](Self::lower_bound) for a key whose position is not
+    /// before `from`, and probably near it: the end of a run that starts
+    /// there. Steps that double, then a binary search between the last two.
+    fn lower_bound_after(&self, key: &[u8], from: Pos) -> Result<Pos> {
+        let Layout::Uniform { stride, klen, .. } = self.layout else {
+            return self.lower_bound(key);
+        };
+        // Every key before `lo` is smaller, the one at `hi` is not.
+        let (mut lo, mut hi, mut step) = (from.idx, self.count, 1);
+        while lo + step <= self.count {
+            let probe = lo + step - 1;
+            if self.ukey(stride, klen, probe)? >= key {
+                hi = probe;
+                break;
+            }
+            lo = probe + 1;
+            step *= 2;
+        }
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.ukey(stride, klen, mid)? < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Pos {
+            idx: lo,
+            off: 7 + lo * stride,
+        })
+    }
+
     /// Internal node: the child to descend into for `key` (the child after the
     /// last separator `<= key`, or the leftmost child).
     pub fn child_for(&self, key: &[u8]) -> Result<PageId> {
@@ -1064,8 +1096,9 @@ impl BTree {
 
     /// Walk the leaves holding the keys that start with `prefix`: for each,
     /// `on_leaf(view, from, to)` gets the run's slice of that leaf (entry
-    /// `from` up to index `to`), found by two binary searches on a uniform
-    /// leaf, so no key in the middle of the run is compared at all.
+    /// `from` up to index `to`), found by two searches on a uniform leaf, a
+    /// binary one and one from the run's start on, so a long run costs a few
+    /// comparisons and a short one touches no more than its neighbourhood.
     fn for_each_run_leaf(
         &self,
         pager: &Pager,
@@ -1094,7 +1127,7 @@ impl BTree {
                     // wholly inside it: one comparison with the last key
                     // instead of a binary search.
                     Some(u) if !first && view.last_key_below(u)? == Some(true) => view.len(),
-                    Some(u) => view.lower_bound(u)?.idx,
+                    Some(u) => view.lower_bound_after(u, from)?.idx,
                     None => view.len(),
                 };
                 if from.idx < to && on_leaf(&view, from, to)?.is_break() {
@@ -1230,8 +1263,8 @@ impl BTree {
     /// Number of entries whose key starts with `prefix`, without materializing
     /// keys/values. This is the degree-bounded counterpart of
     /// [`scan_prefix`](Self::scan_prefix): on uniform leaves (every fixed-width
-    /// tree) it costs two binary searches per leaf of the run and touches no
-    /// entry in between, so a "degree" query (e.g. how many objects a
+    /// tree) it costs two searches per leaf of the run and does not go over
+    /// the entries in between, so a "degree" query (e.g. how many objects a
     /// `(sub, pred)` has) costs `O(height + leaves)` and allocates nothing.
     /// Read-only.
     pub fn count_prefix(&self, pager: &Pager, prefix: &[u8]) -> Result<usize> {
@@ -2045,6 +2078,39 @@ mod tests {
             }
         }
         assert!(NodeView::new(&[1, 0, 0]).is_err(), "short page");
+    }
+
+    /// The search from a position on finds what the search of the whole leaf
+    /// finds, on uniform and on variable leaves.
+    #[test]
+    fn lower_bound_after_equals_lower_bound() {
+        let mut rng = Rng(0x5EED_0B0D);
+        for round in 0..60 {
+            let mut node = random_node(&mut rng);
+            if round % 2 == 0 {
+                // Fixed-width keys and values: a uniform leaf.
+                let mut keys: Vec<_> = (0..rng.below(250))
+                    .map(|_| be32(rng.below(2000) as u32).to_vec())
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                node.is_leaf = true;
+                node.vals = vec![Vec::new(); keys.len()];
+                node.keys = keys;
+                node.children.clear();
+            }
+            let page = node.serialize();
+            let view = NodeView::new(&page).unwrap();
+            let past_the_end = be32(3000).to_vec();
+            for key in node.keys.iter().chain([&past_the_end]) {
+                let want = view.lower_bound(key).unwrap();
+                for idx in 0..=want.idx {
+                    let from = Pos { idx, off: 0 };
+                    let got = view.lower_bound_after(key, from).unwrap();
+                    assert_eq!(got, want, "round {round}, from {idx}");
+                }
+            }
+        }
     }
 
     /// A tree of `n` random composite keys (`a|b|c`, small id spaces).
