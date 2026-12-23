@@ -1,0 +1,471 @@
+//! `GROUP BY` over one triple pattern read from an index (module
+//! `index_agg`): when the rule is taken (its work counters), how it reads
+//! the groups and the subjects they are ordered by, and that it hears a
+//! cancel. That its answers are those of the general path is checked by the
+//! battery of `aggregate_tests` and, on every store, by
+//! `tests/dt_index_aggregates.rs`.
+
+use std::cell::{Cell, RefCell};
+
+use super::*;
+use crate::cluster::ShardedStore;
+use crate::dict::{Dictionary, DiskTermSource};
+use crate::model::IdTriple;
+use crate::parser::sparql::parse;
+use crate::store::TripleStore;
+
+const PREFIX: &str = "PREFIX : <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+/// A store with an index by object that keeps no subjects: it gives them
+/// only when asked to, and records what it was asked.
+struct Counters {
+    store: TripleStore,
+    /// The `first_subs` of each `object_counts`.
+    asked: RefCell<Vec<bool>>,
+    /// How many smallest subjects were looked up one by one.
+    lookups: Cell<u32>,
+}
+
+impl Counters {
+    fn new(store: TripleStore) -> Counters {
+        Counters {
+            store,
+            asked: RefCell::default(),
+            lookups: Cell::new(0),
+        }
+    }
+}
+
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {$(
+        fn $name(&self, $($arg: $t),*) -> $r {
+            TripleSource::$name(&self.store, $($arg),*)
+        }
+    )*};
+}
+
+impl TripleSource for Counters {
+    forward! {
+        exists(s: u32, p: u32, o: u32) -> bool;
+        po_by_s(s: u32) -> Vec<(u32, u32)>;
+        o_by_sp(s: u32, p: u32) -> Vec<u32>;
+        p_by_so(s: u32, o: u32) -> Vec<u32>;
+        ps_by_o(o: u32) -> Vec<(u32, u32)>;
+        s_by_po(p: u32, o: u32) -> Vec<u32>;
+        so_by_p(p: u32) -> Vec<(u32, u32)>;
+        subs_by_p(p: u32) -> Vec<u32>;
+        objs_by_p(p: u32) -> Vec<u32>;
+        subject_keys() -> Vec<u32>;
+        object_keys() -> Vec<u32>;
+        triple_count() -> u64;
+        distinct_subjects() -> usize;
+        distinct_objects() -> usize;
+        num_predicates() -> usize;
+        pred_card(p: u32) -> usize;
+        pred_distinct_subj(p: u32) -> usize;
+        pred_distinct_obj(p: u32) -> usize;
+        iter_all() -> Vec<IdTriple>;
+        count_so_by_p(p: u32) -> u64;
+    }
+    fn for_each_s_by_po(
+        &self,
+        p: u32,
+        o: u32,
+        f: &mut crate::store::IdVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.lookups.set(self.lookups.get() + 1);
+        TripleSource::for_each_s_by_po(&self.store, p, o, f)
+    }
+    fn object_counts(&self, p: u32, first_subs: bool) -> Option<ObjectCounts> {
+        self.asked.borrow_mut().push(first_subs);
+        let mut runs: Vec<ObjectRun> = Vec::new();
+        for o in TripleSource::objs_by_p(&self.store, p) {
+            let subs = TripleSource::s_by_po(&self.store, p, o);
+            runs.push(ObjectRun {
+                obj: o,
+                count: subs.len() as u32,
+                first_sub: if first_subs { subs[0] } else { 0 },
+            });
+        }
+        Some(ObjectCounts { runs, first_subs })
+    }
+}
+
+/// `:p` from `subjects` subjects, in no particular order, to numbers and
+/// IRIs: object `i` has `sizes(i)` of them. Numbers come in pairs of equal
+/// value (`"4"` and `"04"`), which tie as keys.
+fn data(
+    subjects: usize,
+    objects: usize,
+    sizes: impl Fn(usize) -> usize,
+) -> (Dictionary, TripleStore) {
+    let mut dict = Dictionary::new();
+    let p = dict.intern_predicate("<http://ex/p>");
+    let other = dict.intern_predicate("<http://ex/other>");
+    let subs: Vec<u32> = (0..subjects)
+        .map(|i| dict.intern_term(&Term::iri(format!("http://ex/s{i}"))))
+        .collect();
+    let mut ids = vec![IdTriple::new(subs[0], other, subs[0])];
+    for i in 0..objects {
+        // Later objects have smaller ids for some and larger for others.
+        let o = match i % 3 {
+            0 => Term::iri(format!("http://ex/o{}", objects - i)),
+            j => {
+                let lead = if j == 1 { "" } else { "0" };
+                let number = format!("{lead}{}", 4 + i / 3);
+                Term::typed_literal(number, "http://www.w3.org/2001/XMLSchema#integer")
+            }
+        };
+        let o = dict.intern_term(&o);
+        for j in 0..sizes(i) {
+            ids.push(IdTriple::new(subs[(i * 7 + j * 11) % subjects], p, o));
+        }
+    }
+    let mut store = TripleStore::new();
+    store.bulk_load(ids);
+    (dict, store)
+}
+
+fn eval<S: TripleSource>(
+    dict: &Dictionary,
+    store: &S,
+    q: &str,
+    opts: TopKOptions,
+) -> (std::result::Result<QueryResult, String>, EvalStats) {
+    let q = parse(&format!("{PREFIX}{q}")).unwrap_or_else(|e| panic!("{e}: {q}"));
+    let ev = Evaluator::new(dict, store).with_topk_options(opts);
+    let r = ev.evaluate(&q).map_err(|e| e.to_string());
+    (r, ev.stats())
+}
+
+/// Which queries read their groups from an index: no solution is produced,
+/// and no heap is kept; the others are evaluated as before.
+#[test]
+fn groups_of_one_pattern_come_from_the_index() {
+    let (dict, store) = data(13, 30, |i| 1 + i % 5);
+    let taken = [
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o",
+        "?o (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 3",
+        "?s (COUNT(?o) AS ?n) WHERE { ?s :p ?o } GROUP BY ?s HAVING (COUNT(*) > 2) ORDER BY ?n",
+        "?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p ORDER BY DESC(?n)",
+        "?o WHERE { ?s :p ?o } GROUP BY ?o ORDER BY (STR(?o)) (COUNT(?s) + 1) LIMIT 2 OFFSET 3",
+        "DISTINCT (COUNT(*) AS ?n) (?n * 2 AS ?m) WHERE { ?s :p ?o } GROUP BY ?o",
+        // No such predicate: no group (without GROUP BY there would be one).
+        "?o (COUNT(*) AS ?n) WHERE { ?s :nope ?o } GROUP BY ?o",
+        "?s (COUNT(*) AS ?n) WHERE { ?s :nope ?o } GROUP BY ?s HAVING (COUNT(*) = 0)",
+    ];
+    let not_taken = [
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o HAVING (?n > 1)",
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o HAVING (isIRI(?o))",
+        "?o (SUM(1) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o",
+        "?o (COUNT(STR(?s)) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o",
+        "?o (COUNT(DISTINCT *) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o",
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?s",
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY (xsd:string(?n))",
+        "?o (COUNT(*) AS ?n) (BNODE() AS ?b) WHERE { ?s :p ?o } GROUP BY ?o",
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o VALUES ?n { 1 }",
+        "?o ?s WHERE { ?s :p ?o } GROUP BY ?o ?s",
+        "?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?o",
+        "?p (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p",
+        "?s (COUNT(*) AS ?n) WHERE { ?s :p ?s } GROUP BY ?s",
+        "?o (COUNT(*) AS ?n) WHERE { ?s :p ?o FILTER(isIRI(?o)) } GROUP BY ?o",
+        "?o (COUNT(*) AS ?n) WHERE { :s1 :p ?o } GROUP BY ?o",
+        // An error, reported by the general path.
+        "?s (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o",
+    ];
+    for (queries, rule) in [(&taken[..], 1), (&not_taken[..], 0)] {
+        for q in queries {
+            let q = format!("SELECT {q}");
+            let (fast, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+            let (full, full_stats) = eval(&dict, &store, &q, TopKOptions::NONE);
+            if !q.contains("BNODE") {
+                assert_eq!(fast, full, "{q}");
+            }
+            assert_eq!(stats.index_groups, rule, "{q}");
+            if rule == 1 {
+                assert_eq!((stats.bgp_bindings, stats.heap_topk), (0, 0), "{q}");
+            }
+            assert_eq!(full_stats.index_groups, 0, "{q}");
+        }
+    }
+    let q = format!("SELECT {}", taken[6]);
+    match eval(&dict, &store, &q, TopKOptions::ALL).0.unwrap() {
+        QueryResult::Select(set) => assert!(set.rows.is_empty()),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// The predicates are asked for their counts one by one only in a store that
+/// has enough triples for each predicate of the dictionary: a small named
+/// graph under a dictionary of many predicates is scanned.
+#[test]
+fn few_triples_are_not_grouped_by_asking_every_predicate() {
+    let q = "SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p ORDER BY ?n";
+    for (unused, rule) in [(0, 1), (200, 0)] {
+        let (mut dict, store) = data(13, 30, |i| 1 + i % 5);
+        for i in 0..unused {
+            dict.intern_predicate(&format!("<http://ex/unused{i}>"));
+        }
+        let (got, stats) = eval(&dict, &store, q, TopKOptions::ALL);
+        assert_eq!(stats.index_groups, rule, "{unused} unused predicates");
+        assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);
+    }
+}
+
+/// Over shards a distinct-value statistic is a list to gather: it answers a
+/// count, or takes an `OPTIONAL` away, only while the list is short. (A
+/// single left solution would else have the whole predicate gathered.)
+#[test]
+fn long_lists_are_not_gathered_for_a_count() {
+    for (objects, taken) in [(40, true), (STAT_PROBE_LIMIT as usize + 1, false)] {
+        let (dict, store) = data(401, objects, |_| 1);
+        let shards = ShardedStore::from_store(3, &store);
+        // (query, whether a statistic answers it over shards, and whether
+        // one takes its OPTIONAL away)
+        let queries = [
+            ("(COUNT(DISTINCT ?o) AS ?n) { ?s :p ?o }", taken, false),
+            ("(COUNT(?o) AS ?n) { ?s :p ?o }", true, false),
+            (
+                "(COUNT(*) AS ?n) { :s0 :other ?c OPTIONAL { ?x :p ?c } }",
+                taken,
+                taken,
+            ),
+        ];
+        for (q, counted, skipped) in queries {
+            let q = format!("SELECT {q}");
+            let full = eval(&dict, &store, &q, TopKOptions::NONE).0;
+            let (got, stats) = eval(&dict, &shards, &q, TopKOptions::ALL);
+            assert_eq!(got, full, "{q}");
+            assert_eq!(
+                (stats.index_counts, stats.skipped_optionals),
+                (counted.into(), skipped.into()),
+                "{objects} objects: {q}"
+            );
+            // A store that maintains its statistics always uses them.
+            let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+            assert_eq!(got, full, "{q}");
+            assert_eq!(stats.index_counts, 1, "{objects} objects: {q}");
+        }
+    }
+}
+
+/// Without the bounded cut every group is ordered, and the rows are the same.
+#[test]
+fn the_cut_is_optional() {
+    let (dict, store) = data(13, 40, |i| 1 + i % 3);
+    let uncut = TopKOptions {
+        bounded_heap: false,
+        ..TopKOptions::ALL
+    };
+    let q =
+        "SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?n LIMIT 7 OFFSET 2";
+    let (full, _) = eval(&dict, &store, q, TopKOptions::NONE);
+    for opts in [uncut, TopKOptions::ALL] {
+        let (got, stats) = eval(&dict, &store, q, opts);
+        assert_eq!((&got, stats.index_groups), (&full, 1));
+    }
+}
+
+/// The objects' counters: ids in the dictionary's ranges and beyond them.
+#[test]
+fn an_object_table_counts_ids_beyond_its_ranges() {
+    for (entities, literals) in [(10, 5), (0, 0)] {
+        let mut table = ObjectTable {
+            entities: vec![0; entities],
+            literals: vec![0; literals],
+            rest: HashMap::default(),
+        };
+        let ids = [
+            0,
+            9,
+            10,
+            11,
+            LITERAL_FIRST_ID - 1,
+            LITERAL_FIRST_ID,
+            LITERAL_FIRST_ID + 4,
+        ];
+        let ids = ids.into_iter().chain([LITERAL_FIRST_ID + 5, u32::MAX]);
+        for (i, id) in ids.clone().enumerate() {
+            for _ in 0..=i {
+                *table.count(id) += 1;
+            }
+        }
+        for (i, id) in ids.enumerate() {
+            assert_eq!(*table.count(id), i as u32 + 1, "{id}");
+        }
+        // The two outside every range, or all of them.
+        assert_eq!(table.rest.len(), if entities > 0 { 5 } else { 9 });
+    }
+}
+
+/// Counted from the pair list, in a table and in a map, the objects come in
+/// the order they first appear in, with their smallest subject.
+#[test]
+fn objects_are_counted_from_the_pair_list() {
+    for unused in [0, 5000] {
+        let (mut dict, store) = data(29, 60, |i| 1 + i % 9);
+        // More ids than the pairs are worth a table for.
+        for i in 0..unused {
+            dict.intern_term(&Term::iri(format!("http://ex/unused{i}")));
+        }
+        let p = dict.predicate_id("<http://ex/p>").unwrap();
+        let mut want: Vec<(u32, u32, u32)> = Vec::new();
+        for &(s, o) in store.so_by_p(p) {
+            match want.iter_mut().find(|g| g.1 == o) {
+                Some(g) => g.2 += 1,
+                None => want.push((s, o, 1)),
+            }
+        }
+        let ev = Evaluator::new(&dict, &store);
+        let groups = ev.count_objects(p, store.so_by_p(p).len() as u64);
+        assert!(groups.is_sorted_by_key(Group::position));
+        let got: Vec<_> = groups.iter().map(|g| (g.first, g.key, g.n)).collect();
+        assert_eq!(got, want, "{unused} unused ids");
+    }
+}
+
+/// A store that counts objects without their subjects is asked for the
+/// subjects at once when the variable is no key; else they are read only
+/// when groups tie on every key: one by one for few groups, from the index
+/// for many.
+#[test]
+fn smallest_subjects_are_read_when_groups_tie() {
+    type Sizes = fn(usize) -> usize;
+    // (sizes, ORDER BY, what the store is asked, subjects looked up)
+    let cases: [(Sizes, &str, &[bool], bool); 5] = [
+        (|i| 1 + i % 4, "ORDER BY ?n", &[true], false),
+        (|i| 1 + i % 4, "ORDER BY (STR(?o))", &[true], false),
+        // Objects of equal value: 20 pairs tie, few of 6,000 triples.
+        (|_| 100, "ORDER BY ?n ?o", &[false], true),
+        // And among 80 triples.
+        (|i| 1 + i % 2, "ORDER BY ?o", &[false, true], false),
+        // The one before the last group that fits ties with nothing.
+        (|_| 100, "ORDER BY DESC(?o) LIMIT 0", &[false], false),
+    ];
+    for (sizes, order, asked, looked_up) in cases {
+        let (dict, store) = data(401, 60, sizes);
+        let store = Counters::new(store);
+        let q = format!("SELECT ?o (COUNT(*) AS ?n) WHERE {{ ?s :p ?o }} GROUP BY ?o {order}");
+        let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+        assert_eq!(stats.index_groups, 1);
+        assert_eq!(*store.asked.borrow(), asked, "{order}");
+        assert_eq!(store.lookups.get() > 0, looked_up, "{order}");
+        assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{order}");
+    }
+}
+
+/// A dictionary backend over an in-memory one that requests a cancel at
+/// the `at`-th read, and counts the reads.
+struct Tripping {
+    dict: Dictionary,
+    at: u64,
+    reads: AtomicU64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for Tripping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tripping")
+    }
+}
+
+impl DiskTermSource for Tripping {
+    fn lookup(&self, space: Space, key: &str) -> Result<Option<u32>> {
+        Ok(self.dict.id_of(space, key))
+    }
+    fn resolve(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
+        if self.reads.fetch_add(1, AtomicOrdering::SeqCst) + 1 == self.at {
+            self.cancel.store(true, AtomicOrdering::SeqCst);
+        }
+        Ok(self.dict.resolve(space, id).map(|s| Arc::from(&*s)))
+    }
+    fn for_each(
+        &self,
+        _: Space,
+        _: u32,
+        _: &mut dyn FnMut(u32, &str) -> ControlFlow<()>,
+    ) -> Result<()> {
+        unreachable!("no query here walks the dictionary")
+    }
+    fn count(&self, space: Space) -> usize {
+        (self.dict.id_limit(space) - space.first_id()) as usize
+    }
+    fn id_limit(&self, space: Space) -> u32 {
+        self.dict.id_limit(space)
+    }
+}
+
+/// The keys over the grouping variable poll the cancel flag as they are
+/// decoded, and the query reports the cancel.
+#[test]
+fn decoding_the_keys_polls_the_cancel_flag() {
+    let (dict, store) = data(401, 9000, |_| 1);
+    let mut dict = Some(dict);
+    for order in ["?o", "(STR(?o))"] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tripping = Arc::new(Tripping {
+            dict: dict.take().unwrap_or_else(|| data(401, 9000, |_| 1).0),
+            at: 10,
+            reads: AtomicU64::new(0),
+            cancel: Arc::clone(&cancel),
+        });
+        let backed = Dictionary::from_backing(Arc::clone(&tripping) as Arc<dyn DiskTermSource>);
+        let q = format!("{PREFIX}SELECT ?o WHERE {{ ?s :p ?o }} GROUP BY ?o ORDER BY {order}");
+        let ev = Evaluator::new(&backed, &store).with_cancel(cancel);
+        let r = ev.evaluate(&parse(&q).unwrap());
+        assert!(matches!(r, Err(GStoreError::Cancelled)), "{r:?}");
+        assert_eq!(ev.stats().index_groups, 1);
+        let reads = tripping.reads.load(AtomicOrdering::SeqCst);
+        assert!(
+            (10..=POLL as u64).contains(&reads),
+            "{order}: {reads} reads"
+        );
+    }
+}
+
+/// Every pass over the pairs, the predicates and the groups stops when the
+/// flag is set, and a query that was cancelled in one reports it.
+#[test]
+fn the_passes_stop_when_cancelled() {
+    let (dict, store) = data(401, 3000, |i| 1 + i % 3);
+    let p = dict.predicate_id("<http://ex/p>").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ev = Evaluator::new(&dict, &store).with_cancel(Arc::clone(&cancel));
+    let query = |q: &str| parse(&format!("{PREFIX}{q}")).unwrap();
+    let q = query("SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?n");
+    let Query::Select(select) = &q else {
+        panic!("a SELECT");
+    };
+    let layout = VarLayout::build(&select.pattern);
+    let plan = ev.lone_pattern(&select.pattern, &layout).unwrap();
+    let mut gq = ev
+        .group_query(select, &select.pattern, plan, &layout)
+        .unwrap();
+    let mut groups = ev.count_objects(p, 1 << 20);
+    assert_eq!(groups.len(), 3000);
+    let sizes = ev.size_rows(&gq, &mut groups);
+    assert_eq!((groups.len(), sizes.len()), (3000, 3));
+
+    cancel.store(true, AtomicOrdering::SeqCst);
+    assert!(ev.count_objects(p, 1 << 20).is_empty());
+    for grouped_by in [
+        GroupedBy::Subject(p),
+        GroupedBy::Object(p),
+        GroupedBy::Predicate,
+    ] {
+        gq.grouped_by = grouped_by;
+        assert!(ev.index_groups(&gq).unwrap().0.is_empty());
+    }
+    let key = Expr::Var("n".into());
+    assert!(ev.size_keys(&gq, &key, &groups, &sizes).is_none());
+    assert!(ev.term_keys(&gq, &groups).is_none());
+    assert!(ev.of_term_keys(&gq, &key, &groups).is_none());
+    let all: Vec<_> = std::iter::once(0..groups.len()).collect();
+    assert!(ev.find_first_subjects(p, &mut groups, &all).is_none());
+    assert!(ev
+        .order_groups(&gq, &mut groups, true, &sizes, usize::MAX)
+        .is_none());
+    assert!(ev.size_rows(&gq, &mut groups).is_empty());
+    let r = ev.index_group_rows(select, &select.pattern, &layout);
+    assert!(matches!(r, Err(GStoreError::Cancelled)));
+}

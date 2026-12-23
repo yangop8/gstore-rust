@@ -183,18 +183,23 @@ use crate::query::value::{order_key_tuple, OrderKey};
 /// query whose only projections are `COUNT(*)`, `COUNT(?v)` or
 /// `COUNT(DISTINCT ?v)` (no `GROUP BY`, `HAVING`, `ORDER BY` or trailing
 /// `VALUES`) take the counts from the store or from the streamed WHERE
-/// solutions instead of materializing them, and
-/// `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep only the
-/// best OFFSET+LIMIT group rows. The other aggregate savings (counting ids
-/// instead of decoded terms, grouping on ids, computing each sort key once)
-/// change no answer and are not switchable.
+/// solutions instead of materializing them, and a query that counts per
+/// value of one variable of a single triple pattern reads the groups from
+/// an index. `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep
+/// (or, for groups read from an index, sort) only the best OFFSET+LIMIT
+/// group rows. The other aggregate savings (counting ids instead of decoded
+/// terms, grouping on ids, computing each sort key once) change no answer
+/// and are not switchable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopKOptions {
     /// Stream the WHERE solutions and stop once they are enough: SELECT /
     /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`. Also: a
     /// SELECT whose only projections are counts (`COUNT(*)`, `COUNT(?v)`,
-    /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, `COUNT(*)`
-    /// alone over a single triple pattern, reads the store's count.
+    /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, over a
+    /// single triple pattern, reads the store's exact statistics, and with
+    /// `GROUP BY` one of its variables the runs of an index; and a SELECT
+    /// over nothing but a sub-SELECT does not compute the `ORDER BY` keys of
+    /// that one it cannot see.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
     /// bounded heap instead of sorting all of them — after `GROUP BY` too
@@ -281,9 +286,22 @@ pub struct EvalStats {
     /// Evaluations (SELECT, sub-SELECT, CONSTRUCT, ASK, EXISTS) that streamed
     /// their WHERE solutions, able to stop early — and count-only SELECTs
     /// (`COUNT(*)`, `COUNT(?v)`, `COUNT(DISTINCT ?v)`) that counted the
-    /// streamed solutions without storing them (a `COUNT(*)` reading the
-    /// store's count of a single pattern counts nowhere).
+    /// streamed solutions without storing them.
     pub streamed: u64,
+    /// Count-only SELECTs over one triple pattern answered from the store's
+    /// exact statistics, without producing a solution.
+    pub index_counts: u64,
+    /// `GROUP BY` evaluations over one triple pattern that read their groups
+    /// from an index, without producing a solution. (They cut their order at
+    /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does
+    /// not count them.)
+    pub index_groups: u64,
+    /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
+    /// not change a count.
+    pub skipped_optionals: u64,
+    /// `ORDER BY` keys of sub-SELECTs left out because the query around them
+    /// cannot see the difference.
+    pub unseen_keys: u64,
     /// `ORDER BY` + `LIMIT` evaluations that kept the best solutions in a
     /// bounded heap — the best group rows, after `GROUP BY`, included.
     pub heap_topk: u64,

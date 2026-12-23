@@ -62,6 +62,44 @@ type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 /// predicate. [`TripleSource::triple_count`] is exact in every store.
 pub(crate) const EXACT_COUNT_LIMIT: u64 = 1 << 31;
 
+/// The triples of one predicate with one object (see [`ObjectCounts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectRun {
+    /// The object.
+    pub obj: EntityLiteralId,
+    /// How many triples have it: at least one.
+    pub count: u32,
+    /// The smallest subject among them — only if
+    /// [`ObjectCounts::first_subs`] says so, else 0.
+    pub first_sub: EntityLiteralId,
+}
+
+/// The triples of one predicate counted by object
+/// ([`TripleSource::object_counts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectCounts {
+    /// One entry per object of the predicate, ascending by object.
+    pub runs: Vec<ObjectRun>,
+    /// Whether the runs carry their smallest subjects.
+    pub first_subs: bool,
+}
+
+/// One of the distinct-value statistics of a [`TripleSource`], for
+/// [`TripleSource::distinct_stat_probes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DistinctStat {
+    /// [`TripleSource::distinct_subjects`].
+    Subjects,
+    /// [`TripleSource::distinct_objects`].
+    Objects,
+    /// [`TripleSource::num_predicates`].
+    Predicates,
+    /// [`TripleSource::pred_distinct_subj`] of a predicate.
+    SubjectsOf(PredId),
+    /// [`TripleSource::pred_distinct_obj`] of a predicate.
+    ObjectsOf(PredId),
+}
+
 /// The triple-access interface the query engine evaluates against. Implemented
 /// by the in-memory [`TripleStore`] and the on-disk `DiskStore`, so the same
 /// optimizer + executor can run either fully in memory or *streaming* from disk
@@ -100,6 +138,39 @@ pub(crate) const EXACT_COUNT_LIMIT: u64 = 1 << 31;
 /// [`read_scope::note_read_error`]) the `has_*` methods answer `true`: an id is
 /// never treated as unused when in doubt.
 ///
+/// ## Statistics are exact
+///
+/// The statistics are answers, not estimates: the query engine returns them
+/// as the result of `COUNT(*)`, `COUNT(?v)` and `COUNT(DISTINCT ?v)` over one
+/// triple pattern, and drops an `OPTIONAL` it can tell from them to match at
+/// most once. With `P` the triples of predicate `p`, every implementor
+/// returns
+///
+/// * [`triple_count`](Self::triple_count) — the length of
+///   [`iter_all`](Self::iter_all);
+/// * [`distinct_subjects`](Self::distinct_subjects),
+///   [`distinct_objects`](Self::distinct_objects) and
+///   [`num_predicates`](Self::num_predicates) — the number of different
+///   subjects, objects and predicates of those triples: the lengths of
+///   [`subject_keys`](Self::subject_keys) and
+///   [`object_keys`](Self::object_keys), and a predicate without a triple
+///   left not counted;
+/// * [`pred_distinct_subj`](Self::pred_distinct_subj) and
+///   [`pred_distinct_obj`](Self::pred_distinct_obj) — the number of
+///   different subjects and objects in `P`: the lengths of
+///   [`subs_by_p`](Self::subs_by_p) and [`objs_by_p`](Self::objs_by_p), 0
+///   for a predicate without a triple (one no dictionary knows included)
+///
+/// as of the same instant as its lists: after a delete, inside a
+/// transaction, after its rollback and in a reopened store. Per predicate the
+/// engine relies on them only while [`count_so_by_p`](Self::count_so_by_p) is
+/// below 2³¹ (see above). An implementor that can only estimate one of them
+/// must count its list instead.
+///
+/// A statistic may take work to produce that nothing can cancel.
+/// [`distinct_stat_probes`](Self::distinct_stat_probes) says how much, so
+/// that the engine can read the triples — which it can stop — instead.
+///
 /// ## Lazy scans (provided)
 ///
 /// [`for_each_po_by_s`](Self::for_each_po_by_s),
@@ -120,6 +191,15 @@ pub(crate) const EXACT_COUNT_LIMIT: u64 = 1 << 31;
 /// as the list method handles it (reported, and the visit ends as the list
 /// would); a visitor never runs while a backend holds a lock a nested read
 /// would need.
+///
+/// ## Whole-predicate reads (provided)
+///
+/// [`with_so_by_p`](Self::with_so_by_p) lends the list of
+/// [`so_by_p`](Self::so_by_p) instead of returning a copy, and
+/// [`object_counts`](Self::object_counts) answers how often each object
+/// occurs in it when the store can tell without reading the list. A store
+/// that wraps another one should forward both: their defaults are correct,
+/// but copy the list and decline.
 pub trait TripleSource {
     /// `s p o` — does this exact triple exist?
     fn exists(&self, sub: EntityLiteralId, pred: PredId, obj: EntityLiteralId) -> bool;
@@ -147,7 +227,8 @@ pub trait TripleSource {
     fn subject_keys(&self) -> Vec<EntityLiteralId>;
     /// All ids that appear as an object.
     fn object_keys(&self) -> Vec<EntityLiteralId>;
-    /// Total triple count.
+    /// Total triple count: exact, as are the statistics below (see the trait
+    /// docs).
     fn triple_count(&self) -> u64;
     /// Number of distinct subject keys.
     fn distinct_subjects(&self) -> usize;
@@ -216,6 +297,38 @@ pub trait TripleSource {
         read_scope::true_on_read_error(|| !self.so_by_p(pred).is_empty())
     }
 
+    /// How many keys the store would look at to answer the distinct-value
+    /// statistic `stat` now: 0 for a store that maintains it. The view of a
+    /// transaction's changes adjusts its base's statistic by a lookup per
+    /// changed key, once until the next change; a store over shards gathers
+    /// their keys, and answers with an upper bound of their number. Neither
+    /// can be cancelled. A hint, itself cheap to give: it never changes the
+    /// answer.
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        let _ = stat;
+        0
+    }
+
+    // ---- provided whole-predicate reads (see the trait docs) ---------------
+
+    /// Lend the list of [`so_by_p`](Self::so_by_p) to `f`, which is called
+    /// once: a store that holds the list, or caches it, need not copy it (the
+    /// default does). As for the lazy scans, `f` may read the store.
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        f(&self.so_by_p(pred))
+    }
+    /// The triples of `pred` counted by object — exactly the runs of equal
+    /// objects in [`so_by_p`](Self::so_by_p) sorted by `(o, s)` — when the
+    /// store has them in an index that is cheaper to read than the list;
+    /// `None` (the default) otherwise. With `first_subs` the answer carries
+    /// each object's smallest subject; without, a store may leave them out if
+    /// it is faster for that, and says so in the answer. A read error is
+    /// reported as the list method reports it.
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        let _ = (pred, first_subs);
+        None
+    }
+
     // ---- provided lazy scans (see the trait docs) --------------------------
 
     /// [`po_by_s`](Self::po_by_s), visited in order until `f` breaks.
@@ -265,6 +378,8 @@ pub type IdVisitor<'a> = dyn FnMut(u32) -> ControlFlow<()> + 'a;
 /// [`TripleSource::for_each_ps_by_o`], [`TripleSource::for_each_so_by_p`]),
 /// called with the pair's two components in the list method's order.
 pub type PairVisitor<'a> = dyn FnMut(u32, u32) -> ControlFlow<()> + 'a;
+/// What [`TripleSource::with_so_by_p`] lends its list of pairs to.
+pub type PairListVisitor<'a> = dyn FnMut(&[(EntityLiteralId, EntityLiteralId)]) + 'a;
 /// The visitor of [`TripleSource::for_each_triple`].
 pub type TripleVisitor<'a> = dyn FnMut(IdTriple) -> ControlFlow<()> + 'a;
 
@@ -456,6 +571,9 @@ impl TripleSource for TripleStore {
     }
     fn distinct_p_of_o(&self, obj: EntityLiteralId) -> u64 {
         distinct_first(TripleStore::ps_by_o(self, obj))
+    }
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        f(TripleStore::so_by_p(self, pred))
     }
     fn has_subject(&self, sub: EntityLiteralId) -> bool {
         !TripleStore::po_by_s(self, sub).is_empty()

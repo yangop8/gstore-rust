@@ -277,6 +277,45 @@ impl<'a> NodeView<'a> {
         ))
     }
 
+    /// Leaf: the first index in `from + 1 .. to` whose key does not share the
+    /// first `len` bytes of the key at `from` (`to` when all do). The keys of
+    /// a node ascend, so those that share them follow each other: the end is
+    /// found by doubling steps and a binary search, in about twice the
+    /// logarithm of the run's length.
+    fn run_end(
+        &self,
+        stride: usize,
+        klen: usize,
+        from: usize,
+        to: usize,
+        len: usize,
+    ) -> Result<usize> {
+        let head = &self.ukey(stride, klen, from)?[..len];
+        let shares = |i: usize| -> Result<bool> { Ok(&self.ukey(stride, klen, i)?[..len] == head) };
+        // `lo` shares the bytes; `hi` does not, or is `to`.
+        let (mut lo, mut step) = (from, 1);
+        let mut hi = loop {
+            let next = lo.saturating_add(step);
+            if next >= to {
+                break to;
+            }
+            if !shares(next)? {
+                break next;
+            }
+            lo = next;
+            step *= 2;
+        };
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if shares(mid)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(hi)
+    }
+
     /// The first position whose key is `> key` (`past_equal`) or `>= key`.
     /// Binary search on a uniform node, a walk on a variable one.
     fn search(&self, key: &[u8], past_equal: bool) -> Result<Pos> {
@@ -1086,6 +1125,51 @@ impl BTree {
     ) -> Result<()> {
         self.for_each_run_leaf(pager, prefix, |view, from, to| {
             view.visit(from, to, &mut |k, v| f(k, v))
+        })
+    }
+
+    /// Visit the entries whose key starts with `prefix` as runs of keys that
+    /// share their first `len` bytes, in key order: `f(key, n)` for `n`
+    /// entries that follow each other, `key` the first of them. A run comes
+    /// in several pieces, one after the other, where it crosses a leaf (and,
+    /// on a leaf whose entries vary in size, entry by entry): the caller adds
+    /// up the pieces whose keys share the bytes. On a uniform leaf (every
+    /// fixed-width tree) only a few entries of a long run are looked at. A key
+    /// shorter than `len` is an error, as is an error `f` returns. Read-only.
+    pub(crate) fn scan_runs_with(
+        &self,
+        pager: &Pager,
+        prefix: &[u8],
+        len: usize,
+        mut f: impl FnMut(&[u8], usize) -> Result<()>,
+    ) -> Result<()> {
+        let short = || corrupt("a key is shorter than the runs asked for");
+        self.for_each_run_leaf(pager, prefix, |view, from, to| {
+            if let Layout::Uniform { stride, klen, .. } = view.layout {
+                if klen < len {
+                    return Err(short());
+                }
+                let mut i = from.idx;
+                while i < to {
+                    let end = view.run_end(stride, klen, i, to, len)?;
+                    f(view.ukey(stride, klen, i)?, end - i)?;
+                    i = end;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            let mut failed = None;
+            let flow = view.visit(from, to, &mut |k, _| match if k.len() < len {
+                Err(short())
+            } else {
+                f(k, 1)
+            } {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    failed = Some(e);
+                    ControlFlow::Break(())
+                }
+            })?;
+            failed.map_or(Ok(flow), Err)
         })
     }
 
@@ -2045,6 +2129,81 @@ mod tests {
             walked.push((k.to_vec(), v.to_vec()));
         }
         assert_eq!(walked, all);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The pieces of `scan_runs_with`, added up, are the runs of the keys a
+    /// plain scan gives - with runs of one key, of a few and of many leaves,
+    /// a run that ends with its leaf, after deletes, and on a tree whose
+    /// entries vary in size.
+    #[test]
+    fn scan_runs_with_counts_the_runs_of_a_scan() {
+        let path = tmp("scan_runs");
+        let mut pg = Pager::open(&path, 32).unwrap();
+        let mut rng = Rng(77);
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for a in 0..4u32 {
+            for b in 0..40u32 {
+                let n = match (a, b % 5) {
+                    (3, 0) => 3000,
+                    (_, 0) => 700,
+                    (_, 1) => 1,
+                    (_, 2) => 150 + rng.below(80),
+                    _ => 1 + rng.below(12),
+                };
+                for c in 0..n as u32 {
+                    keys.push([be32(a), be32(b), be32(c * 3)].concat());
+                }
+            }
+        }
+        let fixed = BTree::with_fixed_shape(0, 12, 0);
+        let varied = BTree::new(1);
+        for k in &keys {
+            fixed.insert(&mut pg, k, &[]).unwrap();
+            let v = vec![7u8; k[11] as usize % 3];
+            varied.insert(&mut pg, k, &v).unwrap();
+        }
+        for round in 0..2 {
+            for t in [&fixed, &varied] {
+                let all = t.scan_prefix(&pg, &[]).unwrap();
+                for prefix in [vec![], be32(1).to_vec(), be32(3).to_vec(), be32(9).to_vec()] {
+                    for len in [4, 8, 12] {
+                        let mut want: Vec<(Vec<u8>, usize)> = Vec::new();
+                        for (k, _) in all.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                            match want.last_mut() {
+                                Some((head, n)) if head[..len] == k[..len] => *n += 1,
+                                _ => want.push((k.clone(), 1)),
+                            }
+                        }
+                        let mut got: Vec<(Vec<u8>, usize)> = Vec::new();
+                        t.scan_runs_with(&pg, &prefix, len, |k, n| {
+                            match got.last_mut() {
+                                Some((head, m)) if head[..len] == k[..len] => *m += n,
+                                _ => got.push((k.to_vec(), n)),
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                        assert_eq!(got, want, "round {round}, {prefix:?}, {len} bytes");
+                    }
+                }
+                // Longer than a key: an error, not a panic.
+                assert!(t.scan_runs_with(&pg, &[], 13, |_, _| Ok(())).is_err());
+                // An error of the visitor ends the scan.
+                let mut calls = 0;
+                let stopped = t.scan_runs_with(&pg, &[], 4, |_, _| {
+                    calls += 1;
+                    Err(corrupt("enough"))
+                });
+                assert!(stopped.is_err() && calls == 1);
+            }
+            if round == 0 {
+                for k in keys.iter().filter(|_| rng.below(3) == 0) {
+                    assert!(fixed.delete(&mut pg, k).unwrap());
+                    assert!(varied.delete(&mut pg, k).unwrap());
+                }
+            }
+        }
         std::fs::remove_file(&path).ok();
     }
 

@@ -18,7 +18,10 @@ use std::ops::ControlFlow;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
-use crate::store::{IdVisitor, PairVisitor, TripleSource, TripleVisitor};
+use crate::store::{
+    DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, TripleSource,
+    TripleVisitor,
+};
 
 use super::candidates::ConstEdge;
 use super::engine::FxBuildHasher;
@@ -201,12 +204,21 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn has_predicate(&self, pred: PredId) -> bool {
         self.inner.has_predicate(pred)
     }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        self.inner.distinct_stat_probes(stat)
+    }
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        self.inner.with_so_by_p(pred, f)
+    }
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        self.inner.object_counts(pred, first_subs)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::TripleStore;
+    use crate::store::{ObjectRun, Overlay, OverlayView, TripleStore};
     use std::cell::Cell;
 
     /// Counts how often the wrapped store is asked for `count_s_by_po`.
@@ -277,6 +289,58 @@ mod tests {
             self.asked.set(self.asked.get() + 1);
             TripleSource::count_s_by_po(&self.store, p, o)
         }
+        fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {
+            71
+        }
+        fn with_so_by_p(&self, _: u32, f: &mut PairListVisitor<'_>) {
+            f(&[(7, 7)])
+        }
+        fn object_counts(&self, p: u32, first_subs: bool) -> Option<ObjectCounts> {
+            let runs = vec![ObjectRun {
+                obj: 9,
+                count: p,
+                first_sub: 1,
+            }];
+            Some(ObjectCounts { runs, first_subs })
+        }
+    }
+
+    /// The methods with a correct default a wrapper would only be slow with
+    /// if it did not forward them: `Counting` answers them unlike the
+    /// defaults, and the memo and an overlay over it pass the answers on.
+    #[test]
+    fn the_provided_whole_predicate_reads_are_forwarded() {
+        let mut store = TripleStore::new();
+        store.bulk_load(vec![IdTriple::new(1, 0, 9), IdTriple::new(2, 1, 9)]);
+        let src = Counting {
+            store,
+            asked: Cell::new(0),
+        };
+        let check = |wrapper: &dyn TripleSource| {
+            assert_eq!(wrapper.distinct_stat_probes(DistinctStat::Subjects), 71);
+            let mut lent = Vec::new();
+            wrapper.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
+            assert_eq!(lent, [[(7, 7)]]);
+            for first_subs in [false, true] {
+                let counts = wrapper.object_counts(3, first_subs);
+                assert_eq!(counts, src.object_counts(3, first_subs));
+                assert!(counts.is_some());
+            }
+        };
+        check(&CountMemo::new(&src));
+        let mut overlay = Overlay::new();
+        check(&OverlayView::new(&src, &overlay));
+        // Changes to another predicate change nothing; changes to this one
+        // are counted in, so the base's answers no longer do.
+        overlay.insert(&src, IdTriple::new(5, 1, 9));
+        let view = OverlayView::new(&src, &overlay);
+        assert!(view.object_counts(3, false).is_some());
+        overlay.insert(&src, IdTriple::new(5, 3, 9));
+        let view = OverlayView::new(&src, &overlay);
+        assert_eq!(view.object_counts(3, false), None);
+        let mut lent = Vec::new();
+        view.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
+        assert_eq!(lent, [[(5, 9)]]);
     }
 
     #[test]

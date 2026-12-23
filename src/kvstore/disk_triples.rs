@@ -73,8 +73,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_ids, visit_pairs, IdVisitor, MutableStore, Overlay, OverlayChanges, OverlayView,
-    PairVisitor, TripleSource, TripleVisitor,
+    visit_ids, visit_pairs, DistinctStat, IdVisitor, MutableStore, ObjectCounts, Overlay,
+    OverlayChanges, OverlayView, PairListVisitor, PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
@@ -225,6 +225,10 @@ impl TripleSource for DiskSource<'_> {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         or_true(self.store.try_has_predicate(pred))
+    }
+
+    fn object_counts(&self, pred: PredId, _first_subs: bool) -> Option<ObjectCounts> {
+        Some(or_report(self.store.try_object_counts(pred)))
     }
 
     // A full scan reads a predicate, or a run of small ones, at a time, as far
@@ -1658,6 +1662,32 @@ impl TripleSource for DiskTriples {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         read!(self, true, |s| s.has_predicate(pred))
+    }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        read!(self, 0, |s| s.distinct_stat_probes(stat))
+    }
+
+    /// The list `so_by_p` gives, lent: from the `ListCache` when it is there
+    /// (its guard is released before `f` runs), through the overlay while a
+    /// transaction holds changes. A broken store lends an empty one after
+    /// reporting.
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        if !self.readable() {
+            return f(&[]);
+        }
+        let base = DiskSource::new(&self.store);
+        match self.overlay() {
+            Some(overlay) => OverlayView::new(&base, overlay).with_so_by_p(pred, f),
+            None => f(self
+                .listed_pairs(ListKey::SoByP(pred), || base.so_by_p(pred))
+                .as_slice()),
+        }
+    }
+    /// Read from the POS leaves each time: the pair list, sorted by subject,
+    /// would not be cheaper to count, and it would push other lists out of
+    /// the `ListCache`.
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        read!(self, None, |s| s.object_counts(pred, first_subs))
     }
 
     // Lazy scans. Through the overlay while a transaction holds changes

@@ -750,12 +750,27 @@ fn count_star_over_a_join_is_streamed() {
 
 /// Failing before: a query whose only results are `COUNT(?v)` /
 /// `COUNT(DISTINCT ?v)` materialized every solution; it now counts them as
-/// the streaming executor produces them.
+/// the streaming executor produces them, unless one pattern is all there is
+/// to count: then the store's statistics answer.
 #[test]
 fn count_only_queries_are_streamed() {
     let db = memory_db();
     for q in [
         "SELECT (COUNT(DISTINCT ?p) AS ?n) WHERE { ?s ?p ?o }",
+        "SELECT (COUNT(?o) AS ?n) (COUNT(DISTINCT ?s) AS ?d) WHERE { ?s :p ?o }",
+    ] {
+        let (plain, plain_stats) = evaluate(&db, q, TopKOptions::NONE);
+        let (fast, stats) = evaluate(&db, q, TopKOptions::ALL);
+        assert_eq!(fast, plain, "{q}");
+        assert_eq!(plain_stats.index_counts, 0, "{q}: {plain_stats:?}");
+        assert_eq!(
+            (stats.index_counts, stats.streamed, stats.bgp_bindings),
+            (1, 0, 0),
+            "{q}: {stats:?}"
+        );
+    }
+    for q in [
+        "SELECT (COUNT(DISTINCT ?p) AS ?n) WHERE { ?s ?p ?o . ?s :name ?nm }",
         "SELECT (COUNT(?nm) AS ?n) (COUNT(DISTINCT ?nm) AS ?d) (COUNT(*) AS ?m) \
          WHERE { ?s :p ?o OPTIONAL { ?o :name ?nm } }",
     ] {
@@ -770,7 +785,8 @@ fn count_only_queries_are_streamed() {
 /// Failing before: `ORDER BY … LIMIT` after `GROUP BY` sorted every group
 /// row; it now keeps the best `OFFSET + LIMIT` in a bounded heap. Not when
 /// `OFFSET + LIMIT` reaches the number of groups (the heap would keep them
-/// all), nor without the bounded heap.
+/// all), nor without the bounded heap. (The FILTER keeps the groups from
+/// being read from an index, which needs no heap; without it they are.)
 #[test]
 fn order_by_limit_after_group_by_keeps_a_heap_of_group_rows() {
     let db = memory_db();
@@ -779,7 +795,7 @@ fn order_by_limit_after_group_by_keeps_a_heap_of_group_rows() {
     assert!(n > 20, "{n} groups");
     let top = |limit: usize| {
         format!(
-            "SELECT ?s (COUNT(?o) AS ?c) WHERE {{ ?s :p ?o }} GROUP BY ?s \
+            "SELECT ?s (COUNT(?o) AS ?c) WHERE {{ ?s :p ?o FILTER(BOUND(?o)) }} GROUP BY ?s \
              ORDER BY DESC(?c) ?s LIMIT {limit}"
         )
     };
@@ -795,4 +811,12 @@ fn order_by_limit_after_group_by_keeps_a_heap_of_group_rows() {
         assert_eq!(fast.len(), n);
         assert_eq!(stats.heap_topk, 0, "LIMIT {limit} of {n} groups: {stats:?}");
     }
+    let indexed = top(5).replace("FILTER(BOUND(?o))", "");
+    let (rows, stats) = evaluate(&db, &indexed, TopKOptions::ALL);
+    assert_eq!(rows, plain);
+    assert_eq!(
+        (stats.index_groups, stats.heap_topk, stats.bgp_bindings),
+        (1, 0, 0),
+        "{stats:?}"
+    );
 }

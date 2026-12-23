@@ -1,0 +1,1004 @@
+//! Aggregates answered from the store's indexes and statistics, without
+//! producing the WHERE solutions.
+//!
+//! A child module of the evaluator, like `aggregate` (which counts, groups
+//! and sorts solutions that were produced). It never changes an answer: a
+//! query it does not take falls through to the evaluation it replaces, and
+//! one it takes returns the same rows in the same order. Its rules run only
+//! with [`TopKOptions::early_termination`] on.
+//!
+//! # Counts of one triple pattern
+//!
+//! A query whose only results are counts (`count_items` in `aggregate`) and
+//! whose WHERE clause is one triple pattern with distinct variables has one
+//! solution per triple the pattern matches, so its counts are statistics of
+//! the store, exact by the contract of [`TripleSource`] ("Statistics are
+//! exact"):
+//!
+//! | pattern | `COUNT(*)`, `COUNT(?v)` | `COUNT(DISTINCT ?v)` |
+//! |---|---|---|
+//! | `?s ?p ?o` | `triple_count` | `distinct_subjects`, `num_predicates`, `distinct_objects` |
+//! | `?s <p> ?o` | `count_so_by_p` | `pred_distinct_subj`, `pred_distinct_obj` |
+//! | `<s> <p> ?o` | `count_o_by_sp` | the same |
+//! | `?s <p> <o>` | `count_s_by_po` | the same |
+//!
+//! A variable the pattern does not bind counts 0, and so does everything
+//! when a constant of the pattern is not in the dictionary. The counts of a
+//! query come all from the store or all from its streamed solutions: when one
+//! has no entry in the table, reading the others would save nothing.
+//!
+//! What is not read from the store:
+//!
+//! * a mixed variable (in predicate position here and bound some other way
+//!   elsewhere) and a variable the pattern repeats: such a pattern does not
+//!   have one solution per triple;
+//! * the counts of a predicate whose count is not below 2³¹
+//!   (`EXACT_COUNT_LIMIT`): the on-disk store keeps it in 32 bits that
+//!   saturate at `u32::MAX`, and a transaction adjusts a saturated count;
+//! * a distinct count for which the store has to look at more than
+//!   [`STAT_PROBE_LIMIT`] keys ([`TripleSource::distinct_stat_probes`]): the
+//!   ones a transaction changed, or, over shards, the lists they gather.
+//!   That work cannot be cancelled, the streamed count can.
+//!
+//! # `OPTIONAL`s that change no count
+//!
+//! `L OPTIONAL { ?c <p> ?o }` has exactly the solutions of `L`, one for one,
+//! when `<p>` has at most one triple per subject — `count_so_by_p` equals
+//! `pred_distinct_subj` — and `L` always binds `?c`: a solution of `L` either
+//! gains its one `?o` or stays as it is. When only counts are asked for, and
+//! none of `?o`, the `OPTIONAL` is not evaluated. The mirrored form
+//! `OPTIONAL { ?s <p> ?c }` needs at most one triple per object. An
+//! `OPTIONAL` of one pattern all of whose variables `L` always binds
+//! (`OPTIONAL { ?c <p> "x" }`, `OPTIONAL { ?a <p> ?b }`) matches once or not
+//! at all whatever the statistics say, and so does one of the first two
+//! forms whose predicate is not in the dictionary.
+//!
+//! The rule takes the `OPTIONAL`s off the end of the WHERE clause one at a
+//! time until one does not qualify; what is left is counted from the store
+//! when it is one triple pattern, else streamed. Conditions on the query are
+//! checked before any statistic is read, and what a statistic costs before
+//! it is read: a few solutions of `L` are looked up faster than a list is
+//! gathered from shards. An `OPTIONAL` with a `FILTER` stays, and so does one
+//! that binds a variable that occurs anywhere else.
+//!
+//! # `GROUP BY` one variable of one triple pattern
+//!
+//! `SELECT ?o (COUNT(*) AS ?n) WHERE { ?s <p> ?o } GROUP BY ?o` — how often
+//! each object, subject or predicate occurs — needs no solution either: the
+//! groups are the runs of equal ids in an index, a group a few integers
+//! ([`Group`]) instead of a row per solution.
+//!
+//! **When.** The WHERE clause is `?s <p> ?o` grouped by one of its two
+//! variables, or `?s ?p ?o` grouped by `?p` (distinct variables, none mixed;
+//! every predicate read has fewer than 2³¹ triples). Every aggregate is the
+//! group's size `n` — `COUNT(*)`, `COUNT(?v)`, `COUNT(DISTINCT ?v)` over the
+//! one other variable, as the pairs of a predicate are distinct — or 1,
+//! `COUNT(DISTINCT ?g)` of the grouping variable. Every projection is the
+//! grouping variable or a pure expression over aggregates, constants and
+//! aliases before it; `HAVING` is pure over aggregates and constants; an
+//! `ORDER BY` key is pure and either over aggregates, constants and aliases,
+//! so a function of `n`, or over the grouping variable. (Pure:
+//! `order_key_is_pure` in `aggregate`.) No trailing `VALUES`, no projected
+//! graph function. Everything else — also a query that is an error, such as
+//! one that projects a variable it does not group by, and a `HAVING` that
+//! names an alias, which is unbound there — takes the general path.
+//!
+//! **Groups.** By `?o`: [`TripleSource::object_counts`], where the store has
+//! an index by object; else one pass over the lent pair list
+//! ([`TripleSource::with_so_by_p`]) with a counter per object, in a table
+//! indexed by id while the dictionary's id ranges are at most
+//! [`DENSE_IDS_PER_PAIR`] times as long as the list, in a hash map
+//! otherwise. By `?s`: the runs of the lent list. By `?p`: the predicates'
+//! counts, in a store with [`TRIPLES_PER_PREDICATE`] triples or more for each
+//! predicate of the dictionary; a smaller one is scanned (general path).
+//!
+//! **Order.** The general path numbers the groups by their first solutions,
+//! and the solutions of `?s <p> ?o` come as the pairs of `so_by_p`, ascending
+//! by `(s, o)`. The first one of object `o` is `(its smallest subject, o)`,
+//! so the pairs `(smallest subject, o)` order the objects' groups as those
+//! numbers do; subjects' groups come ascending, and so do predicates' (a full
+//! scan is ascending by predicate). `ORDER BY` sorts by the keys and then by
+//! that position, only as far as `OFFSET + LIMIT` asks (`key_order`; without
+//! `DISTINCT`, and with [`TopKOptions::bounded_heap`] on). What depends on
+//! `n` alone — `HAVING`, the projected values, those keys — is computed once
+//! per different `n`, a key over the grouping variable once per group whose
+//! earlier keys tie, in id order and past the term caches. Groups with a bare
+//! `?o` among their keys rarely tie on all of them, so a store that counts
+//! objects without their subjects (RocksDB, from its counters) is not asked
+//! for the smallest subjects then: they are read for the groups that do tie,
+//! if there are any.
+
+use super::aggregate::{plain, CountItem};
+use super::key_order::{order_by_keys, order_ties, RowKeys};
+use super::*;
+use crate::store::{DistinctStat, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
+
+/// The most keys a store may have to look at for a distinct-value statistic
+/// to be used ([`TripleSource::distinct_stat_probes`]): nothing polls the
+/// cancel flag between them.
+pub(super) const STAT_PROBE_LIMIT: u64 = 4096;
+
+/// Objects are counted in a table indexed by id when the dictionary has at
+/// most this many ids per pair counted (four bytes each).
+const DENSE_IDS_PER_PAIR: u64 = 8;
+
+/// `GROUP BY ?p` asks the store for the count of every predicate of the
+/// dictionary when it has at least this many triples for each: a named graph
+/// shares its dictionary with every other graph, and a small one is read
+/// faster than it is asked.
+const TRIPLES_PER_PREDICATE: u64 = 4;
+
+/// The smallest subjects of tied groups are looked up one by one when there
+/// are at least this many pairs per such group; else the index is read again.
+const PAIRS_PER_LOOKUP: u64 = 64;
+
+/// How many items a loop here handles between two polls of the cancel flag.
+const POLL: usize = 1024;
+
+/// One group of a `GROUP BY` over one triple pattern (see the module docs).
+#[derive(Clone, Copy)]
+struct Group {
+    /// The smallest subject of an object's group (0: not known, or not
+    /// needed — a group of another kind).
+    first: u32,
+    /// The grouping variable's id.
+    key: u32,
+    /// The number of solutions; once `Evaluator::size_rows` ran, the
+    /// position of that number's row in its answer.
+    n: u32,
+}
+
+impl Group {
+    /// Orders the groups as their first solutions.
+    fn position(&self) -> u64 {
+        u64::from(self.first) << 32 | u64::from(self.key)
+    }
+}
+
+/// What the groups are, for the predicate given if it is a constant.
+#[derive(Clone, Copy)]
+enum GroupedBy {
+    Subject(u32),
+    Object(u32),
+    Predicate,
+    /// There is none: the predicate is not in the dictionary.
+    Nothing,
+}
+
+/// An `ORDER BY` key of a [`GroupQuery`].
+enum GroupKey {
+    /// A function of the group's size.
+    Size(Expr),
+    /// The grouping variable itself.
+    Term,
+    /// A function of the grouping variable.
+    OfTerm(Expr),
+}
+
+/// A `SELECT … GROUP BY` whose groups can be read from an index.
+struct GroupQuery {
+    grouped_by: GroupedBy,
+    /// The grouping variable's column.
+    col: usize,
+    /// The group rows' columns: the WHERE clause's, one per aggregate, one
+    /// per alias.
+    glayout: VarLayout,
+    /// Per aggregate its column, and whether it is the group's size (else 1).
+    aggs: Vec<(usize, bool)>,
+    /// Aggregates replaced by their columns, here and below.
+    having: Vec<Expr>,
+    /// The SELECT expressions with their columns, in order.
+    aliases: Vec<(usize, Expr)>,
+    /// Per projection, its column (`col` for the grouping variable).
+    items: Vec<usize>,
+    keys: Vec<GroupKey>,
+    descending: Vec<bool>,
+}
+
+/// A counter per object id.
+struct ObjectTable {
+    entities: Vec<u32>,
+    literals: Vec<u32>,
+    /// Ids beyond the tables, and all of them when there are none.
+    rest: HashMap<u32, u32, FxBuildHasher>,
+}
+
+impl ObjectTable {
+    #[inline]
+    fn count(&mut self, id: u32) -> &mut u32 {
+        let slot = if id < LITERAL_FIRST_ID {
+            self.entities.get_mut(id as usize)
+        } else {
+            self.literals.get_mut((id - LITERAL_FIRST_ID) as usize)
+        };
+        match slot {
+            Some(n) => n,
+            None => self.rest.entry(id).or_insert(0),
+        }
+    }
+}
+
+/// How a count is read from the store.
+#[derive(Clone, Copy)]
+enum StoredCount {
+    /// 0: the pattern does not bind the variable.
+    Zero,
+    /// The number of triples the pattern matches.
+    Triples,
+    /// A distinct-value statistic.
+    Distinct(DistinctStat),
+}
+
+/// An end of an `OPTIONAL`'s triple pattern, for one solution of its left
+/// side.
+enum End<'t> {
+    Constant,
+    /// A variable the left side always binds.
+    Given,
+    /// Any other variable.
+    Free(&'t str),
+}
+
+impl<'t> End<'t> {
+    /// `None` for a mixed variable.
+    fn of(t: &'t PatternTerm, left: &GraphPattern, layout: &VarLayout) -> Option<End<'t>> {
+        let Some(v) = t.as_var() else {
+            return Some(End::Constant);
+        };
+        if layout.pred_alias.contains_key(layout.index.get(v)?) {
+            return None;
+        }
+        Some(if always_binds(left, v) {
+            End::Given
+        } else {
+            End::Free(v)
+        })
+    }
+}
+
+/// Whether every solution of `gp` binds `v`. Conservative: `false` for what
+/// it does not look into (a sub-`SELECT`, a `SERVICE`).
+fn always_binds(gp: &GraphPattern, v: &str) -> bool {
+    let is = |t: &PatternTerm| t.as_var() == Some(v);
+    match gp {
+        GraphPattern::Empty | GraphPattern::SubSelect(_) | GraphPattern::Service { .. } => false,
+        GraphPattern::Bgp(tps) => tps
+            .iter()
+            .any(|tp| is(&tp.subject) || is(&tp.predicate) || is(&tp.object)),
+        GraphPattern::Path(p) => is(&p.subject) || is(&p.object),
+        GraphPattern::Join(a, b) => always_binds(a, v) || always_binds(b, v),
+        GraphPattern::Union(a, b) => always_binds(a, v) && always_binds(b, v),
+        // An OPTIONAL's or a MINUS's right side binds nothing for sure, and a
+        // BIND whose expression fails leaves its variable unbound.
+        GraphPattern::LeftJoin(a, _, _)
+        | GraphPattern::Minus(a, _)
+        | GraphPattern::Filter(_, a)
+        | GraphPattern::Extend(a, _, _)
+        | GraphPattern::Graph(_, a) => always_binds(a, v),
+        GraphPattern::Values(vars, rows) => vars
+            .iter()
+            .position(|x| x == v)
+            .is_some_and(|i| rows.iter().all(|r| matches!(r.get(i), Some(Some(_))))),
+    }
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// `gp` compiled when it is one triple pattern with exactly one solution
+    /// per triple it matches: its variables are distinct and none is mixed.
+    /// `None` otherwise; `Some(None)` when a constant is not in the
+    /// dictionary (no triple matches).
+    fn lone_pattern(&self, gp: &GraphPattern, layout: &VarLayout) -> Option<Option<PatPlan>> {
+        let GraphPattern::Bgp(tps) = gp else {
+            return None;
+        };
+        let [tp] = tps.as_slice() else {
+            return None;
+        };
+        let mut seen = Vec::with_capacity(3);
+        for v in [&tp.subject, &tp.predicate, &tp.object]
+            .into_iter()
+            .filter_map(PatternTerm::as_var)
+        {
+            let col = *layout.index.get(v)?;
+            if seen.contains(&col) || layout.pred_alias.contains_key(&col) {
+                return None;
+            }
+            seen.push(col);
+        }
+        Some(self.compile_pattern(tp, layout))
+    }
+
+    /// Whether the store answers the distinct-value statistics `stats` from
+    /// few enough keys ([`STAT_PROBE_LIMIT`]).
+    fn stats_are_cheap(&self, stats: &[DistinctStat]) -> bool {
+        let probes = stats
+            .iter()
+            .map(|&s| self.store.distinct_stat_probes(s))
+            .fold(0, u64::saturating_add);
+        probes <= STAT_PROBE_LIMIT
+    }
+
+    fn distinct_stat(&self, stat: DistinctStat) -> u64 {
+        (match stat {
+            DistinctStat::Subjects => self.store.distinct_subjects(),
+            DistinctStat::Objects => self.store.distinct_objects(),
+            DistinctStat::Predicates => self.store.num_predicates(),
+            DistinctStat::SubjectsOf(p) => self.store.pred_distinct_subj(p),
+            DistinctStat::ObjectsOf(p) => self.store.pred_distinct_obj(p),
+        }) as u64
+    }
+
+    /// Every count of `items` over the solutions of `pattern`, from the
+    /// store (see the module docs); `None` when one of them has to be
+    /// counted from the solutions.
+    pub(super) fn store_counts(
+        &self,
+        items: &[CountItem],
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Option<Vec<u64>> {
+        let Some(plan) = self.lone_pattern(pattern, layout)? else {
+            self.bump(|s| s.index_counts += 1);
+            return Some(vec![0; items.len()]);
+        };
+        // The variables with the statistic their distinct values have.
+        type Column = (usize, StoredCount);
+        let columns: Vec<Column> = match (plan.s, plan.p, plan.o) {
+            (Slot::Var(s), Slot::Var(p), Slot::Var(o)) => vec![
+                (s, StoredCount::Distinct(DistinctStat::Subjects)),
+                (p, StoredCount::Distinct(DistinctStat::Predicates)),
+                (o, StoredCount::Distinct(DistinctStat::Objects)),
+            ],
+            (Slot::Var(s), Slot::Const(p), Slot::Var(o)) => vec![
+                (s, StoredCount::Distinct(DistinctStat::SubjectsOf(p))),
+                (o, StoredCount::Distinct(DistinctStat::ObjectsOf(p))),
+            ],
+            (Slot::Const(_), Slot::Const(_), Slot::Var(v))
+            | (Slot::Var(v), Slot::Const(_), Slot::Const(_)) => vec![(v, StoredCount::Triples)],
+            _ => return None,
+        };
+        let counts: Vec<StoredCount> = items
+            .iter()
+            .map(|item| match *item {
+                CountItem::Star => Some(StoredCount::Triples),
+                CountItem::Var { col: None, .. } => Some(StoredCount::Zero),
+                CountItem::Var {
+                    col: Some(col),
+                    distinct,
+                } => {
+                    let &(_, stat) = columns.iter().find(|&&(c, _)| c == col)?;
+                    Some(if distinct { stat } else { StoredCount::Triples })
+                }
+            })
+            .collect::<Option<_>>()?;
+        let mut stats: Vec<DistinctStat> = Vec::new();
+        for c in &counts {
+            if let StoredCount::Distinct(stat) = *c {
+                if !stats.contains(&stat) {
+                    stats.push(stat);
+                }
+            }
+        }
+        if !self.stats_are_cheap(&stats) {
+            return None;
+        }
+        // The number of triples; `None` for a predicate whose statistics may
+        // not be exact.
+        let triples = match (plan.s, plan.p, plan.o) {
+            (Slot::Const(s), Slot::Const(p), _) => self.store.count_o_by_sp(s, p),
+            (_, Slot::Const(p), Slot::Const(o)) => self.store.count_s_by_po(p, o),
+            (_, Slot::Const(p), _) => {
+                let n = self.store.count_so_by_p(p);
+                if n >= EXACT_COUNT_LIMIT {
+                    return None;
+                }
+                n
+            }
+            _ => self.store.triple_count(),
+        };
+        self.bump(|s| s.index_counts += 1);
+        Some(
+            counts
+                .into_iter()
+                .map(|c| match c {
+                    StoredCount::Zero => 0,
+                    StoredCount::Triples => triples,
+                    StoredCount::Distinct(stat) => self.distinct_stat(stat),
+                })
+                .collect(),
+        )
+    }
+
+    /// `pattern` without the `OPTIONAL`s at its end that change neither how
+    /// many solutions there are nor what `items` count (see the module docs).
+    pub(super) fn without_idle_optionals<'p>(
+        &self,
+        items: &[CountItem],
+        mut pattern: &'p GraphPattern,
+        layout: &VarLayout,
+    ) -> &'p GraphPattern {
+        while let GraphPattern::LeftJoin(left, right, filters) = pattern {
+            if !filters.is_empty() || !self.optional_changes_no_count(items, left, right, layout) {
+                break;
+            }
+            self.bump(|s| s.skipped_optionals += 1);
+            pattern = left;
+        }
+        pattern
+    }
+
+    /// Whether `left OPTIONAL { right }` has one solution per solution of
+    /// `left` and binds nothing `items` count that `left` does not.
+    fn optional_changes_no_count(
+        &self,
+        items: &[CountItem],
+        left: &GraphPattern,
+        right: &GraphPattern,
+        layout: &VarLayout,
+    ) -> bool {
+        let GraphPattern::Bgp(tps) = right else {
+            return false;
+        };
+        let [tp] = tps.as_slice() else {
+            return false;
+        };
+        if tp.predicate.as_var().is_some() {
+            return false;
+        }
+        let end = |t| End::of(t, left, layout);
+        let (Some(s), Some(o)) = (end(&tp.subject), end(&tp.object)) else {
+            return false;
+        };
+        let (free, subject_given) = match (s, o) {
+            // At most the one triple `left`'s solution spells out.
+            (End::Constant | End::Given, End::Constant | End::Given) => return true,
+            (End::Given, End::Free(v)) => (v, true),
+            (End::Free(v), End::Given) => (v, false),
+            _ => return false,
+        };
+        // The new variable is the OPTIONAL's alone. (The rest of such a query
+        // names no variable, and the OPTIONALs after this one, taken off
+        // already, did not name it: they would not have qualified.)
+        let mut left_vars = Vec::new();
+        left.collect_vars(&mut left_vars);
+        let counted = items.iter().any(
+            |item| matches!(item, CountItem::Var { col: Some(c), .. } if layout.names[*c] == free),
+        );
+        if counted || left_vars.iter().any(|v| v == free) {
+            return false;
+        }
+        let Some(p) = self.pred_id_of(&tp.predicate) else {
+            return true;
+        };
+        let stat = if subject_given {
+            DistinctStat::SubjectsOf(p)
+        } else {
+            DistinctStat::ObjectsOf(p)
+        };
+        if !self.stats_are_cheap(&[stat]) {
+            return false;
+        }
+        let n = self.store.count_so_by_p(p);
+        n < EXACT_COUNT_LIMIT && self.distinct_stat(stat) == n
+    }
+
+    // ---- GROUP BY over one pattern ---------------------------------------
+
+    /// The rows of a `SELECT … GROUP BY` over one triple pattern, projected
+    /// and ordered (`DISTINCT`, `OFFSET` and `LIMIT` are still to be
+    /// applied), from the indexes; `None` when `q` is not such a query (see
+    /// the module docs) or early termination is off.
+    pub(super) fn index_group_rows(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Result<Option<Vec<Binding>>> {
+        if !self.topk.early_termination || plain() || q.group_by.len() != 1 {
+            return Ok(None);
+        }
+        let Some(plan) = self.lone_pattern(pattern, layout) else {
+            return Ok(None);
+        };
+        let Some(gq) = self.group_query(q, pattern, plan, layout) else {
+            return Ok(None);
+        };
+        let groups = self.index_groups(&gq);
+        self.check_cancel()?;
+        let Some((mut groups, first_known)) = groups else {
+            return Ok(None);
+        };
+        self.bump(|s| s.index_groups += 1);
+        let sizes = self.size_rows(&gq, &mut groups);
+        self.check_cancel()?;
+        let limit = match q.limit {
+            Some(limit) if !q.distinct => q.offset.unwrap_or(0).saturating_add(limit),
+            _ => usize::MAX,
+        };
+        let cut = if self.topk.bounded_heap {
+            limit
+        } else {
+            usize::MAX
+        };
+        if self
+            .order_groups(&gq, &mut groups, first_known, &sizes, cut)
+            .is_none()
+        {
+            self.check_cancel()?;
+            return Err(GStoreError::Cancelled);
+        }
+        groups.truncate(limit);
+        let mut rows = Vec::with_capacity(groups.len());
+        for chunk in groups.chunks(POLL) {
+            if self.cancelled() {
+                break;
+            }
+            rows.extend(chunk.iter().map(|g| -> Binding {
+                let size = &sizes[g.n as usize];
+                gq.items
+                    .iter()
+                    .map(|&col| {
+                        if col == gq.col {
+                            Some(g.key)
+                        } else {
+                            size[col]
+                        }
+                    })
+                    .collect()
+            }));
+        }
+        self.check_cancel()?;
+        Ok(Some(rows))
+    }
+
+    /// `q`, whose WHERE clause is the one triple pattern `pattern` (compiled:
+    /// `plan`), when its groups and all it shows of them can be read from an
+    /// index. Looks at the query only.
+    fn group_query(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        plan: Option<PatPlan>,
+        layout: &VarLayout,
+    ) -> Option<GroupQuery> {
+        let ([Expr::Var(var)], Projection::Items(items), None) =
+            (q.group_by.as_slice(), &q.projection, &q.values)
+        else {
+            return None;
+        };
+        let GraphPattern::Bgp(tps) = pattern else {
+            return None;
+        };
+        let tp = tps.first()?;
+        let subject = tp.subject.as_var()?;
+        let object = tp.object.as_var()?;
+        let one_predicate = tp.predicate.as_var().is_none();
+        let grouped_by = match plan.map(|plan| plan.p) {
+            Some(Slot::Var(_)) if tp.predicate.as_var() == Some(var) => GroupedBy::Predicate,
+            Some(Slot::Const(p)) if var == object => GroupedBy::Object(p),
+            Some(Slot::Const(p)) if var == subject => GroupedBy::Subject(p),
+            None if var == object || var == subject => GroupedBy::Nothing,
+            _ => return None,
+        };
+        let binds = |v: &str| layout.index.contains_key(v);
+
+        // The aggregates, each the group's size or 1.
+        let mut lifted: Vec<Expr> = Vec::new();
+        let exprs: Vec<Option<Expr>> = items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Var(_) => None,
+                SelectItem::Expr(e, _) => Some(lift_aggregates(e, &mut lifted)),
+            })
+            .collect();
+        let having: Vec<Expr> = q
+            .having
+            .iter()
+            .map(|h| lift_aggregates(h, &mut lifted))
+            .collect();
+        let order_by: Vec<Expr> = q
+            .order_by
+            .iter()
+            .map(|o| lift_aggregates(&o.expr, &mut lifted))
+            .collect();
+        let mut glayout = group_layout(layout, lifted.len());
+        let mut aggs = Vec::with_capacity(lifted.len());
+        for (i, a) in lifted.iter().enumerate() {
+            let Expr::Aggregate {
+                func: AggFunc::Count,
+                distinct,
+                arg,
+                ..
+            } = a
+            else {
+                return None;
+            };
+            let is_size = match (arg.as_deref(), *distinct) {
+                (None, false) => true,
+                (Some(Expr::Var(v)), _) if !binds(v) => return None,
+                (Some(Expr::Var(_)), false) => true,
+                (Some(Expr::Var(v)), true) if v == var => false,
+                // The pairs of one predicate differ, so a group's values of
+                // the other variable do.
+                (Some(Expr::Var(_)), true) if one_predicate => true,
+                _ => return None,
+            };
+            aggs.push((layout.len() + i, is_size));
+        }
+
+        // Whether `e` is pure and names nothing but aggregates and `names`.
+        let only = |e: &Expr, names: &[&str]| {
+            let mut known = true;
+            each_expr_var(e, &mut |v| {
+                known &= names.contains(&v) || (0..lifted.len()).any(|i| v == agg_var(i));
+            });
+            known && self.order_key_is_pure(e)
+        };
+        if !having.iter().all(|h| only(h, &[])) {
+            return None;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        let mut aliases = Vec::new();
+        let mut columns = Vec::with_capacity(items.len());
+        let col = *layout.index.get(var)?;
+        for (it, e) in items.iter().zip(exprs) {
+            match (it, e) {
+                (SelectItem::Var(v), _) if v == var => columns.push(col),
+                (SelectItem::Expr(_, alias), Some(e)) => {
+                    if binds(alias) || names.contains(&alias.as_str()) || !only(&e, &names) {
+                        return None;
+                    }
+                    let at = glayout.names.len();
+                    glayout.index.insert(alias.clone(), at);
+                    glayout.names.push(alias.clone());
+                    glayout.is_pred.push(false);
+                    names.push(alias);
+                    aliases.push((at, e));
+                    columns.push(at);
+                }
+                _ => return None,
+            }
+        }
+        let keys = order_by
+            .into_iter()
+            .map(|e| {
+                if matches!(&e, Expr::Var(v) if v == var) {
+                    return Some(GroupKey::Term);
+                }
+                if only(&e, &names) {
+                    return Some(GroupKey::Size(e));
+                }
+                let mut of_term = self.order_key_is_pure(&e);
+                each_expr_var(&e, &mut |v| of_term &= v == var);
+                of_term.then_some(GroupKey::OfTerm(e))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(GroupQuery {
+            grouped_by,
+            col,
+            glayout,
+            aggs,
+            having,
+            aliases,
+            items: columns,
+            keys,
+            descending: q.order_by.iter().map(|o| o.descending).collect(),
+        })
+    }
+
+    /// The groups of `gq`, in any order, and whether they know the smallest
+    /// subjects they are ordered by; `None` when a predicate has too many
+    /// triples to be counted here, or the dictionary too many predicates
+    /// ([`TRIPLES_PER_PREDICATE`]). A cancelled read gives some of them.
+    fn index_groups(&self, gq: &GroupQuery) -> Option<(Vec<Group>, bool)> {
+        match gq.grouped_by {
+            GroupedBy::Nothing => Some((Vec::new(), true)),
+            GroupedBy::Predicate => {
+                let predicates = self.dict.id_limit(Space::Predicate);
+                let counts = u64::from(predicates).saturating_mul(TRIPLES_PER_PREDICATE);
+                if counts > self.store.triple_count() {
+                    return None;
+                }
+                let mut groups = Vec::new();
+                for p in 0..predicates {
+                    if (p as usize).is_multiple_of(POLL) && self.cancelled() {
+                        break;
+                    }
+                    let n = self.store.count_so_by_p(p);
+                    if n >= EXACT_COUNT_LIMIT {
+                        return None;
+                    }
+                    if n > 0 {
+                        groups.push(Group {
+                            first: 0,
+                            key: p,
+                            n: n as u32,
+                        });
+                    }
+                }
+                Some((groups, true))
+            }
+            GroupedBy::Subject(p) => {
+                if self.store.count_so_by_p(p) >= EXACT_COUNT_LIMIT {
+                    return None;
+                }
+                let mut groups: Vec<Group> = Vec::new();
+                self.store.with_so_by_p(p, &mut |pairs| {
+                    for chunk in pairs.chunks(POLL) {
+                        if self.cancelled() {
+                            return;
+                        }
+                        for &(s, _) in chunk {
+                            match groups.last_mut() {
+                                Some(g) if g.key == s => g.n += 1,
+                                _ => groups.push(Group {
+                                    first: 0,
+                                    key: s,
+                                    n: 1,
+                                }),
+                            }
+                        }
+                    }
+                });
+                Some((groups, true))
+            }
+            GroupedBy::Object(p) => {
+                let pairs = self.store.count_so_by_p(p);
+                if pairs >= EXACT_COUNT_LIMIT {
+                    return None;
+                }
+                let ask = !gq.keys.iter().any(|k| matches!(k, GroupKey::Term));
+                let Some(ObjectCounts { runs, first_subs }) = self.store.object_counts(p, ask)
+                else {
+                    return Some((self.count_objects(p, pairs), true));
+                };
+                let group = |r: ObjectRun| Group {
+                    first: r.first_sub,
+                    key: r.obj,
+                    n: r.count,
+                };
+                Some((runs.into_iter().map(group).collect(), first_subs))
+            }
+        }
+    }
+
+    /// The objects of `p` (which has `pairs` triples) counted from its pair
+    /// list, in the order they first appear in.
+    fn count_objects(&self, p: u32, pairs: u64) -> Vec<Group> {
+        let entities = self.dict.id_limit(Space::Entity);
+        let literals = self.dict.id_limit(Space::Literal) - LITERAL_FIRST_ID;
+        let dense =
+            u64::from(entities) + u64::from(literals) <= pairs.saturating_mul(DENSE_IDS_PER_PAIR);
+        let table = |ids: u32| vec![0u32; if dense { ids as usize } else { 0 }];
+        let mut table = ObjectTable {
+            entities: table(entities),
+            literals: table(literals),
+            rest: HashMap::default(),
+        };
+        let mut groups: Vec<Group> = Vec::new();
+        self.store.with_so_by_p(p, &mut |pairs| {
+            for chunk in pairs.chunks(POLL) {
+                if self.cancelled() {
+                    return;
+                }
+                for &(s, o) in chunk {
+                    let n = table.count(o);
+                    if *n == 0 {
+                        groups.push(Group {
+                            first: s,
+                            key: o,
+                            n: 0,
+                        });
+                    }
+                    *n += 1;
+                }
+            }
+        });
+        for chunk in groups.chunks_mut(POLL) {
+            if self.cancelled() {
+                break;
+            }
+            for g in chunk {
+                g.n = *table.count(g.key);
+            }
+        }
+        groups
+    }
+
+    /// Evaluate what the groups' sizes decide, once per size: `HAVING`,
+    /// which takes its groups out of `groups`, and the SELECT expressions.
+    /// The answer are the sizes' rows, and the groups left refer to theirs.
+    fn size_rows(&self, gq: &GroupQuery, groups: &mut Vec<Group>) -> Vec<Binding> {
+        let mut rows: Vec<Binding> = Vec::new();
+        // Size → position in `rows`; `None` when `HAVING` drops it.
+        let mut of_size: HashMap<u32, Option<u32>, FxBuildHasher> = HashMap::default();
+        let mut seen = 0usize;
+        let mut cancelled = false;
+        groups.retain_mut(|g| {
+            if seen.is_multiple_of(POLL) {
+                cancelled = cancelled || self.cancelled();
+            }
+            seen += 1;
+            if cancelled {
+                return false;
+            }
+            let at = *of_size.entry(g.n).or_insert_with(|| {
+                let row = self.size_row(gq, g.n)?;
+                rows.push(row);
+                Some(rows.len() as u32 - 1)
+            });
+            if let Some(at) = at {
+                g.n = at;
+            }
+            at.is_some()
+        });
+        rows
+    }
+
+    /// The group row of a group of `n` solutions, but for the grouping
+    /// variable: as `eval_aggregation` computes it. `None` when `HAVING`
+    /// drops it.
+    fn size_row(&self, gq: &GroupQuery, n: u32) -> Option<Binding> {
+        let mut row = Binding::unbound(gq.glayout.len());
+        for &(col, is_size) in &gq.aggs {
+            row[col] = Some(self.int_id(if is_size { i64::from(n) } else { 1 }));
+        }
+        if !gq
+            .having
+            .iter()
+            .all(|h| self.eval_ebv(h, &row, &gq.glayout) == Some(true))
+        {
+            return None;
+        }
+        for (col, e) in &gq.aliases {
+            row[*col] = self.eval_id(e, &row, &gq.glayout);
+        }
+        Some(row)
+    }
+
+    /// Order `groups` by the keys of `gq` and then as their first solutions,
+    /// as far as the first `cut` need it; `None` when cancelled.
+    fn order_groups(
+        &self,
+        gq: &GroupQuery,
+        groups: &mut [Group],
+        first_known: bool,
+        sizes: &[Binding],
+        cut: usize,
+    ) -> Option<()> {
+        let stop = || self.cancelled();
+        let runs = order_by_keys(
+            groups,
+            cut,
+            &gq.descending,
+            &stop,
+            |level, tied| match &gq.keys[level] {
+                GroupKey::Size(e) => self.size_keys(gq, e, tied, sizes),
+                GroupKey::Term => self.term_keys(gq, tied),
+                GroupKey::OfTerm(e) => self.of_term_keys(gq, e, tied),
+            },
+        )?;
+        if let (GroupedBy::Object(p), false) = (gq.grouped_by, first_known) {
+            self.find_first_subjects(p, groups, &runs)?;
+        }
+        order_ties(groups, cut, &runs, &stop, Group::position)
+    }
+
+    /// The key `e`, a function of the group's size, of each of `groups`.
+    fn size_keys(
+        &self,
+        gq: &GroupQuery,
+        e: &Expr,
+        groups: &[Group],
+        sizes: &[Binding],
+    ) -> Option<RowKeys> {
+        let mut keys = RowKeys::default();
+        let mut of_size: Vec<Option<u32>> = vec![None; sizes.len()];
+        keys.of_row.reserve_exact(groups.len());
+        for chunk in groups.chunks(POLL) {
+            if self.cancelled() {
+                return None;
+            }
+            for g in chunk {
+                let at = g.n as usize;
+                let key = *of_size[at].get_or_insert_with(|| {
+                    let next = keys.column.len() as u32;
+                    keys.column
+                        .push(&self.eval_value(e, &sizes[at], &gq.glayout));
+                    next
+                });
+                keys.of_row.push(key);
+            }
+        }
+        Some(keys)
+    }
+
+    /// The positions of `groups` ascending by the grouping variable's id
+    /// (which differs from group to group).
+    fn by_id(groups: &[Group]) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..groups.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| groups[i as usize].key);
+        order
+    }
+
+    /// The grouping variable as a key of each of `groups`.
+    fn term_keys(&self, gq: &GroupQuery, groups: &[Group]) -> Option<RowKeys> {
+        let mut keys = RowKeys {
+            of_row: vec![0; groups.len()],
+            ..RowKeys::default()
+        };
+        let mut ids = Vec::with_capacity(groups.len());
+        for (key, i) in Self::by_id(groups).into_iter().enumerate() {
+            keys.of_row[i as usize] = key as u32;
+            ids.push(groups[i as usize].key);
+        }
+        self.push_terms(&ids, gq.glayout.is_pred[gq.col], &mut keys.column)?;
+        Some(keys)
+    }
+
+    /// The key `e`, a function of the grouping variable, of each of `groups`,
+    /// evaluated in id order.
+    fn of_term_keys(&self, gq: &GroupQuery, e: &Expr, groups: &[Group]) -> Option<RowKeys> {
+        let mut keys = RowKeys {
+            of_row: vec![0; groups.len()],
+            ..RowKeys::default()
+        };
+        let mut row = Binding::unbound(gq.glayout.len());
+        for chunk in Self::by_id(groups).chunks(POLL) {
+            if self.cancelled() {
+                return None;
+            }
+            for &i in chunk {
+                row[gq.col] = Some(groups[i as usize].key);
+                keys.of_row[i as usize] = keys.column.len() as u32;
+                keys.column.push(&self.eval_value(e, &row, &gq.glayout));
+            }
+        }
+        Some(keys)
+    }
+
+    /// Fill in the smallest subject with predicate `p` of the groups in
+    /// `runs`, objects of `p`. `None` when cancelled.
+    fn find_first_subjects(
+        &self,
+        p: u32,
+        groups: &mut [Group],
+        runs: &[std::ops::Range<usize>],
+    ) -> Option<()> {
+        let tied: usize = runs.iter().map(|r| r.len()).sum();
+        if tied == 0 {
+            return Some(());
+        }
+        let few = (tied as u64).saturating_mul(PAIRS_PER_LOOKUP) < self.store.count_so_by_p(p);
+        let counts = if few {
+            None
+        } else {
+            self.store.object_counts(p, true).filter(|c| c.first_subs)
+        };
+        for run in runs {
+            for g in &mut groups[run.clone()] {
+                if self.cancelled() {
+                    return None;
+                }
+                match &counts {
+                    Some(c) => {
+                        if let Ok(i) = c.runs.binary_search_by_key(&g.key, |r| r.obj) {
+                            g.first = c.runs[i].first_sub;
+                        }
+                    }
+                    None => {
+                        let _ = self.store.for_each_s_by_po(p, g.key, &mut |s| {
+                            g.first = s;
+                            ControlFlow::Break(())
+                        });
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+#[path = "index_agg_tests.rs"]
+mod tests;

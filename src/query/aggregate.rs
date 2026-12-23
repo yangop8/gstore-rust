@@ -19,18 +19,10 @@
 //! solution, only how many there are. It is counted without storing a
 //! solution:
 //!
-//! * when every projection is `COUNT(*)`, one triple pattern `?s <p> ?o`
-//!   (two different variables): the store's exact count of `<p>`'s triples
-//!   (`TripleSource::count_so_by_p`, contract C1), when it is below 2³¹
-//!   (`EXACT_COUNT_LIMIT`). The on-disk store keeps a predicate's count in
-//!   32 bits that saturate at `u32::MAX` (an unknown count), and a
-//!   transaction's overlay adjusts a saturated count by its own deletes and
-//!   inserts; a count below 2³¹ is exact unless a transaction deleted more
-//!   than 2³¹ triples of the predicate. Above it the solutions are
-//!   streamed, as below. An unknown predicate counts 0;
-//! * when every projection is `COUNT(*)`, `?s ?p ?o` (three different
-//!   variables): the store's triple count (`TripleSource::triple_count`),
-//!   exact in every store;
+//! * from the store's exact statistics, when the WHERE clause is one triple
+//!   pattern they answer every one of the counts for (`index_agg`); so is an
+//!   `OPTIONAL` at the end of the WHERE clause that cannot change a count
+//!   left out first;
 //! * anything else: the WHERE solutions are streamed one at a time
 //!   (`stream_pattern`, the executor of `LIMIT` / `ASK` / `EXISTS`) and
 //!   counted — the same solutions as the full evaluation, never stored;
@@ -41,7 +33,7 @@
 //!   executor at every BGP step; property paths hand out their copies, each
 //!   charged to the path budget, as in the full evaluation.
 //!
-//! All three are governed by [`TopKOptions::early_termination`]; with it off
+//! Both are governed by [`TopKOptions::early_termination`]; with it off
 //! (and under [`TopKOptions::NONE`]) the solutions are materialized and
 //! counted as before. What the two executors do differently and the answer
 //! does not show cannot be observed here: the memory the solutions would
@@ -74,23 +66,27 @@
 //! # `ORDER BY` keys computed once
 //!
 //! `sort_solutions` (the solutions of a query without grouping, and group
-//! rows) evaluates each row's keys once, row after row and key after key as
-//! before. A key that is a bare variable depends only on the variable's id:
-//! it is computed once per distinct id (a `KeyMemo`) and the distinct keys
-//! are ranked, so rows compare integer ranks; other keys are compared as
-//! values. The rows are then sorted by their keys and, last, their position
-//! — a total order, so an unstable sort gives exactly the stable sort's
-//! order.
+//! rows) computes each row's keys at most once and compares them a level at
+//! a time (`key_order`): a later key is computed for the rows that tie on
+//! the earlier ones only, and where the caller keeps the first rows alone
+//! (group rows under a LIMIT and without DISTINCT), not for a row that is
+//! behind them already. A key that is a bare variable depends only on the
+//! variable's id: it is computed once per distinct id of the level. Rows
+//! that tie on every key are ordered by their position, which gives exactly
+//! the stable sort's order. When a key has effects (`BNODE()`, see
+//! `order_key_is_pure`), the expressions are evaluated for every row, row
+//! after row and key after key, before anything is sorted. The sort polls
+//! the cancel flag.
 //!
 //! A sort of [`BULK_SORT_ROWS`] rows or more over an out-of-core dictionary
-//! decodes those per-id keys without caching what it reads: the dictionary
-//! does not admit the strings to its term cache
-//! ([`Dictionary::term_uncached`]) and the query's id memo is read but not
-//! filled. Such a sort decodes each distinct id once (its key is then kept
-//! in the `KeyMemo` while the sort runs), so caching its reads saved the
-//! sort nothing, while it left one small block per term in the cache,
-//! between the blocks the query frees: what fragmented the heap behind
-//! K.9's case B. The decoded value is the same, and so is the order.
+//! decodes those per-id keys in id order and without caching what it reads:
+//! the dictionary does not admit the strings to its term cache
+//! ([`Dictionary::visit_sorted`]) and the query's id memo is neither read
+//! nor filled. Such a sort decodes each distinct id once per key, so caching
+//! its reads saved the sort nothing, while it left one small block per term
+//! in the cache, between the blocks the query frees: what fragmented the
+//! heap behind K.9's case B. The decoded value is the same, and so is the
+//! order.
 //!
 //! The cost is a second read where the sorted rows are then written out
 //! with the key's column (a result that projects it): the result's strings
@@ -103,6 +99,32 @@
 //! million rows, by a projected and by an unprojected key, and of about
 //! 940,000 group rows written out, ran about 10 to 30 % faster than with
 //! the cached decode, on a fresh server and when repeated.
+//!
+//! # `ORDER BY` keys of a sub-`SELECT` that nobody can see
+//!
+//! `SELECT (SUM(?n) AS ?all) { SELECT ?s (COUNT(*) AS ?n) … GROUP BY ?s
+//! ORDER BY DESC(?n) ?s LIMIT 1000 }` shows which subjects are counted
+//! nowhere: whichever of the ones that tie on `?n` the `LIMIT` keeps, the
+//! outer query sees the same numbers in the same order. So when the whole
+//! WHERE clause is one sub-`SELECT`, only the first of its `ORDER BY` keys
+//! are kept, up to where they decide every column the outer query uses; the
+//! rest are not computed (`without_unseen_keys`).
+//!
+//! A column is decided by a kept key when the key is the column itself and
+//! the column the alias of a `COUNT`: equal keys are then one integer, one
+//! term. A column that holds other terms is not (`1` and `01` are equal
+//! keys), and keeps all keys. The rows sorted by all keys and by the kept
+//! ones list the same classes of equal kept keys in the same order and
+//! sizes, and within a class the used columns are equal; so the outer query
+//! reads the same sequence of used columns, whatever `OFFSET` and `LIMIT`
+//! cut from it. With no used column only the number of rows is left, and no
+//! key is kept; neither is one when nothing is cut and the outer query is
+//! only counts (`count_items`), which do not depend on the order.
+//!
+//! Every key left out must be pure (as for the group heap below), and
+//! everything that is not plainly "uses these variables" keeps all keys:
+//! `SELECT *`, `EXISTS`, `COUNT(DISTINCT *)`, graph functions and PFN calls,
+//! `DISTINCT` in the sub-`SELECT`, a trailing `VALUES` of either query.
 //!
 //! # The best group rows in a heap
 //!
@@ -148,10 +170,10 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::ControlFlow;
 
+use super::key_order::{order_by_keys, order_ties, KeyColumn, RowKeys};
 use super::*;
 use crate::parser::sparql::RS_FUNCTIONS;
 use crate::query::value::{order_key_tuple, OrderKey};
-use crate::store::EXACT_COUNT_LIMIT;
 
 /// Above this many rows, the group heap is used only when it keeps at most
 /// `1 / HEAP_SHARE` of the possible rows ([`group_heap_pays`]).
@@ -166,6 +188,9 @@ const COUNT_POLL: u64 = 1024;
 /// From this many rows on, a sort over an out-of-core dictionary decodes
 /// its bare variables' keys without caching them (see the module docs).
 const BULK_SORT_ROWS: usize = 4096;
+
+/// How often (in rows) a sort polls the cancel flag.
+const SORT_POLL: usize = 1024;
 
 /// How many ids of each dictionary range an [`IdSet`] keeps in its bitmap
 /// (at most 32 MiB each); larger ones go to its hash set.
@@ -211,7 +236,7 @@ thread_local! {
 }
 
 /// Whether this thread evaluates with the plain algorithms (tests only).
-fn plain() -> bool {
+pub(super) fn plain() -> bool {
     #[cfg(test)]
     if PLAIN.with(std::cell::Cell::get) {
         return true;
@@ -222,7 +247,7 @@ fn plain() -> bool {
 /// One projection of a query whose only results are counts (see
 /// [`count_items`]).
 #[derive(Clone, Copy)]
-enum CountItem {
+pub(super) enum CountItem {
     /// `COUNT(*)`: every solution.
     Star,
     /// `COUNT([DISTINCT] ?v)` over the variable in column `col` (`None`: a
@@ -451,7 +476,128 @@ pub(super) enum GroupRows<'q> {
     Best(Box<TopRows<'q>>),
 }
 
+/// Add the variables `e` reads to `used`; `false` when it may read others,
+/// too: a pattern inside it, or `COUNT(DISTINCT *)`.
+fn reads_only<'e>(e: &'e Expr, used: &mut HashSet<&'e str>) -> bool {
+    match e {
+        Expr::Var(v) => {
+            used.insert(v);
+            true
+        }
+        Expr::Const(_) => true,
+        Expr::Or(a, b) | Expr::And(a, b) | Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
+            reads_only(a, used) && reads_only(b, used)
+        }
+        Expr::Not(a) | Expr::Unary(_, a) => reads_only(a, used),
+        Expr::Builtin(_, args) | Expr::IriCall { args, .. } => {
+            args.iter().all(|a| reads_only(a, used))
+        }
+        Expr::In { expr, list, .. } => {
+            reads_only(expr, used) && list.iter().all(|x| reads_only(x, used))
+        }
+        Expr::Aggregate { distinct, arg, .. } => match arg {
+            Some(a) => reads_only(a, used),
+            None => !distinct,
+        },
+        Expr::Exists(..) | Expr::Pfn { .. } | Expr::GraphFn { .. } => false,
+    }
+}
+
+/// The variables of its solutions `q` reads; `None` when that may be all of
+/// them (see [`reads_only`]).
+fn variables_read(q: &SelectQuery) -> Option<HashSet<&str>> {
+    let Projection::Items(items) = &q.projection else {
+        return None;
+    };
+    let mut used = HashSet::new();
+    let known = items.iter().all(|it| match it {
+        SelectItem::Var(v) => {
+            used.insert(v.as_str());
+            true
+        }
+        SelectItem::Expr(e, _) => reads_only(e, &mut used),
+    }) && q
+        .group_by
+        .iter()
+        .chain(&q.having)
+        .chain(q.order_by.iter().map(|o| &o.expr))
+        .all(|e| reads_only(e, &mut used));
+    known.then_some(used)
+}
+
+/// How many of the `ORDER BY` keys of `sq` decide the columns `used`: the
+/// shortest prefix that holds each of them as a bare key, if they are all
+/// aliases of counts (see the module docs); `None` when no prefix does.
+fn deciding_keys(sq: &SelectQuery, used: &HashSet<&str>) -> Option<usize> {
+    let names = sq.result_vars();
+    let layout = VarLayout::build(&sq.pattern);
+    let mut keep = 0;
+    for name in names.iter().filter(|n| used.contains(n.as_str())) {
+        let Projection::Items(items) = &sq.projection else {
+            return None;
+        };
+        let is_count = items.iter().any(|it| {
+            matches!(it, SelectItem::Expr(Expr::Aggregate { func: AggFunc::Count, .. }, alias)
+                if alias == name)
+        });
+        // One column of that name, and not a variable of its WHERE clause.
+        if !is_count
+            || names.iter().filter(|n| *n == name).count() > 1
+            || layout.index.contains_key(name)
+        {
+            return None;
+        }
+        let at = sq
+            .order_by
+            .iter()
+            .position(|o| matches!(&o.expr, Expr::Var(v) if v == name))?;
+        keep = keep.max(at + 1);
+    }
+    Some(keep)
+}
+
 impl<'a, S: TripleSource> Evaluator<'a, S> {
+    // ---- ORDER BY keys nobody can see -------------------------------------
+
+    /// `pattern`, the whole WHERE clause of `q` (with `layout`), without the
+    /// `ORDER BY` keys of its sub-`SELECT` that change nothing `q` reads
+    /// (see the module docs); `None` when there is none.
+    pub(super) fn without_unseen_keys(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Option<GraphPattern> {
+        let GraphPattern::SubSelect(sq) = pattern else {
+            return None;
+        };
+        if !self.topk.early_termination
+            || plain()
+            || sq.order_by.is_empty()
+            || sq.distinct
+            || sq.values.is_some()
+            || q.values.is_some()
+            || !graph_fn_items(sq).is_ok_and(|items| items.is_empty())
+        {
+            return None;
+        }
+        let used = variables_read(q)?;
+        let uncut = sq.limit.is_none() && sq.offset.is_none();
+        let keep = if uncut && count_items(q, layout).is_some() {
+            0
+        } else {
+            deciding_keys(sq, &used)?
+        };
+        let unseen = sq.order_by.get(keep..).filter(|keys| !keys.is_empty())?;
+        if !unseen.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+            return None;
+        }
+        self.bump(|s| s.unseen_keys += unseen.len() as u64);
+        let mut sq = sq.clone();
+        sq.order_by.truncate(keep);
+        Some(GraphPattern::SubSelect(sq))
+    }
+
     // ---- counts without the solutions ------------------------------------
 
     /// The one result row of a query whose only results are counts
@@ -470,13 +616,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let Some(items) = count_items(q, layout) else {
             return Ok(None);
         };
-        let stored = if items.iter().all(|it| matches!(it, CountItem::Star)) {
-            self.store_count(pattern)
-        } else {
-            None
-        };
-        let counts = match stored {
-            Some(n) => vec![n; items.len()],
+        let pattern = self.without_idle_optionals(&items, pattern, layout);
+        let counts = match self.store_counts(&items, pattern, layout) {
+            Some(counts) => counts,
             None => self.stream_counts(&items, pattern, layout),
         };
         // A cancelled stream stops early: report it, never a short count.
@@ -542,38 +684,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         });
         counts
-    }
-
-    /// The exact number of solutions of `pattern` from the store's counts,
-    /// for the shapes the module docs list; `None` for any other.
-    fn store_count(&self, pattern: &GraphPattern) -> Option<u64> {
-        let GraphPattern::Bgp(tps) = pattern else {
-            return None;
-        };
-        let [tp] = tps.as_slice() else {
-            return None;
-        };
-        fn var(pt: &PatternTerm) -> Option<&str> {
-            match pt {
-                PatternTerm::Var(v) => Some(v.as_str()),
-                PatternTerm::Term(_) => None,
-            }
-        }
-        match (var(&tp.subject), var(&tp.predicate), var(&tp.object)) {
-            (Some(s), Some(p), Some(o)) if s != p && s != o && p != o => {
-                Some(self.store.triple_count())
-            }
-            (Some(s), None, Some(o)) if s != o => {
-                // A predicate that is not an IRI of the dictionary matches
-                // nothing (as `compile_pattern` finds).
-                let Some(pred) = self.pred_id_of(&tp.predicate) else {
-                    return Some(0);
-                };
-                let n = self.store.count_so_by_p(pred);
-                (n < EXACT_COUNT_LIMIT).then_some(n)
-            }
-            _ => None,
-        }
     }
 
     /// The id of the integer `n` (`xsd:integer`), memoized for the
@@ -751,19 +861,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The key of `id` (unbound: `None`) in a memoized column: its
-    /// position in `memo`. `bulk`: decoded without caching (see the module
-    /// docs).
-    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool, bulk: bool) -> usize {
+    /// position in `memo`.
+    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool) -> usize {
         if let Some(&i) = memo.index.get(&id) {
             return i;
         }
-        let value = id.and_then(|id| {
-            if bulk {
-                self.id_to_value_bulk(id, is_pred)
-            } else {
-                self.id_to_value(id, is_pred)
-            }
-        });
+        let value = id.and_then(|id| self.id_to_value(id, is_pred));
         let key = order_key_tuple(&value);
         let i = memo.keys.len();
         memo.keys.push(key);
@@ -771,92 +874,94 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         i
     }
 
-    /// Sort `solutions` by `order_by` (stable: ties keep their order), each
-    /// key computed once (see the module docs) — never inside the
-    /// comparator: re-evaluating there would cost `O(n log n)` evaluations
-    /// and, for a non-deterministic key such as `ORDER BY RAND()`, make the
-    /// comparator inconsistent, which the standard sorts may answer with a
-    /// panic.
+    /// Sort `solutions` by `order_by` (stable: ties keep their order) as far
+    /// as the first `cut` need it: the ones after them are the others, in no
+    /// particular order. Each key is computed at most once (see the module
+    /// docs) — never inside the comparator: re-evaluating there would cost
+    /// `O(n log n)` evaluations and, for a non-deterministic key such as
+    /// `ORDER BY RAND()`, make the comparator inconsistent, which the
+    /// standard sorts may answer with a panic.
     pub(super) fn sort_solutions(
         &self,
         solutions: &mut [Binding],
+        cut: usize,
         order_by: &[OrderCondition],
         layout: &VarLayout,
-    ) {
+    ) -> Result<()> {
         #[cfg(test)]
         if plain() {
-            return self.plain_sort_solutions(solutions, order_by, layout);
-        }
-        /// One key column: memo positions (ranks once sorted) or keys.
-        enum Col {
-            Memo(KeyMemo, Vec<usize>),
-            Keys(Vec<OrderKey>),
+            self.plain_sort_solutions(solutions, order_by, layout);
+            return Ok(());
         }
         let n = solutions.len();
-        let bulk = n >= BULK_SORT_ROWS && self.dict.is_disk_backed();
+        // Rows are numbered in 32 bits. (That many take more than 64 GiB.)
+        if u32::try_from(n).is_err() {
+            return Err(GStoreError::Query("more than 2^32 rows to sort".into()));
+        }
         let sources = key_sources(order_by, layout);
-        let mut cols: Vec<Col> = sources
-            .iter()
-            .map(|s| match s {
-                KeySource::Column { .. } => Col::Memo(KeyMemo::default(), Vec::with_capacity(n)),
-                KeySource::Expr(_) => Col::Keys(Vec::with_capacity(n)),
-            })
-            .collect();
-        // Row after row, key after key — the order the plain sort evaluated
-        // them in, which matters for a key with effects (`BNODE()`).
-        for b in solutions.iter() {
-            for (src, col) in sources.iter().zip(&mut cols) {
-                match (src, col) {
-                    (&KeySource::Column { col, is_pred }, Col::Memo(memo, at)) => {
-                        let id = b.get(col).copied().flatten();
-                        at.push(self.memo_key(memo, id, is_pred, bulk));
+        let mut rows: Vec<u32> = (0..n as u32).collect();
+        // Expressions with effects are evaluated for every row, row after
+        // row and key after key, which matters for `BNODE()`.
+        let mut computed: Vec<Option<KeyColumn>> = Vec::new();
+        if !order_by.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+            computed = sources
+                .iter()
+                .map(|s| matches!(s, KeySource::Expr(_)).then(KeyColumn::default))
+                .collect();
+            for (i, b) in solutions.iter().enumerate() {
+                if i.is_multiple_of(SORT_POLL) {
+                    self.check_cancel()?;
+                }
+                for (src, column) in sources.iter().zip(&mut computed) {
+                    if let (KeySource::Expr(e), Some(column)) = (src, column) {
+                        column.push(&self.eval_value(e, b, layout));
                     }
-                    (KeySource::Expr(e), Col::Keys(keys)) => {
-                        keys.push(order_key_tuple(&self.eval_value(e, b, layout)));
-                    }
-                    _ => unreachable!("a key column matches its source"),
                 }
             }
         }
-        // A memoized column's keys become dense ranks (equal keys, equal
-        // rank), so rows compare integers.
-        for col in &mut cols {
-            if let Col::Memo(memo, at) = col {
-                let mut by_key: Vec<usize> = (0..memo.keys.len()).collect();
-                by_key.sort_unstable_by(|&a, &b| memo.keys[a].cmp(&memo.keys[b]));
-                let mut rank = vec![0usize; memo.keys.len()];
-                for w in 1..by_key.len() {
-                    let (prev, this) = (by_key[w - 1], by_key[w]);
-                    rank[this] = rank[prev] + usize::from(memo.keys[prev] != memo.keys[this]);
+        let descending: Vec<bool> = order_by.iter().map(|o| o.descending).collect();
+        let stop = || self.cancelled();
+        let cached = n < BULK_SORT_ROWS && self.dict.is_disk_backed();
+        let runs = order_by_keys(&mut rows, cut, &descending, &stop, |level, tied| {
+            let solution = |&row: &u32| &solutions[row as usize];
+            if let Some(column) = computed.get_mut(level).and_then(Option::take) {
+                return Some(RowKeys {
+                    column,
+                    of_row: tied.to_vec(),
+                });
+            }
+            match sources[level] {
+                KeySource::Column { col, is_pred } => {
+                    let ids = tied.iter().map(|r| solution(r).get(col).copied().flatten());
+                    self.id_keys(ids, is_pred, cached)
                 }
-                for r in at.iter_mut() {
-                    *r = rank[*r];
+                KeySource::Expr(e) => {
+                    let mut keys = RowKeys::default();
+                    for (i, row) in tied.iter().enumerate() {
+                        if i.is_multiple_of(SORT_POLL) && self.cancelled() {
+                            return None;
+                        }
+                        keys.of_row.push(i as u32);
+                        keys.column.push(&self.eval_value(e, solution(row), layout));
+                    }
+                    Some(keys)
                 }
             }
-        }
-        let mut perm: Vec<usize> = (0..n).collect();
-        // Keys, then the position: a total order, so the unstable sort
-        // gives the stable sort's order.
-        perm.sort_unstable_by(|&a, &b| {
-            for (col, cond) in cols.iter().zip(order_by) {
-                let ord = match col {
-                    Col::Memo(_, rank) => rank[a].cmp(&rank[b]),
-                    Col::Keys(keys) => keys[a].cmp(&keys[b]),
-                };
-                let ord = if cond.descending { ord.reverse() } else { ord };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.cmp(&b)
         });
-        let sorted: Vec<Binding> = perm
+        let ordered =
+            runs.and_then(|runs| order_ties(&mut rows, cut, &runs, &stop, |&row| u64::from(row)));
+        if ordered.is_none() {
+            self.check_cancel()?;
+            return Err(GStoreError::Cancelled);
+        }
+        let sorted: Vec<Binding> = rows
             .iter()
-            .map(|&i| std::mem::take(&mut solutions[i]))
+            .map(|&row| std::mem::take(&mut solutions[row as usize]))
             .collect();
         for (slot, b) in solutions.iter_mut().zip(sorted) {
             *slot = b;
         }
+        Ok(())
     }
 
     // ---- group rows -------------------------------------------------------------
@@ -935,18 +1040,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     pub(super) fn finish_group_rows(
         &self,
         rows: GroupRows<'_>,
+        cut: usize,
         order_by: &[OrderCondition],
         glayout: &VarLayout,
-    ) -> Vec<Binding> {
-        match rows {
+    ) -> Result<Vec<Binding>> {
+        Ok(match rows {
             GroupRows::All(mut all) => {
                 if !order_by.is_empty() {
-                    self.sort_solutions(&mut all, order_by, glayout);
+                    let cut = if self.topk.bounded_heap {
+                        cut
+                    } else {
+                        usize::MAX
+                    };
+                    self.sort_solutions(&mut all, cut, order_by, glayout)?;
                 }
                 all
             }
             GroupRows::Best(top) => top.into_rows(),
-        }
+        })
     }
 
     /// The `j`-th key of `row`, computed (or found in its memo).
@@ -961,7 +1072,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let id = |col: usize| row.get(col).copied().flatten();
         match (&sources[j], memos) {
             (&KeySource::Column { col, is_pred }, Some(memos)) => {
-                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred, false))
+                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred))
             }
             (&KeySource::Column { col, is_pred }, None) => Got::Own(order_key_tuple(
                 &id(col).and_then(|id| self.id_to_value(id, is_pred)),
