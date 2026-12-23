@@ -12,12 +12,14 @@
 //! | `Tsv`  | `text/tab-separated-values`       | SPARQL 1.1 Query Results TSV |
 //!
 //! Every writer streams row by row through a [`Write`] sink (one `write_all` per
-//! row) so the same code backs both the buffered (`Content-Length`) and the
-//! chunked (`Transfer-Encoding: chunked`) response paths in `server.rs`.
+//! row; the JSON one per some rows, `JSON_FLUSH` bytes together) so the same
+//! code backs both the buffered (`Content-Length`) and the chunked
+//! (`Transfer-Encoding: chunked`) response paths in `server.rs`.
 
 use std::io::{self, Write};
 
 use crate::json::Json;
+use crate::model::term::KeyParts;
 use crate::model::Term;
 use crate::parser::ntriples::parse_term;
 use crate::query::ResultSet;
@@ -112,7 +114,8 @@ impl ResultFormat {
     }
 }
 
-/// Serialize a SELECT [`ResultSet`] in `fmt`, streaming one `write_all` per row.
+/// Serialize a SELECT [`ResultSet`] in `fmt`, streaming its rows to `w` (see the
+/// [module docs](self)).
 pub fn write_select<W: Write>(fmt: ResultFormat, rs: &ResultSet, w: &mut W) -> io::Result<()> {
     match fmt {
         ResultFormat::Json => write_select_json(rs, w),
@@ -143,7 +146,19 @@ pub fn write_ask<W: Write>(fmt: ResultFormat, value: bool, w: &mut W) -> io::Res
 
 // --- JSON --------------------------------------------------------------------
 
-/// SPARQL 1.1 Query Results JSON for a SELECT table.
+/// How many bytes of rows the JSON writer collects before it writes them: rows
+/// are short, and each write passes the byte budget and the response's framing.
+const JSON_FLUSH: usize = 8 << 10;
+
+/// The most the JSON writer's buffer keeps after a write: a long row's memory is
+/// given back.
+const JSON_KEEP: usize = 64 << 10;
+
+/// SPARQL 1.1 Query Results JSON for a SELECT table. The rows are written into
+/// one buffer, passed on once it holds [`JSON_FLUSH`] bytes and before a row
+/// at least as long as that by itself: `w` sees everything but the current row
+/// and at most [`JSON_FLUSH`] bytes before it, so it can refuse a result that
+/// grows too large as early.
 fn write_select_json<W: Write>(rs: &ResultSet, w: &mut W) -> io::Result<()> {
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in rs.vars.iter().enumerate() {
@@ -155,77 +170,127 @@ fn write_select_json<W: Write>(rs: &ResultSet, w: &mut W) -> io::Result<()> {
     head.push_str("]},\"results\":{\"bindings\":[");
     w.write_all(head.as_bytes())?;
 
+    // `"name":` of each column.
+    let names: Vec<String> = rs.vars.iter().map(|v| json_str(v) + ":").collect();
+    let mut s = String::with_capacity(JSON_FLUSH);
     for (ri, row) in rs.rows.iter().enumerate() {
-        let mut s = String::new();
+        let long = row.iter().flatten().map(String::len).sum::<usize>() >= JSON_FLUSH;
+        if long && !s.is_empty() {
+            w.write_all(s.as_bytes())?;
+            s.clear();
+        }
         if ri > 0 {
             s.push(',');
         }
         s.push('{');
         let mut first = true;
-        for (ci, cell) in row.iter().enumerate() {
+        for (name, cell) in names.iter().zip(row) {
             if let Some(val) = cell {
                 if !first {
                     s.push(',');
                 }
                 first = false;
-                s.push_str(&json_str(&rs.vars[ci]));
-                s.push(':');
-                s.push_str(&binding_json(val));
+                s.push_str(name);
+                push_binding_json(val, &mut s);
             }
         }
         s.push('}');
+        if s.len() >= JSON_FLUSH {
+            w.write_all(s.as_bytes())?;
+            s.clear();
+            s.shrink_to(JSON_KEEP);
+        }
+    }
+    if !s.is_empty() {
         w.write_all(s.as_bytes())?;
     }
     w.write_all(b"]}}")
 }
 
-/// One result cell (an N-Triples surface term) as an RDF-term JSON object.
-fn binding_json(cell: &str) -> String {
-    match cell_term(cell) {
-        Some(Term::Iri(s)) => format!("{{\"type\":\"uri\",\"value\":{}}}", json_str(&s)),
-        Some(Term::Blank(l)) => format!("{{\"type\":\"bnode\",\"value\":{}}}", json_str(&l)),
-        Some(Term::Literal {
+/// Append one result cell (an N-Triples surface term) as an RDF-term JSON
+/// object, its parts taken from the cell itself where they are slices of it.
+fn push_binding_json(cell: &str, out: &mut String) {
+    let term;
+    let parts = match KeyParts::of(cell) {
+        Some(parts) => parts,
+        None => {
+            term = cell_term(cell);
+            match &term {
+                Some(Term::Iri(iri)) => KeyParts::Iri(iri),
+                Some(Term::Blank(label)) => KeyParts::Blank(label),
+                Some(Term::Literal {
+                    value,
+                    datatype,
+                    lang,
+                }) => KeyParts::Literal {
+                    value,
+                    datatype: datatype.as_deref(),
+                    lang: lang.as_deref(),
+                },
+                // Not a term: a plain literal of the cell's text.
+                None => KeyParts::Literal {
+                    value: cell,
+                    datatype: None,
+                    lang: None,
+                },
+            }
+        }
+    };
+    let (kind, value, more) = match parts {
+        KeyParts::Iri(iri) => ("uri", iri, None),
+        KeyParts::Blank(label) => ("bnode", label, None),
+        KeyParts::Literal {
             value,
             datatype,
             lang,
-        }) => {
-            if let Some(l) = lang {
-                format!(
-                    "{{\"type\":\"literal\",\"value\":{},\"xml:lang\":{}}}",
-                    json_str(&value),
-                    json_str(&l)
-                )
-            } else if let Some(dt) = datatype {
-                format!(
-                    "{{\"type\":\"literal\",\"value\":{},\"datatype\":{}}}",
-                    json_str(&value),
-                    json_str(&dt)
-                )
-            } else {
-                format!("{{\"type\":\"literal\",\"value\":{}}}", json_str(&value))
-            }
+        } => {
+            let more = lang
+                .map(|l| (",\"xml:lang\":", l))
+                .or(datatype.map(|dt| (",\"datatype\":", dt)));
+            ("literal", value, more)
         }
-        None => format!("{{\"type\":\"literal\",\"value\":{}}}", json_str(cell)),
+    };
+    out.push_str("{\"type\":\"");
+    out.push_str(kind);
+    out.push_str("\",\"value\":");
+    push_json_str(value, out);
+    if let Some((name, value)) = more {
+        out.push_str(name);
+        push_json_str(value, out);
     }
+    out.push('}');
 }
 
 /// Quote + escape a string as a JSON string literal (shared with `server.rs`).
 pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
+    push_json_str(s, &mut out);
+    out
+}
+
+/// Append [`json_str`] of `s`: the runs between characters that need an escape
+/// are copied whole. (Those are all ASCII, so a run ends at a character
+/// boundary.)
+fn push_json_str(s: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
+    let mut from = 0;
+    for (i, c) in s.bytes().enumerate() {
+        if c >= 0x20 && c != b'"' && c != b'\\' {
+            continue;
+        }
+        out.push_str(&s[from..i]);
+        from = i + 1;
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => out.push_str(&format!("\\u{c:04x}")),
         }
     }
+    out.push_str(&s[from..]);
     out.push('"');
-    out
 }
 
 // --- XML ---------------------------------------------------------------------
@@ -730,6 +795,227 @@ mod tests {
             json,
             "{\"head\":{\"vars\":[\"o\"]},\"results\":{\"bindings\":\
              [{\"o\":{\"type\":\"uri\",\"value\":\"http://ex/b\"}}]}}"
+        );
+    }
+
+    /// The JSON a cell and a row had before the writer took them apart as
+    /// slices: a term, a string per part and one `format!` per cell.
+    fn plain_binding(cell: &str) -> String {
+        let quoted = |s: &str| {
+            let mut out = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out + "\""
+        };
+        let object = |kind: &str, value: &str, more: Option<(&str, &str)>| {
+            let more = more.map_or(String::new(), |(k, v)| format!(",\"{k}\":{}", quoted(v)));
+            format!("{{\"type\":\"{kind}\",\"value\":{}{more}}}", quoted(value))
+        };
+        match cell_term(cell) {
+            Some(Term::Iri(s)) => object("uri", &s, None),
+            Some(Term::Blank(l)) => object("bnode", &l, None),
+            Some(Term::Literal {
+                value,
+                lang: Some(l),
+                ..
+            }) => object("literal", &value, Some(("xml:lang", &l))),
+            Some(Term::Literal {
+                value, datatype, ..
+            }) => object(
+                "literal",
+                &value,
+                datatype.as_deref().map(|dt| ("datatype", dt)),
+            ),
+            None => object("literal", cell, None),
+        }
+    }
+
+    /// SplitMix64.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+        /// A string with quotes, backslashes, controls, brackets and
+        /// characters of every UTF-8 length.
+        fn text(&mut self) -> String {
+            const PARTS: &[&str] = &[
+                "a",
+                "bc",
+                " ",
+                "\"",
+                "\\",
+                "\n",
+                "\r",
+                "\t",
+                "\u{1}",
+                "\u{1f}",
+                "\u{7f}",
+                "<",
+                ">",
+                "@",
+                "^^",
+                "_:",
+                "\u{e9}",
+                "\u{4e2d}",
+                "\u{1f600}",
+                "\u{2028}",
+            ];
+            (0..self.below(9))
+                .map(|_| PARTS[self.below(PARTS.len())])
+                .collect()
+        }
+        /// A dictionary key, or now and then a string that is none.
+        fn cell(&mut self) -> String {
+            let text = self.text();
+            let term = match self.below(9) {
+                0 | 1 => Term::Iri(text),
+                2 => Term::Blank(text),
+                3 | 4 => Term::plain_literal(text),
+                5 => Term::typed_literal(text, self.text()),
+                6 => Term::Literal {
+                    value: text,
+                    datatype: None,
+                    lang: Some(self.text()),
+                },
+                7 => return text,
+                // A key cut short.
+                _ => {
+                    let key = Term::typed_literal(text, "http://ex/dt").dict_key();
+                    let n = self.below(key.chars().count() + 1);
+                    return key.chars().take(n).collect();
+                }
+            };
+            term.dict_key()
+        }
+    }
+
+    #[test]
+    fn json_cells_are_written_as_their_terms() {
+        let mut rng = Rng(5);
+        for _ in 0..20_000 {
+            let cell = rng.cell();
+            let mut out = String::new();
+            push_binding_json(&cell, &mut out);
+            assert_eq!(out, plain_binding(&cell), "{cell:?}");
+        }
+    }
+
+    /// Remembers the length of each write, and refuses the one that passes
+    /// `limit` bytes.
+    struct Writes {
+        bytes: Vec<u8>,
+        lens: Vec<usize>,
+        limit: usize,
+    }
+
+    impl Write for Writes {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.bytes.len() + buf.len() > self.limit {
+                return Err(io::Error::other("over the limit"));
+            }
+            self.bytes.extend_from_slice(buf);
+            self.lens.push(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_rows_are_written_together_and_long_ones_alone() {
+        let mut rng = Rng(6);
+        let vars: Vec<String> = ["x", "q\"uote", "z"].map(String::from).to_vec();
+        for round in 0..30 {
+            let mut rs = ResultSet::new(vars.clone());
+            for _ in 0..rng.below(3) * rng.below(400) {
+                let row = (0..3)
+                    .map(|_| (rng.below(4) > 0).then(|| rng.cell()))
+                    .collect();
+                rs.rows.push(row);
+                if rng.below(100) == 0 {
+                    let long = "l\"".repeat(JSON_FLUSH);
+                    let long = Term::plain_literal(long).dict_key();
+                    rs.rows.push(vec![None, Some(long), Some(rng.cell())]);
+                }
+            }
+            let rows: Vec<String> = rs
+                .rows
+                .iter()
+                .map(|row| {
+                    let cells: Vec<String> = row
+                        .iter()
+                        .zip(&vars)
+                        .filter_map(|(cell, var)| {
+                            let cell = plain_binding(cell.as_deref()?);
+                            Some(format!("{}:{cell}", json_str(var)))
+                        })
+                        .collect();
+                    format!("{{{}}}", cells.join(","))
+                })
+                .collect();
+            let expected = format!(
+                "{{\"head\":{{\"vars\":[\"x\",\"q\\\"uote\",\"z\"]}},\"results\":{{\"bindings\":[{}]}}}}",
+                rows.join(",")
+            );
+            let mut w = Writes {
+                bytes: Vec::new(),
+                lens: Vec::new(),
+                limit: usize::MAX,
+            };
+            write_select(ResultFormat::Json, &rs, &mut w).unwrap();
+            assert_eq!(String::from_utf8(w.bytes).unwrap(), expected, "{round}");
+            // The head, the end, the last rows, and at most two writes per
+            // long row: every other one has JSON_FLUSH bytes.
+            let long = rows.iter().filter(|r| r.len() >= JSON_FLUSH).count();
+            assert!(w.lens.len() <= 3 + 2 * long + expected.len() / JSON_FLUSH);
+            // The byte budget sees the same total: one byte less is refused.
+            for (limit, fits) in [(expected.len(), true), (expected.len() - 1, false)] {
+                let mut w = Writes {
+                    bytes: Vec::new(),
+                    lens: Vec::new(),
+                    limit,
+                };
+                let written = write_select(ResultFormat::Json, &rs, &mut w);
+                assert_eq!(written.is_ok(), fits, "{round}");
+            }
+        }
+    }
+
+    /// A long row does not go into the buffer behind the rows before it.
+    #[test]
+    fn json_rows_before_a_long_one_are_written_first() {
+        let mut rs = ResultSet::new(vec!["x".into()]);
+        rs.rows.push(vec![Some("\"short\"".into())]);
+        rs.rows
+            .push(vec![Some(format!("\"{}\"", "l".repeat(5 * JSON_FLUSH)))]);
+        rs.rows.push(vec![Some("\"short\"".into())]);
+        let mut w = Writes {
+            bytes: Vec::new(),
+            lens: Vec::new(),
+            limit: usize::MAX,
+        };
+        write_select(ResultFormat::Json, &rs, &mut w).unwrap();
+        // The head, a row, the long row, a row, the end.
+        assert_eq!(w.lens.len(), 5, "{:?}", w.lens);
+        assert!(
+            w.lens[2] > 5 * JSON_FLUSH && w.lens[1] < 100,
+            "{:?}",
+            w.lens
         );
     }
 
