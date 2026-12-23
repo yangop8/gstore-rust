@@ -884,8 +884,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return Ok(());
         }
         let n = solutions.len();
-        // (Rows of more than 16 bytes: 64 GiB of them.)
-        assert!(u32::try_from(n).is_ok(), "more than 2^32 rows to sort");
+        // Rows are numbered in 32 bits. (That many take more than 64 GiB.)
+        if u32::try_from(n).is_err() {
+            return Err(GStoreError::Query("more than 2^32 rows to sort".into()));
+        }
         let sources = key_sources(order_by, layout);
         let mut rows: Vec<u32> = (0..n as u32).collect();
         // Expressions with effects are evaluated for every row, row after

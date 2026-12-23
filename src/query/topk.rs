@@ -174,14 +174,13 @@ use super::*;
 /// query whose only projections are `COUNT(*)`, `COUNT(?v)` or
 /// `COUNT(DISTINCT ?v)` (no `GROUP BY`, `HAVING`, `ORDER BY` or trailing
 /// `VALUES`) take the counts from the store or from the streamed WHERE
-/// solutions instead of materializing them, and one that counts per value
-/// of one variable of a single triple pattern read the groups from an
-/// index;
-/// `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep (or, for
-/// groups read from an index, sort) only the best OFFSET+LIMIT group rows.
-/// The other aggregate savings (counting ids
-/// instead of decoded terms, grouping on ids, computing each sort key once)
-/// change no answer and are not switchable.
+/// solutions instead of materializing them, and a query that counts per
+/// value of one variable of a single triple pattern reads the groups from
+/// an index. `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep
+/// (or, for groups read from an index, sort) only the best OFFSET+LIMIT
+/// group rows. The other aggregate savings (counting ids instead of decoded
+/// terms, grouping on ids, computing each sort key once) change no answer
+/// and are not switchable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopKOptions {
     /// Stream the WHERE solutions and stop once they are enough: SELECT /
