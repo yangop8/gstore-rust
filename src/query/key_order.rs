@@ -1,7 +1,7 @@
 //! Rows ordered by several keys, one key at a time, as far as a cut needs.
 //!
 //! A child module of the evaluator, used by `index_agg` for `ORDER BY` over
-//! many groups. A caller that shows only the first `k` rows needs a later
+//! many groups and by `aggregate` for every sort of whole solutions. A caller that shows only the first `k` rows needs a later
 //! key only for the rows that tie on the earlier ones, and no key at all
 //! for the rows that are behind the cut already. So the keys are computed a
 //! level at a time ([`order_by_keys`]):
@@ -335,6 +335,110 @@ pub(super) fn order_ties<R: Copy>(
         run_rows[..fit].sort_unstable_by_key(&position);
     }
     Some(())
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// The terms `ids` name (each `None`: unbound) as keys, each different
+    /// id decoded once: in id order and past the term caches, or with
+    /// `cached` as the other expressions decode ids. `None` when cancelled.
+    pub(super) fn id_keys(
+        &self,
+        ids: impl Iterator<Item = Option<u32>>,
+        is_pred: bool,
+        cached: bool,
+    ) -> Option<RowKeys> {
+        let mut keys = RowKeys::default();
+        let mut number: HashMap<Option<u32>, u32, FxBuildHasher> = HashMap::default();
+        let mut distinct: Vec<Option<u32>> = Vec::new();
+        for (i, id) in ids.enumerate() {
+            if i.is_multiple_of(POLL) && self.cancelled() {
+                return None;
+            }
+            let at = *number.entry(id).or_insert_with(|| {
+                distinct.push(id);
+                distinct.len() as u32 - 1
+            });
+            keys.of_row.push(at);
+        }
+        drop(number);
+        if cached {
+            for (i, id) in distinct.iter().enumerate() {
+                if i.is_multiple_of(POLL) && self.cancelled() {
+                    return None;
+                }
+                let value = id.and_then(|id| self.id_to_value(id, is_pred));
+                keys.column.push(&value);
+            }
+            return Some(keys);
+        }
+        // In id order, unbound first; the keys then get their new numbers.
+        let mut order: Vec<u32> = (0..distinct.len() as u32).collect();
+        order.sort_unstable_by_key(|&at| distinct[at as usize]);
+        let mut sorted: Vec<u32> = Vec::with_capacity(order.len());
+        let mut key_of = vec![0u32; order.len()];
+        for (key, &at) in order.iter().enumerate() {
+            key_of[at as usize] = key as u32;
+            match distinct[at as usize] {
+                Some(id) => sorted.push(id),
+                None => keys.column.push(&None),
+            }
+        }
+        self.push_terms(&sorted, is_pred, &mut keys.column)?;
+        for at in &mut keys.of_row {
+            *at = key_of[*at as usize];
+        }
+        Some(keys)
+    }
+
+    /// Append the terms `ids` (ascending, each once) name to `column`: the
+    /// dictionary's strings read in id order and cached nowhere, computed
+    /// terms from the query's own. `None` when cancelled.
+    pub(super) fn push_terms(
+        &self,
+        ids: &[u32],
+        is_pred: bool,
+        column: &mut KeyColumn,
+    ) -> Option<()> {
+        let (stored, computed) = ids.split_at(ids.partition_point(|&id| !is_synth(id)));
+        let literals = if is_pred {
+            stored.len()
+        } else {
+            stored.partition_point(|&id| id < LITERAL_FIRST_ID)
+        };
+        let first = if is_pred {
+            Space::Predicate
+        } else {
+            Space::Entity
+        };
+        let (firsts, rest) = stored.split_at(literals);
+        for (space, part) in [(first, firsts), (Space::Literal, rest)] {
+            for chunk in part.chunks(POLL) {
+                if self.cancelled() {
+                    return None;
+                }
+                // An id the dictionary has no term for sorts as unbound.
+                let mut pending = chunk.iter();
+                self.dict.visit_sorted(space, chunk, &mut |id, key| {
+                    for _ in pending.by_ref().take_while(|&&want| want != id) {
+                        column.push(&None);
+                    }
+                    column.push_dict_key(key);
+                });
+                for _ in pending {
+                    column.push(&None);
+                }
+            }
+        }
+        for chunk in computed.chunks(POLL) {
+            if self.cancelled() {
+                return None;
+            }
+            for &id in chunk {
+                column.push(&self.id_to_value_bulk(id, is_pred));
+            }
+        }
+        Some(())
+    }
 }
 
 #[cfg(test)]

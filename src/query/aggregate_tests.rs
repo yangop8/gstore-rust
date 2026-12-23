@@ -1396,3 +1396,86 @@ fn a_bulk_sort_caches_no_key_and_keeps_the_order() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("kv.wal"));
 }
+
+/// A sort computes a key only for the rows whose order still depends on it:
+/// a later key for the rows that tie on the earlier ones, and none for a
+/// group row that is behind the last one shown already. Counted by the
+/// values the query memoized over an out-of-core dictionary (a sort of
+/// fewer than `BULK_SORT_ROWS` rows memoizes each term it decodes).
+#[test]
+fn a_sort_computes_a_later_key_only_for_the_rows_that_tie() {
+    use crate::kvstore::{DiskDict, DiskStore};
+    struct Files(std::path::PathBuf);
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("kv.wal"));
+        }
+    }
+    let files =
+        Files(std::env::temp_dir().join(format!("gstore_sort_ties_{}.kv", std::process::id())));
+    drop(Files(files.0.clone()));
+    // 3,000 subjects with an own value each, two values shared by many, and
+    // `1 + i % 3` more objects.
+    let n = 3000;
+    let mut text = String::new();
+    for i in 0..n {
+        let s = format!("<http://ex/s{i}>");
+        text.push_str(&format!("{s} <http://ex/own> \"v{i}\" .\n"));
+        text.push_str(&format!("{s} <http://ex/half> \"h{}\" .\n", i % 2));
+        for j in 0..1 + i % 3 {
+            text.push_str(&format!("{s} <http://ex/many> <http://ex/m{j}> .\n"));
+        }
+    }
+    let ds = DiskStore::build_str(&files.0, 256, &text).unwrap();
+    let eager = ds.dictionary().unwrap();
+    let cases = [
+        // No two rows tie on the first key: the second one is not computed.
+        ("SELECT ?s WHERE { ?s :own ?v } ORDER BY ?v ?s", n),
+        // All do.
+        ("SELECT ?s WHERE { ?s :half ?v } ORDER BY ?v ?s", n + 2),
+        // The groups with three and with two objects fill the rows shown:
+        // the subjects of the others are not decoded (their count is).
+        (
+            "SELECT ?s (COUNT(?o) AS ?c) WHERE { ?s :many ?o . ?s :half ?h } \
+             GROUP BY ?s ORDER BY DESC(?c) ?s LIMIT 2000",
+            2 * n / 3 + 3,
+        ),
+    ];
+    for (q, decoded) in cases {
+        let q = parse(&format!("{PREFIX}{q}")).unwrap();
+        let eval = |dict: &Dictionary| {
+            let ev = Evaluator::new(dict, &ds);
+            let r = ev.evaluate(&q).unwrap();
+            let memoized = ev.memo.borrow().values.len();
+            (r, memoized)
+        };
+        let lazy = Dictionary::from_backing(std::sync::Arc::new(
+            DiskDict::open_shared(ds.shared_pager()).unwrap(),
+        ));
+        let (got, memoized) = eval(&lazy);
+        assert_eq!(got, eval(&eager).0, "{q:?}");
+        assert!(memoized <= decoded, "{memoized} for {decoded}: {q:?}");
+    }
+}
+
+/// A sort stops when the query is cancelled.
+#[test]
+fn a_cancelled_sort_reports_the_cancel() {
+    let (dict, store) = many_groups(50);
+    let q = parse(&format!(
+        "{PREFIX}SELECT ?s WHERE {{ ?s :p ?o }} ORDER BY ?o (STR(?s)) (BNODE())"
+    ));
+    let Query::Select(q) = q.unwrap() else {
+        panic!("not a SELECT")
+    };
+    let layout = VarLayout::build(&q.pattern);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ev = Evaluator::new(&dict, &store).with_cancel(Arc::clone(&cancel));
+    let mut solutions = ev.eval_pattern(&q.pattern, &layout);
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    for keys in 1..=3 {
+        let err = ev.sort_solutions(&mut solutions, usize::MAX, &q.order_by[..keys], &layout);
+        assert!(matches!(err, Err(GStoreError::Cancelled)), "{keys} keys");
+    }
+}

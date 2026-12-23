@@ -903,53 +903,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         order
     }
 
-    /// The grouping variable as a key of each of `groups`: the dictionary's
-    /// strings, read in id order and cached nowhere.
+    /// The grouping variable as a key of each of `groups`.
     fn term_keys(&self, gq: &GroupQuery, groups: &[Group]) -> Option<RowKeys> {
         let mut keys = RowKeys {
             of_row: vec![0; groups.len()],
             ..RowKeys::default()
         };
-        let order = Self::by_id(groups);
-        let id = |i: u32| groups[i as usize].key;
-        let is_pred = gq.glayout.is_pred[gq.col];
-        let entities = if is_pred {
-            order.len()
-        } else {
-            order.partition_point(|&i| id(i) < LITERAL_FIRST_ID)
-        };
-        let (first, rest) = order.split_at(entities);
-        let space = if is_pred {
-            Space::Predicate
-        } else {
-            Space::Entity
-        };
-        let mut ids: Vec<u32> = Vec::with_capacity(POLL);
-        for (space, part) in [(space, first), (Space::Literal, rest)] {
-            for chunk in part.chunks(POLL) {
-                if self.cancelled() {
-                    return None;
-                }
-                let base = keys.column.len() as u32;
-                for (j, &i) in chunk.iter().enumerate() {
-                    keys.of_row[i as usize] = base + j as u32;
-                }
-                ids.clear();
-                ids.extend(chunk.iter().map(|&i| id(i)));
-                // An id the dictionary has no term for sorts as unbound.
-                let mut pending = ids.iter();
-                let column = &mut keys.column;
-                self.dict.visit_sorted(space, &ids, &mut |id, key| {
-                    for _ in pending.by_ref().take_while(|&&want| want != id) {
-                        column.push(&None);
-                    }
-                    column.push_dict_key(key);
-                });
-                for _ in pending {
-                    column.push(&None);
-                }
-            }
+        let mut ids = Vec::with_capacity(groups.len());
+        for (key, i) in Self::by_id(groups).into_iter().enumerate() {
+            keys.of_row[i as usize] = key as u32;
+            ids.push(groups[i as usize].key);
         }
+        self.push_terms(&ids, gq.glayout.is_pred[gq.col], &mut keys.column)?;
         Some(keys)
     }
 

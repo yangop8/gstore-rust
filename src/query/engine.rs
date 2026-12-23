@@ -1707,7 +1707,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // query cache). Mirrors eval_select_solutions / the ASK path.
         self.check_cancel()?;
         if !c.order_by.is_empty() && !sorted {
-            self.sort_solutions(&mut solutions, &c.order_by, &layout);
+            self.sort_solutions(&mut solutions, usize::MAX, &c.order_by, &layout)?;
         }
         let offset = c.offset.unwrap_or(0);
         if offset > 0 {
@@ -2296,7 +2296,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // alias: sort the extended solutions, then project — a stable
                 // sort preserves the resulting order.
                 if !q.order_by.is_empty() {
-                    self.sort_solutions(&mut solutions, &q.order_by, &layout);
+                    self.sort_solutions(&mut solutions, usize::MAX, &q.order_by, &layout)?;
                 }
                 solutions
                     .iter()
@@ -2957,17 +2957,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.push_group_row(&mut grows, gb, &glayout);
             }
         }
-        let mut grows = self.finish_group_rows(grows, &order_by, &glayout);
         // In their final order, and without DISTINCT, only the first
         // OFFSET + LIMIT group rows can reach the result
         // (`apply_row_modifiers` skips OFFSET rows, then keeps LIMIT): the
-        // rest are not projected (K.9). With DISTINCT two group rows may
-        // project to the same row, so every one is.
-        if !q.distinct {
-            if let Some(limit) = q.limit {
-                grows.truncate(q.offset.unwrap_or(0).saturating_add(limit));
-            }
-        }
+        // rest are neither sorted nor projected (K.9). With DISTINCT two
+        // group rows may project to the same row, so every one is.
+        let cut = match q.limit {
+            Some(limit) if !q.distinct => q.offset.unwrap_or(0).saturating_add(limit),
+            _ => usize::MAX,
+        };
+        let mut grows = self.finish_group_rows(grows, cut, &order_by, &glayout)?;
+        grows.truncate(cut);
         Ok(grows
             .iter()
             .map(|gb| {
@@ -5583,7 +5583,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// [`id_to_value`](Self::id_to_value) for a one-off decode of many ids
-    /// (the keys of a big sort, see `aggregate`): the same value, but it
+    /// (computed terms among the keys of a big sort, see `key_order`, which
+    /// reads the dictionary's terms in one pass): the same value, but it
     /// only reads the query's [`IdMemo`], and an out-of-core dictionary
     /// does not cache the strings it reads for it
     /// ([`Dictionary::term_uncached`]). So such a decode keeps nothing per
@@ -10311,8 +10312,8 @@ mod builtin_tests {
     /// is bounded by bytes, not entries: a FILTER and an ORDER BY … LIMIT 1
     /// (the bounded heap) that decode more large literals than the budget
     /// holds answer right while the memo stays within `MEMO_MAX_BYTES`; the
-    /// sort of all 6,000 rows (a bulk sort, see `aggregate`) only reads it,
-    /// empty or full; over an in-memory dictionary nothing is memoized (its
+    /// sort of all 6,000 rows (a bulk sort, see `aggregate`) leaves it as it
+    /// is, empty or full; over an in-memory dictionary nothing is memoized (its
     /// strings are borrowed).
     #[test]
     fn id_memo_is_byte_bounded_and_out_of_core_only() {
@@ -10350,7 +10351,7 @@ mod builtin_tests {
         assert_eq!(rows(&ev, order), 1);
         let filled = memo(&ev);
         assert_eq!(rows(&ev, sort), n);
-        assert_eq!(memo(&ev), filled, "a bulk sort only reads the memo");
+        assert_eq!(memo(&ev), filled, "a bulk sort leaves the memo alone");
         {
             let m = ev.memo.borrow();
             assert!(

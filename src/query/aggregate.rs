@@ -66,23 +66,27 @@
 //! # `ORDER BY` keys computed once
 //!
 //! `sort_solutions` (the solutions of a query without grouping, and group
-//! rows) evaluates each row's keys once, row after row and key after key as
-//! before. A key that is a bare variable depends only on the variable's id:
-//! it is computed once per distinct id (a `KeyMemo`) and the distinct keys
-//! are ranked, so rows compare integer ranks; other keys are compared as
-//! values. The rows are then sorted by their keys and, last, their position
-//! — a total order, so an unstable sort gives exactly the stable sort's
-//! order.
+//! rows) computes each row's keys at most once and compares them a level at
+//! a time (`key_order`): a later key is computed for the rows that tie on
+//! the earlier ones only, and where the caller keeps the first rows alone
+//! (group rows under a LIMIT and without DISTINCT), not for a row that is
+//! behind them already. A key that is a bare variable depends only on the
+//! variable's id: it is computed once per distinct id of the level. Rows
+//! that tie on every key are ordered by their position, which gives exactly
+//! the stable sort's order. When a key has effects (`BNODE()`, see
+//! `order_key_is_pure`), the expressions are evaluated for every row, row
+//! after row and key after key, before anything is sorted. The sort polls
+//! the cancel flag.
 //!
 //! A sort of [`BULK_SORT_ROWS`] rows or more over an out-of-core dictionary
-//! decodes those per-id keys without caching what it reads: the dictionary
-//! does not admit the strings to its term cache
-//! ([`Dictionary::term_uncached`]) and the query's id memo is read but not
-//! filled. Such a sort decodes each distinct id once (its key is then kept
-//! in the `KeyMemo` while the sort runs), so caching its reads saved the
-//! sort nothing, while it left one small block per term in the cache,
-//! between the blocks the query frees: what fragmented the heap behind
-//! K.9's case B. The decoded value is the same, and so is the order.
+//! decodes those per-id keys in id order and without caching what it reads:
+//! the dictionary does not admit the strings to its term cache
+//! ([`Dictionary::visit_sorted`]) and the query's id memo is neither read
+//! nor filled. Such a sort decodes each distinct id once per key, so caching
+//! its reads saved the sort nothing, while it left one small block per term
+//! in the cache, between the blocks the query frees: what fragmented the
+//! heap behind K.9's case B. The decoded value is the same, and so is the
+//! order.
 //!
 //! The cost is a second read where the sorted rows are then written out
 //! with the key's column (a result that projects it): the result's strings
@@ -166,6 +170,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::ControlFlow;
 
+use super::key_order::{order_by_keys, order_ties, KeyColumn, RowKeys};
 use super::*;
 use crate::parser::sparql::RS_FUNCTIONS;
 use crate::query::value::{order_key_tuple, OrderKey};
@@ -183,6 +188,9 @@ const COUNT_POLL: u64 = 1024;
 /// From this many rows on, a sort over an out-of-core dictionary decodes
 /// its bare variables' keys without caching them (see the module docs).
 const BULK_SORT_ROWS: usize = 4096;
+
+/// How often (in rows) a sort polls the cancel flag.
+const SORT_POLL: usize = 1024;
 
 /// How many ids of each dictionary range an [`IdSet`] keeps in its bitmap
 /// (at most 32 MiB each); larger ones go to its hash set.
@@ -843,19 +851,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The key of `id` (unbound: `None`) in a memoized column: its
-    /// position in `memo`. `bulk`: decoded without caching (see the module
-    /// docs).
-    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool, bulk: bool) -> usize {
+    /// position in `memo`.
+    fn memo_key(&self, memo: &mut KeyMemo, id: Option<u32>, is_pred: bool) -> usize {
         if let Some(&i) = memo.index.get(&id) {
             return i;
         }
-        let value = id.and_then(|id| {
-            if bulk {
-                self.id_to_value_bulk(id, is_pred)
-            } else {
-                self.id_to_value(id, is_pred)
-            }
-        });
+        let value = id.and_then(|id| self.id_to_value(id, is_pred));
         let key = order_key_tuple(&value);
         let i = memo.keys.len();
         memo.keys.push(key);
@@ -863,95 +864,92 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         i
     }
 
-    /// Sort `solutions` by `order_by` (stable: ties keep their order), each
-    /// key computed once (see the module docs) — never inside the
-    /// comparator: re-evaluating there would cost `O(n log n)` evaluations
-    /// and, for a non-deterministic key such as `ORDER BY RAND()`, make the
-    /// comparator inconsistent, which the standard sorts may answer with a
-    /// panic.
+    /// Sort `solutions` by `order_by` (stable: ties keep their order) as far
+    /// as the first `cut` need it: the ones after them are the others, in no
+    /// particular order. Each key is computed at most once (see the module
+    /// docs) — never inside the comparator: re-evaluating there would cost
+    /// `O(n log n)` evaluations and, for a non-deterministic key such as
+    /// `ORDER BY RAND()`, make the comparator inconsistent, which the
+    /// standard sorts may answer with a panic.
     pub(super) fn sort_solutions(
         &self,
         solutions: &mut [Binding],
+        cut: usize,
         order_by: &[OrderCondition],
         layout: &VarLayout,
-    ) {
+    ) -> Result<()> {
         #[cfg(test)]
         if plain() {
-            return self.plain_sort_solutions(solutions, order_by, layout);
-        }
-        /// One key column: memo positions (ranks once sorted) or keys.
-        enum Col {
-            Memo(KeyMemo, Vec<usize>),
-            Keys(Vec<OrderKey>),
+            self.plain_sort_solutions(solutions, order_by, layout);
+            return Ok(());
         }
         let n = solutions.len();
-        let bulk = n >= BULK_SORT_ROWS && self.dict.is_disk_backed();
+        // (Rows of more than 16 bytes: 64 GiB of them.)
+        assert!(u32::try_from(n).is_ok(), "more than 2^32 rows to sort");
         let sources = key_sources(order_by, layout);
-        let mut cols: Vec<Col> = sources
-            .iter()
-            .map(|s| match s {
-                KeySource::Column { .. } => Col::Memo(KeyMemo::default(), Vec::with_capacity(n)),
-                KeySource::Expr(_) => Col::Keys(Vec::with_capacity(n)),
-            })
-            .collect();
-        // Row after row, key after key — the order the plain sort evaluated
-        // them in, which matters for a key with effects (`BNODE()`).
-        for b in solutions.iter() {
-            for (src, col) in sources.iter().zip(&mut cols) {
-                match (src, col) {
-                    (&KeySource::Column { col, is_pred }, Col::Memo(memo, at)) => {
-                        let id = b.get(col).copied().flatten();
-                        at.push(self.memo_key(memo, id, is_pred, bulk));
+        let mut rows: Vec<u32> = (0..n as u32).collect();
+        // Expressions with effects are evaluated for every row, row after
+        // row and key after key, which matters for `BNODE()`.
+        let mut computed: Vec<Option<KeyColumn>> = Vec::new();
+        if !order_by.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+            computed = sources
+                .iter()
+                .map(|s| matches!(s, KeySource::Expr(_)).then(KeyColumn::default))
+                .collect();
+            for (i, b) in solutions.iter().enumerate() {
+                if i.is_multiple_of(SORT_POLL) {
+                    self.check_cancel()?;
+                }
+                for (src, column) in sources.iter().zip(&mut computed) {
+                    if let (KeySource::Expr(e), Some(column)) = (src, column) {
+                        column.push(&self.eval_value(e, b, layout));
                     }
-                    (KeySource::Expr(e), Col::Keys(keys)) => {
-                        keys.push(order_key_tuple(&self.eval_value(e, b, layout)));
-                    }
-                    _ => unreachable!("a key column matches its source"),
                 }
             }
         }
-        // A memoized column's keys become dense ranks (equal keys, equal
-        // rank), so rows compare integers. Equal is what the sort's `cmp`
-        // says, as in the heaps: two NaN keys (`xsd:double`, `xsd:float`)
-        // compare equal but are not `==`.
-        for col in &mut cols {
-            if let Col::Memo(memo, at) = col {
-                let mut by_key: Vec<usize> = (0..memo.keys.len()).collect();
-                by_key.sort_unstable_by(|&a, &b| memo.keys[a].cmp(&memo.keys[b]));
-                let mut rank = vec![0usize; memo.keys.len()];
-                for w in 1..by_key.len() {
-                    let (prev, this) = (by_key[w - 1], by_key[w]);
-                    let differ = memo.keys[prev].cmp(&memo.keys[this]) != Ordering::Equal;
-                    rank[this] = rank[prev] + usize::from(differ);
+        let descending: Vec<bool> = order_by.iter().map(|o| o.descending).collect();
+        let stop = || self.cancelled();
+        let cached = n < BULK_SORT_ROWS && self.dict.is_disk_backed();
+        let runs = order_by_keys(&mut rows, cut, &descending, &stop, |level, tied| {
+            let solution = |&row: &u32| &solutions[row as usize];
+            if let Some(column) = computed.get_mut(level).and_then(Option::take) {
+                return Some(RowKeys {
+                    column,
+                    of_row: tied.to_vec(),
+                });
+            }
+            match sources[level] {
+                KeySource::Column { col, is_pred } => {
+                    let ids = tied.iter().map(|r| solution(r).get(col).copied().flatten());
+                    self.id_keys(ids, is_pred, cached)
                 }
-                for r in at.iter_mut() {
-                    *r = rank[*r];
+                KeySource::Expr(e) => {
+                    let mut keys = RowKeys::default();
+                    for (i, row) in tied.iter().enumerate() {
+                        if i.is_multiple_of(SORT_POLL) && self.cancelled() {
+                            return None;
+                        }
+                        keys.of_row.push(i as u32);
+                        keys.column.push(&self.eval_value(e, solution(row), layout));
+                    }
+                    Some(keys)
                 }
             }
-        }
-        let mut perm: Vec<usize> = (0..n).collect();
-        // Keys, then the position: a total order, so the unstable sort
-        // gives the stable sort's order.
-        perm.sort_unstable_by(|&a, &b| {
-            for (col, cond) in cols.iter().zip(order_by) {
-                let ord = match col {
-                    Col::Memo(_, rank) => rank[a].cmp(&rank[b]),
-                    Col::Keys(keys) => keys[a].cmp(&keys[b]),
-                };
-                let ord = if cond.descending { ord.reverse() } else { ord };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.cmp(&b)
         });
-        let sorted: Vec<Binding> = perm
+        let ordered =
+            runs.and_then(|runs| order_ties(&mut rows, cut, &runs, &stop, |&row| u64::from(row)));
+        if ordered.is_none() {
+            self.check_cancel()?;
+            return Err(GStoreError::Cancelled);
+        }
+        let sorted: Vec<Binding> = rows
             .iter()
-            .map(|&i| std::mem::take(&mut solutions[i]))
+            .map(|&row| std::mem::take(&mut solutions[row as usize]))
             .collect();
         for (slot, b) in solutions.iter_mut().zip(sorted) {
             *slot = b;
         }
+        Ok(())
     }
 
     // ---- group rows -------------------------------------------------------------
@@ -1027,18 +1025,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     pub(super) fn finish_group_rows(
         &self,
         rows: GroupRows<'_>,
+        cut: usize,
         order_by: &[OrderCondition],
         glayout: &VarLayout,
-    ) -> Vec<Binding> {
-        match rows {
+    ) -> Result<Vec<Binding>> {
+        Ok(match rows {
             GroupRows::All(mut all) => {
                 if !order_by.is_empty() {
-                    self.sort_solutions(&mut all, order_by, glayout);
+                    let cut = if self.topk.bounded_heap {
+                        cut
+                    } else {
+                        usize::MAX
+                    };
+                    self.sort_solutions(&mut all, cut, order_by, glayout)?;
                 }
                 all
             }
             GroupRows::Best(top) => top.into_rows(),
-        }
+        })
     }
 
     /// The `j`-th key of `row`, computed (or found in its memo).
@@ -1053,7 +1057,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let id = |col: usize| row.get(col).copied().flatten();
         match (&sources[j], memos) {
             (&KeySource::Column { col, is_pred }, Some(memos)) => {
-                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred, false))
+                Got::Memo(self.memo_key(&mut memos[j], id(col), is_pred))
             }
             (&KeySource::Column { col, is_pred }, None) => Got::Own(order_key_tuple(
                 &id(col).and_then(|id| self.id_to_value(id, is_pred)),
