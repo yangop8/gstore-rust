@@ -9211,9 +9211,10 @@ pub fn string_index_builds() -> u64 {
 }
 
 /// [`dictionary_string_index`] for a request with a cancel flag: a raised
-/// `cancel` stops the build — checked every 1,024 terms —
-/// with [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index
-/// would help (see there).
+/// `cancel` stops the build — checked every 1,024 terms, and every 1,024
+/// lists while the index is put together from them — with
+/// [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index would
+/// help (see there).
 pub fn dictionary_string_index_cancellable(
     dict: &Dictionary,
     cancel: Option<&AtomicBool>,
@@ -9225,10 +9226,11 @@ pub fn dictionary_string_index_cancellable(
     string_index::poll(cancel)?;
     // A candidates-only index (the FILTER checks every candidate): each form
     // is posted as it is computed, and no copy of it is kept.
-    let mut idx = StringIndex::candidates_only();
+    let mut postings = string_index::Postings::new();
     let mut ids: Vec<u32> = Vec::with_capacity(dict.entity_num() + dict.literal_num());
     let mut walked = 0usize;
     let mut stopped = None;
+    // Ascending ids over both spaces: the literals' follow the entities'.
     for space in [Space::Entity, Space::Literal] {
         // In memory: cannot fail.
         let _ = dict.for_each_term(space, space.first_id(), |id, s| {
@@ -9239,7 +9241,11 @@ pub fn dictionary_string_index_cancellable(
                     return ControlFlow::Break(());
                 }
             }
-            index_substring_forms(&mut idx, id, s);
+            let (canonical, raw) = substring_forms(s);
+            postings.post(id, &canonical);
+            if let Some(raw) = raw {
+                postings.post(id, &raw);
+            }
             ids.push(id);
             ControlFlow::Continue(())
         });
@@ -9247,9 +9253,8 @@ pub fn dictionary_string_index_cancellable(
             return Err(e);
         }
     }
+    let idx = postings.into_index(ids, || string_index::poll(cancel))?;
     string_index::poll(cancel)?;
-    idx.add_ids(ids);
-    idx.shrink();
     Ok(Some(Arc::new(idx)))
 }
 
@@ -9328,9 +9333,12 @@ fn index_substring_forms(idx: &mut StringIndex, id: u32, s: &str) {
 /// The strings a substring filter may compare for the term of dict key `s`:
 /// its value's canonical form (a bare `?v`), and — only when it differs —
 /// its own lexical form (`STR(?v)`; see [`dictionary_string_index`]).
-fn substring_forms(s: &str) -> (String, Option<String>) {
+fn substring_forms(s: &str) -> (Cow<'_, str>, Option<String>) {
+    if let Some(text) = written_out_text(s) {
+        return (Cow::Borrowed(text), None);
+    }
     let Some(t) = key_term(s) else {
-        return (s.to_string(), None);
+        return (Cow::Borrowed(s), None);
     };
     let canonical = Value::from_term(&t).lexical();
     let raw = match t {
@@ -9338,7 +9346,24 @@ fn substring_forms(s: &str) -> (String, Option<String>) {
         Term::Iri(v) | Term::Blank(v) => v,
     };
     let raw = (raw != canonical).then_some(raw);
-    (canonical, raw)
+    (Cow::Owned(canonical), raw)
+}
+
+/// The text of the term of dict key `s`, when the key holds it as it is and
+/// it is the canonical form too: an IRI, a blank node, a literal without a
+/// datatype and without escapes. That is nearly every term, and reading it
+/// takes no copy. `None` for the others.
+fn written_out_text(s: &str) -> Option<&str> {
+    if let Some(label) = s.strip_prefix("_:") {
+        return Some(label);
+    }
+    if let Some(iri) = s.strip_prefix('<') {
+        return iri.strip_suffix('>');
+    }
+    let body = s.strip_prefix('"')?;
+    let end = body.bytes().position(|b| matches!(b, b'"' | b'\\'))?;
+    let rest = &body[end..];
+    (rest == "\"" || rest.starts_with("\"@")).then(|| &body[..end])
 }
 
 /// Walk a `FILTER` expression collecting mandatory-substring constraints for
@@ -9594,6 +9619,55 @@ mod builtin_tests {
             out3.is_empty(),
             "unsound/unhelpful filters extract nothing: {out3:?}"
         );
+    }
+
+    /// Reading a term's text in its dictionary key is a shortcut: the forms
+    /// are those of the parsed term, for keys that are damaged, too.
+    #[test]
+    fn the_strings_indexed_for_a_key_are_those_of_its_term() {
+        let keys = [
+            "<http://e/a>",
+            "<>",
+            "<a>b>",
+            "<http://e/a",
+            "<",
+            "_:b0",
+            "_:",
+            "\"\"",
+            "\"plain é\"",
+            "\"a \\\"quoted\\\" one\"",
+            "\"back\\\\slash\"",
+            "\"x\"@en",
+            "\"x\"@",
+            "\"0012\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "\"x\"^^<http://e/dt>",
+            "\"x\"^^",
+            "\"x\"y",
+            "\"open",
+            "\"",
+            "",
+            "bare",
+        ];
+        let mut read = 0;
+        for key in keys {
+            let want = match key_term(key) {
+                None => (key.to_string(), None),
+                Some(t) => {
+                    let own = match &t {
+                        Term::Literal { value, .. } => value.clone(),
+                        Term::Iri(v) | Term::Blank(v) => v.clone(),
+                    };
+                    let canonical = Value::from_term(&t).lexical();
+                    let own = (own != canonical).then_some(own);
+                    (canonical, own)
+                }
+            };
+            let (canonical, own) = substring_forms(key);
+            assert_eq!((canonical.to_string(), own), want, "{key}");
+            read += usize::from(matches!(canonical, Cow::Borrowed(_)));
+        }
+        assert!(read >= 10, "{read} keys read in place");
     }
 
     /// Regression: `FILTER(STR())` reached `collect_substr_constraints`, which

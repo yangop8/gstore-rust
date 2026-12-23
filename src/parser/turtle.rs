@@ -30,6 +30,13 @@
 //! default): a longer one fails its statement once the reader has read that
 //! much of it, and the reader moves past it without holding the rest.
 //!
+//! A statement in the plainest form N-Triples has — absolute terms written
+//! out, no escape, no blank node, all on one line — is taken straight from
+//! the read buffer (`plain_statement`) instead of character by character:
+//! that is nearly every line of a dump. The general reader below stays the
+//! only definition of the language: the shortcut accepts a part of it, gives
+//! the same terms there, and consumes nothing of what it does not accept.
+//!
 //! # Errors and recovery
 //!
 //! A statement that does not parse is reported to the sink. A strict sink
@@ -69,6 +76,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::Path;
 
 use crate::error::{GStoreError, Result};
@@ -143,24 +151,23 @@ fn run<R: BufRead>(
     trig: bool,
     sink: &mut dyn StatementSink,
 ) -> Result<()> {
-    let mut p = Parser {
-        src: CharSource::new(reader),
-        prefixes: HashMap::new(),
-        base: None,
-        out: Vec::new(),
-        graph: None,
-        in_block: false,
-        skip_block: false,
-        trig,
-        labels,
-        depth: 0,
-        ctx: [None, None, None],
-        stmt_start: 0,
-        held: 0,
-        max_token: sink.max_token_bytes(),
-        bad_comment: None,
-    };
-    p.run(sink)
+    Parser::new(reader, labels, trig, sink.max_token_bytes()).run(sink)
+}
+
+/// [`parse_reader`] (`trig`: [`parse_reader_trig`]) with the shortcut for
+/// plain statements on or off, and how many statements it took and how many
+/// it was tried on: for the tests that compare the two.
+#[cfg(test)]
+pub(crate) fn parse_reader_counted<R: BufRead>(
+    reader: R,
+    trig: bool,
+    plain: bool,
+    sink: &mut dyn StatementSink,
+) -> (Result<()>, [usize; 2]) {
+    let mut p = Parser::new(reader, BlankLabeler::keep(), trig, sink.max_token_bytes());
+    p.plain = plain;
+    let result = p.run(sink);
+    (result, [p.plain_taken, p.plain_tried])
 }
 
 struct Parser<R> {
@@ -197,6 +204,20 @@ struct Parser<R> {
     /// whitespace: reported on its own, not charged to the statement around
     /// or after it (review parser#12).
     bad_comment: Option<usize>,
+    /// Take plain statements from the read buffer ([`plain_statement`]).
+    /// Always on; the tests compare the general reader alone.
+    plain: bool,
+    /// When to try (see [`Parser::take_plain`]): how many looks in vain the
+    /// plain statements so far have paid for, how many statements the last
+    /// pause between two tries lets pass, and how many of those are left.
+    plain_credit: u32,
+    plain_pause: u32,
+    plain_wait: u32,
+    /// How many statements were taken that way, and how many tries it took.
+    #[cfg(test)]
+    plain_taken: usize,
+    #[cfg(test)]
+    plain_tried: usize,
 }
 
 /// The `rdf:` namespace base (for collection `rdf:first`/`rest`/`nil`).
@@ -252,7 +273,226 @@ fn is_prefix_char(c: char) -> bool {
 /// Characters a `\`-escape may produce in a local name (`PN_LOCAL_ESC`).
 const LOCAL_ESCAPES: &str = "_~.-!$&'()*+,;=/?#@%";
 
+/// How many looks in vain one [`plain_statement`] taken pays for (see
+/// [`Parser::take_plain`]): taking it saves about four fifths of reading it,
+/// a look in vain costs up to a fifth.
+const PLAIN_PAYS: u32 = 4;
+
+/// The text between the `<` at `at` and its `>`: an IRI written without
+/// escapes, spaces or control characters.
+fn plain_iri(input: &[u8], at: usize) -> Option<Range<usize>> {
+    if *input.get(at)? != b'<' {
+        return None;
+    }
+    let start = at + 1;
+    let len = input[start..]
+        .iter()
+        .position(|&b| b <= b' ' || b == b'>' || b == b'\\')?;
+    (input[start + len] == b'>').then_some(start..start + len)
+}
+
+/// The text between the `"` at `at` and the closing one: a short string
+/// without escapes or line breaks. (An empty string and a further quote is
+/// the start of a long one.)
+fn plain_string(input: &[u8], at: usize) -> Option<Range<usize>> {
+    let start = at + 1;
+    let len = input[start..]
+        .iter()
+        .position(|&b| matches!(b, b'"' | b'\\' | b'\n' | b'\r'))?;
+    let end = start + len;
+    (input[end] == b'"' && (len > 0 || input.get(end + 1) != Some(&b'"'))).then_some(start..end)
+}
+
+/// The first position from `at` that holds neither a blank nor a tab.
+fn skip_blanks(input: &[u8], at: usize) -> usize {
+    let rest = input.get(at..).unwrap_or_default();
+    at + rest
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(rest.len())
+}
+
+/// The statement `input` starts with and its length (up to its `.`), if it
+/// is a plain N-Triples one:
+///
+/// ```text
+/// <iri> <iri> (<iri> | "text" | "text"@lang | "text"^^<iri>) .
+/// ```
+///
+/// with only blanks and tabs between the terms, no escape and no line break.
+/// `None` for everything else, valid or not — prefixed names, blank nodes,
+/// numbers, comments, invalid UTF-8, a language tag that is not one, a
+/// statement `input` does not hold to its end. That includes the character
+/// after the `.`, which the general reader looks at too: a digit makes the
+/// `.` part of a number, and one of several bytes may be cut off by the end
+/// of `input`. So the general reader decides (and words the error) wherever
+/// there is anything to decide.
+///
+/// The caller must have no base IRI in force. The terms are then the text
+/// between the delimiters, as [`Parser::parse_iriref`] and
+/// [`Parser::parse_literal`] build them; their size is below that of the
+/// text, which keeps the statement within its [`expansion_budget`].
+///
+/// The scan stops at the first byte that does not fit. It never looks
+/// further than the line it started on, and never past what the general
+/// reader has to read next anyway, so a document it accepts nothing of costs
+/// one look at the start of each statement.
+fn plain_statement(input: &[u8]) -> Option<(Quad, usize)> {
+    /// Where the object's parts are.
+    enum Object {
+        Iri(Range<usize>),
+        Literal {
+            value: Range<usize>,
+            datatype: Option<Range<usize>>,
+            lang: Option<Range<usize>>,
+        },
+    }
+    let subject = plain_iri(input, 0)?;
+    let predicate = plain_iri(input, skip_blanks(input, subject.end + 1))?;
+    let at = skip_blanks(input, predicate.end + 1);
+    let (object, end) = match *input.get(at)? {
+        b'<' => {
+            let iri = plain_iri(input, at)?;
+            let end = iri.end + 1;
+            (Object::Iri(iri), end)
+        }
+        b'"' => {
+            let value = plain_string(input, at)?;
+            let mut end = value.end + 1;
+            let (mut datatype, mut lang) = (None, None);
+            match *input.get(end)? {
+                b'@' => {
+                    let start = end + 1;
+                    let len = input[start..]
+                        .iter()
+                        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))?;
+                    end = start + len;
+                    lang = Some(start..end);
+                }
+                b'^' if input.get(end + 1) == Some(&b'^') => {
+                    let iri = plain_iri(input, end + 2)?;
+                    end = iri.end + 1;
+                    datatype = Some(iri);
+                }
+                _ => {}
+            }
+            let literal = Object::Literal {
+                value,
+                datatype,
+                lang,
+            };
+            (literal, end)
+        }
+        _ => return None,
+    };
+    let dot = skip_blanks(input, end);
+    let after = *input.get(dot + 1)?;
+    if input[dot] != b'.' || !after.is_ascii() || after.is_ascii_digit() {
+        return None;
+    }
+    // The delimiters are ASCII: they are boundaries of the text too.
+    let text = std::str::from_utf8(&input[..dot]).ok()?;
+    let owned = |part: Range<usize>| text[part].to_string();
+    let object = match object {
+        Object::Iri(iri) => Term::Iri(owned(iri)),
+        Object::Literal {
+            value,
+            datatype,
+            lang,
+        } => {
+            if let Some(tag) = &lang {
+                if !crate::model::term::is_valid_lang_tag(&text[tag.clone()]) {
+                    return None;
+                }
+            }
+            Term::Literal {
+                value: owned(value),
+                datatype: datatype.map(owned),
+                lang: lang.map(owned),
+            }
+        }
+    };
+    let quad = Quad::new(
+        Term::Iri(owned(subject)),
+        Term::Iri(owned(predicate)),
+        object,
+        None,
+    );
+    Some((quad, dot + 1))
+}
+
 impl<R: BufRead> Parser<R> {
+    fn new(reader: R, labels: BlankLabeler, trig: bool, max_token: usize) -> Parser<R> {
+        Parser {
+            src: CharSource::new(reader),
+            prefixes: HashMap::new(),
+            base: None,
+            out: Vec::new(),
+            graph: None,
+            in_block: false,
+            skip_block: false,
+            trig,
+            labels,
+            depth: 0,
+            ctx: [None, None, None],
+            stmt_start: 0,
+            held: 0,
+            max_token,
+            bad_comment: None,
+            plain: true,
+            plain_credit: PLAIN_PAYS,
+            plain_pause: 0,
+            plain_wait: 0,
+            #[cfg(test)]
+            plain_taken: 0,
+            #[cfg(test)]
+            plain_tried: 0,
+        }
+    }
+
+    /// Read a [`plain_statement`] into `out`, if the next statement is one
+    /// that the read buffer holds whole. `false`: nothing but white space
+    /// was consumed. No token of it can be longer than the statement, so the
+    /// scan is given no more than the most one token may take: a longer
+    /// statement is left to the general reader and its checks.
+    ///
+    /// Looks in vain must not cost more than plain statements save. So each
+    /// plain one pays for [`PLAIN_PAYS`] of them, at most 64 in store; with
+    /// none left the reader lets 1, 3, 7, … and at last 63 statements pass
+    /// between two looks, until it finds a plain one again. A document of
+    /// `;` lists, or one full of escapes, then pays next to nothing for a
+    /// shortcut it has no use for, and one that mixes both kinds of
+    /// statement still has its plain ones taken.
+    fn take_plain(&mut self) -> bool {
+        if !self.plain || self.in_block || self.base.is_some() {
+            return false;
+        }
+        if self.plain_wait > 0 {
+            self.plain_wait -= 1;
+            return false;
+        }
+        let taken = self.src.take_undecoded(|input| {
+            let (quad, len) = plain_statement(&input[..input.len().min(self.max_token)])?;
+            self.out.push(quad);
+            Some(len)
+        });
+        #[cfg(test)]
+        {
+            self.plain_tried += 1;
+            self.plain_taken += usize::from(taken);
+        }
+        if taken {
+            self.plain_credit = (self.plain_credit + PLAIN_PAYS).min(64);
+            self.plain_pause = 0;
+        } else if self.plain_credit > 0 {
+            self.plain_credit -= 1;
+        } else {
+            self.plain_pause = (self.plain_pause * 2 + 1).min(63);
+            self.plain_wait = self.plain_pause;
+        }
+        taken
+    }
+
     /// Drive the parse: one statement at a time into `sink`.
     fn run(&mut self, sink: &mut dyn StatementSink) -> Result<()> {
         loop {
@@ -262,6 +502,12 @@ impl<R: BufRead> Parser<R> {
             // The previous statement parsed (or was replayed): nothing of it
             // is needed any more.
             self.src.drop_recording();
+            if self.take_plain() {
+                sink.at_line(self.src.line());
+                sink.statement(&mut self.out)?;
+                self.out.clear();
+                continue;
+            }
             let item = self.next_item();
             if let Some(e) = self.src.take_io_error() {
                 return Err(e.into());

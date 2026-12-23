@@ -192,8 +192,9 @@ fn save_at_home_is_a_commit_point_and_checkpoint_flushes() {
 }
 
 /// RocksDB is opened with a bounded number of open files (`[storage]
-/// rocksdb_max_open_files`, default 4096), a few old info logs and a bound
-/// on the write-ahead logs: the options file RocksDB writes records them.
+/// rocksdb_max_open_files`, default 4096), a few old info logs, a bound on
+/// the write-ahead logs, and without telling the kernel not to read ahead in
+/// table files: the options file RocksDB writes records them.
 #[test]
 fn rocksdb_opens_with_bounded_files_and_logs() {
     let tmp = TempDir::new("options");
@@ -208,6 +209,7 @@ fn rocksdb_opens_with_bounded_files_and_logs() {
         "max_open_files=4096",
         "keep_log_file_num=4",
         "max_total_wal_size=268435456",
+        "advise_random_on_open=false",
     ] {
         assert!(
             options.lines().any(|l| l.trim() == want),
