@@ -49,9 +49,10 @@
 //! group of conjuncts starts with. Never into a right side, where a missing
 //! row could turn a match into a non-match, nor into EXISTS, a sub-SELECT or
 //! a property path. In a BGP it is checked at the step (bushy plan: the node
-//! of the streamed path) that binds the variable — unless that is the last
-//! step of several and nothing above the BGP is left to do: the heap refuses
-//! the row as cheaply.
+//! of the streamed path) that binds the variable, after the FILTER conjuncts
+//! pushed there, so that a row they drop needs no key — unless that is the
+//! last step of several and nothing above the BGP is left to do: the heap
+//! refuses the row as cheaply.
 //!
 //! # What a dropped row no longer does
 //!
@@ -79,8 +80,9 @@
 //!
 //! Without the bound, a key is computed for the rows that reach the heap
 //! only. When the steps after the check lose most of the rows, the check
-//! computes it for many more — no loss for a variable's value, which costs
-//! about what the next step's look-up does, but an expression (a `REPLACE`,
+//! computes it for many more. For a variable's value that is one look into
+//! the dictionary per row, about what the next step's look-up costs, which a
+//! dropped row saves: less work or a little more. An expression (a `REPLACE`,
 //! say) can cost any multiple of that. So a key that is one is not checked
 //! when, by the time the heap was full, more than [`PASSED_PER_ARRIVAL`]
 //! rows had passed the check's place for each that reached the heap.
@@ -94,7 +96,7 @@ use std::cmp::Ordering;
 
 use super::topk::BgpPlan;
 use super::*;
-use crate::query::value::{order_key_tuple, OrderKey};
+use crate::query::value::{order_key_text, order_key_tuple, OrdF64, OrderKey};
 
 /// How many values a [`KeyBound`] remembers its verdict for.
 const SEEN_MAX: usize = 1 << 16;
@@ -176,9 +178,10 @@ impl<'q> HeapBound<'q> {
         }
     }
 
-    /// Whether a first key `key` is strictly worse than `worst`. (`Ord`, not
-    /// `==`: a NaN key equals itself only there.)
-    fn excludes(&self, key: &OrderKey, worst: &OrderKey) -> bool {
+    /// Whether a first key `key` ([`OrderKey`], or the parts of one that
+    /// decide) is strictly worse than `worst`. (`Ord`, not `==`: a NaN key
+    /// equals itself only there.)
+    fn excludes<K: Ord>(&self, key: &K, worst: &K) -> bool {
         let beyond = if self.key.descending {
             Ordering::Less
         } else {
@@ -531,13 +534,38 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return false;
         }
         let remember = keys.len() + gone.len() < SEEN_MAX;
-        let key = self.first_key(bound, id, !remember);
-        let within = !bound.heap.excludes(&key, worst);
+        let string = if !bound.is_value() || is_synth(id) {
+            None
+        } else if remember {
+            self.lookup_key(id, false)
+        } else {
+            self.dict.term_uncached(id)
+        };
+        let (key, within) = match string.as_deref().map(|s| (s, order_key_text(s))) {
+            // Most values are dropped, most often for their text: it is
+            // compared where the dictionary has it. (The number and the
+            // integer of such a key are 0, also in a worst key of its group.)
+            Some((_, Some((group, text)))) => {
+                let within = !bound
+                    .heap
+                    .excludes(&(group, text), &(worst.0, worst.3.as_str()));
+                let key = (within && remember).then(|| (group, OrdF64(0.0), 0, text.to_owned()));
+                (key, within)
+            }
+            other => {
+                let key = match other {
+                    Some((s, _)) => order_key_tuple(&Value::from_dict_key(s)),
+                    None => self.first_key(bound, id),
+                };
+                let within = !bound.heap.excludes(&key, worst);
+                (remember.then_some(key), within)
+            }
+        };
         if !within {
             if remember || (gone.len() < GONE_MAX_DISK && self.dict.is_disk_backed()) {
                 gone.insert(id);
             }
-        } else if remember && *text + key.3.len() <= SEEN_MAX_TEXT {
+        } else if let Some(key) = key.filter(|k| *text + k.3.len() <= SEEN_MAX_TEXT) {
             *text += key.3.len();
             keys.insert(id, key);
         }
@@ -545,14 +573,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The first `ORDER BY` key of a row with value `id`, as the heap computes
-    /// it. `bulk`: decoded without caching.
-    fn first_key(&self, bound: &KeyBound<'_>, id: u32, bulk: bool) -> OrderKey {
+    /// it.
+    fn first_key(&self, bound: &KeyBound<'_>, id: u32) -> OrderKey {
         if bound.is_value() {
-            return order_key_tuple(&if bulk {
-                self.id_to_value_bulk(id, false)
-            } else {
-                self.id_to_value(id, false)
-            });
+            return order_key_tuple(&self.id_to_value(id, false));
         }
         let (expr, layout) = (&bound.heap.key.expr, bound.heap.layout);
         let mut row = Binding::unbound(layout.len());

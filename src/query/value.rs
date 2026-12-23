@@ -741,6 +741,22 @@ pub(crate) fn order_key_tuple(v: &Option<Value>) -> OrderKey {
     }
 }
 
+/// The group and the text of the [`OrderKey`] of the term the dictionary key
+/// `key` names, as a slice of it: for an IRI, a blank node and a string
+/// without a datatype, whose number and integer are 0. `None` for any other.
+pub(crate) fn order_key_text(key: &str) -> Option<(u8, &str)> {
+    match KeyParts::of(key)? {
+        KeyParts::Blank(label) => Some((1, label)),
+        KeyParts::Iri(iri) => Some((2, iri)),
+        KeyParts::Literal {
+            value,
+            datatype: None,
+            ..
+        } => Some((5, value)),
+        KeyParts::Literal { .. } => None,
+    }
+}
+
 /// A wrapper giving `f64` a total order (NaN sorts last) for `ORDER BY` keys.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrdF64(pub f64);
@@ -1446,6 +1462,24 @@ mod tests {
                 "{more}"
             );
         }
+    }
+
+    #[test]
+    fn the_text_of_a_dictionary_key_is_that_of_its_order_key() {
+        let mut texts = 0;
+        for t in every_form() {
+            let key = t.dict_key();
+            for n in 0..=key.len() {
+                for cut in [key.get(..n), key.get(n..)].into_iter().flatten() {
+                    if let Some((group, text)) = order_key_text(cut) {
+                        let expected = order_key_tuple(&Value::from_dict_key(cut));
+                        assert_eq!((group, OrdF64(0.0), 0, text.to_owned()), expected, "{cut}");
+                        texts += usize::from(cut == key);
+                    }
+                }
+            }
+        }
+        assert!(texts > 100, "{texts}");
     }
 
     #[test]
