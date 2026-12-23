@@ -175,6 +175,24 @@ fn parts_read_side_by_side_are_the_database_stored() {
     }
 }
 
+/// Threads that read one page cache would wait for each other: a store that no
+/// second reader finds in its file is read by the opening thread alone.
+#[test]
+fn a_store_with_uncommitted_pages_is_read_by_one_thread() {
+    let tmp = TempDir::new("uncommitted");
+    let dir = build(&tmp.0, 300, 300);
+    let threads = LoadThreads::new(4);
+    let mut ds = store_of(&dir).unwrap();
+    let new = ("<http://ex/new>", "<http://ex/p1>", "\"new\"");
+    assert!(ds.insert_keys(new.0, new.1, new.2, true).unwrap());
+    let counts = (ds.triple_count(), ds.quad_count());
+    let db = Database::load_disk_materialize(&dir, ds, &threads, 0).unwrap();
+    assert_eq!(threads.started.load(Ordering::Relaxed), 0);
+    let quads: u64 = db.named.values().map(|st| st.triple_count()).sum();
+    assert_eq!((db.stats().triple_num, quads), counts);
+    assert!(db.dict.literal_id(new.2).is_some());
+}
+
 /// Copies of one database that a test damages.
 struct Damaged {
     whole: PathBuf,

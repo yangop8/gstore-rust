@@ -1361,18 +1361,16 @@ impl Database {
         let terms: u64 = terms.iter().map(|&n| steps(n as u64)).sum();
         let (terms, triples) = (2 * terms, steps(ds.triple_count()));
         let quads = steps(ds.quad_count());
-        // Side by side, each part reads the file through a cache of its own.
-        let shared = worth_sharing(&[terms, triples, quads], side_by_side_from);
-        let reader = |size: u64| {
-            if shared && size > 0 {
-                ds.second_reader(&dir.join(KV_FILE))
-            } else {
-                None
-            }
+        // Side by side, each part reads the file through a cache of its own; a
+        // file that cannot be opened once more is read by this thread alone.
+        let reader = || ds.second_reader(&dir.join(KV_FILE));
+        let readers = if worth_sharing(&[terms, triples, quads], side_by_side_from) {
+            reader().zip(reader())
+        } else {
+            None
         };
-        let readers = (reader(terms), reader(quads));
-        let for_terms = readers.0.as_ref().unwrap_or(&ds);
-        let for_quads = readers.1.as_ref().unwrap_or(&ds);
+        let (for_terms, for_quads) = readers.as_ref().map_or((&ds, &ds), |(t, q)| (t, q));
+        let from = readers.as_ref().map_or(u64::MAX, |_| side_by_side_from);
         let (mut dict, mut store, mut named) = (None, None, None);
         let parts: [Part; 3] = [
             // `DiskStore::dictionary` keeps every id as stored (a freed id is a
@@ -1388,7 +1386,7 @@ impl Database {
                 Box::new(|| named = Some(for_quads.named_to_memory())),
             ),
         ];
-        threads.run_if_long(parts.into(), side_by_side_from);
+        threads.run_if_long(parts.into(), from);
         drop(readers);
         // Of several unreadable parts the first in this order is reported,
         // whichever failed first.
