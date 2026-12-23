@@ -18,9 +18,14 @@ pub(super) const LIST_CACHE_MIN_LEN: usize = 2048;
 // where `for_each_committed_triple` looks the list up.
 const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
 
-/// The byte budget of the [`ListCache`] (entries are charged 4 or 8 bytes
-/// each, plus [`LIST_ENTRY_OVERHEAD`]).
+/// The byte budget of the posting lists in the [`ListCache`] (charged 4 or 8
+/// bytes an entry, and [`LIST_ENTRY_OVERHEAD`] a list).
 pub(super) const LIST_CACHE_BYTES: usize = 32 << 20;
+
+/// The byte budget of the sets of entities, beside that of the lists: a query
+/// whose lists just fit must not read one of them again each time for the
+/// sake of the sets it also uses.
+pub(super) const SET_CACHE_BYTES: usize = 16 << 20;
 
 /// Bytes charged per cached list on top of its entries: its key, twice, and
 /// its place in the map.
@@ -81,12 +86,66 @@ impl<T: Copy> Listed<T> {
     }
 }
 
-/// A cached list and its place in [`ListCache::order`].
-struct Entry {
-    list: CachedList,
-    /// What it saves whoever asks for it, per byte ([`worth`]).
-    worth: u64,
-    place: (u64, u64),
+/// Lists that share a budget: what was asked for least recently makes room
+/// for another.
+struct Shelf {
+    budget: usize,
+    bytes: usize,
+    /// Counts the times a list was asked for, or added.
+    asked: u64,
+    /// The keys by when that last was; the first is the next to go.
+    order: BTreeMap<u64, ListKey>,
+    /// The lists, with their places in `order`.
+    lists: HashMap<ListKey, (CachedList, u64)>,
+}
+
+impl Shelf {
+    fn new(budget: usize) -> Shelf {
+        Shelf {
+            budget,
+            bytes: 0,
+            asked: 0,
+            order: BTreeMap::new(),
+            lists: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: ListKey) -> Option<CachedList> {
+        let (list, place) = self.lists.get_mut(&key)?;
+        // (The list asked for last has its place already.)
+        if *place != self.asked {
+            self.order.remove(place);
+            self.asked += 1;
+            *place = self.asked;
+            self.order.insert(*place, key);
+        }
+        Some(list.clone())
+    }
+
+    /// `false`: it is here already, or longer than the budget.
+    fn put(&mut self, key: ListKey, list: CachedList) -> bool {
+        let bytes = list.bytes();
+        if bytes > self.budget || self.lists.contains_key(&key) {
+            return false;
+        }
+        while self.bytes + bytes > self.budget {
+            let Some((_, old)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((gone, _)) = self.lists.remove(&old) {
+                self.bytes -= gone.bytes();
+            }
+        }
+        self.asked += 1;
+        self.bytes += bytes;
+        self.order.insert(self.asked, key);
+        self.lists.insert(key, (list, self.asked));
+        true
+    }
+
+    fn clear(&mut self) {
+        *self = Shelf::new(self.budget);
+    }
 }
 
 /// The long posting lists of the committed store (a class's members, a
@@ -97,36 +156,27 @@ struct Entry {
 /// is cheap). An answer from the cache is the very list the decode gave, so
 /// results and their order do not change.
 ///
-/// Bounded by [`LIST_CACHE_BYTES`]. To make room it drops what saves the
-/// least work for the bytes it takes, and among equals what was asked for
-/// least recently; but whatever has not been asked for while others were
-/// dropped loses rank to what is new or in use, however much it would save
-/// ("greedy dual size").
-/// So a set of a few entities that took whole predicates to find is not
-/// given up for a pair list of megabytes that is read again in no time, and
-/// queries that want more lists than there is room for do not take turns in
-/// pushing out everything.
-#[derive(Default)]
+/// Bounded by [`LIST_CACHE_BYTES`] for the lists and [`SET_CACHE_BYTES`] for
+/// the sets; what was asked for least recently goes first. (Not what is the
+/// cheapest to read again: once a set is kept, the dear lists it was made of
+/// are out of use, and would hold their places against the pair lists its
+/// query goes on to read.)
 pub(super) struct ListCache {
     epoch: u64,
-    bytes: usize,
-    /// The keys by rank — the worth of the entry above that of what had been
-    /// dropped when it was last asked for — and then by when that was. The
-    /// first is the next to go.
-    order: BTreeMap<(u64, u64), ListKey>,
-    /// The rank of what was dropped last.
-    floor: u64,
-    /// Counts the times an entry got its place.
-    placed: u64,
-    lists: HashMap<ListKey, Entry>,
+    lists: Shelf,
+    sets: Shelf,
     accounts: ListAccounts,
 }
 
-/// What an entry of `bytes` bytes that took `cost` to make (see
-/// [`list_account`](crate::store::list_account)) is worth per KiB: something,
-/// or what is out of use would never lose rank.
-fn worth(cost: u64, bytes: usize) -> u64 {
-    (cost.saturating_mul(1024) / (bytes as u64).max(1)).max(1)
+impl Default for ListCache {
+    fn default() -> ListCache {
+        ListCache {
+            epoch: 0,
+            lists: Shelf::new(LIST_CACHE_BYTES),
+            sets: Shelf::new(SET_CACHE_BYTES),
+            accounts: ListAccounts::default(),
+        }
+    }
 }
 
 /// The pair list of `pred`, `pairs` long, as [`ListCache`]'s store reads it.
@@ -141,52 +191,35 @@ pub(super) fn pair_list(pred: PredId, pairs: u64) -> PairList {
 }
 
 impl ListCache {
+    /// Where the list of `key` is kept.
+    fn shelf(&mut self, key: &ListKey) -> &mut Shelf {
+        match key {
+            ListKey::Entities(_) => &mut self.sets,
+            _ => &mut self.lists,
+        }
+    }
+
     /// The cached list of `key` at `epoch` (emptying a cache of an older one).
     pub(super) fn get(&mut self, epoch: u64, key: ListKey) -> Option<CachedList> {
         if self.epoch != epoch {
             self.clear(epoch);
             return None;
         }
-        let entry = self.lists.get_mut(&key)?;
-        // (The entry placed last has its place already.)
-        if entry.place.1 != self.placed {
-            self.order.remove(&entry.place);
-            self.placed += 1;
-            entry.place = (self.floor.saturating_add(entry.worth), self.placed);
-            self.order.insert(entry.place, key);
-        }
-        Some(entry.list.clone())
+        self.shelf(&key).get(key)
     }
 
-    /// Keep `list`, which took `cost` to make (in the unit of
-    /// [`list_account`](crate::store::list_account)).
-    pub(super) fn put(&mut self, epoch: u64, key: ListKey, list: CachedList, cost: u64) {
+    /// Keep `list`, if there is room for it.
+    pub(super) fn put(&mut self, epoch: u64, key: ListKey, list: CachedList) {
         if self.epoch != epoch {
             self.clear(epoch);
         }
-        let bytes = list.bytes();
-        if bytes > LIST_CACHE_BYTES || self.lists.contains_key(&key) {
-            return;
-        }
-        while self.bytes + bytes > LIST_CACHE_BYTES {
-            let Some(((rank, _), old)) = self.order.pop_first() else {
-                break;
-            };
-            self.floor = rank;
-            if let Some(gone) = self.lists.remove(&old) {
-                self.bytes -= gone.list.bytes();
-            }
-        }
-        if let (ListKey::SoByP(pred), CachedList::Pairs(pairs)) = (key, &list) {
-            let first = pairs.first().map_or(0, |x| x.0);
+        let first = match &list {
+            CachedList::Pairs(pairs) => pairs.first().map_or(0, |x| x.0),
+            _ => 0,
+        };
+        if let (true, ListKey::SoByP(pred)) = (self.shelf(&key).put(key, list), key) {
             self.accounts.read(epoch, pred, first, true);
         }
-        let worth = worth(cost, bytes);
-        self.placed += 1;
-        let place = (self.floor.saturating_add(worth), self.placed);
-        self.bytes += bytes;
-        self.order.insert(place, key);
-        self.lists.insert(key, Entry { list, worth, place });
     }
 
     /// What the pair list of `pred`, `pairs` long, costs a reader at `epoch`
@@ -197,7 +230,7 @@ impl ListCache {
         if self.epoch != epoch {
             self.clear(epoch);
         }
-        if self.lists.contains_key(&ListKey::SoByP(pred)) {
+        if self.lists.lists.contains_key(&ListKey::SoByP(pred)) {
             return 0;
         }
         self.accounts.price(epoch, &pair_list(pred, pairs))
@@ -211,15 +244,13 @@ impl ListCache {
     /// How many lists it holds.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.lists.len()
+        self.lists.lists.len() + self.sets.lists.len()
     }
 
     pub(super) fn clear(&mut self, epoch: u64) {
         self.epoch = epoch;
-        self.bytes = 0;
-        self.floor = 0;
-        self.order.clear();
         self.lists.clear();
+        self.sets.clear();
     }
 }
 
@@ -228,23 +259,24 @@ mod tests {
     use super::*;
     use crate::signature::EdgeDir;
 
-    /// A cache at epoch 0, a pair list three of which fill it, and its cost.
-    fn third() -> (ListCache, CachedList, u64) {
-        let n = LIST_CACHE_BYTES / 4 / 8;
-        let list = CachedList::Pairs(vec![(1, 1); n].into());
-        (ListCache::default(), list, n as u64 * PAIR_READ_COST)
+    /// A cache at epoch 0, and a pair list three of which fill it.
+    fn third() -> (ListCache, CachedList) {
+        let list = CachedList::Pairs(vec![(1, 1); LIST_CACHE_BYTES / 4 / 8].into());
+        (ListCache::default(), list)
     }
 
     /// Asks for `key`, and has it read again when it is not held.
-    fn ask(cache: &mut ListCache, key: ListKey, list: &CachedList, cost: u64) -> bool {
+    fn ask(cache: &mut ListCache, key: ListKey, list: &CachedList) -> bool {
         let held = cache.get(0, key).is_some();
         if !held {
-            cache.put(0, key, list.clone(), cost);
+            cache.put(0, key, list.clone());
         }
-        let bytes: usize = cache.lists.values().map(|e| e.list.bytes()).sum();
-        assert_eq!(cache.bytes, bytes);
-        assert!(bytes <= LIST_CACHE_BYTES);
-        assert_eq!(cache.order.len(), cache.lists.len());
+        for shelf in [&cache.lists, &cache.sets] {
+            let bytes: usize = shelf.lists.values().map(|(list, _)| list.bytes()).sum();
+            assert_eq!(shelf.bytes, bytes);
+            assert!(bytes <= shelf.budget);
+            assert_eq!(shelf.order.len(), shelf.lists.len());
+        }
         held
     }
 
@@ -254,61 +286,81 @@ mod tests {
         ListKey::Entities(bits)
     }
 
-    /// Queries that take turns over more pair lists than there is room for
-    /// do not push out the small sets they also ask for, which took as much
-    /// to make as the longest of those lists.
+    /// The sets of a query do not cost its lists their place, nor the other
+    /// way round; and the sets have a bound, too.
     #[test]
-    fn long_lists_do_not_push_out_small_sets_in_use() {
-        let (mut cache, list, cost) = third();
-        let set = CachedList::Set(Arc::new(vec![1, 2, 3]));
-        for round in 0..10 {
-            for pred in 0..6 {
-                ask(&mut cache, ListKey::SoByP(pred), &list, cost);
-                let held = ask(&mut cache, set_key(pred), &set, cost);
-                assert_eq!(held, round > 0, "round {round}, set {pred}");
+    fn lists_and_sets_have_room_of_their_own() {
+        let (mut cache, list) = third();
+        let half = CachedList::Set(Arc::new(vec![1; SET_CACHE_BYTES / 2 / 4 - 200]));
+        for round in 0..3 {
+            for i in 0..3 {
+                assert_eq!(ask(&mut cache, ListKey::SoByP(i), &list), round > 0);
+                let held = ask(&mut cache, set_key(i % 2), &half);
+                assert_eq!(held, round > 0 || i == 2);
+            }
+        }
+        assert!(!ask(&mut cache, set_key(2), &half));
+        assert_eq!((cache.lists.lists.len(), cache.sets.lists.len()), (3, 2));
+        let more = CachedList::Set(Arc::new(vec![1; SET_CACHE_BYTES / 4]));
+        for _ in 0..2 {
+            assert!(!ask(&mut cache, set_key(3), &more));
+        }
+        assert_eq!(cache.sets.lists.len(), 2);
+    }
+
+    /// The list that is not asked for goes first, not the one that was read
+    /// first.
+    #[test]
+    fn a_list_in_use_outlives_one_that_is_not() {
+        let (mut cache, list) = third();
+        let used = ListKey::SoByP(100);
+        ask(&mut cache, used, &list);
+        for pred in 0..20 {
+            ask(&mut cache, ListKey::SoByP(pred), &list);
+            assert!(ask(&mut cache, used, &list), "after {pred}");
+        }
+    }
+
+    /// A query makes a set of the subjects of two predicates, which it does
+    /// not ask for again, and then reads their pair lists, which just fit:
+    /// from the second time on it reads nothing.
+    #[test]
+    fn what_a_set_was_made_of_makes_room() {
+        let mut cache = ListCache::default();
+        let set = CachedList::Set(Arc::new(vec![1; 1 << 19]));
+        let subjects = CachedList::Ids(vec![1; 1 << 20].into());
+        let pairs = |len: usize| CachedList::Pairs(vec![(1, 1); len].into());
+        let (short, long) = (pairs(7 << 17), pairs(3 << 20));
+        for round in 0..3 {
+            if !ask(&mut cache, set_key(1), &set) {
+                assert_eq!(round, 0);
+                for p in [1, 2] {
+                    ask(&mut cache, ListKey::SubsByP(p), &subjects);
+                }
+            }
+            for (p, list) in [(1, &short), (2, &long)] {
+                let held = ask(&mut cache, ListKey::SoByP(p), list);
+                assert_eq!(held, round > 0, "round {round}, list {p}");
             }
         }
     }
 
-    /// Of lists worth the same, one that is not asked for goes first, not the
-    /// one that was read first.
-    #[test]
-    fn a_list_in_use_outlives_one_that_is_not() {
-        let (mut cache, list, cost) = third();
-        let used = ListKey::SoByP(100);
-        ask(&mut cache, used, &list, cost);
-        for pred in 0..20 {
-            ask(&mut cache, ListKey::SoByP(pred), &list, cost);
-            assert!(ask(&mut cache, used, &list, cost), "after {pred}");
-        }
-    }
-
-    /// Whatever a list would save, nobody asks for it any more: it makes room
-    /// in the end.
-    #[test]
-    fn a_list_out_of_use_goes_in_the_end() {
-        let (mut cache, list, cost) = third();
-        let dear = ListKey::SoByP(100);
-        ask(&mut cache, dear, &list, 50 * cost);
-        let gone = (0..1000).find(|&pred| {
-            ask(&mut cache, ListKey::SoByP(pred), &list, cost);
-            !cache.lists.contains_key(&dear)
-        });
-        assert!(gone.is_some_and(|n| n > 50), "{gone:?}");
-    }
-
-    /// A store that changed holds nothing, and ranks begin anew.
+    /// A store that changed holds nothing.
     #[test]
     fn a_new_epoch_empties_the_cache() {
-        let (mut cache, list, cost) = third();
+        let (mut cache, list) = third();
         for pred in 0..9 {
-            ask(&mut cache, ListKey::SoByP(pred), &list, cost);
+            ask(&mut cache, ListKey::SoByP(pred), &list);
         }
-        assert!(cache.floor > 0 && cache.len() > 0);
+        ask(&mut cache, set_key(1), &CachedList::Set(Arc::default()));
+        assert_eq!(cache.len(), 4);
         assert!(cache.get(1, ListKey::SoByP(8)).is_none());
-        assert_eq!((cache.floor, cache.len(), cache.bytes), (0, 0, 0));
-        assert!(cache.order.is_empty());
-        cache.put(2, ListKey::SoByP(8), list, cost);
+        assert_eq!(
+            (cache.len(), cache.lists.bytes, cache.sets.bytes),
+            (0, 0, 0)
+        );
+        assert!(cache.lists.order.is_empty() && cache.sets.order.is_empty());
+        cache.put(2, ListKey::SoByP(8), list);
         assert!(cache.get(2, ListKey::SoByP(8)).is_some());
         assert_eq!(cache.price(2, 8, 5000), 0);
     }

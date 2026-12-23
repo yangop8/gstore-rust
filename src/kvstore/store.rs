@@ -328,10 +328,6 @@ const SPO_WALK_SCORE_ON: u32 = 48;
 /// of its own.
 pub(crate) const PAIR_READ_COST: u64 = 20;
 
-/// What an entry of a range of an index costs that is read as it stands, in
-/// the same unit.
-pub(crate) const ENTRY_READ_COST: u64 = 4;
-
 /// What [`DiskStore::try_walk_so_by_p`] spends, in the same unit (measured
 /// against the read of a list whose pages are cached): a search of the tree
 /// for a subject; a step to one in the leaf at hand; and a pair.

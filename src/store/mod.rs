@@ -402,17 +402,15 @@ pub trait TripleSource {
     }
     /// The entities with every predicate bit of `bits` — a query's seed, see
     /// [`vs_policy`](crate::query::vs_policy) — which `list` makes from the
-    /// lists of this store, reading about `price` entries of them. Those may
-    /// be whole predicates, so a store that knows when its contents change
-    /// may keep the set, and lend it until then without calling `list`. The
-    /// default calls it.
+    /// lists of this store. Those may be whole predicates, so a store that
+    /// knows when its contents change may keep the set, and lend it until
+    /// then without calling `list`. The default calls it.
     fn listed_entities(
         &self,
         bits: &Signature,
-        price: u64,
         list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
     ) -> Arc<Vec<EntityLiteralId>> {
-        let _ = (bits, price);
+        let _ = bits;
         Arc::new(list())
     }
     /// The subjects of `pred` with the number of its triples each, from an
@@ -760,7 +758,6 @@ impl TripleSource for TripleStore {
     fn listed_entities(
         &self,
         bits: &Signature,
-        _price: u64,
         list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
     ) -> Arc<Vec<EntityLiteralId>> {
         if let Some(set) = self.data.entity_sets.get(bits) {
@@ -2398,7 +2395,7 @@ mod tests {
         // The subjects of `p`, and whether they were listed again.
         let ask = |s: &TripleStore, p: PredId| {
             let mut made = false;
-            let set = s.listed_entities(&bits(p), 0, &mut || {
+            let set = s.listed_entities(&bits(p), &mut || {
                 made = true;
                 s.subs_by_p(p)
             });

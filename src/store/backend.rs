@@ -242,10 +242,9 @@ impl TripleSource for Backend {
     fn listed_entities(
         &self,
         bits: &Signature,
-        price: u64,
         list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
     ) -> Arc<Vec<EntityLiteralId>> {
-        backend_dispatch!(self, s, TripleSource::listed_entities(s, bits, price, list))
+        backend_dispatch!(self, s, TripleSource::listed_entities(s, bits, list))
     }
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         backend_dispatch!(self, s, TripleSource::subject_runs(s, pred))

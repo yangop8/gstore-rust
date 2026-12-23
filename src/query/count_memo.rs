@@ -248,10 +248,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn listed_entities(
         &self,
         bits: &Signature,
-        price: u64,
         list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
     ) -> Arc<Vec<EntityLiteralId>> {
-        self.inner.listed_entities(bits, price, list)
+        self.inner.listed_entities(bits, list)
     }
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         self.inner.subject_runs(pred)
@@ -374,13 +373,8 @@ mod tests {
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
-        fn listed_entities(
-            &self,
-            _: &Signature,
-            price: u64,
-            _: &mut dyn FnMut() -> Vec<u32>,
-        ) -> Arc<Vec<u32>> {
-            Arc::new(vec![price as u32])
+        fn listed_entities(&self, _: &Signature, _: &mut dyn FnMut() -> Vec<u32>) -> Arc<Vec<u32>> {
+            Arc::new(vec![99])
         }
         fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
             Some(Box::new(OneRun(p)))
@@ -440,7 +434,7 @@ mod tests {
             assert_eq!(lent, [[(7, 7)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
             let list = &mut || vec![1];
-            assert_eq!(*wrapper.listed_entities(&Signature::new(), 99, list), [99]);
+            assert_eq!(*wrapper.listed_entities(&Signature::new(), list), [99]);
             assert_eq!(wrapper.subject_runs(3).unwrap().seek(1), Some((1, 3)));
             for first_subs in [false, true] {
                 let counts = wrapper.object_counts(3, first_subs);
@@ -475,7 +469,7 @@ mod tests {
         let view = OverlayView::new(&src, &overlay);
         assert!(view.object_counts(3, false).is_some());
         assert_eq!(
-            *view.listed_entities(&Signature::new(), 99, &mut || vec![1]),
+            *view.listed_entities(&Signature::new(), &mut || vec![1]),
             [1]
         );
         overlay.insert(&src, IdTriple::new(5, 3, 9));

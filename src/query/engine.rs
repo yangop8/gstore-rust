@@ -5108,8 +5108,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             // before.
                             if !vstree.is_empty() {
                                 let list = &mut || self.entities_with_predicate_bits(&sig);
-                                let price = self.listing_price(&sig, bound);
-                                let set = self.store.listed_entities(&sig, price, list);
+                                let set = self.store.listed_entities(&sig, list);
                                 candidates.insert(vidx, set);
                             }
                             vs_policy::count(|s| s.listed += 1);

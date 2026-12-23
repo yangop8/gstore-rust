@@ -81,7 +81,7 @@ use crate::store::{
 
 use super::list_cache::{pair_list, CachedList, ListCache, ListKey, Listed, LIST_CACHE_MIN_LEN};
 use super::pager::{FailureFlag, Pager};
-use super::store::{DiskStore, WalkEnd, ENTRY_READ_COST, PAIR_READ_COST, TRIPLE_PASS};
+use super::store::{DiskStore, WalkEnd, PAIR_READ_COST, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -1398,27 +1398,10 @@ impl DiskTriples {
         }
         let list = read();
         if list.len() >= LIST_CACHE_MIN_LEN {
-            let cost = self.reading_cost(key, list.len());
-            self.list_cache().put(
-                epoch,
-                key,
-                CachedList::Ids(Arc::from(list.as_slice())),
-                cost,
-            );
+            self.list_cache()
+                .put(epoch, key, CachedList::Ids(Arc::from(list.as_slice())));
         }
         Listed::Read(list)
-    }
-
-    /// What reading the posting list of `key`, `len` long, takes: a range of
-    /// an index, or a predicate from it, sorted unless its objects are wanted
-    /// (in the unit of [`PAIR_READ_COST`]).
-    fn reading_cost(&self, key: ListKey, len: usize) -> u64 {
-        let pairs = |p| self.store.pred_num(p) as u64;
-        match key {
-            ListKey::SoByP(p) | ListKey::SubsByP(p) => pairs(p) * PAIR_READ_COST,
-            ListKey::ObjsByP(p) => pairs(p) * ENTRY_READ_COST,
-            _ => len as u64 * ENTRY_READ_COST,
-        }
     }
 
     /// A pair list of the committed store (see [`cached_ids`](Self::cached_ids)).
@@ -1445,13 +1428,8 @@ impl DiskTriples {
         }
         let list = read();
         if list.len() >= LIST_CACHE_MIN_LEN {
-            let cost = self.reading_cost(key, list.len());
-            self.list_cache().put(
-                epoch,
-                key,
-                CachedList::Pairs(Arc::from(list.as_slice())),
-                cost,
-            );
+            self.list_cache()
+                .put(epoch, key, CachedList::Pairs(Arc::from(list.as_slice())));
         }
         Listed::Read(list)
     }
@@ -1767,7 +1745,6 @@ impl TripleSource for DiskTriples {
     fn listed_entities(
         &self,
         bits: &Signature,
-        price: u64,
         list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
     ) -> Arc<Vec<EntityLiteralId>> {
         if !self.readable() || self.overlay().is_some() {
@@ -1788,8 +1765,7 @@ impl TripleSource for DiskTriples {
             Some(e) => note_read_error(e),
             None => {
                 let kept = CachedList::Set(Arc::clone(&set));
-                let cost = price.saturating_mul(PAIR_READ_COST);
-                self.list_cache().put(epoch, key, kept, cost);
+                self.list_cache().put(epoch, key, kept);
             }
         }
         set
@@ -2279,7 +2255,7 @@ mod tests {
         let made = std::cell::Cell::new(0);
         let ask = |dt: &DiskTriples, p: u32, ids: &[u32]| {
             made.set(0);
-            let set = dt.listed_entities(&bits(p), 7, &mut || {
+            let set = dt.listed_entities(&bits(p), &mut || {
                 made.set(made.get() + 1);
                 ids.to_vec()
             });
@@ -2313,7 +2289,7 @@ mod tests {
         assert_eq!(ask(&dt, 2, &[]), (Arc::new(vec![900]), 0));
         // A set made while a read failed is neither kept nor unreported.
         let scope = ReadScope::enter();
-        let set = dt.listed_entities(&bits(3), 7, &mut || {
+        let set = dt.listed_entities(&bits(3), &mut || {
             note_read_error("no such page");
             vec![1]
         });
@@ -2344,8 +2320,7 @@ mod tests {
         // A longer one drops it: that it is asked for again says little now.
         let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
         let long = CachedList::Pairs(vec![(0, 0); longest].into());
-        dt.list_cache()
-            .put(dt.epoch(), ListKey::SoByP(9), long, u64::MAX);
+        dt.list_cache().put(dt.epoch(), ListKey::SoByP(9), long);
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
         dt.with_so_by_p(1, &mut |_| ());
         assert_eq!(cost(&dt), Some(0));

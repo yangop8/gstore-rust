@@ -1131,11 +1131,10 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
     fn listed_entities(
         &self,
         bits: &Signature,
-        price: u64,
         list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
     ) -> Arc<Vec<EntityLiteralId>> {
         if self.overlay.is_empty() {
-            return self.base.listed_entities(bits, price, list);
+            return self.base.listed_entities(bits, list);
         }
         Arc::new(list())
     }
