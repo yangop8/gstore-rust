@@ -4068,6 +4068,14 @@ mod tests {
         std::fs::remove_file(Pager::wal_path(path)).ok();
     }
 
+    /// Removes a test's store when dropped, also when the test fails.
+    struct Files(std::path::PathBuf);
+    impl Drop for Files {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
+
     /// xorshift64*: deterministic data for the equivalence tests.
     struct Rng(u64);
     impl Rng {
@@ -4691,6 +4699,7 @@ mod tests {
     #[test]
     fn a_second_reader_reads_the_committed_file_through_its_own_cache() {
         let path = tmp("second_reader");
+        let _files = Files(path.clone());
         let content = |ds: &DiskStore| {
             let (dict, store) = ds.to_memory().unwrap();
             let bytes = bincode::serialize(&dict).unwrap();
@@ -4716,14 +4725,13 @@ mod tests {
         assert_eq!(ds.second_reader(&path).unwrap().triple_count(), 6);
         // Nor does it if the path names another file by now.
         let other = tmp("second_reader_other");
+        let _other = Files(other.clone());
         drop(DiskStore::open(&other, 64).unwrap());
         assert!(ds.second_reader(&other).is_none());
         // No file is made where there is none.
         cleanup(&other);
         assert!(ds.second_reader(&other).is_none());
         assert!(!other.exists());
-        drop(ds);
-        cleanup(&path);
     }
 
     #[test]
@@ -4934,13 +4942,6 @@ mod tests {
     #[test]
     fn readers_run_while_a_commit_writes_its_log() {
         use std::sync::mpsc::channel;
-        /// Removes the test's files when dropped, also when it fails.
-        struct Files(std::path::PathBuf);
-        impl Drop for Files {
-            fn drop(&mut self) {
-                cleanup(&self.0);
-            }
-        }
         let path = tmp("commit_shared");
         let _files = Files(path.clone());
         let mut ds = DiskStore::open_with(&path, 64, true).unwrap();
