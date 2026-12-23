@@ -2598,6 +2598,13 @@ impl TripleSource for RocksStore {
         self.pred_counts(pred).card
     }
 
+    /// A predicate's pairs cost an iterator step each, and a sort — or, with
+    /// long object runs, an SPO seek for each subject
+    /// ([`so_by_p`](TripleSource::so_by_p)), as much as a lookup.
+    fn scan_per_lookup(&self) -> usize {
+        16
+    }
+
     // (The bounded counts keep the defaults: a count is one point read.)
 
     /// The `y|p|o` counter keys, one per object.

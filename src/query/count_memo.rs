@@ -246,6 +246,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     ) -> Option<Vec<EntityLiteralId>> {
         self.inner.objs_by_p_within(pred, max_ids, budget)
     }
+    fn scan_per_lookup(&self) -> usize {
+        self.inner.scan_per_lookup()
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +348,9 @@ mod tests {
         fn objs_by_p_within(&self, p: u32, max_ids: usize, budget: u64) -> Option<Vec<u32>> {
             (p != 4).then(|| vec![p, max_ids as u32, budget as u32])
         }
+        fn scan_per_lookup(&self) -> usize {
+            17
+        }
     }
 
     /// The methods with a correct default a wrapper would only be slow with
@@ -374,6 +380,7 @@ mod tests {
             assert_eq!(wrapper.count_o_by_sp_within(6, 4, 70), None);
             assert_eq!(wrapper.objs_by_p_within(3, 8, 70), Some(vec![3, 8, 70]));
             assert_eq!(wrapper.objs_by_p_within(4, 8, 70), None);
+            assert_eq!(wrapper.scan_per_lookup(), 17);
         };
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();

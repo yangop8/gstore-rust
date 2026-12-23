@@ -267,6 +267,10 @@ impl TripleSource for Backend {
         )
     }
 
+    fn scan_per_lookup(&self) -> usize {
+        backend_dispatch!(self, s, TripleSource::scan_per_lookup(s))
+    }
+
     // ---- lazy scans: dispatched, so a variant's lazy override is used ------
 
     fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {

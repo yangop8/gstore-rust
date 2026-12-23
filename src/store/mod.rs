@@ -206,6 +206,8 @@ pub enum DistinctStat {
 /// store over shards, for which each count is a request that gathers a
 /// list, answers `None` always. The defaults count in full (right for a
 /// store whose counts are cheap) and list nothing.
+/// [`scan_per_lookup`](Self::scan_per_lookup) tells what a whole predicate
+/// costs to read against lookups of its subjects.
 ///
 /// ## Whole-predicate reads (provided)
 ///
@@ -336,6 +338,16 @@ pub trait TripleSource {
     ) -> Option<Vec<EntityLiteralId>> {
         let _ = (pred, max_ids, budget);
         None
+    }
+
+    /// About how many triples of a predicate the store hands out in one
+    /// [`for_each_so_by_p`](Self::for_each_so_by_p) read to its end in the
+    /// time of one [`for_each_o_by_sp`](Self::for_each_o_by_sp): with fewer
+    /// subjects to find than the predicate has such portions, the query engine
+    /// looks each up; with more it reads the predicate. A hint, and cheap to
+    /// give (a constant): it never changes an answer.
+    fn scan_per_lookup(&self) -> usize {
+        64
     }
 
     /// How many keys the store would look at to answer the distinct-value

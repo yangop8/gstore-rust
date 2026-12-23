@@ -37,8 +37,8 @@ type Triples = Vec<(u32, PredId, u32)>;
 /// The triples `scan_candidates` hands to a caller that breaks at the
 /// `stop`-th one (`None`: never), and how it ended.
 #[allow(clippy::too_many_arguments)]
-fn scan(
-    ev: &Evaluator<'_>,
+fn scan<S: TripleSource>(
+    ev: &Evaluator<'_, S>,
     binding: &Binding,
     plan: &PatPlan,
     s: Option<&[u32]>,
@@ -221,6 +221,80 @@ fn sets_bound_what_a_scan_looks_at() {
         let (n, scanned) = work(&ev, &scan, None, Some(&[1]), wanted);
         assert_eq!((n, scanned), (6400, 6401 + 6400));
     }
+}
+
+/// With few candidates at both ends of a predicate, what is read are the lists
+/// of the objects — if they are short, which is counted no further than the
+/// lookups of the subjects would cost.
+#[test]
+fn few_objects_with_short_lists_are_read() {
+    // Subject `s` has the object 20,000 + s / 40, and every other one 30,000.
+    let mut st = TripleStore::new();
+    st.bulk_load((0..12_800).flat_map(|s| {
+        let hub = (s % 2 == 0).then(|| IdTriple::new(s, 0, 30_000));
+        [Some(IdTriple::new(s, 0, 20_000 + s / 40)), hub]
+            .into_iter()
+            .flatten()
+    }));
+    let dict = Dictionary::new();
+    let ev = Evaluator::new(&dict, &st);
+    let plan = PatPlan {
+        s: Slot::Var(0),
+        p: Slot::Const(0),
+        o: Slot::Var(2),
+    };
+    let subjects: Vec<u32> = (400..480).collect();
+    let work = |o: &[u32], wanted| work(&ev, &plan, Some(&subjects), Some(o), wanted);
+    // Two objects: a count, a list of 40 entries and the object for each, and
+    // the 80 triples in their order.
+    let two = [20_010, 20_011];
+    assert_eq!(work(&two, None), (80, 2 + 2 + 80 + 80));
+    // A caller that may stop looks up the 80 subjects, with 120 triples.
+    assert_eq!(work(&two, Some(1)), (80, 80 + 120));
+    // So does any for the object of half of the subjects, counted once; and
+    // for objects that are not few against the subjects.
+    assert_eq!(work(&[20_010, 30_000], None), (80, 2 + 80 + 120));
+    let many: Vec<u32> = (20_000..20_021).collect();
+    assert_eq!(work(&many, None), (80, 80 + 120));
+}
+
+/// The store says from when on reading a predicate costs less than looking
+/// its subjects up: with RocksDB, an iterator step and a share of a sort for
+/// each triple, that is later than for the other stores.
+#[cfg(feature = "rocksdb")]
+#[test]
+fn rocksdb_looks_more_subjects_up() {
+    use crate::backend::rocks::{RocksStore, RocksTuning};
+    use crate::store::MutableStore;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let name = format!("gstore_ut_candidate_scan_{}", std::process::id());
+    let dir = Dir(std::env::temp_dir().join(name));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let mut st = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+    for s in 0..2000 {
+        assert!(st.insert(IdTriple::new(s, 0, 1)));
+    }
+    let dict = Dictionary::new();
+    let ev = Evaluator::new(&dict, &st);
+    let plan = PatPlan {
+        s: Slot::Var(0),
+        p: Slot::Const(0),
+        o: Slot::Var(2),
+    };
+    let work = |c: &[u32]| {
+        ev.reset_stats();
+        let (got, _) = scan(&ev, &Binding::unbound(3), &plan, Some(c), None, None, None);
+        (got.len(), ev.stats().scanned)
+    };
+    let one_in = |n: usize| -> Vec<u32> { (0..2000).step_by(n).collect() };
+    assert_eq!(work(&one_in(20)), (100, 200));
+    // The last member, 1990, is passed.
+    assert_eq!(work(&one_in(10)), (200, 1992));
 }
 
 #[test]

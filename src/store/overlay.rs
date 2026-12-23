@@ -1107,6 +1107,10 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         )
     }
 
+    fn scan_per_lookup(&self) -> usize {
+        self.base.scan_per_lookup()
+    }
+
     /// The base's list with the changes merged in. A removed triple can take
     /// its object off the list: whether a triple with that object is left is
     /// a count of the base that stops after as many as were removed. All of

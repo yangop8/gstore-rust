@@ -5420,11 +5420,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ///   all-variable scan (`? ? ?`) against the whole store. For subjects of
     ///   a predicate "few" depends on `wanted`: a caller that reads the scan
     ///   to its end (`None`) looks up at most one subject per
-    ///   [`LOOKUP_COST`] triples (beyond that, merging the predicate's list
-    ///   with the set costs less), one that may stop after fewer solutions
-    ///   than the predicate has triples up to one per
-    ///   [`CANDIDATE_LOOKUP_FACTOR`]: a store may have to read a whole
-    ///   predicate before its first triple.
+    ///   [`scan_per_lookup`](TripleSource::scan_per_lookup) triples (beyond
+    ///   that, merging the predicate's list with the set costs less), one that
+    ///   may stop after fewer solutions than the predicate has triples up to
+    ///   one per [`CANDIDATE_LOOKUP_FACTOR`]: a store may have to read a whole
+    ///   predicate before its first triple. Where few subjects and few objects
+    ///   are candidates, a caller of the first kind gets the objects' lists if
+    ///   these are short ([`lists_are_short`](Self::lists_are_short)): the
+    ///   subjects may well have been made of them (`query::value_sets`).
     /// * A list ascending in a variable with a set is merged with the set,
     ///   and left at the set's last member.
     /// * Any other triple is tested against the sets.
@@ -5456,6 +5459,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let flow = self.scan_candidates_with(binding, plan, s_cands, o_cands, wanted, &step, f);
         self.note_scanned(looked_at.get());
         flow
+    }
+
+    /// Whether reading the subjects of `objects` under `p` costs less than
+    /// looking `subjects` subjects up: few lists, of few entries together. The
+    /// store counts no further than that; one that does not count within a
+    /// bound (over shards) says no. `Break`: `step` did.
+    fn lists_are_short(
+        &self,
+        p: PredId,
+        objects: &[u32],
+        subjects: usize,
+        step: &dyn Fn() -> ControlFlow<()>,
+    ) -> ControlFlow<(), bool> {
+        /// Entries read and sorted, or a fraction of a count and a list, in
+        /// the time of a lookup.
+        const PER_LOOKUP: usize = 4;
+        if objects.len().saturating_mul(PER_LOOKUP) > subjects {
+            return ControlFlow::Continue(false);
+        }
+        let mut left = subjects.saturating_mul(PER_LOOKUP) as u64;
+        for &o in objects {
+            step()?;
+            match self.store.count_s_by_po_within(p, o, left) {
+                Some(n) if n <= left => left -= n,
+                _ => return ControlFlow::Continue(false),
+            }
+        }
+        ControlFlow::Continue(true)
     }
 
     /// [`scan_candidates`](Self::scan_candidates), calling `step` before each
@@ -5578,13 +5609,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             (None, Some(p), None) => {
                 let card = self.store.pred_card(p);
-                let per_subject = if wanted.is_some_and(|n| n < card) {
-                    CANDIDATE_LOOKUP_FACTOR
+                let reads_all = !wanted.is_some_and(|n| n < card);
+                let per_subject = if reads_all {
+                    self.store.scan_per_lookup()
                 } else {
-                    LOOKUP_COST as usize
+                    CANDIDATE_LOOKUP_FACTOR
                 };
                 let few = |c: &[u32], factor: usize| c.len().saturating_mul(factor) < card;
-                if let Some(subjects) = s_cands.filter(|c| few(c, per_subject)) {
+                let few_objects = o_cands.filter(|c| few(c, CANDIDATE_LOOKUP_FACTOR));
+                let mut few_subjects = s_cands.filter(|c| few(c, per_subject));
+                if let (true, Some(subjects), Some(objects)) =
+                    (reads_all, few_subjects, few_objects)
+                {
+                    if self.lists_are_short(p, objects, subjects.len(), step)? {
+                        few_subjects = None;
+                    }
+                }
+                if let Some(subjects) = few_subjects {
                     // Ascending subjects, each with its ascending objects: the
                     // `(s, o)` order of `so_by_p`.
                     for &s in subjects {
@@ -5599,15 +5640,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     }
                     return DONE;
                 }
-                if let Some(objects) = o_cands.filter(|c| few(c, CANDIDATE_LOOKUP_FACTOR)) {
+                if let Some(objects) = few_objects {
                     let mut out = Vec::new();
                     for &o in objects {
                         step()?;
-                        self.store.for_each_s_by_po(p, o, &mut |s| {
-                            step()?;
-                            if in_candidates(s_cands, s) {
-                                out.push((s, o));
-                            }
+                        let list =
+                            |visit: &mut IdVisitor<'_>| self.store.for_each_s_by_po(p, o, visit);
+                        merge_list((o, None), s_cands, list, step, &mut |s| {
+                            out.push((s, o));
                             DONE
                         })?;
                     }
@@ -9388,8 +9428,9 @@ fn constant_star(plans: &[PatPlan]) -> bool {
 
 /// A predicate scan is replaced by candidate lookups when the candidates
 /// number less than `1 / CANDIDATE_LOOKUP_FACTOR` of the predicate's triples
-/// — for subject candidates and a caller that reads the whole scan, less
-/// than `1 / LOOKUP_COST` (see [`Evaluator::scan_candidates`]).
+/// — for subject candidates and a caller that reads the whole scan, what the
+/// store says ([`TripleSource::scan_per_lookup`]; see
+/// [`Evaluator::scan_candidates`]).
 const CANDIDATE_LOOKUP_FACTOR: usize = 8;
 
 /// A pattern's scan ([`Evaluator::scan_candidates`]) polls the cancel flag
