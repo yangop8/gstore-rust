@@ -468,7 +468,7 @@ fn every_plain_statement_the_window_holds_takes_the_shortcut() {
 
 /// A document with nothing for the shortcut is not looked at twice
 /// throughout: the tries become rare. One whose plain statements come late,
-/// or between others, still gets them.
+/// or among others, still gets them.
 #[test]
 fn a_document_without_plain_statements_is_seldom_tried() {
     let counts = |doc: &str| {
@@ -490,9 +490,28 @@ fn a_document_without_plain_statements_is_seldom_tried() {
     assert!(taken == 0 && tried < n / 64 + 10, "{tried} tries");
     let [taken, _] = counts(&(list.repeat(n) + &plain.repeat(n)));
     assert!(taken >= n - 64, "{taken} of {n}");
-    // Every other statement plain: no two misses in a row.
-    let [taken, _] = counts(&(list.to_string() + plain).repeat(n));
-    assert_eq!(taken, n);
+    // One statement in five plain, in a regular order: each is taken (and the
+    // end of the document is tried).
+    let [taken, tried] = counts(&(list.repeat(4) + plain).repeat(n / 5));
+    assert_eq!((taken, tried), (n / 5, n + 1));
+    // One in two or three, in a random order: nearly all of them.
+    for one_in in [2, 3] {
+        let mut r = Rng(0x5EED);
+        let mut there = 0;
+        let doc: String = (0..n)
+            .map(|_| {
+                let is_plain = r.below(one_in) == 0;
+                there += usize::from(is_plain);
+                if is_plain {
+                    plain
+                } else {
+                    list
+                }
+            })
+            .collect();
+        let [taken, _] = counts(&doc);
+        assert!(taken > there * 9 / 10, "{taken} of {there}");
+    }
 }
 
 #[test]
@@ -540,9 +559,9 @@ fn what_the_shortcut_leaves_to_the_general_reader() {
         trig: true,
         ..STRICT
     };
-    // (After the block: the general reader has looked at the character that
-    // follows the `}`, and passes one more statement on after two misses.)
+    // (The general reader has looked at the characters after the `}` for a
+    // `.`, so the statement there is its own.)
     let doc = "<a> <b> <c> .\n<g> { <a> <b> <c> .\n <a> <b> <d> . }\n\
                <a> <b> <e> .\n<a> <b> <f> .\n<a> <b> <g> .\n<a> <b> <h> .\n";
-    assert_eq!(same(doc.as_bytes(), trig), 3);
+    assert_eq!(same(doc.as_bytes(), trig), 4);
 }

@@ -207,10 +207,11 @@ struct Parser<R> {
     /// Take plain statements from the read buffer ([`plain_statement`]).
     /// Always on; the tests compare the general reader alone.
     plain: bool,
-    /// How many statements in a row were tried that way and were not plain,
-    /// and how many to read now without trying (see
-    /// [`Parser::take_plain`]).
-    plain_misses: u32,
+    /// When to try (see [`Parser::take_plain`]): how many looks in vain the
+    /// plain statements so far have paid for, how many statements the last
+    /// pause between two tries lets pass, and how many of those are left.
+    plain_credit: u32,
+    plain_pause: u32,
     plain_wait: u32,
     /// How many statements were taken that way, and how many tries it took.
     #[cfg(test)]
@@ -271,6 +272,11 @@ fn is_prefix_char(c: char) -> bool {
 
 /// Characters a `\`-escape may produce in a local name (`PN_LOCAL_ESC`).
 const LOCAL_ESCAPES: &str = "_~.-!$&'()*+,;=/?#@%";
+
+/// How many looks in vain one [`plain_statement`] taken pays for (see
+/// [`Parser::take_plain`]): taking it saves about four fifths of reading it,
+/// a look in vain costs up to a fifth.
+const PLAIN_PAYS: u32 = 4;
 
 /// The text between the `<` at `at` and its `>`: an IRI written without
 /// escapes, spaces or control characters.
@@ -434,7 +440,8 @@ impl<R: BufRead> Parser<R> {
             max_token,
             bad_comment: None,
             plain: true,
-            plain_misses: 0,
+            plain_credit: PLAIN_PAYS,
+            plain_pause: 0,
             plain_wait: 0,
             #[cfg(test)]
             plain_taken: 0,
@@ -449,11 +456,13 @@ impl<R: BufRead> Parser<R> {
     /// scan is given no more than the most one token may take: a longer
     /// statement is left to the general reader and its checks.
     ///
-    /// Looking at a statement in vain costs a few percent of reading it, so
-    /// after two in a row the reader stops looking at every one: it lets 1,
-    /// 3, 7, … and at last 63 pass between two tries, until it finds a plain
-    /// one again. A document of `;` lists, or one full of escapes, then pays
-    /// next to nothing for a shortcut it has no use for.
+    /// Looks in vain must not cost more than plain statements save. So each
+    /// plain one pays for [`PLAIN_PAYS`] of them, at most 64 in store; with
+    /// none left the reader lets 1, 3, 7, … and at last 63 statements pass
+    /// between two looks, until it finds a plain one again. A document of
+    /// `;` lists, or one full of escapes, then pays next to nothing for a
+    /// shortcut it has no use for, and one that mixes both kinds of
+    /// statement still has its plain ones taken.
     fn take_plain(&mut self) -> bool {
         if !self.plain || self.in_block || self.base.is_some() {
             return false;
@@ -473,10 +482,13 @@ impl<R: BufRead> Parser<R> {
             self.plain_taken += usize::from(taken);
         }
         if taken {
-            self.plain_misses = 0;
+            self.plain_credit = (self.plain_credit + PLAIN_PAYS).min(64);
+            self.plain_pause = 0;
+        } else if self.plain_credit > 0 {
+            self.plain_credit -= 1;
         } else {
-            self.plain_misses += 1;
-            self.plain_wait = (1 << (self.plain_misses - 1).min(6)) - 1;
+            self.plain_pause = (self.plain_pause * 2 + 1).min(63);
+            self.plain_wait = self.plain_pause;
         }
         taken
     }

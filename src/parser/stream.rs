@@ -2,7 +2,8 @@
 //!
 //! * [`CharSource`] decodes UTF-8 from any [`BufRead`] one character at a
 //!   time, keeping only the reader's own buffer (its *window*) plus a few
-//!   characters of lookahead in memory — never the whole document. A
+//!   characters of lookahead in memory — never the whole document. (A reader
+//!   that recognises a whole statement in the window can take it undecoded.) A
 //!   multi-byte character split across two buffer refills is reassembled; an
 //!   invalid byte sequence decodes to U+FFFD and is reported through
 //!   [`CharSource::take_bad_utf8`] so a reader can fail (strict) or skip
@@ -233,8 +234,16 @@ impl<R: BufRead> CharSource<R> {
         if b0 < 0x80 {
             self.inner.consume(1);
             self.look.push_back((b0 as char, 1));
-            return true;
+        } else {
+            self.decode_multibyte(b0);
         }
+        true
+    }
+
+    /// [`decode_one`](Self::decode_one) for a character that starts with `b0`,
+    /// not an ASCII one. (Apart, so that decoding ASCII stays small enough to
+    /// be inlined where characters are read.)
+    fn decode_multibyte(&mut self, b0: u8) {
         let n = utf8_len(b0);
         // The character the first `n` bytes make (`None` when they make none,
         // or when `b0` starts nothing), if the buffer holds them.
@@ -251,7 +260,7 @@ impl<R: BufRead> CharSource<R> {
             };
             self.inner.consume(taken);
             self.look.push_back((c, len));
-            return true;
+            return;
         }
         // The character straddles the end of the buffer: gather it, one
         // continuation byte at a time. A byte that is not one (an invalid
@@ -282,7 +291,6 @@ impl<R: BufRead> CharSource<R> {
                 self.look.push_back(('\u{FFFD}', have.max(1) as u8 | BAD));
             }
         }
-        true
     }
 
     /// Consume one unit of the input (a statement) without decoding it
