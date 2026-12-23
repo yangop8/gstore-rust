@@ -811,7 +811,9 @@ impl CounterRuns<'_> {
 
 impl SubjectRuns for CounterRuns<'_> {
     /// Steps to a subject that should be near and seeks one that should be
-    /// far, by how close the subjects it stepped over were.
+    /// far, by how close the subjects it stepped over were. It takes one step
+    /// before a seek, too: that is cheap, and shows when they begin to lie
+    /// further apart, where the next one is the subject wanted again.
     fn seek(&mut self, from: EntityLiteralId) -> Option<(EntityLiteralId, u64)> {
         if self.ended {
             return None;
@@ -821,23 +823,23 @@ impl SubjectRuns for CounterRuns<'_> {
                 return Some((at, n));
             }
             let far = u64::from(from - at) * self.steps > self.passed * STEPS_PER_SEEK;
-            for _ in 0..if far { 0 } else { 2 * STEPS_PER_SEEK } {
+            let mut reached = (at, n);
+            for _ in 0..if far { 1 } else { 2 * STEPS_PER_SEEK } {
                 self.it.next();
-                let (s, n) = self.read()?;
+                reached = self.read()?;
                 self.steps += 1;
-                if s >= from {
-                    self.passed += u64::from(s - at);
-                    if self.steps > 1024 {
-                        // Where the subjects lie closer, or further apart,
-                        // the last ones count more.
-                        self.steps /= 2;
-                        self.passed /= 2;
-                    }
-                    return Some((s, n));
+                if reached.0 >= from {
+                    break;
                 }
             }
-            if let Some((s, _)) = self.at.filter(|_| !far) {
-                self.passed += u64::from(s - at);
+            self.passed += u64::from(reached.0 - at);
+            if self.steps > 1024 {
+                // The last steps count more than the ones long before.
+                self.steps /= 2;
+                self.passed /= 2;
+            }
+            if reached.0 >= from {
+                return Some(reached);
             }
         }
         self.it.seek(tag2(T_PS, self.pred, from));
@@ -1352,6 +1354,23 @@ impl RocksStore {
     #[doc(hidden)]
     pub fn debug_fail_reads(&self, on: bool) {
         self.fail_reads.store(on, Ordering::SeqCst);
+    }
+
+    /// The `x|p|s` counters of `pred`, from the first one on.
+    fn counter_runs(&self, pred: PredId) -> CounterRuns<'_> {
+        let failed = self.injected_read_failure();
+        if let Some(e) = &failed {
+            note_read_error(format!("rocksdb read ({CF_STATS}): {e}"));
+        }
+        let prefix = tag1(T_PS, pred);
+        CounterRuns {
+            it: self.raw_iter(CF_STATS, prefix_end(&prefix)),
+            pred,
+            at: None,
+            ended: failed.is_some(),
+            steps: 0,
+            passed: 0,
+        }
     }
 
     /// The injected read failure, while [`debug_fail_reads`](Self::debug_fail_reads) is on.
@@ -2690,19 +2709,7 @@ impl TripleSource for RocksStore {
 
     /// The predicate's `x|p|s` counters.
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
-        let failed = self.injected_read_failure();
-        if let Some(e) = &failed {
-            note_read_error(format!("rocksdb read ({CF_STATS}): {e}"));
-        }
-        let prefix = tag1(T_PS, pred);
-        Some(Box::new(CounterRuns {
-            it: self.raw_iter(CF_STATS, prefix_end(&prefix)),
-            pred,
-            at: None,
-            ended: failed.is_some(),
-            steps: 0,
-            passed: 0,
-        }))
+        Some(Box::new(self.counter_runs(pred)))
     }
 
     /// Without the subjects from the `y|p|o` counters, one key per object;
@@ -4289,6 +4296,36 @@ mod tests {
         assert_eq!(store.subject_runs(P).unwrap().seek(0), None);
         assert!(scope.take_error().is_some());
         drop(scope);
+    }
+
+    /// Where the subjects begin to lie further apart, the next one is stepped
+    /// to again: the steps tell how close they are, also after many seeks.
+    #[test]
+    fn subject_runs_learn_how_close_the_subjects_are() {
+        let dir = Dir::new("subject_runs_learn");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        let sparse = (1..=1000).map(|i| 2000 + 100 * i);
+        for s in (0..2000).chain(sparse.clone()) {
+            assert!(store.insert(IdTriple::new(s, 3, 0)));
+        }
+        let mut runs = store.counter_runs(3);
+        for s in 0..2000 {
+            assert_eq!(runs.seek(s), Some((s, 1)));
+        }
+        assert!(runs.passed <= runs.steps, "next to each other");
+        // Another predicate asks for the very subjects this one has.
+        for s in sparse {
+            assert_eq!(runs.seek(s), Some((s, 1)));
+        }
+        assert!(runs.passed > 50 * runs.steps, "about 100 apart");
+        // Far beyond the next one it is a seek, and takes one step.
+        let mut runs = store.counter_runs(3);
+        for from in 0..1000 {
+            runs.seek(from);
+        }
+        let steps = runs.steps;
+        assert_eq!(runs.seek(1900), Some((1900, 1)));
+        assert_eq!(runs.steps, steps + 1);
     }
 
     /// Every list and count a query reads through a pooled scan (and
