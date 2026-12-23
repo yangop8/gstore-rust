@@ -25,10 +25,9 @@
   the full price of a list the first time, and less than half of it from the
   second query on (until the store changes) if its list cache will keep it.
   The lists read for one count are bounded (about 7 million pairs, 54 MiB, on
-  disk). Two predicates that share hardly a subject cost a
-  few binary searches, or index seeks, when their subjects lie apart in the
-  id order; where they are interleaved the walk visits each subject of the
-  smaller one.
+  disk). Two predicates that share hardly a subject cost a few binary
+  searches, or index seeks, when their subjects lie apart in the id order;
+  where they are interleaved the walk visits each subject of the smaller one.
 - **An `OPTIONAL` whose own variable no result counts is not evaluated when
   every count of the query is `DISTINCT`**: it can repeat a solution, not
   lose or change one.
@@ -63,70 +62,77 @@ none
 ## Measured numbers
 
 IMDb kit, `gserver` release builds of base (8acbc12) and branch by the same
-compiler (1.89, `rocksdb`), query cache off, five warm runs after the first,
-base and branch in turn in one session (`devcheck.py`). Other jobs kept the
-4-vCPU machine loaded (load average 9 to 17), so differences below 1.5x
-between single medians mean nothing. First run / warm median in ms, base →
-branch; every kit answer equal to the kit's. Below the three kit queries,
-other stars over the kit's data, with equal answers.
+compiler (1.89, `rocksdb`), query cache off, base and branch in turn. Other
+jobs kept the 4-vCPU machine loaded (load average 7 to 14), so differences
+below 1.5x between single medians mean nothing. First run / median of the
+five after it in ms, the best of two or three rounds, base → branch. The
+answers of base and branch were the same. Below the three kit queries, other
+stars over the kit's data.
 
 | query | memory (snapshot) | on disk, Stream | on disk, Materialize | RocksDB |
 |---|---|---|---|---|
-| q07 | 152 / 94 → 43 / 43 | 486 / 317 → 545 / 52 | 213 / 122 → 55 / 63 | 909 / 692 → 836 / 745 |
-| x02 | 80 / 81 → 0.33 / 0.10 | 127 / 2.0 → 113 / 2.2 | 12 / 10 → 8.9 / 0.30 | 779 / 1008 → 1.3 / 0.19 |
-| x07 | 39 / 49 → 0.09 / 0.08 | 14 / 0.60 → 13 / 0.54 | 1.2 / 0.77 → 0.26 / 0.27 | 346 / 321 → 0.17 / 0.12 |
-| `director ?d ; actor ?a ; genre ?g` | 288 / 301 → 41 / 40 | 928 / 907 → 637 / 433 | 509 / 458 → 85 / 58 | 3340 / 3204 → 351 / 183 |
-| `averageRating ?r OPTIONAL { actor ?d }` | 523 / 504 → 19 / 19 | 609 / 459 → 207 / 19 | 473 / 571 → 19 / 20 | 969 / 948 → 128 / 87 |
-| `deathYear ?d ; knownFor ?k` | 48 / 48 → 14 / 14 | 344 / 136 → 322 / 159 | 100 / 85 → 21 / 22 | 416 / 431 → 225 / 81 |
-| `COUNT(DISTINCT ?g)`, `director ?d ; genre ?g` | 116 / 116 → 29 / 29 | 523 / 447 → 182 / 39 | 203 / 201 → 42 / 30 | 1406 / 1605 → 350 / 210 |
-| `averageRating ?r ; numVotes ?v` | 77 / 77 → 9.7 / 9.8 | 340 / 305 → 55 / 12 | 134 / 116 → 9.8 / 14 | 885 / 859 → 121 / 79 |
-| `COUNT(DISTINCT ?m)`, `actor ?p ; director ?p` | 94 / 93 → 39 / 39 | 658 / 328 → 310 / 52 | 152 / 162 → 52 / 40 | 976 / 749 → 825 / 626 |
-| `actress ?a ; actor ?b` | 264 / 264 → 30 / 30 | 1807 / 1594 → 455 / 424 | 707 / 944 → 42 / 33 | 2951 / 3085 → 248 / 178 |
+| q07 | 135 / 95 → 64 / 39 | 611 / 351 → 512 / 38 | 122 / 116 → 40 / 39 | 999 / 599 → 838 / 606 |
+| x02 | 101 / 85 → 0.52 / 0.10 | 266 / 2.5 → 243 / 2.6 | 11 / 6.5 → 0.42 / 0.09 | 1136 / 1530 → 0.84 / 0.10 |
+| x07 | 58 / 52 → 0.51 / 0.16 | 44 / 0.56 → 40 / 0.56 | 2.3 / 0.82 → 0.36 / 0.10 | 481 / 201 → 0.58 / 0.10 |
+| `director ?d ; actor ?a ; genre ?g` | 301 / 258 → 60 / 44 | 1334 / 988 → 701 / 327 | 514 / 434 → 62 / 52 | 2546 / 2380 → 397 / 228 |
+| `averageRating ?r OPTIONAL { actor ?d }` | 555 / 469 → 28 / 28 | 860 / 506 → 392 / 19 | 517 / 492 → 21 / 23 | 1197 / 1087 → 188 / 104 |
+| `deathYear ?d ; knownFor ?k` | 69 / 46 → 21 / 13 | 413 / 162 → 404 / 129 | 104 / 77 → 14 / 17 | 556 / 304 → 229 / 107 |
+| `COUNT(DISTINCT ?g)`, `director ?d ; genre ?g` | 108 / 109 → 47 / 31 | 586 / 477 → 281 / 36 | 225 / 176 → 43 / 43 | 1318 / 1236 → 305 / 210 |
+| `averageRating ?r ; numVotes ?v` | 82 / 80 → 11 / 11 | 443 / 346 → 112 / 10 | 100 / 83 → 12 / 15 | 748 / 568 → 147 / 71 |
+| `COUNT(DISTINCT ?m)`, `actor ?p ; director ?p` | 94 / 92 → 39 / 38 | 636 / 355 → 589 / 47 | 163 / 135 → 49 / 46 | 879 / 652 → 883 / 626 |
+| `actress ?a ; actor ?b` | 309 / 263 → 46 / 30 | 1986 / 1566 → 545 / 290 | 641 / 596 → 43 / 39 | 2724 / 2628 → 192 / 94 |
 
 - x02 and x07 gain most because the subjects of their two predicates lie
   mostly in different stretches of ids: a leap over each takes a few binary
   searches in memory, a few seeks on RocksDB. With interleaved ids the walk
-  is linear in the smaller predicate (synthetic, two predicates of 300,000 subjects each,
-  every second id, 20 in common: memory 58 → 5 ms, RocksDB 200 → 60).
+  is linear in the smaller predicate.
 - On Stream a VS-tree in use lists the entities with every predicate of the
   star first, as before, and x02 and x07 cost little beyond that, so their
-  warm times do not change. With `GSTORE_VS_POLICY=off`, first / warm: q07 750 /
-  359 → 453 / 41, x02 371 / 319 → 263 / 0.11, x07 651 / 134 → 20 / 0.09.
+  times do not change.
 - q07 on RocksDB is unchanged: the shared object needs lists or `exists`
   lookups, which cost the same there.
-- `deathYear ; knownFor` on Stream is a lookup per subject on both sides
-  (the longer list costs four times as much): alternating with 30 warm runs
-  each, medians 141 to 214 → 147 to 182 ms; instructions of the whole query
-  (callgrind) 1.07 → 1.02 billion. Without the change to `count_prefix` they
-  were equal and the times about a seventh longer than the base's.
+- Stream, the first four runs of a star after the store changed, in ms;
+  synthetic data (3 to 4.5 million pairs in the longest list), VS policy
+  `off`, best of two or three rounds. The second run is the one that may read
+  a list at the lower price:
+
+  | shape | base | branch |
+  |---|---|---|
+  | shared object | 107, 58, 55, 56 | 130, 183, 20, 20 |
+  | two patterns, subjects half of the other's | 136, 82, 83, 82 | 122, 176, 15, 15 |
+  | list too long for the cache, every second subject | 252, 199, 196, 195 | 243, 161, 155, 159 |
+  | two lists that do not fit the cache together | 186, 114, 114, 114 | 172, 215, 106, 88 |
+
+- **The worst case is that second run**: up to 3.3 times as long as the
+  evaluation, once per predicate and state of the store; it is made up for
+  by the next few. A workload that writes, asks the same star twice and
+  writes again pays it every time (1.9 times the two runs of the base for
+  the first row above, 1.4 for the second). Pricing every list at its full
+  cost would avoid it and leave the warm runs of q07 and of the `actor ;
+  director` star as slow as before.
+- Two predicates whose subjects alternate in the id order and hardly overlap,
+  140,000 each: memory 24 → 0.7 ms; Materialize 0.55 → 0.7, where the base
+  merges two id lists for its candidate set.
 - RocksDB by pair lists instead of the subject counters (measured to decide
   whether the counters are worth their code): x02 617 ms warm against 0.19,
   `director ; actor ; genre` 805 against 183, `averageRating ; numVotes` 138
-  against 79, `actress ; actor` 1189 against 178.
-- Peak memory of a server that ran the ten queries on Stream: 400 → 188 MiB.
+  against 79, `actress ; actor` 1189 against 178 (before the review of the
+  package).
+- Stream, the eight stars of the table that cost lists or lookups, in turn on
+  one server for four rounds, so that their lists compete for the cache: a
+  round 5.4 to 5.9 s → 2.4 to 3.1 s; peak memory of the server 389 → 227 MiB.
 - Shapes where the rule could lose, on synthetic data (3 million triples),
   alternating, 50 to 100 warm runs: a small predicate interleaved with large
   ones and hardly a subject in common (memory, where the VS-tree's seed is
   what helps: 6.5 / 6.5 ms; RocksDB 47 / 41; Stream 0.65 / 0.64), a rare
   predicate and two large ones (0.21 / 0.23; 5.5 / 5.2; 2.7 / 2.6), hubs of
-  3,000 objects with a shared object (0.16 / 0.14; 0.48 / 0.44; 5.8 / 6.2), a
-  predicate read again and again just below the price of its list (Stream,
-  50,000 subjects against 800,000 pairs, 50 / 46). Equal within the noise.
-  Without the seed (the first version of this package) the first shape took
-  80 ms on RocksDB against 42.
+  3,000 objects with a shared object (0.16 / 0.14; 0.48 / 0.44; 5.8 / 6.2).
+  Equal within the noise.
 - 4,000 named graphs of about ten triples each, `GRAPH ?g { SELECT (COUNT(*)
-  AS ?n) { ?c :p ?a ; :q ?b } }`: 12 to 21 ms on both. In a transaction with
-  changes to the predicates of the star, six synthetic stars (first runs):
-  the same answers, none slower beyond the noise, the largest differences
-  25x in memory, 3.8x on Stream and 900x on RocksDB.
-- Stream with the database's files evicted from the page cache before each
-  start, seven synthetic stars from a list bought at once to lookups only,
-  VS policy `auto` and `off`, two rounds: first query 97 to 440 ms on the
-  base, 77 to 212 ms on the branch; none slower beyond the noise. The second
-  run of the query, where its lists were read and kept: 67 to 201 → 4 to 23.
-- All 38 kit queries on the four layouts: right answers, no difference
-  outside the noise but q07, x02 and x07 (the ones whose single medians
-  differed by more than 1.25x were run again, alternating).
+  AS ?n) { ?c :p ?a ; :q ?b } }`: 12 to 21 ms on both.
+- Over 30,000 random aggregate queries on random data with deletes and
+  inserts in between, on the four layouts and with the VS policy `auto` and
+  `off`: the same results, row by row, as the base's.
 
 ## Requests/Not yet
 
