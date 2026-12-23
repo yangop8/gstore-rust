@@ -68,10 +68,11 @@ const MIN_ROWS: usize = 8;
 const NEAR: u64 = 48;
 const PER_ID: u64 = 32;
 
-/// What looking up a subject far from the last one costs in that unit, for
-/// each triple a scan hands out in the time of a look-up
-/// ([`TripleSource::scan_per_lookup`]).
-const FAR: u64 = 8;
+/// What looking up a subject far from the last one costs in that unit. Measured,
+/// one took as long as 50 to 100 pairs of a list (at 20 each) on an on-disk
+/// store, and several hundred where its page was not in memory; on RocksDB as
+/// long as 24 to 56 (at 24).
+const FAR: u64 = 512;
 
 /// The most a list read for one step may cost. (From an on-disk store about 7
 /// million pairs, or 54 MiB.)
@@ -429,7 +430,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// the unit of [`TripleSource::pair_list_cost`]; counted up to `enough`
     /// (and no further once the query is cancelled).
     fn lookups_cost(&self, rows: &[Binding], s: usize, enough: u64) -> u64 {
-        let far = FAR.saturating_mul(self.store.scan_per_lookup() as u64);
         let mut cost = 0u64;
         let mut last = None;
         for (i, row) in rows.iter().enumerate() {
@@ -440,7 +440,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 (Some(last), Some(s)) if s >= last => u64::from(s - last),
                 _ => u64::from(u32::MAX),
             };
-            cost += (NEAR + PER_ID * ids.saturating_sub(1)).min(far.max(NEAR));
+            cost += (NEAR + PER_ID * ids.saturating_sub(1)).min(FAR);
             last = row[s];
         }
         cost

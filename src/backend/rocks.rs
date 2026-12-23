@@ -969,9 +969,10 @@ const STEPS_PER_SEEK: u64 = 16;
 const PAIR_READ_COST: u64 = 24;
 
 /// What the next triple of a predicate by object costs in that unit, and one
-/// far from the last ([`ByObject`]): most of the time of a pair, whose key is
-/// read the same way, and that of several look-ups.
-const OBJECT_STEP_COST: u64 = 20;
+/// far from the last ([`ByObject`]). Measured, a step took between a third and
+/// three quarters of the time of a pair, and a seek more than twice that of the
+/// look-ups of the subjects of a short predicate in a long one.
+const OBJECT_STEP_COST: u64 = 12;
 const OBJECT_SEEK_COST: u64 = 256;
 
 /// `so_by_p` walks a predicate's subjects with SPO seeks when it has at

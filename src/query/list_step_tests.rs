@@ -46,13 +46,11 @@ struct Kind {
     /// The dictionary is on disk.
     disk: bool,
     cost: Option<u64>,
-    scan_per_lookup: usize,
 }
 
 const MEMORY: Kind = Kind {
     disk: false,
     cost: Some(0),
-    scan_per_lookup: 64,
 };
 
 /// A store of the given kind that counts what it is asked for.
@@ -121,9 +119,6 @@ impl TripleSource for Priced<'_> {
     fn count_so_by_p(&self, p: u32) -> u64 {
         add_one(&self.asked);
         TripleSource::count_so_by_p(self.store, p)
-    }
-    fn scan_per_lookup(&self) -> usize {
-        self.kind.scan_per_lookup
     }
 }
 
@@ -275,46 +270,34 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     let disk = |cost| Kind {
         disk: true,
         cost: Some(cost),
-        ..MEMORY
     };
     let rocks = Kind {
+        disk: false,
         cost: Some(cost),
-        scan_per_lookup: 16,
-        ..MEMORY
     };
     let shards = Kind {
+        disk: false,
         cost: None,
-        ..MEMORY
     };
     let never = usize::MAX;
-    let scattered = |cost: u64, far: u64| cost.div_ceil(far) as usize;
+    let scattered = |cost: u64| cost.div_ceil(FAR) as usize;
     // (The first row counts as far from the one before it.)
-    let next = |cost: u64, far: u64| (cost - far).div_ceil(NEAR) as usize + 1;
-    let (far, again) = (FAR * 64, cost / 5 * 2);
+    let next = |cost: u64| (cost - FAR).div_ceil(NEAR) as usize + 1;
+    let again = cost / 5 * 2;
     let gathered = u64::from(PAIRS) * GATHERED_PAIR;
     for (what, kind, apart, neighbours) in [
         ("in memory", MEMORY, never, never),
         ("a cached list", disk(0), MIN_ROWS, MIN_ROWS),
-        ("on disk", disk(cost), scattered(cost, far), next(cost, far)),
+        ("on disk", disk(cost), scattered(cost), next(cost)),
         (
             "on disk, asked again",
             disk(again),
-            scattered(again, far),
-            next(again, far),
+            scattered(again),
+            next(again),
         ),
-        (
-            "RocksDB",
-            rocks,
-            scattered(cost, FAR * 16),
-            next(cost, FAR * 16),
-        ),
+        ("RocksDB", rocks, scattered(cost), next(cost)),
         ("a list too long", disk(LIST_LIMIT + 1), never, never),
-        (
-            "shards",
-            shards,
-            scattered(gathered, far),
-            next(gathered, far),
-        ),
+        ("shards", shards, scattered(gathered), next(gathered)),
     ] {
         for (spread, least) in [(true, apart), (false, neighbours)] {
             // (7,919 is prime: every subject once, each far from the last.)
