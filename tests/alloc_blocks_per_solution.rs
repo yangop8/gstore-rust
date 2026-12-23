@@ -15,7 +15,9 @@
 //! (a block each: case B's survivors):
 //!
 //! * (a) `COUNT(*)` over a big OPTIONAL, streamed and materialized
-//!   (`TopKOptions::NONE`): the right side indexed in a `RowIndex`;
+//!   (`TopKOptions::NONE`): the right side indexed in a `RowIndex` (its
+//!   FILTER, always true, keeps the count from being read off the lists of
+//!   the two predicates, without a solution);
 //! * (b) `COUNT` / `SUM` over a sub-SELECT grouping many keys, ordered by
 //!   the count and cut to 40 % of the groups (the sort path, not the heap),
 //!   with the solutions grouped and with the groups read from an index;
@@ -228,7 +230,7 @@ impl Case {
         match self {
             Case::OptionalStreamed | Case::OptionalMaterialized => {
                 "SELECT (COUNT(*) AS ?c) WHERE { ?m <http://ex/p> ?d \
-                 OPTIONAL { ?m <http://ex/r> ?x } }"
+                 OPTIONAL { ?m <http://ex/r> ?x FILTER(BOUND(?x)) } }"
                     .to_string()
             }
             Case::TopGroups | Case::IndexedTopGroups => format!(

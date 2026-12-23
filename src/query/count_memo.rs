@@ -210,6 +210,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.inner.with_so_by_p(pred, f)
     }
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        self.inner.pair_list_cost(pred)
+    }
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         self.inner.object_counts(pred, first_subs)
     }
@@ -295,6 +298,9 @@ mod tests {
         fn with_so_by_p(&self, _: u32, f: &mut PairListVisitor<'_>) {
             f(&[(7, 7)])
         }
+        fn pair_list_cost(&self, p: u32) -> Option<u64> {
+            Some(u64::from(p) + 40)
+        }
         fn object_counts(&self, p: u32, first_subs: bool) -> Option<ObjectCounts> {
             let runs = vec![ObjectRun {
                 obj: 9,
@@ -321,6 +327,7 @@ mod tests {
             let mut lent = Vec::new();
             wrapper.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
             assert_eq!(lent, [[(7, 7)]]);
+            assert_eq!(wrapper.pair_list_cost(3), Some(43));
             for first_subs in [false, true] {
                 let counts = wrapper.object_counts(3, first_subs);
                 assert_eq!(counts, src.object_counts(3, first_subs));
@@ -338,6 +345,8 @@ mod tests {
         overlay.insert(&src, IdTriple::new(5, 3, 9));
         let view = OverlayView::new(&src, &overlay);
         assert_eq!(view.object_counts(3, false), None);
+        // (The base's list, which is empty but costs 43, and the change.)
+        assert_eq!(view.pair_list_cost(3), Some(44));
         let mut lent = Vec::new();
         view.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
         assert_eq!(lent, [[(5, 9)]]);

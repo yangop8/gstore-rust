@@ -1,0 +1,821 @@
+//! Counts of a subject star as a sum of products of run lengths.
+//!
+//! A child module of `index_agg`, whose module docs give the rule's place
+//! among the others.
+//!
+//! # The rule
+//!
+//! `?c <p> ?a . ?c <q> ?b OPTIONAL { ?c <r> ?x }` joins its patterns on `?c`
+//! alone, so for one subject the choices of `?a`, `?b` and `?x` are
+//! independent: it has `|p| · |q| · max(1, |r|)` solutions, with `|p|` the
+//! number of its triples of `<p>`, its *run* in the predicate's pair list
+//! ([`TripleSource::with_so_by_p`], ascending by subject). A query whose only
+//! results are counts needs those numbers and no solution:
+//!
+//! * `COUNT(*)`, `COUNT(?c)` and `COUNT(?v)` of a required object: the sum of
+//!   the products over the subjects;
+//! * `COUNT(?x)` of an `OPTIONAL`'s object: the same sum over the subjects
+//!   that have a triple of it (its factor is the run itself there);
+//! * `COUNT(DISTINCT ?c)`: the subjects whose product is not 0;
+//! * `COUNT(DISTINCT ?v)` of an object: the different values in the runs of
+//!   those subjects.
+//!
+//! **When.** The WHERE clause is one BGP, then any number of `OPTIONAL`s of
+//! one triple pattern without a `FILTER`. Every pattern of the BGP has the
+//! same variable `?c` as its subject and a constant predicate; its object is
+//! a constant or another variable. Patterns that share their object's
+//! variable are one factor: the size of the intersection of their runs
+//! (`?m :director ?p ; :actor ?p`). An `OPTIONAL` is `{ ?c <r> ?x }` with an
+//! `?x` that occurs nowhere else, or one that cannot change a count: all of
+//! its variables bound by the BGP, at most one match by the statistics and
+//! `?x` not counted, or — when every count is `DISTINCT` — any one whose own
+//! variable is not counted. A constant that is not in the dictionary makes
+//! every count 0 in the BGP, and an `OPTIONAL` with one matches nothing.
+//!
+//! Products and sums are checked; a count beyond `i64::MAX` is left to the
+//! streamed evaluation.
+//!
+//! # Lists or lookups
+//!
+//! The subjects are walked in ascending order, from the candidate set of
+//! `?c` or else from the shortest pair list of a required pattern. For each
+//! one the other patterns say its run, or, when it has none and their list
+//! is at hand, the next subject that has one: the walk goes on there (a
+//! *leapfrog*: two predicates whose subjects hardly overlap cost a few
+//! binary searches). Each pattern reads its runs in one of two ways:
+//!
+//! * from its **pair list**, moving forward by galloping. A store that holds
+//!   the list lends it for nothing ([`TripleSource::pair_list_cost`] 0): in
+//!   memory, or cached;
+//! * by a **lookup** per subject reached (`count_o_by_sp`, `o_by_sp`, or an
+//!   `exists` per value of a shared object), charged [`LOOKUP_COST`] list
+//!   entries each. The first pattern asked hears of every subject of the
+//!   walk, and the one after it of most of those the first one has, where
+//!   the walk has a reason to come to them: their lists are read at once when
+//!   those lookups cost more than the list. A later one hears only of the
+//!   subjects the ones before it leave. Its list is read when its lookups
+//!   *have* cost as much and, by the part of the walk they were made in, the
+//!   rest would cost as much again: at most about twice the cheaper way
+//!   whatever the data, and over evenly spread subjects no more than its
+//!   lookups would cost.
+//!
+//! The lists read this way for one count cost [`LIST_LIMIT`] at most: they
+//! are memory, and reads nothing can cancel. (The list the walk follows is
+//! read in any case, when there is no candidate set: evaluating the star
+//! starts with it too.)
+//!
+//! A store that offers neither (a store over shards, which would have to
+//! gather the lists) counts the streamed solutions as before.
+//!
+//! **Candidate sets.** The star's BGP is prepared as for its evaluation
+//! (`prepare_bgp`) where that may spare more than it costs: the VS-tree gives
+//! the entities with every predicate of the star, and few of them cost few
+//! lookups, and no list. That is so where a list has to be read first, and
+//! where some predicate has few enough subjects for an in-memory tree to be
+//! walked for them (`vs_policy::SEED_LIMIT`). Else, with the runs of all
+//! required patterns at hand and no small seed to hope for, only the constant
+//! objects are turned into a candidate set.
+//!
+//! The preparation has a second effect: the plan chosen for a BGP is kept,
+//! and a later BGP of the same patterns in the same query takes it, even one
+//! whose own candidate sets — cut by a `FILTER` — would have led to another
+//! plan, and so to other solutions first. So a star counted without it is
+//! noted (the evaluator's `unplanned`), and planned when a BGP of the same
+//! patterns turns up: every plan, and with it the order of every query, is
+//! the one it was.
+
+use std::ops::Range;
+
+use super::super::aggregate::IdSet;
+use super::*;
+
+/// The most the lists read in place of lookups may cost together. (From an
+/// on-disk store about 16 million pairs, 128 MiB.)
+const LIST_LIMIT: u64 = 1 << 27;
+
+/// The most patterns of a star this counts: a list is lent inside a call of
+/// the store, so each one is a level of the stack.
+const MAX_PATTERNS: usize = 64;
+
+/// How a count of the query is read off the star.
+#[derive(Clone, Copy)]
+enum StarCount {
+    /// 0: a variable nothing binds.
+    Zero,
+    /// The solutions.
+    Solutions,
+    /// The solutions in which the `OPTIONAL` of this factor matched.
+    Matched(usize),
+    /// The different subjects.
+    Subjects,
+    /// The different objects of this factor.
+    Objects(usize),
+}
+
+/// The patterns that share one object variable.
+struct Factor {
+    /// The variable's column.
+    object: usize,
+    /// Their predicates: one for an `OPTIONAL`.
+    preds: Vec<PredId>,
+    optional: bool,
+    /// Whether its different objects are counted.
+    distinct: bool,
+}
+
+/// A star whose solutions can be counted (see the module docs).
+struct Star<'q> {
+    /// The column of the common subject.
+    subject: usize,
+    bgp: &'q [TriplePattern],
+    /// The compiled `bgp`.
+    plans: Vec<PatPlan>,
+    /// Whether some pattern of `bgp` has a constant object.
+    anchored: bool,
+    /// The patterns with a variable object, required ones first.
+    factors: Vec<Factor>,
+    counts: Vec<StarCount>,
+}
+
+impl Factor {
+    fn new(object: usize, optional: bool) -> Factor {
+        Factor {
+            object,
+            preds: Vec::new(),
+            optional,
+            distinct: false,
+        }
+    }
+}
+
+/// How a pattern's runs are read.
+enum Access<'l> {
+    /// From its pair list; `run` is the last run found.
+    List {
+        pairs: &'l [(u32, u32)],
+        run: Range<usize>,
+    },
+    /// Subject by subject; `spent` is what the lookups have cost. The list
+    /// may become due when they cost more than `budget`.
+    Lookup { spent: u64, budget: u64 },
+}
+
+/// One predicate of a factor while the star is counted.
+struct Arm<'l> {
+    pred: PredId,
+    /// What the predicate's list costs.
+    cost: u64,
+    access: Access<'l>,
+}
+
+/// What a factor has for a subject.
+enum Runs {
+    /// This many of its triples (of their values), at least one.
+    Some(u64),
+    /// Nothing, and neither has any subject before this one (`None`: nor any
+    /// later one).
+    Missing(Option<u32>),
+    /// Not known yet: the list of this arm has to be read first.
+    Due(usize),
+}
+
+/// The state of a count.
+struct Tally<'s> {
+    star: &'s Star<'s>,
+    /// The factors in the order they are asked in.
+    order: Vec<usize>,
+    /// Per factor its arms.
+    arms: Vec<Range<usize>>,
+    /// The candidate set of the subject (sorted), and the walk's position in
+    /// it. Without one the walk follows the first arm.
+    candidates: Option<Vec<u32>>,
+    at: usize,
+    /// The subjects the walk came to, and about how many it may come to.
+    visited: u64,
+    to_visit: u64,
+    subjects: u64,
+    solutions: u64,
+    /// Per factor: its count for the current subject; the current subject's
+    /// values, where no list has them in one piece; the solutions in which it
+    /// matched; and its different objects.
+    now: Vec<u64>,
+    values: Vec<Vec<u32>>,
+    matched: Vec<u64>,
+    objects: Vec<IdSet>,
+    different: Vec<u64>,
+    /// Loop iterations, for the polls of the cancel flag.
+    steps: usize,
+    cancelled: bool,
+    /// The number of solutions is too large.
+    overflow: bool,
+    /// What the lists that are still to be read may cost.
+    room: u64,
+    lookups: u64,
+    lists: u64,
+}
+
+/// The first position from `at` on where `before` does not hold (it holds up
+/// to some position and nowhere after it): steps that double, then a binary
+/// search, so a near position is found at once and a far one in logarithmic
+/// time.
+#[inline]
+fn gallop<T>(list: &[T], at: usize, before: impl Fn(&T) -> bool) -> usize {
+    let mut from = at;
+    let mut step = 1;
+    while from + step <= list.len() && before(&list[from + step - 1]) {
+        from += step;
+        step *= 2;
+    }
+    // Beyond the list, or the first position a step found too far.
+    let to = (from + step - 1).min(list.len());
+    from + list[from..to].partition_point(before)
+}
+
+/// The run of subject `c` in the list `pairs`, from the last `run` on.
+#[inline]
+fn seek(pairs: &[(u32, u32)], run: &mut Range<usize>, c: u32) -> Runs {
+    run.start = gallop(pairs, run.start, |p| p.0 < c);
+    match pairs.get(run.start) {
+        Some(p) if p.0 == c => {
+            run.end = gallop(pairs, run.start, |p| p.0 == c);
+            Runs::Some(run.len() as u64)
+        }
+        next => Runs::Missing(next.map(|p| p.0)),
+    }
+}
+
+/// Charge lookups that cost `step`, or refuse them (`false`) when reading the
+/// list is the better way to go on: they would go beyond the `budget`, which
+/// is what the list costs, and either cost more than it at once, or did so
+/// up to here — `done` of the walk — that the part `left` will, too.
+#[inline]
+fn charge(spent: &mut u64, budget: u64, step: u64, (done, left): (u64, u64)) -> bool {
+    let after = spent.saturating_add(step);
+    if after > budget {
+        let ahead = u128::from(*spent) * u128::from(left);
+        if step >= budget || ahead >= u128::from(budget) * u128::from(done) {
+            return false;
+        }
+    }
+    *spent = after;
+    true
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// Every count of `items` over the solutions of `pattern`, a star of
+    /// patterns around one subject variable, from the runs of its predicates
+    /// (see the module docs); `None` when the solutions have to be streamed.
+    /// After a cancel the numbers mean nothing.
+    pub(in super::super) fn star_counts(
+        &self,
+        items: &[CountItem],
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Option<Vec<u64>> {
+        let mut optionals = Vec::new();
+        let mut required = pattern;
+        while let GraphPattern::LeftJoin(left, right, filters) = required {
+            match &**right {
+                GraphPattern::Bgp(tps) if tps.len() == 1 && filters.is_empty() => {
+                    optionals.push(&tps[0]);
+                }
+                _ => return None,
+            }
+            required = left;
+        }
+        let GraphPattern::Bgp(bgp) = required else {
+            return None;
+        };
+        if !(2..=MAX_PATTERNS).contains(&(bgp.len() + optionals.len())) {
+            return None;
+        }
+        let star = self.star(items, required, bgp, &optionals, layout)?;
+        let counts = match star {
+            Some(star) if star.counts.iter().all(|c| matches!(c, StarCount::Zero)) => {
+                self.note_unplanned(star.bgp, &star.plans, layout);
+                vec![0; items.len()]
+            }
+            Some(star) => self.count_star(&star, layout)?,
+            // A BGP without a solution.
+            None => vec![0; items.len()],
+        };
+        self.bump(|s| s.star_counts += 1);
+        Some(counts)
+    }
+
+    /// The star `bgp` (as a pattern: `required`) with its `optionals`, and
+    /// how `items` are read off it. `None` when the rule does not take it;
+    /// `Some(None)` when a constant of `bgp` is not in the dictionary, so
+    /// there is no solution.
+    fn star<'q>(
+        &self,
+        items: &[CountItem],
+        required: &GraphPattern,
+        bgp: &'q [TriplePattern],
+        optionals: &[&TriplePattern],
+        layout: &VarLayout,
+    ) -> Option<Option<Star<'q>>> {
+        // The query first: nothing is looked up for one that is no star.
+        if !layout.pred_alias.is_empty() {
+            return None;
+        }
+        let subject = bgp.first()?.subject.as_var()?;
+        let mut anchored = false;
+        let mut factors: Vec<Factor> = Vec::new();
+        for tp in bgp {
+            if tp.subject.as_var() != Some(subject) || tp.predicate.as_var().is_some() {
+                return None;
+            }
+            match tp.object.as_var() {
+                None => anchored = true,
+                Some(v) if v == subject => return None,
+                Some(v) => {
+                    let object = *layout.index.get(v)?;
+                    if !factors.iter().any(|f| f.object == object) {
+                        factors.push(Factor::new(object, false));
+                    }
+                }
+            }
+        }
+        // The OPTIONALs with a variable of their own: the pattern, the
+        // variable's column, and whether it is the object. (The others match
+        // once or not at all.)
+        let mut own = Vec::new();
+        for tp in optionals {
+            if tp.predicate.as_var().is_some() {
+                return None;
+            }
+            let end = |t| End::of(t, required, layout);
+            let (free, is_object) = match (end(&tp.subject)?, end(&tp.object)?) {
+                (End::Constant | End::Given, End::Constant | End::Given) => continue,
+                (End::Given, End::Free(v)) => (v, true),
+                (End::Free(v), End::Given) => (v, false),
+                _ => return None,
+            };
+            let names = |t: &PatternTerm| t.as_var() == Some(free);
+            let mut of_free = optionals
+                .iter()
+                .filter(|o| names(&o.subject) || names(&o.object));
+            if of_free.nth(1).is_some() {
+                return None;
+            }
+            own.push((*tp, *layout.index.get(free)?, is_object));
+        }
+
+        let mut plans = Vec::with_capacity(bgp.len());
+        for tp in bgp {
+            let Some(plan) = self.compile_pattern(tp, layout) else {
+                return Some(None);
+            };
+            if let (Slot::Const(p), Slot::Var(object)) = (plan.p, plan.o) {
+                let f = factors.iter_mut().find(|f| f.object == object)?;
+                // A pattern that is there twice adds nothing.
+                if !f.preds.contains(&p) {
+                    f.preds.push(p);
+                }
+            }
+            plans.push(plan);
+        }
+        let mut unmatched = Vec::new();
+        for (tp, object, is_object) in own {
+            let Some(p) = self.pred_id_of(&tp.predicate) else {
+                unmatched.push(object);
+                continue;
+            };
+            if !counts_column(items, object)
+                && (!counts_solutions(items) || self.matches_at_most_once(p, is_object))
+            {
+                continue;
+            }
+            if !is_object || tp.subject.as_var() != Some(subject) {
+                return None;
+            }
+            let mut f = Factor::new(object, true);
+            f.preds.push(p);
+            factors.push(f);
+        }
+
+        let center = *layout.index.get(subject)?;
+        let counts = items
+            .iter()
+            .map(|item| {
+                let CountItem::Var { col, distinct } = *item else {
+                    return Some(StarCount::Solutions);
+                };
+                let Some(col) = col.filter(|col| !unmatched.contains(col)) else {
+                    return Some(StarCount::Zero);
+                };
+                if col == center {
+                    return Some(if distinct {
+                        StarCount::Subjects
+                    } else {
+                        StarCount::Solutions
+                    });
+                }
+                let f = factors.iter().position(|f| f.object == col)?;
+                factors[f].distinct |= distinct;
+                Some(match (distinct, factors[f].optional) {
+                    (true, _) => StarCount::Objects(f),
+                    (false, true) => StarCount::Matched(f),
+                    (false, false) => StarCount::Solutions,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Some(Star {
+            subject: center,
+            bgp,
+            plans,
+            anchored,
+            factors,
+            counts,
+        }))
+    }
+
+    /// The counts of `star`; `None` when the store does not offer the runs of
+    /// a predicate, or there are too many solutions.
+    fn count_star(&self, star: &Star<'_>, layout: &VarLayout) -> Option<Vec<u64>> {
+        /// What the store offers for one predicate.
+        struct Offer {
+            pred: PredId,
+            triples: u64,
+            /// What it takes to have its runs at hand.
+            cost: u64,
+        }
+        // Per factor its predicates, the shortest first; the required factors
+        // before the OPTIONALs, the one with the shortest predicate first.
+        let mut factors: Vec<(usize, Vec<Offer>)> = Vec::new();
+        for (f, factor) in star.factors.iter().enumerate() {
+            let mut offers = Vec::with_capacity(factor.preds.len());
+            for &pred in &factor.preds {
+                let cost = self.store.pair_list_cost(pred)?;
+                offers.push(Offer {
+                    pred,
+                    triples: self.store.count_so_by_p(pred),
+                    cost,
+                });
+            }
+            offers.sort_unstable_by_key(|o| (o.triples, o.cost, o.pred));
+            factors.push((f, offers));
+        }
+        factors.sort_by_key(|(f, offers)| {
+            let shortest = &offers[0];
+            let optional = star.factors[*f].optional;
+            (optional, shortest.triples, shortest.cost, shortest.pred)
+        });
+
+        // The subjects of a predicate.
+        let subjects_of = |offer: &Offer| {
+            let stat = DistinctStat::SubjectsOf(offer.pred);
+            if self.stats_are_cheap(&[stat]) {
+                self.distinct_stat(stat).min(offer.triples)
+            } else {
+                offer.triples
+            }
+        };
+        let required = || {
+            let factors = factors.iter();
+            let required = factors.filter(|(f, _)| !star.factors[*f].optional);
+            required.flat_map(|(_, offers)| offers)
+        };
+        // Where the VS-tree is asked for the entities with every predicate,
+        // they may be far fewer than the subjects of the rarest one.
+        let seeded = self.vstree.is_some()
+            && required()
+                .map(subjects_of)
+                .min()
+                .is_some_and(|n| n <= vs_policy::seed_limit());
+        let at_hand = !seeded && required().all(|o| o.cost == 0);
+        let candidates = if at_hand {
+            self.note_unplanned(star.bgp, &star.plans, layout);
+            star.anchored.then(|| {
+                let counts = CountMemo::new(self.store);
+                let note = &mut |edge, len| counts.note(edge, len);
+                candidates::generate_noting(&star.plans, &counts, note)
+                    .remove(&star.subject)
+                    .unwrap_or_default()
+            })
+        } else {
+            match self.prepare_bgp(star.bgp, layout, &HashMap::new()) {
+                PreparedBgp::Plan(mut p) => p.cands.remove(&star.subject),
+                _ => return None,
+            }
+        };
+
+        if star.anchored && candidates.is_none() {
+            return None;
+        }
+
+        // The walk asks arm 0 about every candidate, or follows it, and arm 1
+        // about the subjects (or, in the same factor, the triples) that arm 0
+        // has: about all of them, or about as many as there are candidates.
+        let follows_arm = candidates.is_none();
+        let to_visit = candidates.as_ref().map(|set| set.len() as u64);
+        let first = factors.first().map(|(_, offers)| &offers[0]);
+        let subjects = first.map_or(0, subjects_of);
+        let asked_first = to_visit.unwrap_or(subjects);
+        let mut arms: Vec<Arm<'_>> = Vec::new();
+        let mut ranges = vec![0..0; star.factors.len()];
+        for (f, offers) in factors.iter_mut() {
+            let start = arms.len();
+            let triples = offers[0].triples;
+            for offer in offers.drain(..) {
+                let at = arms.len();
+                let asked = match at {
+                    0 => asked_first,
+                    1 if at > start && follows_arm => triples,
+                    1 => asked_first.min(subjects),
+                    _ => 0,
+                };
+                let at_once =
+                    (at == 0 && follows_arm) || asked.saturating_mul(LOOKUP_COST) >= offer.cost;
+                arms.push(Arm {
+                    pred: offer.pred,
+                    cost: offer.cost,
+                    access: Access::Lookup {
+                        spent: 0,
+                        budget: if at_once { 0 } else { offer.cost },
+                    },
+                });
+            }
+            ranges[*f] = start..arms.len();
+        }
+
+        let n = star.factors.len();
+        let mut tally = Tally {
+            star,
+            order: factors.iter().map(|&(f, _)| f).collect(),
+            arms: ranges,
+            candidates,
+            at: 0,
+            visited: 0,
+            to_visit: asked_first,
+            subjects: 0,
+            solutions: 0,
+            now: vec![0; n],
+            values: vec![Vec::new(); n],
+            matched: vec![0; n],
+            objects: (0..n).map(|_| IdSet::default()).collect(),
+            different: vec![0; n],
+            steps: 0,
+            cancelled: false,
+            overflow: false,
+            room: LIST_LIMIT,
+            lookups: 0,
+            lists: 0,
+        };
+        self.walk_star(&mut tally, arms);
+        self.bump(|s| {
+            s.star_lookups += tally.lookups;
+            s.star_lists += tally.lists;
+        });
+        if tally.overflow || tally.solutions > i64::MAX as u64 {
+            return None;
+        }
+        Some(
+            star.counts
+                .iter()
+                .map(|c| match *c {
+                    StarCount::Zero => 0,
+                    StarCount::Solutions => tally.solutions,
+                    StarCount::Matched(f) => tally.matched[f],
+                    StarCount::Subjects => tally.subjects,
+                    StarCount::Objects(f) => tally.different[f],
+                })
+                .collect(),
+        )
+    }
+
+    /// Walk the subjects to the end. When the list of an arm is due the walk
+    /// stops there, and goes on inside the call that lends the list.
+    fn walk_star(&self, tally: &mut Tally<'_>, mut arms: Vec<Arm<'_>>) {
+        while let Some(due) = self.step_star(tally, &mut arms) {
+            let Arm { pred, cost, .. } = arms[due];
+            if tally.candidates.is_some() || due > 0 {
+                let Some(room) = tally.room.checked_sub(cost) else {
+                    if let Access::Lookup { budget, .. } = &mut arms[due].access {
+                        *budget = u64::MAX;
+                    }
+                    continue;
+                };
+                tally.room = room;
+            }
+            tally.lists += 1;
+            let mut arms = Some(arms);
+            return self.store.with_so_by_p(pred, &mut |pairs| {
+                let Some(mut arms) = arms.take() else {
+                    return;
+                };
+                for arm in arms.iter_mut().filter(|arm| arm.pred == pred) {
+                    arm.access = Access::List { pairs, run: 0..0 };
+                }
+                self.walk_star(tally, arms);
+            });
+        }
+    }
+
+    /// Count the subjects from the walk's position on, until there is none
+    /// (`None`) or the list of the arm returned is due.
+    fn step_star(&self, tally: &mut Tally<'_>, arms: &mut [Arm<'_>]) -> Option<usize> {
+        let star = tally.star;
+        let multiplied = star
+            .counts
+            .iter()
+            .any(|c| matches!(c, StarCount::Solutions | StarCount::Matched(_)));
+        // The walk goes on at the first subject from here on.
+        let mut from = 0u32;
+        'subjects: while !self.star_cancelled(tally, 1) {
+            let c = match (&tally.candidates, &mut arms[..]) {
+                (Some(set), _) => {
+                    tally.at = gallop(set, tally.at, |&x| x < from);
+                    *set.get(tally.at)?
+                }
+                (None, [first, ..]) => match &mut first.access {
+                    Access::List { pairs, run } => {
+                        run.start = gallop(pairs, run.start, |p| p.0 < from);
+                        pairs.get(run.start)?.0
+                    }
+                    Access::Lookup { .. } => return Some(0),
+                },
+                (None, []) => return None,
+            };
+            tally.visited += 1;
+            for i in 0..tally.order.len() {
+                let f = tally.order[i];
+                tally.now[f] = match self.runs_of(tally, f, c, arms) {
+                    Runs::Some(n) => n,
+                    Runs::Due(arm) => return Some(arm),
+                    Runs::Missing(_) if star.factors[f].optional => 0,
+                    Runs::Missing(next) => {
+                        from = next?;
+                        continue 'subjects;
+                    }
+                };
+            }
+            tally.subjects += 1;
+            if multiplied {
+                // (An OPTIONAL without a match: once.)
+                let solutions = tally
+                    .now
+                    .iter()
+                    .try_fold(1u64, |product, &n| product.checked_mul(n.max(1)));
+                let Some((n, sum)) =
+                    solutions.and_then(|n| Some((n, tally.solutions.checked_add(n)?)))
+                else {
+                    tally.overflow = true;
+                    return None;
+                };
+                tally.solutions = sum;
+                for (matched, &now) in tally.matched.iter_mut().zip(&tally.now) {
+                    if now > 0 {
+                        *matched += n;
+                    }
+                }
+            }
+            for (f, factor) in star.factors.iter().enumerate() {
+                if factor.distinct && tally.now[f] > 0 {
+                    self.note_objects(tally, f, arms);
+                }
+            }
+            from = c.checked_add(1)?;
+        }
+        None
+    }
+
+    /// Count `steps` steps of a loop; whether the evaluation is to stop,
+    /// which is looked up every [`POLL`] steps.
+    #[inline]
+    fn star_cancelled(&self, tally: &mut Tally<'_>, steps: usize) -> bool {
+        tally.steps += steps;
+        if tally.steps >= POLL {
+            tally.steps = 0;
+            tally.cancelled = tally.cancelled || self.cancelled();
+        }
+        tally.cancelled
+    }
+
+    /// What factor `f` has for subject `c`, which is not before any subject
+    /// it was asked for. Leaves the values in `tally.values` where there is
+    /// more than one arm, or the values are counted and come from lookups.
+    fn runs_of(&self, tally: &mut Tally<'_>, f: usize, c: u32, arms: &mut [Arm<'_>]) -> Runs {
+        // How much of the walk is done, and how much is left.
+        let walked = match (&tally.candidates, arms.first().map(|arm| &arm.access)) {
+            (Some(set), _) => (tally.at as u64, (set.len() - tally.at) as u64),
+            (None, Some(Access::List { pairs, run })) => {
+                (run.start as u64, (pairs.len() - run.start) as u64)
+            }
+            _ => (tally.visited, tally.to_visit.saturating_sub(tally.visited)),
+        };
+        let Range { start, end } = tally.arms[f];
+        let alone = end - start == 1;
+        let factor = &tally.star.factors[f];
+        // A lookup says nothing about the subjects after `c`.
+        let none = Runs::Missing(c.checked_add(1));
+        let arm = &mut arms[start];
+        match &mut arm.access {
+            Access::List { pairs, run } => {
+                let runs = seek(pairs, run, c);
+                if alone || !matches!(runs, Runs::Some(_)) {
+                    return runs;
+                }
+                tally.values[f].clear();
+                tally.values[f].extend(pairs[run.clone()].iter().map(|p| p.1));
+            }
+            Access::Lookup { spent, budget } => {
+                if !charge(spent, *budget, LOOKUP_COST, walked) {
+                    return Runs::Due(start);
+                }
+                tally.lookups += 1;
+                if alone && !factor.distinct {
+                    return match self.store.count_o_by_sp(c, arm.pred) {
+                        0 => none,
+                        n => Runs::Some(n),
+                    };
+                }
+                tally.values[f] = self.store.o_by_sp(c, arm.pred);
+            }
+        }
+        let mut values = std::mem::take(&mut tally.values[f]);
+        for (i, arm) in arms.iter_mut().enumerate().take(end).skip(start + 1) {
+            if values.is_empty() {
+                break;
+            }
+            match &mut arm.access {
+                Access::List { pairs, run } => match seek(pairs, run, c) {
+                    Runs::Some(_) => self.keep_common(tally, &mut values, &pairs[run.clone()]),
+                    runs => return runs,
+                },
+                Access::Lookup { spent, budget } => {
+                    let step = LOOKUP_COST.saturating_mul(values.len() as u64);
+                    if !charge(spent, *budget, step, walked) {
+                        return Runs::Due(i);
+                    }
+                    tally.lookups += values.len() as u64;
+                    values.retain(|&o| {
+                        !self.star_cancelled(tally, 1) && self.store.exists(c, arm.pred, o)
+                    });
+                }
+            }
+        }
+        let n = values.len() as u64;
+        tally.values[f] = values;
+        if n == 0 {
+            none
+        } else {
+            Runs::Some(n)
+        }
+    }
+
+    /// Keep the `values` that `run`, one subject's pairs, has as objects
+    /// (both ascending).
+    fn keep_common(&self, tally: &mut Tally<'_>, values: &mut Vec<u32>, run: &[(u32, u32)]) {
+        let (mut i, mut j, mut kept) = (0, 0, 0);
+        while i < values.len() && j < run.len() && !self.star_cancelled(tally, 1) {
+            let (a, b) = (values[i], run[j].1);
+            if a < b {
+                i = gallop(values, i + 1, |&x| x < b);
+            } else if a > b {
+                j = gallop(run, j + 1, |p| p.1 < a);
+            } else {
+                values[kept] = a;
+                kept += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+        values.truncate(kept);
+    }
+
+    /// Count the current subject's values of factor `f` that were not seen
+    /// before.
+    fn note_objects(&self, tally: &mut Tally<'_>, f: usize, arms: &[Arm<'_>]) {
+        let Range { start, end } = tally.arms[f];
+        let mut objects = std::mem::take(&mut tally.objects[f]);
+        let mut new = 0;
+        let mut note = |id: u32| new += u64::from(objects.insert(id));
+        match &arms[start].access {
+            Access::List { pairs, run } if end - start == 1 => {
+                for chunk in pairs[run.clone()].chunks(POLL) {
+                    if self.star_cancelled(tally, chunk.len()) {
+                        break;
+                    }
+                    chunk.iter().for_each(|p| note(p.1));
+                }
+            }
+            _ => {
+                let values = std::mem::take(&mut tally.values[f]);
+                for chunk in values.chunks(POLL) {
+                    if self.star_cancelled(tally, chunk.len()) {
+                        break;
+                    }
+                    chunk.iter().for_each(|&o| note(o));
+                }
+            }
+        }
+        tally.different[f] += new;
+        tally.objects[f] = objects;
+    }
+}
+
+#[cfg(test)]
+#[path = "star_count_tests.rs"]
+mod tests;

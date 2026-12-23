@@ -234,6 +234,9 @@ impl TripleSource for Backend {
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         backend_dispatch!(self, s, TripleSource::with_so_by_p(s, pred, f))
     }
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
+    }
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         backend_dispatch!(self, s, TripleSource::object_counts(s, pred, first_subs))
     }

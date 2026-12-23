@@ -906,8 +906,12 @@ fn auto_seeds_nothing_the_store_bounds_above_the_limit() {
     let dir = tmp.0.join("large-stream");
     Database::build_disk(&dir, &[&nt]).unwrap();
     let stream = open_disk(&dir, DiskQueryMode::Stream);
-    let at = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/q> ?b }";
-    let above = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b }";
+    // (Without the FILTER the counts could come from the predicates' lists,
+    // with no candidate set asked for.)
+    let at = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/q> ?b \
+              FILTER(BOUND(?x)) }";
+    let above = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b \
+                 FILTER(BOUND(?x)) }";
     let anchored = "SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex/p> ?a . ?x <http://ex/r> ?b . \
                     <http://ex/s5> <http://ex/k> ?a }";
     // Existence checks over two populations above the limit: overlapping

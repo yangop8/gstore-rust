@@ -1056,6 +1056,21 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         f(&self.so_by_p(pred))
     }
 
+    /// The base's cost for a predicate no change concerns; for another one
+    /// the base's list is copied, whether the base holds it or not, and
+    /// merged with the changes.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        let base = self.base.pair_list_cost(pred)?;
+        if !self.overlay.may_touch_predicate(pred) {
+            return Some(base);
+        }
+        Some(
+            base.max(self.base.count_so_by_p(pred))
+                .saturating_add(self.removed().count_so_by_p(pred))
+                .saturating_add(self.added().count_so_by_p(pred)),
+        )
+    }
+
     /// The base's answer for a predicate no change concerns; no answer for
     /// another one.
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {

@@ -227,6 +227,9 @@ impl TripleSource for DiskSource<'_> {
         or_true(self.store.try_has_predicate(pred))
     }
 
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        self.store.pair_list_cost(pred)
+    }
     fn object_counts(&self, pred: PredId, _first_subs: bool) -> Option<ObjectCounts> {
         Some(or_report(self.store.try_object_counts(pred)))
     }
@@ -1483,6 +1486,12 @@ impl DiskTriples {
             .map(|t| &t.overlay)
             .filter(|o| !o.is_empty())
     }
+
+    /// The transaction overlay, if it may hold changes of predicate `pred`.
+    #[inline]
+    fn overlay_of(&self, pred: PredId) -> Option<&Overlay> {
+        self.overlay().filter(|o| o.may_touch_predicate(pred))
+    }
 }
 
 impl Drop for DiskTriples {
@@ -1669,19 +1678,35 @@ impl TripleSource for DiskTriples {
 
     /// The list `so_by_p` gives, lent: from the `ListCache` when it is there
     /// (its guard is released before `f` runs), through the overlay while a
-    /// transaction holds changes. A broken store lends an empty one after
-    /// reporting.
+    /// transaction holds changes that may concern the predicate (the lists of
+    /// the others are the committed store's, which the cache holds). A broken
+    /// store lends an empty one after reporting.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         if !self.readable() {
             return f(&[]);
         }
         let base = DiskSource::new(&self.store);
-        match self.overlay() {
+        match self.overlay_of(pred) {
             Some(overlay) => OverlayView::new(&base, overlay).with_so_by_p(pred, f),
             None => f(self
                 .listed_pairs(ListKey::SoByP(pred), || base.so_by_p(pred))
                 .as_slice()),
         }
+    }
+    /// 0 for a list the `ListCache` holds, else what reading it takes.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        if !self.readable() {
+            return Some(0);
+        }
+        let base = DiskSource::new(&self.store);
+        if let Some(overlay) = self.overlay_of(pred) {
+            return OverlayView::new(&base, overlay).pair_list_cost(pred);
+        }
+        let epoch = self.epoch();
+        if self.list_cache().get(epoch, ListKey::SoByP(pred)).is_some() {
+            return Some(0);
+        }
+        base.pair_list_cost(pred)
     }
     /// Read from the POS leaves each time: the pair list, sorted by subject,
     /// would not be cheaper to count, and it would push other lists out of

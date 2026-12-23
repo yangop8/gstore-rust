@@ -199,7 +199,10 @@ pub enum DistinctStat {
 /// [`object_counts`](Self::object_counts) answers how often each object
 /// occurs in it when the store can tell without reading the list. A store
 /// that wraps another one should forward both: their defaults are correct,
-/// but copy the list and decline.
+/// but copy the list and decline. The same goes for
+/// [`pair_list_cost`](Self::pair_list_cost), which says what lending the list
+/// takes: the engine asks for the list of a predicate it could also look up
+/// subject by subject only where that says it may.
 pub trait TripleSource {
     /// `s p o` — does this exact triple exist?
     fn exists(&self, sub: EntityLiteralId, pred: PredId, obj: EntityLiteralId) -> bool;
@@ -316,6 +319,19 @@ pub trait TripleSource {
     /// default does). As for the lazy scans, `f` may read the store.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         f(&self.so_by_p(pred))
+    }
+    /// What [`with_so_by_p`](Self::with_so_by_p) of `pred` costs the store
+    /// now, before it can lend the list: 0 when it holds the list. The unit
+    /// is one list entry copied in memory; one lookup of a subject
+    /// (`count_o_by_sp`, `exists`) is taken to cost 64, so an entry that is
+    /// read and sorted costs several. `None` (the default) when a
+    /// reader that has the choice should look subjects up rather than ask
+    /// for the list, whatever its length: a store over shards gathers it
+    /// from all of them. A hint, itself cheap to give: it never changes an
+    /// answer.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        let _ = pred;
+        None
     }
     /// The triples of `pred` counted by object — exactly the runs of equal
     /// objects in [`so_by_p`](Self::so_by_p) sorted by `(o, s)` — when the
@@ -574,6 +590,9 @@ impl TripleSource for TripleStore {
     }
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         f(TripleStore::so_by_p(self, pred))
+    }
+    fn pair_list_cost(&self, _pred: PredId) -> Option<u64> {
+        Some(0)
     }
     fn has_subject(&self, sub: EntityLiteralId) -> bool {
         !TripleStore::po_by_s(self, sub).is_empty()
