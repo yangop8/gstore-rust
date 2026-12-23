@@ -345,6 +345,9 @@ pub struct EvalStats {
     /// members of candidate sets they looked up or handed out — whether or
     /// not a solution came of them.
     pub scanned: u64,
+    /// Steps of left-deep plans that found their rows' objects in the
+    /// predicate's pair list, read once, in place of a look-up per row.
+    pub step_lists: u64,
     /// BGPs under a FILTER whose first scans were cut to the values the
     /// FILTER admits, found beforehand.
     pub value_sets: u64,

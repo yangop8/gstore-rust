@@ -295,6 +295,13 @@ mod value_sets;
 #[doc(hidden)]
 pub use value_sets::{value_sets_on_this_thread, ValueSets, ValueSetsGuard};
 
+// One step of a left-deep plan: a look-up per row, or the predicate's pair
+// list read once for all of them. A child module for the same reason.
+#[path = "list_step.rs"]
+mod list_step;
+#[doc(hidden)]
+pub use list_step::{step_lists_on_this_thread, StepLists, StepListsGuard};
+
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// `xsd:dayTimeDuration`, the datatype produced by `TIMEZONE()`.
@@ -4531,32 +4538,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if self.cancelled() {
                 return Vec::new();
             }
-            let plan = &plans[pi];
-            // The pushed conjuncts this step binds the last variable of.
-            let checks = sched.as_ref().map_or(&[][..], |s| s.at_step(k));
-            let mut next = Vec::new();
-            // The first of the rows not yet checked against `checks`.
-            let mut unchecked = 0;
-            for (i, binding) in solutions.iter().enumerate() {
-                // ... and once per batch of bindings within one pattern, so
-                // one huge step (a cross product) stops too (review robust#5).
-                if i % 64 == 63 && self.cancelled() {
-                    return Vec::new();
-                }
-                self.extend(binding, plan, &candidates, &mut next);
-                if let Some(sched) = sched.as_ref().filter(|_| !checks.is_empty()) {
-                    if next.len() - unchecked >= filter_push::CHECK_BATCH {
-                        // A stable compaction of the new rows, a batch at a
-                        // time: few rows wait unchecked.
-                        self.retain_pushed(&mut next, unchecked, sched, checks);
-                        unchecked = next.len();
-                    }
-                }
+            // The pushed conjuncts this step binds the last variable of are
+            // checked on its rows.
+            let checks = sched.as_ref().map(|s| (s, s.at_step(k)));
+            match self.extend_rows(&solutions, &plans[pi], &candidates, checks) {
+                Some(next) => solutions = next,
+                None => return Vec::new(),
             }
-            if let Some(sched) = &sched {
-                self.retain_pushed(&mut next, unchecked, sched, checks);
-            }
-            solutions = next;
             if solutions.is_empty() {
                 break;
             }

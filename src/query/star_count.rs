@@ -96,6 +96,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use super::super::aggregate::IdSet;
+use super::candidates::gallop;
 use super::*;
 use crate::store::SubjectRuns;
 
@@ -241,23 +242,6 @@ struct Tally<'s> {
     room: u64,
     lookups: u64,
     lists: u64,
-}
-
-/// The first position from `at` on where `before` does not hold (it holds up
-/// to some position and nowhere after it): steps that double, then a binary
-/// search, so a near position is found at once and a far one in logarithmic
-/// time.
-#[inline]
-fn gallop<T>(list: &[T], at: usize, before: impl Fn(&T) -> bool) -> usize {
-    let mut from = at;
-    let mut step = 1;
-    while from + step <= list.len() && before(&list[from + step - 1]) {
-        from += step;
-        step *= 2;
-    }
-    // Beyond the list, or the first position a step found too far.
-    let to = (from + step - 1).min(list.len());
-    from + list[from..to].partition_point(before)
 }
 
 /// The run of subject `c` in the list `pairs`, from the last `run` on.

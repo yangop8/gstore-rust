@@ -1,0 +1,387 @@
+//! One step of a left-deep plan in the materializing executor: every row of
+//! the steps before is extended by one triple pattern, in row order.
+//!
+//! A step looks each row up: the objects of the row's subject under the
+//! pattern's predicate, one store call per row. Where the subjects are known
+//! and many, the predicate's pair list
+//! ([`TripleSource::with_so_by_p`], ascending by subject, then object) says
+//! the same for all of them: the run of a subject in it is that subject's
+//! list ([`TripleSource::o_by_sp`]), entry by entry. The rows are taken in
+//! the same order either way, so the step gives the same rows in the same
+//! order, and the FILTER conjuncts checked after it see the same batches.
+//!
+//! # When
+//!
+//! The pattern is `?s <p> ?o` with `?s` bound by the steps before (in every
+//! row or in none, as each step binds its pattern's variables) and `?o` free
+//! or bound: a bound one is searched for in the subject's run. A list pays on
+//! stores that are out of core or remote; which one this is, the store tells:
+//!
+//! * [`TripleSource::pair_list_cost`] is above 0: the list has to be read (an
+//!   on-disk store, RocksDB, a transaction that changed the predicate). It is
+//!   where the look-ups of these rows ([`Evaluator::lookups_cost`]) cost more,
+//!   and it is not longer than [`LIST_LIMIT`] allows.
+//! * It is 0 and the dictionary is on disk: the store has the list in its
+//!   cache. It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
+//!   comparisons.
+//! * It is 0 otherwise: the store is in memory, and rows are looked up.
+//! * There is none: the triples lie on shards, and a list is gathered from all
+//!   of them. So is the answer to each look-up, over the network a request to
+//!   every shard for each row anew. From [`MIN_SHARD_ROWS`] rows on the length
+//!   of the list is asked for, and it is weighed as one that has to be read.
+//!
+//! The list is held for the time of the step, in place of any pairs of its
+//! own: nothing is collected from it, so what a step holds besides its rows is
+//! known before it reads.
+//!
+//! What a look-up costs depends on the one before it. A subject next to the
+//! last one is found a few keys further on in the same page, while one far
+//! from it takes a search from the root of the index and, out of core, a page
+//! of its own: ten times as long and more ([`NEAR`], [`FAR`]).
+//!
+//! The streaming executor (`topk`) goes depth first, one row at a time, and
+//! keeps its look-ups; it gives the same sequence.
+
+use std::cell::Cell;
+use std::ops::Range;
+
+use super::*;
+
+/// The fewest rows a list is asked for: fewer are looked up before the store
+/// has said what the list would cost.
+const MIN_ROWS: usize = 8;
+
+/// What looking up the subject after the last one costs, in the unit of
+/// [`TripleSource::pair_list_cost`], and what each further id between the two
+/// adds, whose triples lie between theirs.
+const NEAR: u64 = 48;
+const PER_ID: u64 = 32;
+
+/// What looking up a subject far from the last one costs in that unit, for
+/// each triple a scan hands out in the time of a look-up
+/// ([`TripleSource::scan_per_lookup`]).
+const FAR: u64 = 8;
+
+/// The most a list read for one step may cost. (From an on-disk store about 7
+/// million pairs, or 54 MiB.)
+const LIST_LIMIT: u64 = 1 << 27;
+
+/// The fewest rows for which a store over shards is asked how long the list
+/// is (a question to every shard, as each look-up is), and what a pair gathered
+/// from them costs in the unit of [`TripleSource::pair_list_cost`]: it is
+/// copied and sorted.
+const MIN_SHARD_ROWS: usize = 64;
+const GATHERED_PAIR: u64 = 20;
+
+/// The rows between two polls of the cancel flag where each row is a look-up,
+/// and the rows and pairs between two where none is.
+const LOOKUP_POLL: usize = 64;
+const POLL: usize = 1024;
+
+/// How far ahead a [`ListCursor`] looks by doubling steps before it searches
+/// the whole list.
+const STEPS: usize = 32;
+
+/// Whether steps read pair lists on this thread
+/// ([`step_lists_on_this_thread`]). A test and benchmark hook, not an API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepLists {
+    /// Never: each row is looked up.
+    Off,
+    /// Where a list costs less than the look-ups (the default).
+    Auto,
+    /// Wherever the pattern allows it, on any store, at any cost.
+    Always,
+}
+
+thread_local! {
+    /// See [`step_lists_on_this_thread`].
+    static MODE: Cell<StepLists> = const { Cell::new(StepLists::Auto) };
+}
+
+/// Set the [`StepLists`] mode of this thread until the returned guard is
+/// dropped (the previous mode is then restored). A test hook: the
+/// differential tests compare the modes.
+#[doc(hidden)]
+pub fn step_lists_on_this_thread(mode: StepLists) -> StepListsGuard {
+    StepListsGuard {
+        previous: MODE.with(|m| m.replace(mode)),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Restores the previous [`StepLists`] mode of this thread when dropped
+/// ([`step_lists_on_this_thread`]). The guard is `!Send`: dropped on another
+/// thread it would restore that thread's mode.
+#[doc(hidden)]
+#[must_use = "the mode is restored when the guard is dropped"]
+pub struct StepListsGuard {
+    previous: StepLists,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for StepListsGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        let _ = MODE.try_with(|m| m.set(previous));
+    }
+}
+
+/// The conjuncts of a FILTER checked on the rows of a step.
+type Checks<'c> = (&'c Schedule<'c>, &'c [usize]);
+
+/// A predicate's pair list, read subject by subject.
+struct ListCursor<'l> {
+    pairs: &'l [(u32, u32)],
+    /// The subject sought last, and its run.
+    subject: Option<u32>,
+    run: Range<usize>,
+}
+
+impl<'l> ListCursor<'l> {
+    fn new(pairs: &'l [(u32, u32)]) -> ListCursor<'l> {
+        ListCursor {
+            pairs,
+            subject: None,
+            run: 0..0,
+        }
+    }
+
+    /// The pairs of subject `s`. The next subject up is close by when the
+    /// subjects come in ascending order and there are many of them; any other
+    /// one takes a binary search.
+    #[inline]
+    fn run_of(&mut self, s: u32) -> &'l [(u32, u32)] {
+        if self.subject != Some(s) {
+            let ahead = self.subject.is_some_and(|last| last < s);
+            let near = if ahead { self.near(s) } else { None };
+            // (Of the whole list: its first probes are the same pairs each
+            // time, which stay in the CPU's caches.)
+            let start = near.unwrap_or_else(|| self.pairs.partition_point(|p| p.0 < s));
+            self.run = start..candidates::gallop(self.pairs, start, |p| p.0 == s);
+            self.subject = Some(s);
+        }
+        &self.pairs[self.run.clone()]
+    }
+
+    /// The first pair from the current run's end on whose subject is not
+    /// before `s`, if a few steps come past it.
+    #[inline]
+    fn near(&self, s: u32) -> Option<usize> {
+        let mut from = self.run.end;
+        let mut step = 1;
+        while step <= STEPS {
+            match self.pairs.get(from + step - 1) {
+                Some(p) if p.0 < s => {
+                    from += step;
+                    step *= 2;
+                }
+                _ => {
+                    let to = (from + step - 1).min(self.pairs.len());
+                    return Some(from + self.pairs[from..to].partition_point(|p| p.0 < s));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// Extend each of `rows` by the pattern `plan`, in their order, and keep
+    /// the new rows on which the conjuncts of `checks` hold; `None` once the
+    /// query is cancelled.
+    pub(super) fn extend_rows(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        checks: Option<Checks<'_>>,
+    ) -> Option<Vec<Binding>> {
+        if let Some(p) = self.list_to_read(rows, plan) {
+            self.bump(|s| s.step_lists += 1);
+            let mut done = None;
+            self.store.with_so_by_p(p, &mut |pairs| {
+                done = Some(self.extend_from_list(rows, plan, cands, checks, pairs));
+            });
+            if let Some(next) = done {
+                return next;
+            }
+        }
+        let mut next = NewRows::new(self, checks);
+        for (i, row) in rows.iter().enumerate() {
+            // Once per batch of rows, so one huge step (a cross product)
+            // stops too (review robust#5).
+            if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
+                return None;
+            }
+            self.extend(row, plan, cands, &mut next.rows);
+            next.check();
+        }
+        Some(next.finish())
+    }
+
+    /// [`extend_rows`](Self::extend_rows) by `?s <p> ?o`, whose `?s` every row
+    /// binds, from the pair list of `<p>`.
+    ///
+    /// A subject is not tested against its candidate set again: it passed when
+    /// it was bound.
+    fn extend_from_list(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        checks: Option<Checks<'_>>,
+        pairs: &[(u32, u32)],
+    ) -> Option<Vec<Binding>> {
+        let objects = slot_candidates(&plan.o, cands);
+        let mut next = NewRows::new(self, checks);
+        let mut cursor = ListCursor::new(pairs);
+        // Rows and pairs looked at.
+        let (mut seen, mut scanned) = (0usize, 0usize);
+        let mut stopped = false;
+        let mut poll = || {
+            seen += 1;
+            stopped = stopped || (seen.is_multiple_of(POLL) && self.cancelled());
+            stopped
+        };
+        for row in rows {
+            if poll() {
+                return None;
+            }
+            let Some(s) = slot_known(&plan.s, row) else {
+                debug_assert!(false, "a row that does not bind the subject");
+                continue;
+            };
+            let run = cursor.run_of(s);
+            let before = next.rows.len();
+            match slot_known(&plan.o, row) {
+                Some(o) => {
+                    let found = run.binary_search_by_key(&o, |p| p.1).is_ok();
+                    scanned += usize::from(found);
+                    if found && in_candidates(objects, o) {
+                        next.rows.push(row.clone());
+                    }
+                }
+                None => {
+                    let mut members = objects.map(MergeCursor::new);
+                    for &(_, o) in run {
+                        if poll() {
+                            return None;
+                        }
+                        scanned += 1;
+                        match members.as_mut().map_or(Some(true), |m| m.seek(o)) {
+                            Some(true) => {
+                                let mut new = row.clone();
+                                if unify(&mut new, &plan.o, o) {
+                                    next.rows.push(new);
+                                }
+                            }
+                            Some(false) => {}
+                            // Past the set's last member.
+                            None => break,
+                        }
+                    }
+                }
+            }
+            self.note_bindings(next.rows.len() - before);
+            next.check();
+        }
+        self.note_scanned(scanned);
+        Some(next.finish())
+    }
+
+    /// The predicate whose pair list is to be read for the step `plan` of
+    /// `rows`; `None`: each row is looked up (see the module docs).
+    fn list_to_read(&self, rows: &[Binding], plan: &PatPlan) -> Option<PredId> {
+        let (Slot::Var(s), &Slot::Const(p), Slot::Var(_)) = (&plan.s, &plan.p, &plan.o) else {
+            return None;
+        };
+        let mode = MODE.try_with(Cell::get).unwrap_or(StepLists::Auto);
+        rows.first()?[*s]?;
+        if mode == StepLists::Off || plain_plans() {
+            return None;
+        }
+        if mode == StepLists::Always {
+            return Some(p);
+        }
+        if rows.len() < MIN_ROWS {
+            return None;
+        }
+        let cost = match self.store.pair_list_cost(p) {
+            Some(0) => return self.dict.is_disk_backed().then_some(p),
+            Some(cost) => cost,
+            None if rows.len() < MIN_SHARD_ROWS => return None,
+            None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
+        };
+        (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)
+    }
+
+    /// About what looking up the subjects of `rows`, in column `s`, costs in
+    /// the unit of [`TripleSource::pair_list_cost`]; counted up to `enough`
+    /// (and no further once the query is cancelled).
+    fn lookups_cost(&self, rows: &[Binding], s: usize, enough: u64) -> u64 {
+        let far = FAR.saturating_mul(self.store.scan_per_lookup() as u64);
+        let mut cost = 0u64;
+        let mut last = None;
+        for (i, row) in rows.iter().enumerate() {
+            if cost >= enough || (i % POLL == POLL - 1 && self.cancelled()) {
+                break;
+            }
+            let ids = match (last, row[s]) {
+                (Some(last), Some(s)) if s >= last => u64::from(s - last),
+                _ => u64::from(u32::MAX),
+            };
+            cost += (NEAR + PER_ID * ids.saturating_sub(1)).min(far.max(NEAR));
+            last = row[s];
+        }
+        cost
+    }
+}
+
+/// The rows a step has made so far, checked against its conjuncts a batch at a
+/// time: a stable compaction, so few rows wait unchecked.
+struct NewRows<'e, 'a, 'c, S: TripleSource> {
+    of: &'e Evaluator<'a, S>,
+    checks: Option<Checks<'c>>,
+    rows: Vec<Binding>,
+    /// The first row not checked yet.
+    unchecked: usize,
+}
+
+impl<'e, 'a, 'c, S: TripleSource> NewRows<'e, 'a, 'c, S> {
+    fn new(of: &'e Evaluator<'a, S>, checks: Option<Checks<'c>>) -> Self {
+        NewRows {
+            of,
+            checks: checks.filter(|(_, which)| !which.is_empty()),
+            rows: Vec::new(),
+            unchecked: 0,
+        }
+    }
+
+    /// Check the new rows if they are a batch.
+    #[inline]
+    fn check(&mut self) {
+        if self.checks.is_some() && self.rows.len() - self.unchecked >= filter_push::CHECK_BATCH {
+            self.check_all();
+        }
+    }
+
+    fn check_all(&mut self) {
+        if let Some((sched, which)) = self.checks {
+            let from = self.unchecked;
+            self.of.retain_pushed(&mut self.rows, from, sched, which);
+            self.unchecked = self.rows.len();
+        }
+    }
+
+    /// All rows that passed.
+    fn finish(mut self) -> Vec<Binding> {
+        self.check_all();
+        self.rows
+    }
+}
+
+#[cfg(test)]
+#[path = "list_step_tests.rs"]
+mod tests;
