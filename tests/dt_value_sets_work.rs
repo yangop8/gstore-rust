@@ -77,6 +77,9 @@ struct Asked {
     longest: u64,
     /// All calls that read a list or a count.
     calls: u64,
+    /// Statistics asked for: sizes of the store and of its predicates. (A
+    /// store over shards gathers lists for them.)
+    statistics: u64,
 }
 
 /// The store `inner`, noting what is asked of it.
@@ -118,6 +121,11 @@ impl<'a> Probe<'a> {
     fn list(&self, ids: Vec<u32>) -> Vec<u32> {
         self.note(|a| a.longest = a.longest.max(ids.len() as u64));
         ids
+    }
+
+    fn statistic<T>(&self, n: T) -> T {
+        self.asked.borrow_mut().statistics += 1;
+        n
     }
 
     fn count(&self, n: Option<u64>) -> Option<u64> {
@@ -164,25 +172,25 @@ impl TripleSource for Probe<'_> {
         TripleSource::object_keys(self.inner)
     }
     fn triple_count(&self) -> u64 {
-        TripleSource::triple_count(self.inner)
+        self.statistic(TripleSource::triple_count(self.inner))
     }
     fn distinct_subjects(&self) -> usize {
-        TripleSource::distinct_subjects(self.inner)
+        self.statistic(TripleSource::distinct_subjects(self.inner))
     }
     fn distinct_objects(&self) -> usize {
-        TripleSource::distinct_objects(self.inner)
+        self.statistic(TripleSource::distinct_objects(self.inner))
     }
     fn num_predicates(&self) -> usize {
-        TripleSource::num_predicates(self.inner)
+        self.statistic(TripleSource::num_predicates(self.inner))
     }
     fn pred_card(&self, p: PredId) -> usize {
-        TripleSource::pred_card(self.inner, p)
+        self.statistic(TripleSource::pred_card(self.inner, p))
     }
     fn pred_distinct_subj(&self, p: PredId) -> usize {
-        TripleSource::pred_distinct_subj(self.inner, p)
+        self.statistic(TripleSource::pred_distinct_subj(self.inner, p))
     }
     fn pred_distinct_obj(&self, p: PredId) -> usize {
-        TripleSource::pred_distinct_obj(self.inner, p)
+        self.statistic(TripleSource::pred_distinct_obj(self.inner, p))
     }
     fn iter_all(&self) -> Vec<IdTriple> {
         TripleSource::iter_all(self.inner)
@@ -303,7 +311,7 @@ const FILMS: usize = 20_000;
 /// 20,000 films with a year (100 of them), a title each, a director out of
 /// 2,000 with a name each, a kind (nineteen films in twenty have the same one
 /// of twenty) and a flag (two of them); one film in ten is on a list, one in
-/// a thousand on the short one.
+/// a thousand on the short one. All directors are of one class.
 fn films() -> Data {
     let films = (0..FILMS).flat_map(|f| {
         let film = iri(&format!("f{f}"));
@@ -323,7 +331,13 @@ fn films() -> Data {
         }
         t
     });
-    let directors = (0..2000).map(|d| (iri(&format!("d{d}")), "name", lit(&format!("N{d}"))));
+    let directors = (0..2000).flat_map(|d| {
+        let director = iri(&format!("d{d}"));
+        [
+            (director.clone(), "name", lit(&format!("N{d}"))),
+            (director, "class", iri("Director")),
+        ]
+    });
     Data::new(films.chain(directors))
 }
 
@@ -400,9 +414,6 @@ fn a_range_is_tested_once_for_each_value() {
     }
 }
 
-/// The value is held by nearly every film, by half of them, or by most of
-/// those with one of twenty values: its films are counted no further than
-/// the plan is worth, and never read.
 /// Where a good share of the values passes, reading and sorting their subjects
 /// costs more than the rows it spares: they are counted, up to that share, and
 /// the plan is left as it is.
@@ -435,6 +446,9 @@ fn a_range_that_keeps_a_good_share_is_not_read() {
     }
 }
 
+/// The value is held by nearly every film, by half of them, or by most of
+/// those with one of twenty values: its films are counted no further than
+/// the plan is worth.
 #[test]
 fn a_value_most_subjects_have_is_counted_no_further_than_it_can_save() {
     let data = films();
@@ -556,6 +570,40 @@ fn the_probes_of_an_exists_share_one_bound() {
     let some = "?x :title ?t . ?x :director ?d FILTER(?d = :d999)";
     let (_, all, asked) = work(some, "list");
     assert!((10_000..70_000).contains(&all), "{all}: {asked:?}");
+}
+
+/// A statistic can cost a store over shards a list from each of them, so the
+/// number asked for does not depend on the number of rows: not where a
+/// pattern is looked up for each row and its other end has candidates, and
+/// not in the probes of an `EXISTS` whose FILTER no value set can use.
+#[test]
+fn statistics_are_not_asked_for_each_row() {
+    let data = films();
+    let asked = |q: &str, streaming: bool| {
+        let off = go(&data, q, ValueSets::Off, streaming, true);
+        let on = go(&data, q, ValueSets::Auto, streaming, true);
+        assert_eq!(on.rows, off.rows, "{q}");
+        eprintln!("{streaming} {q}\n {off:?}\n {on:?}");
+        (on.rows.len(), off.asked.statistics, on.asked.statistics)
+    };
+    for streaming in [false, true] {
+        // Every director is a candidate, from the pattern of the class.
+        for tail in [
+            "?f :director ?d . ?d :class :Director",
+            "?f :director ?d . ?d :class :Director . ?d :name ?n",
+        ] {
+            let q = |start: &str| format!("SELECT ?f WHERE {{ ?f :{start} ?x . {tail} }}");
+            let (few, _, at_few) = asked(&q("short"), streaming);
+            let (many, _, at_many) = asked(&q("list"), streaming);
+            assert_eq!((few, many), (20, 2000), "{tail}");
+            assert!(at_many <= at_few + 20, "{at_few}, then {at_many}: {tail}");
+        }
+        let q = "SELECT ?f WHERE { ?f :list ?l \
+                 FILTER EXISTS { ?f :year ?y . ?f :flag ?g FILTER(?y != ?g) } }";
+        let (rows, off, on) = asked(q, streaming);
+        assert_eq!(rows, 2000, "{q}");
+        assert_eq!(on, off, "{q}");
+    }
 }
 
 /// Stores over shards gather a whole list for a count: there nothing is

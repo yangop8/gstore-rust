@@ -203,28 +203,27 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return PreparedBgp::Plan(plan);
         }
         let always = mode == ValueSets::Always;
-        let all_rows = self.store.triple_count().saturating_mul(ROW);
-        if !always && all_rows.saturating_mul(plan.plans.len() as u64) < LEAST_START {
-            // (One of many small graphs, perhaps: nothing is looked at.)
+        let most = match wanted {
+            Some(solutions) if !always => self.value_sets.early_left(solutions),
+            _ => NO_LIMIT,
+        };
+        if most < MEMBER {
             return PreparedBgp::Plan(plan);
         }
         let tested = bf.tests_of_one_variable(layout);
         if tested.is_empty() {
             return PreparedBgp::Plan(plan);
         }
-        let starts = Starts::of(&plan.plans, &plan.exec, self.store);
-        let cost = starts.cost(ROW, &plan.cands);
-        let mut most = NO_LIMIT;
-        if !always {
-            if let Some(solutions) = wanted {
-                most = self.value_sets.early_left(solutions);
-            }
-            if cost < LEAST_START || most < MEMBER {
-                return PreparedBgp::Plan(plan);
-            }
-        }
         let attempt = attempt(&plan.plans, &tested, wanted.is_some());
         if !always && self.value_sets.gave_up(attempt) {
+            return PreparedBgp::Plan(plan);
+        }
+        // (The store is asked last, and only for the size of the start: an
+        // `EXISTS` comes here for each solution, a `GRAPH ?g` for each graph,
+        // and a store over shards asks all of them.)
+        let starts = Starts::of(&plan.plans, &plan.exec, self.store);
+        let cost = starts.cost(ROW, &plan.cands);
+        if cost < LEAST_START && !always {
             return PreparedBgp::Plan(plan);
         }
 
@@ -311,7 +310,7 @@ impl StartScan<'_> {
     /// What the scan costs at least under the candidates `cands`, at `row` a
     /// row: a row per triple, or a lookup and a row per candidate where that
     /// is less. A pattern with a constant end hands out the candidates of its
-    /// variable; without any it is not counted (its list was not worth a set).
+    /// variable; one without a variable end is not counted.
     fn cost(&self, row: u64, cands: &Candidates) -> u64 {
         let members = |slot: &Slot| slot_candidates(slot, cands).map(|c| c.len() as u64);
         let (s, o) = (members(&self.pattern.s), members(&self.pattern.o));
@@ -465,6 +464,15 @@ struct Reduction<'r, 'a, S: TripleSource> {
 
 type Made<T> = std::result::Result<T, Stop>;
 
+/// How many neighbours a set has along a [`Link`].
+#[derive(Clone, Copy)]
+struct Weight {
+    /// With duplicates: the triples of the predicate that have a member.
+    found: u64,
+    /// All triples of the predicate.
+    all: u64,
+}
+
 impl<S: TripleSource> Reduction<'_, '_, S> {
     /// Make the sets of the variables `tested` (each with its conjuncts) and
     /// carry them towards the start of the plan.
@@ -511,17 +519,17 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                     if to != 0 && to >= self.distance[*v] {
                         continue;
                     }
-                    if let Some(n) = self.weigh(ids, at, link)? {
-                        steps.push((n, at, link, ids.as_slice()));
+                    if let Some(weight) = self.weigh(ids, at, link)? {
+                        steps.push((weight, at, link, ids.as_slice()));
                     }
                 }
             }
             // The fewest triples first: what they leave makes the others
             // cheaper to use, or not worth it.
-            steps.sort_by_key(|&(n, at, link, _)| (n, at, link.from));
+            steps.sort_by_key(|&(weight, at, link, _)| (weight.found, at, link.from));
             let mut reached = Vec::new();
-            for (n, at, link, ids) in steps {
-                if let Some(found) = self.follow(ids, n, at, link)? {
+            for (weight, at, link, ids) in steps {
+                if let Some(found) = self.follow(ids, weight, at, link)? {
                     if self.distance[link.to] != 0 {
                         reached.push((link.to, found));
                     }
@@ -700,19 +708,22 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// How many neighbours `ids` have along `link`, pattern `at`, with
     /// duplicates: counted no further than reading them is worth, and `None`
     /// past that.
-    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Option<u64>> {
+    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Option<Weight>> {
         let store = self.ev.store;
         let members = (ids.len() as u64).saturating_mul(MEMBER);
         let worth = self.worth(at, link);
         if members > worth {
             return Ok(None);
         }
+        let start = self.starts.scans.iter().find(|s| s.at == at);
+        let all = start.and_then(|s| s.card);
+        let all = all.unwrap_or_else(|| store.pred_card(link.pred) as u64);
         let most = if self.always {
             MOST_NEIGHBOURS
         } else {
             // As far as reading what is counted can pay ([`Self::follow`]), and
             // no further than half of the predicate: that is no selection.
-            let all = (store.pred_card(link.pred) as u64).max(1);
+            let all = all.max(1);
             let each = self.per_neighbour(ids.len(), all, at) + worth / all;
             ((worth - members) / each).min(all / 2).min(MOST_NEIGHBOURS)
         };
@@ -742,15 +753,21 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             }
             total += n;
         }
-        Ok(Some(total))
+        Ok(Some(Weight { found: total, all }))
     }
 
     /// Cut the candidates of the variable at the other end of `link`, pattern
-    /// `at`, to the `n` neighbours of `ids`, if that is still worth it. The set,
-    /// if it got smaller.
-    fn follow(&mut self, ids: &[u32], n: u64, at: usize, link: Link) -> Made<Option<Vec<u32>>> {
+    /// `at`, to the neighbours of `ids`, which [`weigh`](Self::weigh) counted,
+    /// if that is still worth it. The set, if it got smaller.
+    fn follow(
+        &mut self,
+        ids: &[u32],
+        weight: Weight,
+        at: usize,
+        link: Link,
+    ) -> Made<Option<Vec<u32>>> {
         let to = link.to;
-        let all = self.ev.store.pred_card(link.pred) as u64;
+        let Weight { found: n, all } = weight;
         let members = (ids.len() as u64).saturating_mul(LOOKUP_COST);
         let cost = members.saturating_add(n.saturating_mul(self.per_neighbour(ids.len(), n, at)));
         let worth = self.worth(at, link);

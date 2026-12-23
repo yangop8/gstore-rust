@@ -5537,9 +5537,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // above) few candidates are looked up instead: they are the same
             // for every row, and each row would read a list.
             (None, Some(p), Some(o)) => {
+                // (The statistics are not asked for each outer row: a store over
+                // shards gathers the predicate's objects for them.)
                 let few = |c: &&[u32]| {
-                    let avg = self.store.pred_card(p) / self.store.pred_distinct_obj(p).max(1);
-                    matches!(plan.o, Slot::Const(_)) && few_candidates(c.len(), avg)
+                    matches!(plan.o, Slot::Const(_)) && {
+                        let avg = self.store.pred_card(p) / self.store.pred_distinct_obj(p).max(1);
+                        few_candidates(c.len(), avg)
+                    }
                 };
                 if let Some(subjects) = s_cands.filter(few) {
                     for &s in subjects {
@@ -5555,8 +5559,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             (Some(s), Some(p), None) => {
                 let few = |c: &&[u32]| {
-                    let avg = self.store.pred_card(p) / self.store.pred_distinct_subj(p).max(1);
-                    matches!(plan.s, Slot::Const(_)) && few_candidates(c.len(), avg)
+                    matches!(plan.s, Slot::Const(_)) && {
+                        let avg = self.store.pred_card(p) / self.store.pred_distinct_subj(p).max(1);
+                        few_candidates(c.len(), avg)
+                    }
                 };
                 if let Some(objects) = o_cands.filter(few) {
                     for &o in objects {
