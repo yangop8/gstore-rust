@@ -36,6 +36,8 @@
 //!   touches; the global and per-predicate ones are memoized until the
 //!   overlay next changes (`distinct_stat_probes` says how many probes one
 //!   still takes);
+//! * `object_counts` answers only for a predicate no change concerns, from
+//!   the base;
 //! * `iter_all` merges in `(p, s, o)` order;
 //! * the lazy scans (`for_each_*`) visit the same merges, reading the base
 //!   through its own lazy scan as far as the visitor goes;
@@ -54,7 +56,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
 use super::{
-    read_scope, DistinctStat, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor,
+    read_scope, DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, TripleSource,
+    TripleStore, TripleVisitor,
 };
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
@@ -1042,6 +1045,22 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
 
     fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
         self.base.distinct_stat_probes(stat) + self.overlay.delta_probes(stat)
+    }
+
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.with_so_by_p(pred, f);
+        }
+        f(&self.so_by_p(pred))
+    }
+
+    /// The base's answer for a predicate no change concerns; no answer for
+    /// another one.
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.object_counts(pred, first_subs)
     }
 
     fn distinct_p_of_s(&self, sub: EntityLiteralId) -> u64 {

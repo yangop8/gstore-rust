@@ -8,8 +8,11 @@
 //!   (with `--features rocksdb`), after deletes that empty a subject, an
 //!   object and a predicate, inside a transaction, after its rollback and
 //!   its commit, and in the reopened store.
+//! * The whole-predicate reads agree with the lists: `with_so_by_p` lends
+//!   `so_by_p`, and `object_counts`, on the stores that answer it, is the
+//!   predicate's pairs counted by object.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -297,4 +300,75 @@ fn check_statistics(ctx: &str, st: &dyn TripleSource) {
 #[test]
 fn the_statistics_are_exact_on_every_store() {
     on_every_store("statistics", 0xA66, &|ctx, _, st| check_statistics(ctx, st));
+}
+
+// ---- the whole-predicate reads -----------------------------------------------------
+
+/// `with_so_by_p` lends the list of `so_by_p`, once, and `object_counts`
+/// counts it by object; returns whether the store answered every predicate.
+fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
+    let scope = ReadScope::enter();
+    let last = st.iter_all().iter().map(|t| t.pred).max().unwrap();
+    let mut answered = true;
+    // Past the last predicate too: ids no triple has.
+    for p in 0..=last + 3 {
+        let ctx = format!("{ctx}, predicate {p}");
+        let list = st.so_by_p(p);
+        let mut lent = Vec::new();
+        st.with_so_by_p(p, &mut |l| {
+            // The visitor may read the store.
+            assert_eq!(st.count_so_by_p(p), l.len() as u64, "{ctx}: nested read");
+            lent.push(l.to_vec());
+        });
+        assert!(lent == [list.clone()], "{ctx}: with_so_by_p");
+        let mut want: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        for &(s, o) in &list {
+            let run = want.entry(o).or_insert((0, s));
+            run.0 += 1;
+            run.1 = run.1.min(s);
+        }
+        for ask in [false, true] {
+            let Some(got) = st.object_counts(p, ask) else {
+                answered = false;
+                continue;
+            };
+            assert!(got.first_subs || !ask, "{ctx}: the subjects asked for");
+            let want: Vec<(u32, u32, u32)> = want
+                .iter()
+                .map(|(&o, &(n, s))| (o, n, if got.first_subs { s } else { 0 }))
+                .collect();
+            let got: Vec<(u32, u32, u32)> = got
+                .runs
+                .iter()
+                .map(|r| (r.obj, r.count, r.first_sub))
+                .collect();
+            assert!(
+                got == want,
+                "{ctx}: object_counts, subjects asked for: {ask}"
+            );
+        }
+    }
+    assert_eq!(scope.take_error(), None, "{ctx}: a read error was noted");
+    answered
+}
+
+#[test]
+fn whole_predicate_reads_equal_the_lists_on_every_store() {
+    on_every_store("reads", 0xB0B, &|ctx, db, st| {
+        let answered = check_predicate_reads(ctx, st);
+        // The stores with an index by object count it, through every wrapper;
+        // an overlay answers only for the predicates it does not change.
+        let expected = ctx.starts_with("Disk")
+            || ((ctx.starts_with("disk/stream") || ctx.starts_with("rocksdb"))
+                && ctx != "disk/stream, in a transaction");
+        assert_eq!(answered, expected, "{ctx}");
+        if let Backend::Memory(store) = db.backend() {
+            // The database's own list is lent, not a copy.
+            for p in 0..store.num_predicates() as u32 {
+                db.backend().with_so_by_p(p, &mut |l| {
+                    assert!(std::ptr::eq(l, store.so_by_p(p)), "{ctx}: a copy was lent");
+                });
+            }
+        }
+    });
 }

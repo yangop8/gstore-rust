@@ -261,7 +261,8 @@ use crate::model::id::{is_literal_id, EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_pairs, IdVisitor, MutableStore, PairVisitor, TripleSource, TripleVisitor,
+    visit_pairs, IdVisitor, MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource,
+    TripleVisitor,
 };
 
 pub(crate) const CF_SPO: &str = "spo";
@@ -2579,6 +2580,42 @@ impl TripleSource for RocksStore {
 
     fn count_so_by_p(&self, pred: PredId) -> u64 {
         self.pred_counts(pred).card
+    }
+
+    /// Without the subjects from the `y|p|o` counters, one key per object;
+    /// with them from the predicate's POS keys, whose first one per object
+    /// holds the smallest subject.
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        let mut runs: Vec<ObjectRun> = reserved(self.pred_counts(pred).objects);
+        if first_subs {
+            self.scan(CF_POS, &be(pred), KEY3_LEN, |k| {
+                let obj = de(&k[4..8]);
+                match runs.last_mut() {
+                    Some(run) if run.obj == obj => run.count = run.count.saturating_add(1),
+                    _ => runs.push(ObjectRun {
+                        obj,
+                        count: 1,
+                        first_sub: de(&k[8..12]),
+                    }),
+                }
+            });
+        } else {
+            let res = self.try_scan(CF_STATS, &tag1(T_PO, pred), |k, v| {
+                check_len(CF_STATS, k, TAG2_LEN)?;
+                let n = counter_value(v)
+                    .ok_or_else(|| "a counter value is not 8 bytes long".to_string())?;
+                runs.push(ObjectRun {
+                    obj: de(&k[5..9]),
+                    count: u32::try_from(n).unwrap_or(u32::MAX),
+                    first_sub: 0,
+                });
+                Ok(true)
+            });
+            if let Err(ScanError::Read(e) | ScanError::Visit(e)) = res {
+                note_read_error(format!("rocksdb read ({CF_STATS}): {e}"));
+            }
+        }
+        Some(ObjectCounts { runs, first_subs })
     }
 
     /// The runs of predicates in the subject's SPO keys, seeking past a

@@ -57,7 +57,7 @@ use crate::parser::nquads::Quad;
 use crate::parser::{import, sparql};
 use crate::query::{Evaluator, QueryResult};
 use crate::store::read_scope::ReadScope;
-use crate::store::{MutableStore, TripleSource, TripleStore};
+use crate::store::{MutableStore, ObjectCounts, ObjectRun, TripleSource, TripleStore};
 
 use super::bptree::{be32, BTree, LeafCursor};
 use super::disk_dict::{self, DiskDict};
@@ -1864,6 +1864,35 @@ impl DiskStore {
         Ok(out)
     }
 
+    /// The triples of predicate `p` counted by object, ascending: one pass
+    /// over the predicate's POS leaves, whose keys `(p, o, s)` hold each
+    /// object's subjects one after the other, ascending — so the first key of
+    /// a run holds its smallest subject.
+    pub fn try_object_counts(&self, p: PredId) -> io::Result<ObjectCounts> {
+        let mut runs: Vec<ObjectRun> = with_hint(self.stat(p).2.into());
+        io(self
+            .pos
+            .scan_runs_with(&self.read_pager(), &be32(p), 8, |k, n| {
+                if k.len() != 12 {
+                    return Err(malformed("an index key has the wrong length"));
+                }
+                let (obj, n) = (id_at(k, 4), n as u32);
+                match runs.last_mut() {
+                    Some(run) if run.obj == obj => run.count = run.count.saturating_add(n),
+                    _ => runs.push(ObjectRun {
+                        obj,
+                        count: n,
+                        first_sub: id_at(k, 8),
+                    }),
+                }
+                Ok(())
+            }))?;
+        Ok(ObjectCounts {
+            runs,
+            first_subs: true,
+        })
+    }
+
     /// Every id used as a subject, ascending: one streaming pass over SPO.
     pub fn try_subject_keys(&self) -> io::Result<Vec<EntityLiteralId>> {
         let mut out: Vec<u32> = with_hint(self.distinct_subj.into());
@@ -2617,6 +2646,9 @@ impl TripleSource for DiskStore {
     }
     fn count_so_by_p(&self, p: u32) -> u64 {
         DiskStore::count_so_by_p(self, p)
+    }
+    fn object_counts(&self, p: u32, _first_subs: bool) -> Option<ObjectCounts> {
+        self.try_object_counts(p).ok()
     }
     fn distinct_p_of_s(&self, s: u32) -> u64 {
         DiskStore::distinct_p_of_s(self, s)
