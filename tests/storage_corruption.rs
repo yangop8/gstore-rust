@@ -292,7 +292,7 @@ fn a_damaged_vstree_kv_node_filters_nothing_and_queries_stay_correct() {
 
 #[test]
 fn a_write_to_a_damaged_index_leaf_is_an_error_and_leaves_no_trace() {
-    let tmp = TempDir::new("spo_leaf");
+    let tmp = TempDir::new("index_leaf");
     let path = tmp.0.join("kvstore.kv");
     let triple = |s: u32, o: u32| {
         Triple::new(
@@ -310,30 +310,41 @@ fn a_write_to_a_damaged_index_leaf_is_an_error_and_leaves_no_trace() {
         ds.flush().unwrap();
     }
     let whole = fs::read(&path).unwrap();
-    // The root of the first index (subject, predicate, object) is one leaf of
-    // 16 bytes an entry. The second entry's key length is wrong: a search near
-    // the other end of the leaf never looks at it.
-    let root = u64::from_le_bytes(whole[16..24].try_into().unwrap()) as usize;
-    let leaf = root * PAGE_SIZE;
-    assert_eq!(whole[leaf], 1, "a leaf");
-    assert_eq!(whole[leaf + 5..leaf + 7], (N as u16).to_le_bytes());
-    assert_eq!(whole[leaf + 23..leaf + 25], 12u16.to_le_bytes());
-    for len in [4000u16, 11, 13, u16::MAX] {
-        let mut bytes = whole.clone();
-        bytes[leaf + 23..leaf + 25].copy_from_slice(&len.to_le_bytes());
-        fs::write(&path, &bytes).unwrap();
-        let mut ds = DiskStore::open(&path, 64).unwrap();
-        let near_the_end = triple(N - 2, (N - 2) % 3);
-        let e = ds.delete_triple(&near_the_end).unwrap_err();
-        assert!(e.to_string().contains("corrupt B+ tree page"), "{len}: {e}");
-        let e = ds.insert_triple(&triple(N - 2, N)).unwrap_err();
-        assert!(e.to_string().contains("corrupt B+ tree page"), "{len}: {e}");
-        assert_eq!(ds.triple_count(), u64::from(N));
-        // Nothing of the two writes reaches the file.
-        ds.flush().unwrap();
-        drop(ds);
-        let after = fs::read(&path).unwrap();
-        assert!(after[PAGE_SIZE..] == bytes[PAGE_SIZE..], "{len}: pages");
+    // The root of each of the three indexes (the header's first slots) is one
+    // leaf of 16 bytes an entry. The second entry's key length is wrong: a
+    // search near the other end of the leaf never looks at it. The indexes are
+    // written one after the other, so the last one fails when the others have
+    // been changed already.
+    for index in 0..3 {
+        let root = whole[16 + 8 * index..][..8].try_into().unwrap();
+        let leaf = u64::from_le_bytes(root) as usize * PAGE_SIZE;
+        assert_eq!(whole[leaf], 1, "a leaf");
+        assert_eq!(whole[leaf + 5..leaf + 7], (N as u16).to_le_bytes());
+        assert_eq!(whole[leaf + 23..leaf + 25], 12u16.to_le_bytes());
+        for len in [4000u16, 11, 13, u16::MAX] {
+            let what = format!("index {index}, length {len}");
+            let mut bytes = whole.clone();
+            bytes[leaf + 23..leaf + 25].copy_from_slice(&len.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+            let mut ds = DiskStore::open(&path, 64).unwrap();
+            let near_the_end = triple(N - 2, (N - 2) % 3);
+            let e = ds.delete_triple(&near_the_end).unwrap_err();
+            assert!(
+                e.to_string().contains("corrupt B+ tree page"),
+                "{what}: {e}"
+            );
+            let e = ds.insert_triple(&triple(N - 2, N)).unwrap_err();
+            assert!(
+                e.to_string().contains("corrupt B+ tree page"),
+                "{what}: {e}"
+            );
+            assert_eq!(ds.triple_count(), u64::from(N));
+            // Nothing of the two writes reaches the file.
+            ds.flush().unwrap();
+            drop(ds);
+            let after = fs::read(&path).unwrap();
+            assert!(after[PAGE_SIZE..] == bytes[PAGE_SIZE..], "{what}: pages");
+        }
     }
     // The control: the same writes to the intact file.
     fs::write(&path, &whole).unwrap();
