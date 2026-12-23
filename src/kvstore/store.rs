@@ -3227,6 +3227,15 @@ mod tests {
         p
     }
 
+    /// Removes a test's files when dropped, also when it fails.
+    struct Files(std::path::PathBuf);
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
+
     /// A walk visits the pairs of a predicate's list, in its order: whole,
     /// up to a break, and up to wherever its budget ends — between two
     /// subjects, or within one that has many objects. What it says of the end
@@ -3234,6 +3243,7 @@ mod tests {
     #[test]
     fn walks_visit_the_pairs_of_the_list() {
         let path = tmp("walks");
+        let _files = Files(path.clone());
         let mut st = DiskStore::open(&path, 64).unwrap();
         let mut x = 7u64;
         let mut random = |n: u32| {
@@ -3304,7 +3314,6 @@ mod tests {
             }
             assert_eq!(inside, p == 2, "a run is only left within when it is long");
         }
-        std::fs::remove_file(&path).unwrap();
     }
 
     /// A walk that finds nothing asks whether it was cancelled as often as
@@ -3312,6 +3321,7 @@ mod tests {
     #[test]
     fn a_walk_that_finds_nothing_can_be_cancelled() {
         let path = tmp("walk_cancel");
+        let _files = Files(path.clone());
         let mut st = DiskStore::open(&path, 256).unwrap();
         for s in 0..10_000 {
             st.insert_ids(IdTriple::new(s, 0, 1)).unwrap();
@@ -3337,7 +3347,6 @@ mod tests {
         let end = st.try_walk_so_by_p(1, &mut walk, &cancelled(3), &mut none);
         assert_eq!((end.unwrap(), asked.get()), (WalkEnd::Stopped, 3));
         assert!(walk.spent < whole.spent / 2);
-        std::fs::remove_file(&path).unwrap();
     }
 
     /// The subjects of a predicate start behind many others: a walk that
@@ -3346,6 +3355,7 @@ mod tests {
     #[test]
     fn a_walk_far_from_its_first_pair_gives_up_at_once() {
         let path = tmp("walk_far");
+        let _files = Files(path.clone());
         let mut st = DiskStore::open(&path, 4096).unwrap();
         for s in 0..20_000 {
             st.insert_ids(IdTriple::new(s, 0, 1)).unwrap();
@@ -3382,7 +3392,6 @@ mod tests {
         // Subjects all over: no guess that would stop a walk.
         assert!(st.first_subject_guess(0).unwrap() < 10);
         assert_eq!(st.first_subject_guess(3).unwrap(), 0);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -5210,13 +5219,6 @@ mod tests {
     #[test]
     fn readers_run_while_a_commit_writes_its_log() {
         use std::sync::mpsc::channel;
-        /// Removes the test's files when dropped, also when it fails.
-        struct Files(std::path::PathBuf);
-        impl Drop for Files {
-            fn drop(&mut self) {
-                cleanup(&self.0);
-            }
-        }
         let path = tmp("commit_shared");
         let _files = Files(path.clone());
         let mut ds = DiskStore::open_with(&path, 64, true).unwrap();
