@@ -66,12 +66,16 @@
 //!
 //! The verdict is remembered per value for the first [`SEEN_MAX`] values:
 //! dropped ones as an id set (the bound never loosens, so a dropped value
-//! stays dropped), admitted ones with their key. Further values are decoded
-//! at each check, without being cached. An admitted row's key is computed
-//! twice, here and in the heap, so checks that drop little — rows arriving in
-//! improving order, or a heap that keeps a large share — do not pay: after
-//! each [`WINDOW`] checks of which fewer than a quarter dropped they stop for
-//! a while, twice as long each time. Leaving a check out only costs work.
+//! stays dropped), admitted ones with their key, as long as the texts of
+//! these keys take no more than [`SEEN_MAX_TEXT`] bytes. Further values are
+//! decoded at each check, without being cached.
+//!
+//! An admitted row's key is computed twice, here and in the heap, so checks
+//! that drop little — rows arriving in improving order, or a heap that keeps
+//! a large share — do not pay: after each [`WINDOW`] checks of which fewer
+//! than a quarter dropped they stop for a while, twice as long each time.
+//! Leaving a check out only costs work.
+//!
 //! The bound follows the heap only when a check has read it since
 //! ([`HeapBound::follow`]), so while they stop it costs nothing either.
 //! [`EvalStats::bound_checked`] and [`EvalStats::bound_dropped`] count.
@@ -85,6 +89,10 @@ use crate::query::value::{order_key_tuple, OrderKey};
 
 /// How many values a [`KeyBound`] remembers its verdict for.
 const SEEN_MAX: usize = 1 << 16;
+
+/// The most bytes of text the keys a [`KeyBound`] remembers may hold: long
+/// literals must not make it larger than the heap it belongs to.
+const SEEN_MAX_TEXT: usize = 8 << 20;
 
 /// After how many checks a [`KeyBound`] looks at what they dropped.
 const WINDOW: u32 = 1024;
@@ -177,6 +185,8 @@ struct Seen {
     keys: HashMap<u32, OrderKey, FxBuildHasher>,
     /// Dropped: for good, as the bound never loosens.
     gone: HashSet<u32, FxBuildHasher>,
+    /// The bytes of text in `keys`.
+    text: usize,
 }
 
 /// A [`HeapBound`] checked on the values of one variable (see the
@@ -213,6 +223,11 @@ impl<'b> KeyBound<'b> {
             pause: Cell::new(0),
             next_pause: Cell::new(FIRST_PAUSE),
         }
+    }
+
+    /// Whether the key is the value of `var` itself, not an expression.
+    fn is_value(&self) -> bool {
+        self.derived.is_empty() && matches!(self.heap.key.expr, Expr::Var(_))
     }
 
     /// Whether the next row is admitted without a check.
@@ -459,7 +474,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// than `worst`, from the remembered verdict or key when there is one.
     fn key_is_within(&self, bound: &KeyBound<'_>, id: u32, worst: &OrderKey) -> bool {
         let mut seen = bound.seen.borrow_mut();
-        let Seen { keys, gone } = &mut *seen;
+        let Seen { keys, gone, text } = &mut *seen;
         if gone.contains(&id) {
             return false;
         }
@@ -467,6 +482,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if !bound.heap.excludes(key, worst) {
                 return true;
             }
+            *text -= key.3.len();
             keys.remove(&id);
             gone.insert(id);
             return false;
@@ -474,12 +490,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let remember = keys.len() + gone.len() < SEEN_MAX;
         let key = self.first_key(bound, id, !remember);
         let within = !bound.heap.excludes(&key, worst);
-        if remember {
-            if within {
-                keys.insert(id, key);
-            } else {
-                gone.insert(id);
-            }
+        if remember && !within {
+            gone.insert(id);
+        } else if remember && *text + key.3.len() <= SEEN_MAX_TEXT {
+            *text += key.3.len();
+            keys.insert(id, key);
         }
         within
     }
@@ -487,14 +502,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The first `ORDER BY` key of a row with value `id`, as the heap computes
     /// it. `bulk`: decoded without caching.
     fn first_key(&self, bound: &KeyBound<'_>, id: u32, bulk: bool) -> OrderKey {
-        let (expr, layout) = (&bound.heap.key.expr, bound.heap.layout);
-        if bound.derived.is_empty() && matches!(expr, Expr::Var(_)) {
+        if bound.is_value() {
             return order_key_tuple(&if bulk {
                 self.id_to_value_bulk(id, false)
             } else {
                 self.id_to_value(id, false)
             });
         }
+        let (expr, layout) = (&bound.heap.key.expr, bound.heap.layout);
         let mut row = Binding::unbound(layout.len());
         row[bound.var] = Some(id);
         for d in &bound.derived {
@@ -515,4 +530,47 @@ fn only_variable(e: &Expr, layout: &VarLayout) -> Option<usize> {
         _ => one = false,
     });
     only.filter(|_| one)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::sparql::parse;
+
+    /// The keys remembered for admitted values hold a bounded amount of text,
+    /// however long the literals are; the verdicts do not depend on it.
+    #[test]
+    fn remembered_keys_hold_a_bounded_amount_of_text() {
+        let mut dict = Dictionary::new();
+        let long = |c: char| Term::plain_literal(c.to_string().repeat(1 << 20));
+        let ids: Vec<u32> = ('a'..='z').map(|c| dict.intern_term(&long(c))).collect();
+        let store = TripleStore::new();
+        let ev = Evaluator::new(&dict, &store);
+        let Query::Select(q) = parse("SELECT * WHERE { ?s ?p ?v } ORDER BY ?v").unwrap() else {
+            panic!("not a SELECT")
+        };
+        let layout = VarLayout::build(&q.pattern);
+        let heap = HeapBound::new(&q.order_by[0], &layout);
+        let key = KeyBound::new(&heap, layout.index["v"], Vec::new());
+        let set_worst = |text: &str| {
+            let key = order_key_tuple(&Some(Value::from_term(&Term::plain_literal(text))));
+            heap.follow(true, || Some(&key));
+        };
+        let admitted = || ids.iter().filter(|&&id| ev.bound_admits(&key, id)).count();
+
+        set_worst("zz");
+        for _ in 0..2 {
+            // All but the last ("zzz…"), of which 8 are remembered.
+            assert_eq!(admitted(), 25);
+            let seen = key.seen.borrow();
+            assert_eq!((seen.keys.len(), seen.gone.len()), (8, 1));
+            assert_eq!(seen.text, SEEN_MAX_TEXT);
+        }
+        // A dropped value's key gives its room back.
+        set_worst("d");
+        assert_eq!(admitted(), 3);
+        let seen = key.seen.borrow();
+        assert_eq!((seen.keys.len(), seen.gone.len()), (3, 23));
+        assert_eq!(seen.text, 3 << 20);
+    }
 }
