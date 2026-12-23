@@ -170,7 +170,9 @@ fn objects() -> Vec<Term> {
 }
 
 /// A randomized dataset: subjects `e0`…`e7`, predicates `:p :q :r :s`, the
-/// [`objects`]; and a named graph `:g` with a few triples.
+/// [`objects`]; `:one` with one object for some of the subjects and `:key`
+/// with one subject for some of the objects; and a named graph `:g` with a
+/// few triples.
 fn data(seed: u64, n: usize) -> (Dictionary, TripleStore, BTreeMap<u32, TripleStore>) {
     let mut rng = Rng(seed);
     let mut dict = Dictionary::new();
@@ -188,7 +190,16 @@ fn data(seed: u64, n: usize) -> (Dictionary, TripleStore, BTreeMap<u32, TripleSt
             dict.intern_term(o),
         )
     };
-    let ids: Vec<IdTriple> = (0..n).map(|_| triple(&mut dict, &mut rng)).collect();
+    let mut ids: Vec<IdTriple> = (0..n).map(|_| triple(&mut dict, &mut rng)).collect();
+    let (one, key) = (ex("one"), ex("key"));
+    for i in [0, 1, 3, 4, 6] {
+        let e = dict.intern_term(&ex(&format!("e{i}")));
+        let p = dict.intern_predicate(&one.dict_key());
+        ids.push(IdTriple::new(e, p, dict.intern_term(&objs[rng.below(3)])));
+        let p = dict.intern_predicate(&key.dict_key());
+        let s = dict.intern_term(&ex(&format!("e{}", rng.below(3))));
+        ids.push(IdTriple::new(s, p, dict.intern_term(&objs[i])));
+    }
     let named_ids: Vec<IdTriple> = (0..n / 4).map(|_| triple(&mut dict, &mut rng)).collect();
     let mut store = TripleStore::new();
     store.bulk_load(ids);
@@ -338,6 +349,68 @@ const SHAPES: &[&str] = &[
     "SELECT (COUNT(*) AS ?c) (COUNT(?x) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?o :q ?x } }",
     "SELECT (COUNT(?o) AS ?o) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
     "SELECT ?k (COUNT(*) AS ?c) WHERE { ?s ?p ?o BIND(?p AS ?k) } GROUP BY ?k ORDER BY DESC(?c) ?k",
+    // Counts of one pattern from the store's statistics: every count over
+    // every shape, a variable the pattern does not bind, unknown constants,
+    // a literal predicate, a repeated variable; all-variable, constant ends.
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(DISTINCT ?p) AS ?b) (COUNT(DISTINCT ?o) AS ?c) \
+     (COUNT(*) AS ?d) (COUNT(?s) AS ?e) (COUNT(?p) AS ?f) (COUNT(?o) AS ?g) WHERE { ?s ?p ?o }",
+    "SELECT (COUNT(DISTINCT ?p) AS ?b) WHERE { ?s ?p ?o }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(DISTINCT ?o) AS ?b) (COUNT(?s) AS ?c) \
+     (COUNT(?nope) AS ?d) (COUNT(DISTINCT ?nope) AS ?e) WHERE { ?s :p ?o }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?a) (COUNT(?o) AS ?b) (COUNT(*) AS ?c) WHERE { :e1 :p ?o }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(?s) AS ?b) (COUNT(*) AS ?c) WHERE { ?s :p :e1 }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(?s) AS ?b) WHERE { ?s :q \"a\" }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(*) AS ?b) WHERE { ?s :nope ?o }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(*) AS ?b) WHERE { ?s :p :nope }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?a) (COUNT(?s) AS ?b) WHERE { :nope ?p ?o }",
+    "SELECT (COUNT(DISTINCT ?p) AS ?a) (COUNT(?p) AS ?b) WHERE { :e1 ?p ?o }",
+    "SELECT (COUNT(DISTINCT ?p) AS ?a) (COUNT(*) AS ?b) WHERE { ?s ?p :e1 }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s :p ?s }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(DISTINCT ?p) AS ?b) WHERE { ?s ?p ?p }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { GRAPH :g { ?s :p ?o } }",
+    "SELECT ?g ?a WHERE { GRAPH ?g { SELECT (COUNT(DISTINCT ?o) AS ?a) WHERE { ?s ?p ?o } } }",
+    "SELECT * WHERE { ?s :q ?o { SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s :p ?o } } }",
+    // OPTIONALs at the end that change no count: `:one` is single-valued
+    // per subject, `:key` per object, `:p` neither way; a constant end, both
+    // ends given, an unknown predicate; after a join, a UNION, a BIND, a
+    // path, VALUES; and the ones that have to be evaluated: a counted new
+    // variable, one that occurs before, a FILTER, a variable that is not
+    // always bound, a mixed one, two OPTIONALs sharing a variable, more than
+    // one pattern, a variable predicate, no shared variable.
+    "SELECT (COUNT(*) AS ?c) (COUNT(DISTINCT ?s) AS ?d) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) (COUNT(?o) AS ?d) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } \
+     OPTIONAL { ?o :one ?y } OPTIONAL { ?z :key ?o } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :key ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?x :one ?o } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :q :e1 } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { :e1 :q ?s } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :q ?o } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :q ?s } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :nope ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o . ?o :q ?y OPTIONAL { ?y :one ?x } }",
+    "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { { ?s :p ?o } UNION { ?s :q ?o } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { { ?s :p ?o } UNION { ?o :q ?t } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o BIND(?o AS ?b) OPTIONAL { ?b :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s (:p|:q)+ ?o OPTIONAL { ?o :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { VALUES ?s { :e1 :e1 \"a\" :zz } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { VALUES ?s { :e1 UNDEF } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { { SELECT ?s WHERE { ?s :p ?o } LIMIT 5 } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o MINUS { ?s :q ?o } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) (COUNT(?x) AS ?d) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(DISTINCT ?x) AS ?d) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :q ?x } OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } OPTIONAL { ?x :q ?y } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :q ?y } OPTIONAL { ?y :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x FILTER(isIRI(?x)) } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } FILTER(!BOUND(?x)) }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o OPTIONAL { ?p :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x . ?x :q ?y } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s ?q ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?y :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?x :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { OPTIONAL { ?s :one ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } } GROUP BY ?s",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } } HAVING (COUNT(?x) > 2)",
     // Review: group-row keys on a predicate column, a term from MIN/MAX,
     // a boolean and an IF key, COUNT(DISTINCT) in ORDER BY, GROUP BY
     // without an aggregate.
@@ -487,19 +560,181 @@ fn stats_of(q: &str, opts: TopKOptions) -> (QueryResult, EvalStats) {
     (r.expect("query runs"), stats)
 }
 
+/// Every count over one triple pattern comes from the store's statistics:
+/// no BGP is evaluated and nothing is streamed.
 #[test]
-fn count_star_over_one_pattern_reads_the_store_count() {
-    for q in [
-        "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o }",
-        "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
+fn counts_of_one_pattern_come_from_the_statistics() {
+    for (q, binds) in [
+        ("SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o }", 50),
+        ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", 50),
+        ("SELECT (COUNT(DISTINCT ?p) AS ?c) WHERE { ?s ?p ?o }", 50),
+        (
+            "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(DISTINCT ?o) AS ?b) (COUNT(?p) AS ?c) \
+             WHERE { ?s ?p ?o }",
+            50,
+        ),
+        (
+            "SELECT (COUNT(?o) AS ?a) (COUNT(DISTINCT ?o) AS ?b) (COUNT(DISTINCT ?s) AS ?c) \
+             (COUNT(*) AS ?n) (COUNT(?nope) AS ?z) WHERE { ?s :p ?o }",
+            50,
+        ),
+        (
+            "SELECT (COUNT(DISTINCT ?o) AS ?a) (COUNT(*) AS ?b) WHERE { :e1 :p ?o }",
+            2,
+        ),
+        (
+            "SELECT (COUNT(DISTINCT ?s) AS ?a) (COUNT(?s) AS ?b) WHERE { ?s :p :e1 }",
+            2,
+        ),
+        // A constant the dictionary does not have.
+        ("SELECT (COUNT(DISTINCT ?o) AS ?a) WHERE { ?s :nope ?o }", 0),
+        ("SELECT (COUNT(DISTINCT ?p) AS ?a) WHERE { :nope ?p ?o }", 0),
     ] {
         let (fast, stats) = stats_of(q, TopKOptions::ALL);
         let (full, full_stats) = stats_of(q, TopKOptions::NONE);
         assert_eq!(fast, full, "{q}");
+        assert_eq!(stats.index_counts, 1, "{q}");
         assert_eq!(stats.bgp_bindings, 0, "{q}: no BGP was evaluated");
         assert_eq!(stats.streamed, 0, "{q}");
-        assert!(full_stats.bgp_bindings > 50, "{q}: the full count binds");
+        assert_eq!(full_stats.index_counts, 0, "{q}");
+        assert!(
+            full_stats.bgp_bindings >= binds,
+            "{q}: the full count binds"
+        );
     }
+    // One count without a statistic: all are streamed.
+    for q in [
+        "SELECT (COUNT(DISTINCT ?p) AS ?a) (COUNT(*) AS ?b) WHERE { :e1 ?p ?o }",
+        "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s ?p ?s }",
+        "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s ?p ?p }",
+        "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s :p ?o . ?s :q ?x }",
+    ] {
+        let (_, stats) = stats_of(q, TopKOptions::ALL);
+        assert_eq!((stats.index_counts, stats.streamed), (0, 1), "{q}");
+    }
+}
+
+/// An `OPTIONAL` that can change no count is not evaluated: over a
+/// predicate with one object per subject (`:one`) or one subject per object
+/// (`:key`), with a constant end, or between two variables the left side
+/// binds. One that can is.
+#[test]
+fn optionals_that_change_no_count_are_not_evaluated() {
+    // (WHERE, OPTIONALs left out, counted from the statistics)
+    let left_out = [
+        ("?s :p ?o OPTIONAL { ?s :one ?x }", 1, true),
+        ("?s :p ?o OPTIONAL { ?x :key ?o }", 1, true),
+        (
+            "?s :p ?o OPTIONAL { ?s :one ?x } OPTIONAL { ?o :one ?y }",
+            2,
+            true,
+        ),
+        ("?s :p ?o OPTIONAL { ?s :q :e1 }", 1, true),
+        ("?s :p ?o OPTIONAL { ?s :q ?o }", 1, true),
+        ("?s :p ?o OPTIONAL { ?s :nope ?x }", 1, true),
+        ("?s :p ?o . ?o :q ?y OPTIONAL { ?y :one ?x }", 1, false),
+        // The one before it has to be evaluated.
+        (
+            "?s :p ?o OPTIONAL { ?s :q ?y } OPTIONAL { ?o :one ?x }",
+            1,
+            false,
+        ),
+    ];
+    let evaluated = [
+        "?s :p ?o OPTIONAL { ?s :q ?x }",
+        "?s :p ?o OPTIONAL { ?s :key ?x }",
+        "?s :p ?o OPTIONAL { ?x :one ?o }",
+        "?s :p ?o OPTIONAL { ?s :one ?x FILTER(isIRI(?x)) }",
+        "?s :p ?o OPTIONAL { ?s :q ?y } OPTIONAL { ?y :one ?x }",
+        "?s :p ?o OPTIONAL { ?s :one ?x } OPTIONAL { ?s :q ?x }",
+        "{ ?s :p ?o } UNION { ?o :q ?t } OPTIONAL { ?s :one ?x }",
+        "?s ?p ?o OPTIONAL { ?p :one ?x }",
+        "?s :p ?o OPTIONAL { ?y :one ?x }",
+    ];
+    let run = |q: &str| {
+        let q = format!("SELECT (COUNT(*) AS ?c) (COUNT(DISTINCT ?s) AS ?d) WHERE {{ {q} }}");
+        let (fast, stats) = stats_of(&q, TopKOptions::ALL);
+        assert_eq!(fast, stats_of(&q, TopKOptions::NONE).0, "{q}");
+        stats
+    };
+    for (q, skipped, stored) in left_out {
+        let stats = run(q);
+        assert_eq!(stats.skipped_optionals, skipped, "{q}");
+        let counts = (stats.index_counts, stats.streamed);
+        assert_eq!(counts, if stored { (1, 0) } else { (0, 1) }, "{q}");
+    }
+    for q in evaluated {
+        let stats = run(q);
+        assert_eq!((stats.skipped_optionals, stats.streamed), (0, 1), "{q}");
+    }
+    // A counted variable of the OPTIONAL.
+    let q = "SELECT (COUNT(*) AS ?c) (COUNT(?x) AS ?d) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } }";
+    assert_eq!(stats_of(q, TopKOptions::ALL).1.skipped_optionals, 0);
+}
+
+/// A distinct count that a transaction's changes make the store probe many
+/// keys for is streamed instead: the probes cannot be cancelled. Once the
+/// statistic is known, and for a few changes, it is read from the store.
+#[test]
+fn a_statistic_of_many_changed_keys_is_not_probed() {
+    use crate::store::Overlay;
+    let n = index_agg::STAT_PROBE_LIMIT as u32;
+    let mut dict = Dictionary::new();
+    let p = dict.intern_predicate(&ex("p").dict_key());
+    let q = dict.intern_predicate(&ex("q").dict_key());
+    let ids: Vec<u32> = (0..2 * n)
+        .map(|i| dict.intern_term(&ex(&format!("e{i}"))))
+        .collect();
+    let mut base = TripleStore::new();
+    base.bulk_load((0..n as usize).map(|i| IdTriple::new(ids[i], p, ids[i / 3])));
+    let mut overlay = Overlay::new();
+    let count = |overlay: &Overlay, q: &str| {
+        let view = overlay.view(&base);
+        let query = parse(&format!("{PREFIX}{q}")).unwrap();
+        let ev = Evaluator::new(&dict, &view);
+        let fast = ev.evaluate(&query).unwrap();
+        let full = Evaluator::new(&dict, &view).with_topk_options(TopKOptions::NONE);
+        assert_eq!(fast, full.evaluate(&query).unwrap(), "{q}");
+        (ev.stats().index_counts, ev.stats().streamed)
+    };
+    let distinct = "SELECT (COUNT(DISTINCT ?s) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p ?o }";
+    assert_eq!(count(&overlay, distinct), (1, 0));
+    // `n` changed subjects: as many probes as are allowed; then one more.
+    for i in 0..n as usize {
+        assert!(overlay.insert(&base, IdTriple::new(ids[n as usize + i], p, ids[0])));
+    }
+    assert_eq!(count(&overlay, distinct), (1, 0));
+    assert!(overlay.remove(&base, IdTriple::new(ids[7], p, ids[2])));
+    assert_eq!(count(&overlay, distinct), (0, 1));
+    // The plain counts need no probe, and neither does another predicate.
+    for q in [
+        "SELECT (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
+        "SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s :q ?o }",
+    ] {
+        assert_eq!(count(&overlay, q), (1, 0), "{q}");
+    }
+    // Known by now (another reader asked): no probe is left.
+    use crate::store::DistinctStat;
+    let view = overlay.view(&base);
+    let of_p = DistinctStat::SubjectsOf(p);
+    assert_eq!(view.distinct_stat_probes(of_p), u64::from(n) + 1);
+    assert_eq!(view.distinct_stat_probes(DistinctStat::SubjectsOf(q)), 0);
+    assert_eq!(view.pred_distinct_subj(p), 2 * n as usize - 1);
+    assert_eq!(view.distinct_stat_probes(of_p), 0);
+    assert_eq!(count(&overlay, distinct), (1, 0));
+    // An OPTIONAL is evaluated when telling would take the probes.
+    let optional = "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :p ?x } }";
+    let skipped = |overlay: &Overlay| {
+        let view = overlay.view(&base);
+        let ev = Evaluator::new(&dict, &view);
+        ev.evaluate(&parse(&format!("{PREFIX}{optional}")).unwrap())
+            .unwrap();
+        ev.stats().skipped_optionals
+    };
+    assert_eq!(skipped(&overlay), 1);
+    assert!(overlay.insert(&base, IdTriple::new(ids[7], p, ids[2])));
+    assert!(overlay.remove(&base, IdTriple::new(ids[8], p, ids[2])));
+    assert_eq!(skipped(&overlay), 0);
 }
 
 #[test]
@@ -563,18 +798,17 @@ fn the_distinct_id_set_is_a_set() {
 }
 
 /// Review: a query whose only results are counts — `COUNT(?v)` and
-/// `COUNT(DISTINCT ?v)` too, next to `COUNT(*)` — streams its solutions
-/// (one pattern included: only `COUNT(*)` alone reads the store's count);
-/// any other projection, `COUNT(DISTINCT *)` or a count over an expression
-/// does not.
+/// `COUNT(DISTINCT ?v)` too, next to `COUNT(*)` — streams its solutions when
+/// the store's statistics do not answer it; any other projection,
+/// `COUNT(DISTINCT *)` or a count over an expression does not.
 #[test]
 fn count_only_queries_stream_their_solutions() {
     for q in [
-        "SELECT (COUNT(DISTINCT ?p) AS ?c) WHERE { ?s ?p ?o }",
-        "SELECT (COUNT(?o) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p ?o }",
+        "SELECT (COUNT(DISTINCT ?p) AS ?c) WHERE { :e1 ?p ?o }",
+        "SELECT (COUNT(?o) AS ?c) (COUNT(*) AS ?n) WHERE { ?s :p ?o FILTER(isIRI(?o)) }",
         "SELECT (COUNT(DISTINCT ?x) AS ?c) (COUNT(?x) AS ?d) \
          WHERE { ?s :p ?o OPTIONAL { ?o :q ?x } }",
-        "SELECT (COUNT(?nope) AS ?c) WHERE { ?s :p ?o }",
+        "SELECT (COUNT(?nope) AS ?c) WHERE { ?s :p ?o . ?o :q ?x }",
     ] {
         let (fast, stats) = stats_of(q, TopKOptions::ALL);
         let (full, full_stats) = stats_of(q, TopKOptions::NONE);

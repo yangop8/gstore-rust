@@ -144,11 +144,12 @@
 //! (module `aggregate`, source `src/query/aggregate.rs`) changes neither the
 //! rows nor their order: a SELECT whose only results are `COUNT(*)`,
 //! `COUNT(?v)` or `COUNT(DISTINCT ?v)` counts the streamed solutions
-//! without storing them (`COUNT(*)` alone over a single triple pattern
-//! takes the store's count); `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the
-//! bound ids without decoding a term; `GROUP BY` keys on ids; `ORDER BY`
-//! computes each row's sort keys once; and `ORDER BY … LIMIT` after
-//! `GROUP BY` keeps only the best group rows in a bounded heap.
+//! without storing them, or over a single triple pattern reads the store's
+//! exact statistics (module `index_agg`); `COUNT(?v)` and
+//! `COUNT(DISTINCT ?v)` count the bound ids without decoding a term;
+//! `GROUP BY` keys on ids; `ORDER BY` computes each row's sort keys once;
+//! and `ORDER BY … LIMIT` after `GROUP BY` keeps only the best group rows in
+//! a bounded heap.
 //!
 //! # Arithmetic
 //!
@@ -242,6 +243,11 @@ mod topk;
 mod aggregate;
 use topk::PreparedBgp;
 pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
+
+// Aggregates answered from the store's indexes and statistics, without
+// producing the solutions. A child module for the same reason.
+#[path = "index_agg.rs"]
+mod index_agg;
 
 // The hash index of OPTIONAL, MINUS and the joins over maybe-unbound
 // variables, shared by both executors (review sparqlconf#2 / query#10).
@@ -2119,8 +2125,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         // A query whose only results are counts (`COUNT(*)`, `COUNT(?v)`,
-        // `COUNT(DISTINCT ?v)`) counts its solutions from the store or by
-        // streaming them, without storing one (see `aggregate`).
+        // `COUNT(DISTINCT ?v)`) takes them from the store's statistics or
+        // from the streamed solutions, without storing one (see `aggregate`).
         if gfns.is_empty() && has_agg {
             if let Some(row) = self.count_only_row(q, pattern, &layout)? {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, vec![row])));

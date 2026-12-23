@@ -34,7 +34,8 @@
 //! * the distinct counts (`distinct_subjects`, `pred_distinct_subj`,
 //!   `num_predicates`, `distinct_p_of_*`, …) probe only the keys the overlay
 //!   touches; the global and per-predicate ones are memoized until the
-//!   overlay next changes;
+//!   overlay next changes (`distinct_stat_probes` says how many probes one
+//!   still takes);
 //! * `iter_all` merges in `(p, s, o)` order;
 //! * the lazy scans (`for_each_*`) visit the same merges, reading the base
 //!   through its own lazy scan as far as the visitor goes;
@@ -52,7 +53,9 @@ use std::sync::{Mutex, PoisonError};
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
-use super::{read_scope, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
+use super::{
+    read_scope, DistinctStat, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor,
+};
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
 /// `(s, p, o)` order, without duplicates.
@@ -74,17 +77,6 @@ impl OverlayChanges {
     pub fn len(&self) -> usize {
         self.removed.len() + self.added.len()
     }
-}
-
-/// A memoized difference between a view statistic and the base's, valid until
-/// the overlay next changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum DeltaKey {
-    DistinctSubjects,
-    DistinctObjects,
-    NumPredicates,
-    PredDistinctSubj(PredId),
-    PredDistinctObj(PredId),
 }
 
 /// log2 of the bits of a [`KeyFilter`] (8 KiB).
@@ -142,8 +134,9 @@ pub struct Overlay {
     subjects: KeyFilter,
     objects: KeyFilter,
     predicates: KeyFilter,
-    /// Memoized statistic deltas (cleared by every change).
-    deltas: Mutex<HashMap<DeltaKey, i64>>,
+    /// Memoized differences between a view statistic and the base's (cleared
+    /// by every change).
+    deltas: Mutex<HashMap<DistinctStat, i64>>,
 }
 
 impl Clone for Overlay {
@@ -310,6 +303,27 @@ impl Overlay {
         OverlayView::new(base, self)
     }
 
+    /// How many changed keys the delta under `key` still has to probe: 0 once
+    /// it is memoized.
+    fn delta_probes(&self, key: DistinctStat) -> u64 {
+        let known = self
+            .deltas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&key);
+        if known {
+            return 0;
+        }
+        let touched = |changes: &TripleStore| match key {
+            DistinctStat::Subjects => changes.distinct_subjects(),
+            DistinctStat::Objects => changes.distinct_objects(),
+            DistinctStat::Predicates => changes.num_predicates(),
+            DistinctStat::SubjectsOf(p) => changes.pred_distinct_subj(p),
+            DistinctStat::ObjectsOf(p) => changes.pred_distinct_obj(p),
+        };
+        (touched(&self.added) + touched(&self.removed)) as u64
+    }
+
     /// The memoized delta under `key`, computing it with `f` once.
     ///
     /// `f` probes the base, whose reads may fail: it runs in a read scope of
@@ -317,7 +331,7 @@ impl Overlay {
     /// 0) is reported to the enclosing statement and **not** memoized, so a
     /// later statement probes again instead of silently using a wrong value
     /// (C1 exactness, C2 isolation).
-    fn delta(&self, key: DeltaKey, f: impl FnOnce() -> i64) -> i64 {
+    fn delta(&self, key: DistinctStat, f: impl FnOnce() -> i64) -> i64 {
         if let Some(&d) = self
             .deltas
             .lock()
@@ -766,7 +780,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if self.plain() {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::DistinctSubjects, || {
+        let delta = self.overlay.delta(DistinctStat::Subjects, || {
             let added: Vec<u32> = self.added().subject_keys().collect();
             let removed: Vec<u32> = self.removed().subject_keys().collect();
             union(&added, &removed)
@@ -782,7 +796,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if self.plain() {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::DistinctObjects, || {
+        let delta = self.overlay.delta(DistinctStat::Objects, || {
             let added: Vec<u32> = self.added().object_keys().collect();
             let removed: Vec<u32> = self.removed().object_keys().collect();
             union(&added, &removed)
@@ -798,7 +812,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if self.plain() {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::NumPredicates, || {
+        let delta = self.overlay.delta(DistinctStat::Predicates, || {
             let added: Vec<u32> = self.added().predicates().collect();
             let removed: Vec<u32> = self.removed().predicates().collect();
             union(&added, &removed)
@@ -826,7 +840,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if !self.touches_predicate(pred) {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::PredDistinctSubj(pred), || {
+        let delta = self.overlay.delta(DistinctStat::SubjectsOf(pred), || {
             union(
                 &firsts(self.added().so_by_p(pred)),
                 &firsts(self.removed().so_by_p(pred)),
@@ -843,7 +857,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if !self.touches_predicate(pred) {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::PredDistinctObj(pred), || {
+        let delta = self.overlay.delta(DistinctStat::ObjectsOf(pred), || {
             union(
                 &self.added().objs_by_p(pred),
                 &self.removed().objs_by_p(pred),
@@ -1024,6 +1038,10 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             self.removed().count_so_by_p(pred),
             self.added().count_so_by_p(pred),
         )
+    }
+
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        self.base.distinct_stat_probes(stat) + self.overlay.delta_probes(stat)
     }
 
     fn distinct_p_of_s(&self, sub: EntityLiteralId) -> u64 {

@@ -62,6 +62,22 @@ type AdjMap<K> = BTreeMap<K, Vec<(u32, u32)>>;
 /// predicate. [`TripleSource::triple_count`] is exact in every store.
 pub(crate) const EXACT_COUNT_LIMIT: u64 = 1 << 31;
 
+/// One of the distinct-value statistics of a [`TripleSource`], for
+/// [`TripleSource::distinct_stat_probes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DistinctStat {
+    /// [`TripleSource::distinct_subjects`].
+    Subjects,
+    /// [`TripleSource::distinct_objects`].
+    Objects,
+    /// [`TripleSource::num_predicates`].
+    Predicates,
+    /// [`TripleSource::pred_distinct_subj`] of a predicate.
+    SubjectsOf(PredId),
+    /// [`TripleSource::pred_distinct_obj`] of a predicate.
+    ObjectsOf(PredId),
+}
+
 /// The triple-access interface the query engine evaluates against. Implemented
 /// by the in-memory [`TripleStore`] and the on-disk `DiskStore`, so the same
 /// optimizer + executor can run either fully in memory or *streaming* from disk
@@ -99,6 +115,39 @@ pub(crate) const EXACT_COUNT_LIMIT: u64 = 1 << 31;
 /// place of their evaluated sizes. On a read error (reported through
 /// [`read_scope::note_read_error`]) the `has_*` methods answer `true`: an id is
 /// never treated as unused when in doubt.
+///
+/// ## Statistics are exact
+///
+/// The statistics are answers, not estimates: the query engine returns them
+/// as the result of `COUNT(*)`, `COUNT(?v)` and `COUNT(DISTINCT ?v)` over one
+/// triple pattern, and drops an `OPTIONAL` it can tell from them to match at
+/// most once. With `P` the triples of predicate `p`, every implementor
+/// returns
+///
+/// * [`triple_count`](Self::triple_count) — the length of
+///   [`iter_all`](Self::iter_all);
+/// * [`distinct_subjects`](Self::distinct_subjects),
+///   [`distinct_objects`](Self::distinct_objects) and
+///   [`num_predicates`](Self::num_predicates) — the number of different
+///   subjects, objects and predicates of those triples: the lengths of
+///   [`subject_keys`](Self::subject_keys) and
+///   [`object_keys`](Self::object_keys), and a predicate without a triple
+///   left not counted;
+/// * [`pred_distinct_subj`](Self::pred_distinct_subj) and
+///   [`pred_distinct_obj`](Self::pred_distinct_obj) — the number of
+///   different subjects and objects in `P`: the lengths of
+///   [`subs_by_p`](Self::subs_by_p) and [`objs_by_p`](Self::objs_by_p), 0
+///   for a predicate without a triple (one no dictionary knows included)
+///
+/// as of the same instant as its lists: after a delete, inside a
+/// transaction, after its rollback and in a reopened store. Per predicate the
+/// engine relies on them only while [`count_so_by_p`](Self::count_so_by_p) is
+/// below 2³¹ (see above). An implementor that can only estimate one of them
+/// must count its list instead.
+///
+/// A statistic may take work to produce that nothing can cancel.
+/// [`distinct_stat_probes`](Self::distinct_stat_probes) says how much, so
+/// that the engine can read the triples — which it can stop — instead.
 ///
 /// ## Lazy scans (provided)
 ///
@@ -147,7 +196,8 @@ pub trait TripleSource {
     fn subject_keys(&self) -> Vec<EntityLiteralId>;
     /// All ids that appear as an object.
     fn object_keys(&self) -> Vec<EntityLiteralId>;
-    /// Total triple count.
+    /// Total triple count: exact, as are the statistics below (see the trait
+    /// docs).
     fn triple_count(&self) -> u64;
     /// Number of distinct subject keys.
     fn distinct_subjects(&self) -> usize;
@@ -214,6 +264,16 @@ pub trait TripleSource {
     /// Whether some triple has predicate `pred`. `true` when the read failed.
     fn has_predicate(&self, pred: PredId) -> bool {
         read_scope::true_on_read_error(|| !self.so_by_p(pred).is_empty())
+    }
+
+    /// How many keys the store would look up, one after the other, to answer
+    /// the distinct-value statistic `stat` now: 0 for a store that maintains
+    /// it. The view of a transaction's changes adjusts its base's statistic
+    /// by a lookup per changed key, once until the next change; such a run of
+    /// lookups cannot be cancelled. A hint: it never changes the answer.
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        let _ = stat;
+        0
     }
 
     // ---- provided lazy scans (see the trait docs) --------------------------

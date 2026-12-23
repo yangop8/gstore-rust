@@ -73,8 +73,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_ids, visit_pairs, IdVisitor, MutableStore, Overlay, OverlayChanges, OverlayView,
-    PairVisitor, TripleSource, TripleVisitor,
+    visit_ids, visit_pairs, DistinctStat, IdVisitor, MutableStore, Overlay, OverlayChanges,
+    OverlayView, PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
@@ -1658,6 +1658,9 @@ impl TripleSource for DiskTriples {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         read!(self, true, |s| s.has_predicate(pred))
+    }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        read!(self, 0, |s| s.distinct_stat_probes(stat))
     }
 
     // Lazy scans. Through the overlay while a transaction holds changes

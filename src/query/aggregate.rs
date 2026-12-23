@@ -19,18 +19,10 @@
 //! solution, only how many there are. It is counted without storing a
 //! solution:
 //!
-//! * when every projection is `COUNT(*)`, one triple pattern `?s <p> ?o`
-//!   (two different variables): the store's exact count of `<p>`'s triples
-//!   (`TripleSource::count_so_by_p`, contract C1), when it is below 2³¹
-//!   (`EXACT_COUNT_LIMIT`). The on-disk store keeps a predicate's count in
-//!   32 bits that saturate at `u32::MAX` (an unknown count), and a
-//!   transaction's overlay adjusts a saturated count by its own deletes and
-//!   inserts; a count below 2³¹ is exact unless a transaction deleted more
-//!   than 2³¹ triples of the predicate. Above it the solutions are
-//!   streamed, as below. An unknown predicate counts 0;
-//! * when every projection is `COUNT(*)`, `?s ?p ?o` (three different
-//!   variables): the store's triple count (`TripleSource::triple_count`),
-//!   exact in every store;
+//! * from the store's exact statistics, when the WHERE clause is one triple
+//!   pattern they answer every one of the counts for (`index_agg`); so is an
+//!   `OPTIONAL` at the end of the WHERE clause that cannot change a count
+//!   left out first;
 //! * anything else: the WHERE solutions are streamed one at a time
 //!   (`stream_pattern`, the executor of `LIMIT` / `ASK` / `EXISTS`) and
 //!   counted — the same solutions as the full evaluation, never stored;
@@ -41,7 +33,7 @@
 //!   executor at every BGP step; property paths hand out their copies, each
 //!   charged to the path budget, as in the full evaluation.
 //!
-//! All three are governed by [`TopKOptions::early_termination`]; with it off
+//! Both are governed by [`TopKOptions::early_termination`]; with it off
 //! (and under [`TopKOptions::NONE`]) the solutions are materialized and
 //! counted as before. What the two executors do differently and the answer
 //! does not show cannot be observed here: the memory the solutions would
@@ -151,7 +143,6 @@ use std::ops::ControlFlow;
 use super::*;
 use crate::parser::sparql::RS_FUNCTIONS;
 use crate::query::value::{order_key_tuple, OrderKey};
-use crate::store::EXACT_COUNT_LIMIT;
 
 /// Above this many rows, the group heap is used only when it keeps at most
 /// `1 / HEAP_SHARE` of the possible rows ([`group_heap_pays`]).
@@ -222,7 +213,7 @@ fn plain() -> bool {
 /// One projection of a query whose only results are counts (see
 /// [`count_items`]).
 #[derive(Clone, Copy)]
-enum CountItem {
+pub(super) enum CountItem {
     /// `COUNT(*)`: every solution.
     Star,
     /// `COUNT([DISTINCT] ?v)` over the variable in column `col` (`None`: a
@@ -461,13 +452,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let Some(items) = count_items(q, layout) else {
             return Ok(None);
         };
-        let stored = if items.iter().all(|it| matches!(it, CountItem::Star)) {
-            self.store_count(pattern)
-        } else {
-            None
-        };
-        let counts = match stored {
-            Some(n) => vec![n; items.len()],
+        let pattern = self.without_idle_optionals(&items, pattern, layout);
+        let counts = match self.store_counts(&items, pattern, layout) {
+            Some(counts) => counts,
             None => self.stream_counts(&items, pattern, layout),
         };
         // A cancelled stream stops early: report it, never a short count.
@@ -533,38 +520,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         });
         counts
-    }
-
-    /// The exact number of solutions of `pattern` from the store's counts,
-    /// for the shapes the module docs list; `None` for any other.
-    fn store_count(&self, pattern: &GraphPattern) -> Option<u64> {
-        let GraphPattern::Bgp(tps) = pattern else {
-            return None;
-        };
-        let [tp] = tps.as_slice() else {
-            return None;
-        };
-        fn var(pt: &PatternTerm) -> Option<&str> {
-            match pt {
-                PatternTerm::Var(v) => Some(v.as_str()),
-                PatternTerm::Term(_) => None,
-            }
-        }
-        match (var(&tp.subject), var(&tp.predicate), var(&tp.object)) {
-            (Some(s), Some(p), Some(o)) if s != p && s != o && p != o => {
-                Some(self.store.triple_count())
-            }
-            (Some(s), None, Some(o)) if s != o => {
-                // A predicate that is not an IRI of the dictionary matches
-                // nothing (as `compile_pattern` finds).
-                let Some(pred) = self.pred_id_of(&tp.predicate) else {
-                    return Some(0);
-                };
-                let n = self.store.count_so_by_p(pred);
-                (n < EXACT_COUNT_LIMIT).then_some(n)
-            }
-            _ => None,
-        }
     }
 
     /// The id of the integer `n` (`xsd:integer`), memoized for the

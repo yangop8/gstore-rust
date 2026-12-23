@@ -184,8 +184,8 @@ pub struct TopKOptions {
     /// Stream the WHERE solutions and stop once they are enough: SELECT /
     /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`. Also: a
     /// SELECT whose only projections are counts (`COUNT(*)`, `COUNT(?v)`,
-    /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, `COUNT(*)`
-    /// alone over a single triple pattern, reads the store's count.
+    /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, over a
+    /// single triple pattern, reads the store's exact statistics.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
     /// bounded heap instead of sorting all of them — after `GROUP BY` too
@@ -272,9 +272,14 @@ pub struct EvalStats {
     /// Evaluations (SELECT, sub-SELECT, CONSTRUCT, ASK, EXISTS) that streamed
     /// their WHERE solutions, able to stop early — and count-only SELECTs
     /// (`COUNT(*)`, `COUNT(?v)`, `COUNT(DISTINCT ?v)`) that counted the
-    /// streamed solutions without storing them (a `COUNT(*)` reading the
-    /// store's count of a single pattern counts nowhere).
+    /// streamed solutions without storing them.
     pub streamed: u64,
+    /// Count-only SELECTs over one triple pattern answered from the store's
+    /// exact statistics, without producing a solution.
+    pub index_counts: u64,
+    /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
+    /// not change a count.
+    pub skipped_optionals: u64,
     /// `ORDER BY` + `LIMIT` evaluations that kept the best solutions in a
     /// bounded heap — the best group rows, after `GROUP BY`, included.
     pub heap_topk: u64,

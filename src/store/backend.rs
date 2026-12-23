@@ -9,7 +9,9 @@ use std::ops::ControlFlow;
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
-use super::{IdVisitor, MutableStore, PairVisitor, TripleSource, TripleStore, TripleVisitor};
+use super::{
+    DistinctStat, IdVisitor, MutableStore, PairVisitor, TripleSource, TripleStore, TripleVisitor,
+};
 
 /// The runtime-selectable storage backend the [`Database`](crate::Database)
 /// holds (DESIGN §"Phase 2", route A). It is a [`StorageBackend`](super::StorageBackend)
@@ -221,6 +223,9 @@ impl TripleSource for Backend {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         backend_dispatch!(self, s, TripleSource::has_predicate(s, pred))
+    }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        backend_dispatch!(self, s, TripleSource::distinct_stat_probes(s, stat))
     }
 
     // ---- lazy scans: dispatched, so a variant's lazy override is used ------

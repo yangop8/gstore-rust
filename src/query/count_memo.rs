@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
-use crate::store::{IdVisitor, PairVisitor, TripleSource, TripleVisitor};
+use crate::store::{DistinctStat, IdVisitor, PairVisitor, TripleSource, TripleVisitor};
 
 use super::candidates::ConstEdge;
 use super::engine::FxBuildHasher;
@@ -200,6 +200,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     }
     fn has_predicate(&self, pred: PredId) -> bool {
         self.inner.has_predicate(pred)
+    }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        self.inner.distinct_stat_probes(stat)
     }
 }
 
