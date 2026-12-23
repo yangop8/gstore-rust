@@ -68,7 +68,8 @@
 //! dropped ones as an id set (the bound never loosens, so a dropped value
 //! stays dropped), admitted ones with their key, as long as the texts of
 //! these keys take no more than [`SEEN_MAX_TEXT`] bytes. Further values are
-//! decoded at each check, without being cached.
+//! decoded at each check, without being cached; over an out-of-core
+//! dictionary, more of the dropped ones are remembered ([`GONE_MAX_DISK`]).
 //!
 //! An admitted row's key is computed twice, here and in the heap, so checks
 //! that drop little — rows arriving in improving order, or a heap that keeps
@@ -97,6 +98,11 @@ use crate::query::value::{order_key_tuple, OrderKey};
 
 /// How many values a [`KeyBound`] remembers its verdict for.
 const SEEN_MAX: usize = 1 << 16;
+
+/// How many dropped values it remembers over an out-of-core dictionary, where
+/// reading a value again costs many times a look into the set (which has at
+/// most 2²⁰ places of 5 bytes then).
+const GONE_MAX_DISK: usize = 7 << 17;
 
 /// The most bytes of text the keys a [`KeyBound`] remembers may hold: long
 /// literals must not make it larger than the heap it belongs to.
@@ -527,8 +533,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let remember = keys.len() + gone.len() < SEEN_MAX;
         let key = self.first_key(bound, id, !remember);
         let within = !bound.heap.excludes(&key, worst);
-        if remember && !within {
-            gone.insert(id);
+        if !within {
+            if remember || (gone.len() < GONE_MAX_DISK && self.dict.is_disk_backed()) {
+                gone.insert(id);
+            }
         } else if remember && *text + key.3.len() <= SEEN_MAX_TEXT {
             *text += key.3.len();
             keys.insert(id, key);

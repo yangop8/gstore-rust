@@ -300,6 +300,37 @@ fn an_equality_filter_does_not_read_every_value() {
     }
 }
 
+/// The bound of a full top-k heap (`ORDER BY … LIMIT`) reads a value it drops
+/// once, however often and however far apart the value occurs: a read is a
+/// page read here.
+#[test]
+fn a_bounded_heap_reads_each_dropped_value_once() {
+    const NAMES: u32 = 80_000;
+    let keys: Vec<String> = (0..NAMES).map(|i| format!("\"n{i:06}\"")).collect();
+    let mut terms: Vec<(Space, u32, &str)> = (LITERAL_FIRST_ID..)
+        .zip(&keys)
+        .map(|(id, k)| (Space::Literal, id, k.as_str()))
+        .collect();
+    terms.push((Space::Predicate, 0, "<http://ex/name>"));
+    let mock = Arc::new(Mock::with(&terms));
+    let dict = Dictionary::from_backing(mock.clone());
+    // Two subjects per name, `NAMES` rows apart.
+    let mut store = TripleStore::new();
+    store.bulk_load((0..2 * NAMES).map(|s| IdTriple::new(s, 0, LITERAL_FIRST_ID + s % NAMES)));
+    let q = "SELECT ?n WHERE { ?s <http://ex/name> ?n } ORDER BY ?n LIMIT 4";
+    let scope = ReadScope::enter();
+    let found = rows(
+        Evaluator::new(&dict, &store)
+            .evaluate(&sparql::parse(q).unwrap())
+            .unwrap(),
+    );
+    assert_eq!(scope.take_error(), None);
+    let name = |i: usize| vec![Some(keys[i].clone())];
+    assert_eq!(found, [name(0), name(0), name(1), name(1)]);
+    let read = mock.resolves.load(Ordering::SeqCst);
+    assert!(read <= NAMES as usize + 50, "{read} strings read");
+}
+
 #[test]
 fn legacy_str_api_on_a_backed_dictionary_fails_closed() {
     let mut terms = vec![(Space::Predicate, 0, "<http://ex/p>")];
