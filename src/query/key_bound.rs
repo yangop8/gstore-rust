@@ -216,10 +216,14 @@ impl<'b> KeyBound<'b> {
     }
 
     /// Whether the next row is admitted without a check.
+    #[inline]
     fn paused(&self) -> bool {
         let left = self.pause.get();
-        self.pause.set(left.saturating_sub(1));
-        left > 0
+        if left == 0 {
+            return false;
+        }
+        self.pause.set(left - 1);
+        true
     }
 
     /// Count one check (see the module docs, "Cost").
@@ -434,14 +438,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Whether a row that binds the bound's variable to `id` may still reach
     /// the heap.
+    #[inline]
     pub(super) fn bound_admits(&self, bound: &KeyBound<'_>, id: u32) -> bool {
+        bound.paused() || self.check_bound(bound, id)
+    }
+
+    /// [`bound_admits`](Self::bound_admits) outside a pause.
+    fn check_bound(&self, bound: &KeyBound<'_>, id: u32) -> bool {
         let worst = bound.heap.worst.borrow();
         let Some(worst) = worst.as_ref() else {
             return true;
         };
-        if bound.paused() {
-            return true;
-        }
         bound.heap.read.set(true);
         let admitted = self.key_is_within(bound, id, worst);
         bound.note(admitted);
