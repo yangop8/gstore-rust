@@ -345,6 +345,70 @@ fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+/// A position in an ascending, duplicate-free set that only moves forward:
+/// membership tests of ascending values, each a few comparisons when the
+/// members and the values lie close together, at most about a binary search
+/// of the rest of the set when they do not.
+pub(crate) struct MergeCursor<'c> {
+    /// The members not yet passed.
+    rest: &'c [u32],
+    /// The last step went further than [`NEAR`]: the next one starts with
+    /// the binary search.
+    far: bool,
+}
+
+/// How far ahead a [`MergeCursor`] looks by doubling steps before it
+/// searches the rest of the set.
+const NEAR: usize = 32;
+
+impl<'c> MergeCursor<'c> {
+    pub(crate) fn new(set: &'c [u32]) -> MergeCursor<'c> {
+        // (The first value can lie anywhere.)
+        MergeCursor {
+            rest: set,
+            far: true,
+        }
+    }
+
+    /// Whether `v`, which must not be smaller than any value sought before,
+    /// is a member; `None` when neither it nor any larger value is.
+    #[inline]
+    pub(crate) fn seek(&mut self, v: u32) -> Option<bool> {
+        match self.rest.first() {
+            None => None,
+            Some(&m) if m >= v => Some(m == v),
+            Some(_) => self.advance(v),
+        }
+    }
+
+    /// [`seek`](Self::seek) past the first member, which is smaller than `v`.
+    fn advance(&mut self, v: u32) -> Option<bool> {
+        // Every member before `low` is smaller than `v`.
+        let mut low = 1;
+        let mut high = self.rest.len();
+        if !self.far {
+            let mut ahead = 1;
+            while ahead <= NEAR {
+                match self.rest.get(low + ahead - 1) {
+                    Some(&m) if m < v => {
+                        low += ahead;
+                        ahead *= 2;
+                    }
+                    Some(_) => {
+                        high = low + ahead - 1;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+        let skip = low + self.rest[low..high].partition_point(|&m| m < v);
+        self.far = skip > NEAR;
+        self.rest = &self.rest[skip..];
+        self.rest.first().map(|&m| m == v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +594,42 @@ mod tests {
         assert_eq!(sorted_intersect(&small, &a), vec![0, 15, 990, 999]);
         assert_eq!(sorted_intersect(&a, &small), vec![0, 15, 990, 999]);
         assert!(sorted_intersect(&[], &a).is_empty());
+    }
+
+    #[test]
+    fn a_merge_cursor_agrees_with_a_binary_search() {
+        let mut state = 0xA5_u64;
+        let mut next = move |n: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % u64::from(n)) as u32
+        };
+        for round in 0..400 {
+            // Dense against sparse, both ways, with runs and long gaps.
+            let mut ids = |step: u32| -> Vec<u32> {
+                let mut at = 0;
+                let mut out = Vec::new();
+                for _ in 0..next(300) {
+                    at += 1 + next(step) + if next(40) == 0 { next(20_000) } else { 0 };
+                    out.push(at);
+                }
+                out
+            };
+            let set = ids([1, 3, 50, 4000][round % 4]);
+            let values = ids([1, 3, 50, 4000][round / 4 % 4]);
+            let mut cursor = MergeCursor::new(&set);
+            for &v in &values {
+                // (A value may come again: a subject with several objects.)
+                for _ in 0..=v % 3 {
+                    let want = match set.last() {
+                        Some(&last) if v <= last => Some(set.binary_search(&v).is_ok()),
+                        _ => None,
+                    };
+                    assert_eq!(cursor.seek(v), want, "{v} in {set:?}");
+                }
+            }
+        }
     }
 
     #[test]

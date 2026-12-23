@@ -332,6 +332,10 @@ pub struct EvalStats {
     /// there: strictly worse, so no solution extending them can be among the
     /// OFFSET+LIMIT best.
     pub bound_dropped: u64,
+    /// Triples the scans of triple patterns read from the store's lists, and
+    /// members of candidate sets they looked up or handed out — whether or
+    /// not a solution came of them.
+    pub scanned: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -422,6 +426,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
+    /// Count `n` triples and candidates a pattern's scan looked at.
+    pub(super) fn note_scanned(&self, n: usize) {
+        if n > 0 {
+            self.bump(|s| s.scanned += n as u64);
+        }
+    }
+
     // ---- early termination ---------------------------------------------
 
     /// Whether `gp` has a solution — for `ASK` and `EXISTS`: stops at the
@@ -432,6 +443,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     pub(super) fn pattern_has_solution(&self, gp: &GraphPattern, layout: &VarLayout) -> bool {
         // Only existence matters: a property path hands each pair out once.
         let _sets = self.path_set_mode(true);
+        let _first = self.wanting(Some(1));
         if !self.topk.early_termination {
             return !self.eval_pattern(gp, layout).is_empty();
         }
@@ -458,6 +470,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         accept: &dyn Fn(&Binding) -> bool,
     ) -> bool {
         let _sets = self.path_set_mode(true);
+        let _first = self.wanting(Some(1));
         if !self.topk.early_termination {
             return self.eval_pattern(gp, layout).iter().any(accept);
         }
@@ -486,6 +499,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return self.eval_pattern(gp, layout);
         }
         self.bump(|s| s.streamed += 1);
+        let _first = self.wanting(Some(n));
         let mut out = Vec::new();
         if n > 0 {
             let _ = self.stream_pattern(gp, layout, None, &mut |b| {
@@ -1202,9 +1216,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return STOP;
         }
         let plan = &p.plans[pi];
-        // As `extend`: the candidate sets are looked up once, and a small one
-        // turns a predicate scan into lookups (same triples, same order).
-        // The scan is lazy: it stops where the sink stops (or a cancel).
+        // As `extend`: the candidate sets are looked up once, and the scan
+        // hands out candidates only. It is lazy: it stops where the sink
+        // stops (or a cancel).
         let s_cands = slot_candidates(&plan.s, &p.cands);
         let o_cands = slot_candidates(&plan.o, &p.cands);
         let checks = sched.map_or(&[][..], |s| s.at_step(depth));
@@ -1216,13 +1230,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let excluded = |s, o| here.is_some_and(|b| !self.bound_admits(b.key, b.value(s, o)));
         // Rows a pushed conjunct drops do not reach the next step's
         // cancellation check: they poll it themselves (as the scan does
-        // after every `SCAN_POLL`-th triple it hands out).
+        // at every `SCAN_POLL`-th triple it looks at).
         let mut dropped = 0usize;
         // `STOP` when the sink stopped or a cancel cut the scan short.
-        self.scan_candidates(&binding, plan, s_cands, o_cands, &mut |s, pr, o| {
-            if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                return GO;
-            }
+        let wanted = self.wanted();
+        self.scan_candidates(&binding, plan, s_cands, o_cands, wanted, &mut |s, pr, o| {
             if checks.is_empty() && excluded(s, o) {
                 return GO;
             }
@@ -1283,10 +1295,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // Rows a pushed conjunct drops poll the cancellation
                 // check themselves (the sink polls the others).
                 let mut dropped = 0usize;
-                self.scan_candidates(&empty, plan, s_cands, o_cands, &mut |s, pr, o| {
-                    if !in_candidates(s_cands, s) || !in_candidates(o_cands, o) {
-                        return GO;
-                    }
+                let wanted = self.wanted();
+                self.scan_candidates(&empty, plan, s_cands, o_cands, wanted, &mut |s, pr, o| {
                     if checks.is_none() && excluded(s, o) {
                         return GO;
                     }
@@ -1380,6 +1390,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return Ok(None);
             }
             self.bump(|s| s.streamed += 1);
+            let _first = self.wanting(Some(k));
             let mut rows = Vec::new();
             let mut seen = HashSet::new();
             let mut failed = None;
