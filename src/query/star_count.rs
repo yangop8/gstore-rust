@@ -196,6 +196,8 @@ struct Tally<'s> {
     /// it. Without one the walk follows the first arm.
     candidates: Option<Vec<u32>>,
     at: usize,
+    /// The walk goes on at the first subject from here on.
+    from: u32,
     /// The subjects the walk came to, and about how many it may come to.
     visited: u64,
     to_visit: u64,
@@ -563,6 +565,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             arms: ranges,
             candidates,
             at: 0,
+            from: 0,
             visited: 0,
             to_visit: asked_first,
             subjects: 0,
@@ -621,8 +624,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let Some(mut arms) = arms.take() else {
                     return;
                 };
+                // In place of lookups only: an index of the same predicate
+                // stays where it is, for the walk may follow it, and a list
+                // starts from its beginning.
                 for arm in arms.iter_mut().filter(|arm| arm.pred == pred) {
-                    arm.access = Access::List { pairs, run: 0..0 };
+                    if matches!(arm.access, Access::Lookup { .. }) {
+                        arm.access = Access::List { pairs, run: 0..0 };
+                    }
                 }
                 self.walk_star(tally, arms);
             });
@@ -637,9 +645,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .counts
             .iter()
             .any(|c| matches!(c, StarCount::Solutions | StarCount::Matched(_)));
-        // The walk goes on at the first subject from here on.
-        let mut from = 0u32;
         'subjects: while !self.star_cancelled(tally, 1) {
+            let from = tally.from;
             let c = match (&tally.candidates, &mut arms[..]) {
                 (Some(set), _) => {
                     tally.at = gallop(set, tally.at, |&x| x < from);
@@ -663,7 +670,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     Runs::Due(arm) => return Some(arm),
                     Runs::Missing(_) if star.factors[f].optional => 0,
                     Runs::Missing(next) => {
-                        from = next?;
+                        tally.from = next?;
                         continue 'subjects;
                     }
                 };
@@ -693,7 +700,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     self.note_objects(tally, f, arms);
                 }
             }
-            from = c.checked_add(1)?;
+            tally.from = c.checked_add(1)?;
         }
         None
     }

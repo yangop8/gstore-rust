@@ -420,6 +420,40 @@ fn an_index_of_the_subjects_is_walked() {
     assert_eq!((stats.star_lists, stats.star_lookups), (1, 800));
 }
 
+/// A list that turns out to be worth reading in the middle of the walk leaves
+/// the walk where it is, also when the walk follows an index of the same
+/// predicate: no subject is counted twice.
+#[test]
+fn a_list_read_in_the_middle_does_not_restart_the_walk() {
+    const SUBJECTS: usize = 6400;
+    let (dict, store) = data(SUBJECTS, &["p", "q"], |_, i| 0..1 + i % 2);
+    let id = |p: &str| dict.predicate_id(&format!("<http://ex/{p}>")).unwrap();
+    // `:p` is worth reading after 100 lookups, `:q` never is.
+    let mut priced = Priced::new(store, |p| {
+        Some(if p == id("p") {
+            100 * LOOKUP_COST
+        } else {
+            LIST_LIMIT + 1
+        })
+    });
+    for index in [false, true] {
+        priced.index = index;
+        for pattern in [
+            "?c :p ?a ; :q ?b OPTIONAL { ?c :p ?d }",
+            "?c :p ?a ; :q ?b ; :p ?d",
+        ] {
+            let q = format!(
+                "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?b) AS ?j) (COUNT(?d) AS ?k) \
+                 (COUNT(DISTINCT ?d) AS ?l) (COUNT(DISTINCT ?c) AS ?m) {{ {pattern} }}"
+            );
+            let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+            let want = eval(&dict, &priced.store, &q, TopKOptions::NONE).0;
+            assert_eq!(got, want, "{pattern}, index: {index}");
+            assert_eq!((stats.star_counts, stats.star_lists), (1, 1), "{pattern}");
+        }
+    }
+}
+
 /// Where a predicate has few subjects, the VS-tree is asked for the entities
 /// with every predicate, as when the star is evaluated: they may be hardly
 /// any. Where every predicate has many, it is not, with the runs at hand.

@@ -416,8 +416,10 @@ fn whole_predicate_reads_equal_the_lists_on_every_store() {
 
 // ---- the same answers as without the rules ------------------------------------------
 
-/// A store behind a reference, for an [`Evaluator`].
-struct Any<'a>(&'a dyn TripleSource);
+/// A store behind a reference, for an [`Evaluator`]; with `prices`, the lists
+/// of predicate `p` cost `prices[p % 3]` where the store names a price, so
+/// that a walk begins with lookups and goes on in a list, or never does.
+struct Any<'a>(&'a dyn TripleSource, Option<[u64; 3]>);
 
 macro_rules! forward {
     ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {$(
@@ -453,7 +455,10 @@ impl TripleSource for Any<'_> {
         count_o_by_sp(s: u32, p: u32) -> u64;
         distinct_stat_probes(stat: DistinctStat) -> u64;
         object_counts(p: u32, first_subs: bool) -> Option<ObjectCounts>;
-        pair_list_cost(p: u32) -> Option<u64>;
+    }
+    fn pair_list_cost(&self, p: u32) -> Option<u64> {
+        let cost = self.0.pair_list_cost(p)?;
+        Some(self.1.map_or(cost, |prices| prices[p as usize % 3]))
     }
     fn with_so_by_p(&self, p: u32, f: &mut PairListVisitor<'_>) {
         self.0.with_so_by_p(p, f)
@@ -632,7 +637,7 @@ fn answer(
     options: TopKOptions,
 ) -> (String, EvalStats) {
     let query = sparql::parse(q).unwrap_or_else(|e| panic!("{e}: {q}"));
-    let store = Any(st);
+    let store = Any(st, None);
     let ev = Evaluator::new(db.dict(), &store).with_topk_options(options);
     let r = ev.evaluate(&query).map_err(|e| e.to_string());
     (format!("{r:?}"), ev.stats())
@@ -680,9 +685,13 @@ fn random_star_counts_answer_as_without_the_rule_on_every_store() {
     on_every_store("stars", 0x57AA, &|ctx, db, st| {
         seed.set(seed.get() + 1);
         let mut rng = Rng(seed.get());
-        let store = Any(st);
         for _ in 0..120 {
             let queries = random_star(&mut rng);
+            // Two queries in three with prices made up: a list is worth 4, 16
+            // or 64 lookups, or not to be had.
+            let mut price = || 64 * [4, 16, 64, 1 << 40][rng.below(4) as usize];
+            let prices = [price(), price(), price()];
+            let store = Any(st, (rng.below(3) > 0).then_some(prices));
             let [full, got] = [TopKOptions::NONE, TopKOptions::ALL].map(|options| {
                 let ev = Evaluator::new(db.dict(), &store).with_topk_options(options);
                 let rows = queries.each_ref().map(|q| {
