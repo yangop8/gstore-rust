@@ -90,6 +90,13 @@
 //! `COUNT(DISTINCT ?m)`, the subjects seen; for `COUNT(DISTINCT ?p)` alone, the
 //! rest of an object's triples is skipped once it has one.
 //!
+//! The walk goes through every triple, also where hardly a subject has all of
+//! the predicates; the candidate set (below) tells that sooner, but is not made
+//! for a walk that needs none. So a few subjects of the shortest predicate are
+//! looked up in the others first ([`SAMPLES`]): with none that has them all, the
+//! star is counted as one that has no shared object, and walked by object only
+//! where the candidates turn out to be many.
+//!
 //! **Candidate sets.** The star's BGP is prepared as for its evaluation
 //! (`prepare_bgp`) where that may spare more than it costs: the VS-tree gives
 //! the entities with every predicate of the star, and few of them cost few
@@ -125,6 +132,12 @@ const LIST_LIMIT: u64 = 1 << 27;
 /// The most patterns of a star this counts: a list is lent inside a call of
 /// the store, so each one is a level of the stack.
 const MAX_PATTERNS: usize = 64;
+
+/// How many subjects of the shortest predicate are looked up in the others
+/// before a walk by object, at most, and one for how many of its triples: where
+/// one in ten has them all, some of 32 have in 97 of 100 cases.
+const SAMPLES: u64 = 32;
+const TRIPLES_PER_SAMPLE: u64 = 256;
 
 /// How a count of the query is read off the star.
 #[derive(Clone, Copy)]
@@ -323,6 +336,7 @@ struct Offer<'s> {
 /// A predicate of one shared object: its triples, what its pair list costs,
 /// and what a step and a search in the order of its objects do.
 struct Walked {
+    pred: PredId,
     triples: u64,
     list: u64,
     step: u64,
@@ -584,8 +598,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             _ => None,
         };
         let mut walk = |candidates: Option<u64>| {
-            let (_, walks) = shared.take_if(|(preds, _)| walk_pays(preds, candidates))?;
-            Some(self.count_shared(star, walks))
+            shared
+                .take_if(|(preds, _)| {
+                    walk_pays(preds, candidates)
+                        && (candidates.is_some() || self.subjects_meet(preds))
+                })
+                .map(|(_, walks)| self.count_shared(star, walks))
         };
         if !seeded {
             if let Some(counts) = walk(None) {
@@ -612,7 +630,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if star.anchored && candidates.is_none() {
             return None;
         }
-        if seeded {
+        // (Without candidates the answer above stands.)
+        if seeded || candidates.is_some() {
             if let Some(counts) = walk(candidates.as_ref().map(|set| set.len() as u64)) {
                 return Some(counts);
             }
@@ -718,6 +737,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for offer in offers {
             let walk = self.store.by_object(offer.pred)?;
             preds.push(Walked {
+                pred: offer.pred,
                 triples: offer.triples,
                 list: offer.cost,
                 step: walk.step_cost(),
@@ -726,6 +746,36 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             walks.push(walk);
         }
         Some((preds, walks))
+    }
+
+    /// Whether some of a few subjects of the first of `preds`, the shortest,
+    /// have the others, too; no answer (`true`) for a short one. The subjects
+    /// are those of objects further and further from the first one.
+    fn subjects_meet(&self, preds: &[Walked]) -> bool {
+        let [first, rest @ ..] = preds else {
+            return true;
+        };
+        let samples = (first.triples / TRIPLES_PER_SAMPLE).min(SAMPLES);
+        let Some(mut walk) = (samples > 0)
+            .then(|| self.store.by_object(first.pred))
+            .flatten()
+        else {
+            return true;
+        };
+        let mut from = Some((0, 0));
+        for i in 0..samples {
+            let Some((o, s)) = from.and_then(|from| walk.seek(from)) else {
+                break;
+            };
+            // (One that is not counted within a bound may have some.)
+            let has = |p: &Walked| self.store.count_o_by_sp_within(s, p.pred, 0) != Some(0);
+            if rest.iter().all(has) {
+                return true;
+            }
+            // Not always the least subject of an object: it may be the same.
+            from = o.checked_add(1 << (i * 32 / samples)).map(|o| (o, s));
+        }
+        false
     }
 
     /// The counts of a `star` whose patterns, one for each of `walks` (the
