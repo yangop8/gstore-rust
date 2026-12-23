@@ -26,6 +26,8 @@ struct Priced<'c> {
     on_lookup: Box<dyn Fn(u64) + 'c>,
     lists: RefCell<Vec<PredId>>,
     lookups: Cell<u64>,
+    /// How many keys a statistic of distinct values takes to look at.
+    probes: u64,
     /// Whether it has an index of subjects, and how often one was moved.
     index: bool,
     seeks: Rc<Cell<u64>>,
@@ -57,6 +59,7 @@ impl<'c> Priced<'c> {
             on_lookup: Box::new(|_| ()),
             lists: RefCell::default(),
             lookups: Cell::new(0),
+            probes: 0,
             index: false,
             seeks: Rc::default(),
         }
@@ -115,6 +118,9 @@ impl TripleSource for Priced<'_> {
     }
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         (self.cost)(p)
+    }
+    fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {
+        self.probes
     }
     fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
         let mut pairs = TripleSource::so_by_p(&self.store, p);
@@ -277,14 +283,16 @@ fn an_optional_that_only_repeats_solutions_is_left_out_of_distinct_counts() {
 fn a_list_is_read_when_its_lookups_cost_as_much() {
     const SUBJECTS: usize = 6400;
     // `:few` of 10 subjects, `:all` and `:also` of every one, `:half` of the
-    // first half, and `:some` of 200 of the others.
+    // first half, `:some` of 200 of the others, and `:rest` of the other half
+    // and 10 subjects of the first one.
     let (dict, store) = data(
         SUBJECTS,
-        &["few", "all", "half", "some", "also"],
+        &["few", "all", "half", "some", "also", "rest"],
         |p, i| match p {
             0 if i % 640 != 3 => 0..0,
             2 if i >= SUBJECTS / 2 => 0..0,
             3 if i < SUBJECTS / 2 || i % 16 != 0 => 0..0,
+            5 if i < SUBJECTS / 2 - 10 => 0..0,
             1 => i % 9..i % 9 + 1,
             _ => 0..1,
         },
@@ -306,7 +314,7 @@ fn a_list_is_read_when_its_lookups_cost_as_much() {
         })
     };
     let held_but_all: Cost<'_> = &|p| Some(if p == id("all") { all } else { 0 });
-    let cases: [(Cost<'_>, &str, &[&str], u64); 12] = [
+    let cases: [(Cost<'_>, &str, &[&str], u64); 13] = [
         (held, ":few ?a ; :all ?b", &["few", "all"], 0),
         (on_disk, ":few ?a ; :all ?b", &["few"], 10),
         (held_but_all, ":few ?a ; :all ?b", &["few"], 10),
@@ -338,6 +346,9 @@ fn a_list_is_read_when_its_lookups_cost_as_much() {
         ),
         // A predicate that is there twice is read once.
         (on_disk, ":half ?a ; :all ?b ; :all ?d", &["half", "all"], 0),
+        // A constant object gives as many candidates as `:rest` has subjects,
+        // but `:all` hears only of the few that are both.
+        (on_disk, ":half :o0 ; :rest ?a ; :all ?b", &["rest"], 10),
         // One value of a shared object after the other.
         (on_disk, ":half ?a ; :some ?a", &["half", "some"], 0),
     ];
@@ -376,6 +387,29 @@ fn a_list_is_read_when_its_lookups_cost_as_much() {
             n.starts_with(&format!("\"{}\"", got[0])),
             "{star}: {got:?}, {n}"
         );
+    }
+}
+
+/// Where the store cannot say how many subjects the first predicate has, only
+/// how many triples, those are not taken for subjects: the next predicate's
+/// list is read when its lookups have cost as much.
+#[test]
+fn a_bound_on_the_subjects_buys_no_list() {
+    const SUBJECTS: usize = 6400;
+    let (dict, store) = data(SUBJECTS, &["wide", "all"], |p, i| match p {
+        0 if i % 640 == 3 => 0..600,
+        0 => 0..0,
+        _ => 0..1,
+    });
+    let wide = dict.predicate_id("<http://ex/wide>").unwrap();
+    let q = "SELECT (COUNT(*) AS ?n) { ?c :wide ?a ; :all ?b }";
+    let mut priced = Priced::new(store, |_| Some(SUBJECTS as u64));
+    for probes in [0, STAT_PROBE_LIMIT + 1] {
+        priced.probes = probes;
+        let ev = Evaluator::new(&dict, &priced);
+        assert_eq!(counted(&ev, q), Some(vec![6000]));
+        assert_eq!(priced.lists.take(), [wide], "{probes} probes");
+        assert_eq!(priced.lookups.take(), 10, "{probes} probes");
     }
 }
 

@@ -53,14 +53,16 @@
 //! * by a **lookup** per subject reached (`count_o_by_sp`, `o_by_sp`, or an
 //!   `exists` per value of a shared object), charged [`LOOKUP_COST`] list
 //!   entries each. The first pattern asked hears of every subject of the
-//!   walk, and the one after it of most of those the first one has, where
-//!   the walk has a reason to come to them: their lists are read at once when
-//!   those lookups cost more than the list. A later one hears only of the
-//!   subjects the ones before it leave. Its list is read when its lookups
-//!   *have* cost as much and, by the part of the walk they were made in, the
-//!   rest would cost as much again: at most about twice the cheaper way
-//!   whatever the data, and over evenly spread subjects no more than its
-//!   lookups would cost.
+//!   walk, and the one after it of those the first one has. Where their
+//!   number is known beforehand — the walk follows the first pattern, or a
+//!   candidate set of the entities with every predicate — a list is read at
+//!   once when the lookups would cost more than it. A pattern that hears
+//!   only of the subjects the ones before it leave, or of the candidates of
+//!   a constant object that have a triple of the first pattern, may hear of
+//!   any part of them. Its list is read when its lookups *have* cost as much
+//!   and, by the part of the walk they were made in, the rest would cost as
+//!   much again: at most about twice the cheaper way whatever the data, and
+//!   over evenly spread subjects no more than its lookups would cost.
 //!
 //! The lists read this way for one count cost [`LIST_LIMIT`] at most: they
 //! are memory, and reads nothing can cancel. (The list the walk follows is
@@ -478,15 +480,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             (optional, shortest.triples, shortest.cost, shortest.pred)
         });
 
-        // The subjects of a predicate.
-        let subjects_of = |offer: &Offer<'_>| {
+        // The number of subjects of a predicate, if the store can tell; at
+        // most the number of its triples.
+        let known_subjects = |offer: &Offer<'_>| {
             let stat = DistinctStat::SubjectsOf(offer.pred);
-            if self.stats_are_cheap(&[stat]) {
-                self.distinct_stat(stat).min(offer.triples)
-            } else {
-                offer.triples
-            }
+            self.stats_are_cheap(&[stat])
+                .then(|| self.distinct_stat(stat).min(offer.triples))
         };
+        let subjects_of = |offer: &Offer<'_>| known_subjects(offer).unwrap_or(offer.triples);
         let required = || {
             let factors = factors.iter();
             let required = factors.filter(|(f, _)| !star.factors[*f].optional);
@@ -521,13 +522,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
 
         // The walk asks arm 0 about every candidate, or follows it, and arm 1
-        // about the subjects (or, in the same factor, the triples) that arm 0
-        // has: about all of them, or about as many as there are candidates.
+        // about the subjects (or, in the same factor, the triples) arm 0 has:
+        // all of them when the walk follows it, and about every candidate when
+        // the set is the entities with every predicate (it is, but for a few,
+        // where no constant object made it). How many of the subjects with
+        // the constant objects arm 0 has, perhaps hardly any, shows on the way.
         let follows_arm = candidates.is_none();
-        let to_visit = candidates.as_ref().map(|set| set.len() as u64);
         let first = factors.first().map(|(_, offers)| &offers[0]);
-        let subjects = first.map_or(0, subjects_of);
-        let asked_first = to_visit.unwrap_or(subjects);
+        let subjects = first.and_then(known_subjects);
+        let asked_first = match (&candidates, first) {
+            (Some(set), _) => set.len() as u64,
+            (None, Some(first)) => subjects.unwrap_or(first.triples),
+            (None, None) => 0,
+        };
         let mut arms: Vec<Arm<'_>> = Vec::new();
         let mut ranges = vec![0..0; star.factors.len()];
         for (f, offers) in factors.iter_mut() {
@@ -538,7 +545,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let asked = match at {
                     0 => asked_first,
                     1 if at > start && follows_arm => triples,
-                    1 => asked_first.min(subjects),
+                    1 if follows_arm || !star.anchored => {
+                        subjects.map_or(0, |n| n.min(asked_first))
+                    }
                     _ => 0,
                 };
                 let at_once =
