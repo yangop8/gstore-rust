@@ -96,7 +96,7 @@ use super::*;
 use crate::store::SubjectRuns;
 
 /// The most the lists read in place of lookups may cost together. (From an
-/// on-disk store about 16 million pairs, 128 MiB.)
+/// on-disk store about 7 million pairs, or 54 MiB.)
 const LIST_LIMIT: u64 = 1 << 27;
 
 /// The most patterns of a star this counts: a list is lent inside a call of

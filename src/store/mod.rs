@@ -329,8 +329,9 @@ pub trait TripleSource {
     /// read and sorted costs several. `None` (the default) when a
     /// reader that has the choice should look subjects up rather than ask
     /// for the list, whatever its length: a store over shards gathers it
-    /// from all of them. A hint, itself cheap to give: it never changes an
-    /// answer.
+    /// from all of them. A store that keeps lists may name less for one it
+    /// is asked about again: the reader may want it once more. A hint,
+    /// itself cheap to give: it never changes an answer.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         let _ = pred;
         None

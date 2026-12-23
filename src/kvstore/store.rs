@@ -321,9 +321,11 @@ const SPO_WALK_SCORE_ON: u32 = 48;
 
 /// What a pair of a predicate's list costs in the unit of
 /// [`TripleSource::pair_list_cost`]: the key is read from the POS range, the
-/// pair copied out and sorted by subject. Measured, reading a list took as
-/// long as looking up one subject for every 8 to 10 of its pairs.
-const PAIR_READ_COST: u64 = 8;
+/// pair copied out and sorted by subject. Measured, a pair took a third of
+/// the time of a lookup where the subjects are neighbours, whose keys the
+/// [`SpoWalk`] steps over, and an eighth or less where each one is a descent
+/// of its own.
+pub(crate) const PAIR_READ_COST: u64 = 20;
 
 thread_local! {
     static SPO_WALK: RefCell<SpoWalk> = RefCell::new(SpoWalk::default());
