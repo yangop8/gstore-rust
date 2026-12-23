@@ -75,12 +75,13 @@ row:
 | | base | branch | peak RSS |
 |---|---|---|---|
 | `--disk` | 64.4 s (parse and encode 55.6 s) | 25.5 s (17.4 s) | 694 / 686 MiB |
-| `--disk`, load 9 to 10, final code | 89.7 s (75.6 s) | 44.1 s (32.4 s) | 687 / 686 MiB |
+| `--disk`, load 9 to 10 | 89.7 s (75.6 s) | 44.1 s (32.4 s) | 687 / 686 MiB |
+| `--disk`, load 8 to 11, final code | 99.7 s (87.5 s) | 47.5 s (34.8 s) | 686 / 686 MiB |
 | snapshot | 126.6 s | 73.3 s | 2720 / 2718 MiB |
 
-The rows were measured before the last changes to the reader (when it tries
-the shortcut, and how it decodes characters of several bytes), which leave
-the instructions for plain statements as they were.
+The other rows were measured before the last changes to the reader (when it
+tries the shortcut, and how it decodes characters of several bytes), which
+leave the instructions for plain statements as they were.
 
 The store files are byte-identical to the kit's on both sides (`meta.bin` of
 the snapshot holds the database's name and differs for that reason on both).
@@ -106,16 +107,17 @@ about 9):
 The documents the shortcut has nothing for take one percent fewer
 instructions; over the builds compared, with small changes elsewhere in the
 reader, their times moved between 0.99 and 1.07, so the last rows say "no
-change" and not more. A regular
-document of eight statements with an escape for each plain one, the worst
-found, stood at 1.03 to 1.06.
+change" and not more. A regular document of eight statements with an escape
+for each plain one, the worst found, stood at 1.03 to 1.06.
 
 First q18 after a start, snapshot layout (`devcheck.py`, alternating):
 base 5.4 s and 4.6 s, branch 2.8 s and 1.7 s; warm medians 72 to 98 ms on
-both sides; server peak RSS 3421 / 3417 MiB. The index build alone, in one
-process on the kit's dictionary, four runs per side, interleaved, load 7 to
-11: base 3.8 to 4.7 s, branch 1.7 to 2.5 s; peak RSS 1452 / 1434 MiB. A digest
-over all its lists is the same on both sides.
+both sides; server peak RSS 3421 / 3417 MiB. Again with the final code at
+load 8 to 11: base 7.9 s and 7.1 s, branch 3.1 s and 2.6 s.
+
+The index build alone, in one process on the kit's dictionary, four runs per
+side, interleaved, load 7 to 11: base 3.8 to 4.7 s, branch 1.7 to 2.5 s; peak
+RSS 1452 / 1434 MiB. A digest over all its lists is the same on both sides.
 
 The same build on synthetic dictionaries, branch / base, least of 15
 alternating runs (5 for the largest):
@@ -143,9 +145,13 @@ per side, alternating, load 1 to 4; every answer checked:
 | q14 | 1295, 1265 ms | 1085, 1000 ms | 530 / 540 |
 | x06 | 1151, 1009 ms | 1054, 1152 ms | 580 / 530 |
 
+Again with the final code at load 12 to 14: q06 1901, 1653 to 462, 472 ms;
+q07 3243, 3769 to 1119, 1084 ms. The small queries, medians of 8 or 9
+alternating runs per side at load 12 to 15: q02 20 to 18 ms, q04 37 to 28 ms,
+q05 97 to 67 ms.
+
 Bytes read from the device: at most one fifth more for the large queries,
-about twice as many for q02 and q05. These runs are too few to tell
-differences of a few milliseconds (q02, q04) from noise.
+about twice as many for q02 and q05, which cost them no time.
 
 All kit queries with the branch on the snapshot and the RocksDB layout: every
 checked answer is the expected one.
