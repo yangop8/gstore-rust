@@ -68,6 +68,7 @@ mod hardening_tests;
 #[cfg(test)]
 mod layout_matrix_tests;
 mod load_policy;
+mod load_threads;
 pub mod named;
 #[cfg(test)]
 mod r4_review_tests;
@@ -78,6 +79,8 @@ mod redo_backup_tests;
 mod review_tests;
 #[cfg(all(test, feature = "rocksdb"))]
 mod rocks_recovery_tests;
+#[cfg(test)]
+mod snapshot_open_tests;
 #[cfg(test)]
 mod stream_review_tests;
 pub use load_policy::{LoadPolicy, LoadSource, ServicePolicy};
