@@ -2098,7 +2098,7 @@ impl DiskStore {
             if walk.left() == 0 {
                 return Ok(WalkEnd::Cut(last));
             }
-            if step % WALK_POLL == 0 && cancelled() {
+            if step.is_multiple_of(WALK_POLL) && cancelled() {
                 return Ok(WalkEnd::Stopped);
             }
             if step == WALK_LOST && last.is_none() {

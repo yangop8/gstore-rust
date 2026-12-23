@@ -3125,7 +3125,7 @@ impl RocksStore {
                 return Ok(false);
             }
             *seeks -= 1;
-            if *seeks % WALK_POLL == 0 && cancelled() {
+            if seeks.is_multiple_of(WALK_POLL) && cancelled() {
                 end = SeekWalk::Stopped;
                 return Ok(false);
             }
