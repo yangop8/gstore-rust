@@ -55,6 +55,7 @@
 
 use std::cmp::Ordering;
 
+use crate::model::term::KeyParts;
 use crate::model::Term;
 use crate::parser::sparql::ast::{xsd, ArithOp};
 
@@ -211,7 +212,71 @@ pub(crate) fn xsd_float_lexical(x: f64) -> String {
     }
 }
 
+/// The term a dictionary key names ([`Term::from_dict_key`]: verbatim, so a
+/// term a lenient reader let in — an IRI holding `>` — is never lost on its
+/// way out of the store), else the N-Triples reading of `s`.
+pub(crate) fn key_term(s: &str) -> Option<Term> {
+    Term::from_dict_key(s).or_else(|| crate::parser::ntriples::parse_term(s).ok())
+}
+
 impl Value {
+    /// The value of the term the dictionary key `key` names: exactly
+    /// [`from_term`](Self::from_term) of [`key_term`], read from the key
+    /// itself, so that a number, a boolean or a date costs no allocation for
+    /// its lexical form and datatype. The one reader of values from keys:
+    /// FILTER checks, `ORDER BY` keys and the evaluator's
+    /// variables use it.
+    pub(crate) fn from_dict_key(key: &str) -> Option<Value> {
+        Some(match KeyParts::of(key) {
+            Some(KeyParts::Iri(iri)) => Value::Iri(iri.to_owned()),
+            Some(KeyParts::Blank(label)) => Value::Blank(label.to_owned()),
+            Some(KeyParts::Literal {
+                value,
+                datatype: Some(dt),
+                ..
+            }) => Value::from_typed(value, dt),
+            Some(KeyParts::Literal { value, lang, .. }) => Value::Str {
+                value: value.to_owned(),
+                lang: lang.map(str::to_owned),
+            },
+            None => Value::from_term(&key_term(key)?),
+        })
+    }
+
+    /// The RDF terms `x` for which `x = self` is true
+    /// ([`sparql_eq`](Self::sparql_eq)), when they can be listed: a string is
+    /// equal to its plain and its `xsd:string` literal, a language-tagged
+    /// string, an IRI, a blank node, and a literal the engine does not
+    /// compute with to itself alone. `None` for a number, a boolean and a
+    /// valid `xsd:dateTime` / `xsd:date`: any lexical form (and numeric type,
+    /// and time zone) of the same value is equal to it.
+    pub(crate) fn equal_terms(&self) -> Option<Vec<Term>> {
+        let literal = |value: &str, datatype: Option<&str>, lang: Option<&str>| Term::Literal {
+            value: value.to_owned(),
+            datatype: datatype.map(str::to_owned),
+            lang: lang.map(str::to_owned),
+        };
+        match self {
+            Value::Iri(iri) => Some(vec![Term::Iri(iri.clone())]),
+            Value::Blank(label) => Some(vec![Term::Blank(label.clone())]),
+            Value::Str { value, lang: None } => Some(vec![
+                literal(value, None, None),
+                literal(value, Some(xsd::STRING), None),
+            ]),
+            Value::Str { value, lang } => Some(vec![literal(value, None, lang.as_deref())]),
+            Value::Typed { value, datatype } if datetime_instant(self).is_none() => {
+                Some(vec![literal(value, Some(datatype), None)])
+            }
+            Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Decimal(_)
+            | Value::Float(_)
+            | Value::Double(_)
+            | Value::Bool(_)
+            | Value::Typed { .. } => None,
+        }
+    }
+
     /// Build a value from an RDF term, classifying literals by datatype.
     pub fn from_term(t: &Term) -> Value {
         match t {
@@ -1249,6 +1314,164 @@ fn format_double(d: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Terms of every kind the engine tells apart: strings with and without
+    /// characters a key escapes, tags, each datatype it computes with over valid,
+    /// unusual and ill-typed lexical forms, others, IRIs, blank nodes.
+    fn every_form() -> Vec<Term> {
+        const LEXICAL: &[&str] = &[
+            "",
+            " ",
+            "x",
+            "X",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "\t",
+            "\u{e9}\u{1f600}",
+            "\u{1}",
+            "@en",
+            "^^<x>",
+            "0",
+            "1",
+            "01",
+            "+1",
+            "-1",
+            "-0",
+            " 1 ",
+            "1.0",
+            "1.50",
+            ".5",
+            "5.",
+            "-.5e1",
+            "1e0",
+            "1E2",
+            "300",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "170141183460469231731687303715884105728",
+            "0.1",
+            "1e400",
+            "0.1234567890123456789012345678901234567890123456789",
+            "INF",
+            "-INF",
+            "+INF",
+            "NaN",
+            "inf",
+            "true",
+            "false",
+            "TRUE",
+            "2020-01-01",
+            "2020-01-01Z",
+            "2020-01-01T00:00:00",
+            "2020-01-01T00:00:00Z",
+            "2020-01-01T01:00:00+01:00",
+            "2020-01-01T00:00:00.5Z",
+            "2020-13-01T00:00:00Z",
+            "P1D",
+        ];
+        const DATATYPES: &[&str] = &[
+            "string",
+            "integer",
+            "int",
+            "byte",
+            "unsignedByte",
+            "nonNegativeInteger",
+            "negativeInteger",
+            "long",
+            "decimal",
+            "double",
+            "float",
+            "boolean",
+            "dateTime",
+            "date",
+            "duration",
+            "gYear",
+            "list",
+            "String",
+        ];
+        let mut terms = Vec::new();
+        for &lex in LEXICAL {
+            terms.push(Term::Iri(lex.into()));
+            terms.push(Term::Iri(format!("http://ex/{lex}>")));
+            terms.push(Term::Blank(lex.into()));
+            terms.push(Term::plain_literal(lex));
+            for tag in ["en", "EN", "en-GB", ""] {
+                terms.push(Term::Literal {
+                    value: lex.into(),
+                    datatype: None,
+                    lang: Some(tag.into()),
+                });
+            }
+            for dt in DATATYPES {
+                terms.push(Term::typed_literal(lex, format!("{XSD_NS}{dt}")));
+            }
+            for dt in ["http://ex/dt", "", "a>b", "x\\y"] {
+                terms.push(Term::typed_literal(lex, dt));
+            }
+        }
+        terms
+    }
+
+    /// [`Value`] has no equality for a NaN; its debug form tells everything.
+    fn shown(v: &Option<Value>) -> String {
+        format!("{v:?}")
+    }
+
+    #[test]
+    fn a_dictionary_key_reads_as_the_value_of_its_term() {
+        for t in every_form() {
+            let key = t.dict_key();
+            assert_eq!(Term::from_dict_key(&key).as_ref(), Some(&t), "{key}");
+            let expected = Some(Value::from_term(&t));
+            assert_eq!(
+                shown(&Value::from_dict_key(&key)),
+                shown(&expected),
+                "{key}"
+            );
+            // Strings that are no key: cut short, or with something behind.
+            for n in 0..key.len() {
+                let cuts = [key.get(..n), key.get(n..)];
+                for cut in cuts.into_iter().flatten() {
+                    let expected = key_term(cut).map(|t| Value::from_term(&t));
+                    assert_eq!(shown(&Value::from_dict_key(cut)), shown(&expected), "{cut}");
+                }
+            }
+            let more = key + "x";
+            let expected = key_term(&more).map(|t| Value::from_term(&t));
+            assert_eq!(
+                shown(&Value::from_dict_key(&more)),
+                shown(&expected),
+                "{more}"
+            );
+        }
+    }
+
+    #[test]
+    fn listed_terms_are_exactly_the_equal_ones() {
+        let terms = every_form();
+        let values: Vec<Value> = terms.iter().map(Value::from_term).collect();
+        let mut listed = 0;
+        for (t, v) in terms.iter().zip(&values) {
+            let Some(equal) = v.equal_terms() else {
+                assert!(
+                    v.is_numeric() || matches!(v, Value::Bool(_)) || datetime_instant(v).is_some(),
+                    "{t:?}"
+                );
+                continue;
+            };
+            listed += 1;
+            for (u, w) in terms.iter().zip(&values) {
+                assert_eq!(
+                    w.sparql_eq(v) == Some(true),
+                    equal.contains(u),
+                    "{u:?} = {t:?}"
+                );
+            }
+        }
+        assert!(listed > 1000, "{listed}");
+    }
 
     #[test]
     fn typed_integer_becomes_int() {

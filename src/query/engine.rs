@@ -201,7 +201,6 @@ use crate::kvstore::{string_index, StringIndex};
 use crate::model::id::is_entity_id;
 use crate::model::id::{PredId, LITERAL_FIRST_ID};
 use crate::model::{Term, Triple};
-use crate::parser::ntriples::parse_term;
 use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
@@ -215,18 +214,11 @@ use super::hash;
 use super::optimizer::{self, ExecPlan, FilterEstimates, JoinMethod, JoinTree};
 use super::results::{QueryResult, ResultSet};
 use super::value::{
-    format_xsd_datetime_utc, is_decimal_lexical, is_integer_lexical, order_key,
+    format_xsd_datetime_utc, is_decimal_lexical, is_integer_lexical, key_term, order_key,
     parse_datetime_parts, parse_xsd_double, to_f32_precision, xsd_float_lexical, DateTimeParts,
     IntegerDivision, NumericFn, Value, XSD_FLOAT,
 };
 use super::vs_policy::{self, VsPolicy};
-
-/// The term a dictionary key names ([`Term::from_dict_key`]: verbatim, so a
-/// term a lenient reader let in — an IRI holding `>` — is never lost on its
-/// way out of the store), else the N-Triples reading of `s`.
-fn key_term(s: &str) -> Option<Term> {
-    Term::from_dict_key(s).or_else(|| parse_term(s).ok())
-}
 
 // Top-K, bounded-heap ORDER BY and early termination for LIMIT / ASK /
 // EXISTS (docs/GAP_PLAN.md §3.4). A child module so it can drive the private
@@ -5547,8 +5539,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return v.clone();
             }
         }
-        let (t, len) = self.lookup_term(id, is_pred);
-        let v = t.map(|t| Value::from_term(&t));
+        let (v, len) = match self.lookup_key(id, is_pred) {
+            Some(s) => (Value::from_dict_key(&s), s.len()),
+            None => (None, 0),
+        };
         if memo {
             let mut m = self.memo.borrow_mut();
             if m.charge(len) {
@@ -5578,7 +5572,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         } else {
             self.dict.term_uncached(id)
         };
-        s.and_then(|s| key_term(&s)).map(|t| Value::from_term(&t))
+        s.and_then(|s| Value::from_dict_key(&s))
     }
 
     /// Evaluate an expression to the RDF term it denotes, for what sees
@@ -5823,7 +5817,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return t.clone();
             }
         }
-        let (t, len) = self.lookup_term(id, is_pred);
+        let (t, len) = match self.lookup_key(id, is_pred) {
+            Some(s) => (key_term(&s), s.len()),
+            None => (None, 0),
+        };
         if memo {
             let mut m = self.memo.borrow_mut();
             if m.charge(len) {
@@ -5833,17 +5830,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         t
     }
 
-    /// A dictionary id parsed into its term, unmemoized, with the length of
-    /// its dictionary key (what [`IdMemo::charge`] charges for it).
-    fn lookup_term(&self, id: u32, is_pred: bool) -> (Option<Term>, usize) {
-        let s = if is_pred {
+    /// The dictionary key of a dictionary id (its length is what
+    /// [`IdMemo::charge`] charges for the parsed term or value).
+    fn lookup_key(&self, id: u32, is_pred: bool) -> Option<TermStr<'a>> {
+        if is_pred {
             self.dict.pred(id)
         } else {
             self.dict.term(id)
-        };
-        match s {
-            Some(s) => (key_term(&s), s.len()),
-            None => (None, 0),
         }
     }
 
@@ -10944,7 +10937,7 @@ mod gfun_engine_tests {
             value,
             datatype: None,
             lang: None,
-        }) = parse_term(&cell)
+        }) = crate::parser::ntriples::parse_term(&cell)
         else {
             panic!("not a plain literal: {cell}")
         };

@@ -26,6 +26,48 @@ pub enum Term {
     Blank(String),
 }
 
+/// The parts of a term's dictionary key ([`Term::dict_key`]) as slices of it:
+/// what [`Term::from_dict_key`] reads, for a reader that needs no term of its
+/// own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyParts<'k> {
+    Iri(&'k str),
+    Blank(&'k str),
+    Literal {
+        /// The lexical form.
+        value: &'k str,
+        datatype: Option<&'k str>,
+        lang: Option<&'k str>,
+    },
+}
+
+impl<'k> KeyParts<'k> {
+    /// The parts of `key`. `None` for a literal whose lexical form is written
+    /// with an escape — it is not a slice of the key — and for a string that
+    /// is not a key: [`Term::from_dict_key`] tells the two apart.
+    pub(crate) fn of(key: &'k str) -> Option<KeyParts<'k>> {
+        let Some(body) = key.strip_prefix('"') else {
+            if let Some(iri) = key.strip_prefix('<').and_then(|k| k.strip_suffix('>')) {
+                return Some(KeyParts::Iri(iri));
+            }
+            return key.strip_prefix("_:").map(KeyParts::Blank);
+        };
+        let end = body.bytes().position(|c| c == b'"' || c == b'\\')?;
+        let rest = body[end..].strip_prefix('"')?;
+        let datatype = rest.strip_prefix("^^<").and_then(|r| r.strip_suffix('>'));
+        let lang = match rest {
+            "" => None,
+            _ if datatype.is_some() => None,
+            _ => Some(rest.strip_prefix('@')?),
+        };
+        Some(KeyParts::Literal {
+            value: &body[..end],
+            datatype,
+            lang,
+        })
+    }
+}
+
 impl Term {
     /// Construct an IRI term.
     pub fn iri(s: impl Into<String>) -> Term {

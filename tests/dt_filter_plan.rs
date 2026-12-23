@@ -994,6 +994,130 @@ fn equal_values_of_other_terms_keep_their_own_verdicts() {
     }
 }
 
+/// The terms the compiled checks tell apart: lexical forms of every
+/// datatype FILTER compares by value, well-typed and not, the strings around
+/// them, tags, unknown datatypes and IRIs.
+fn compared_terms() -> Vec<Term> {
+    let xsd = |lex: &str, t: &str| {
+        Term::typed_literal(lex, format!("http://www.w3.org/2001/XMLSchema#{t}"))
+    };
+    let tagged = |lex: &str, tag: &str| Term::Literal {
+        value: lex.into(),
+        datatype: None,
+        lang: Some(tag.into()),
+    };
+    let mut terms = vec![
+        iri("x"),
+        iri("y"),
+        Term::iri("1"),
+        lit(""),
+        lit("x"),
+        lit("1"),
+        lit("true"),
+        lit("a\"b\\c\nd"),
+        xsd("a\"b\\c\nd", "string"),
+        lit("\u{e9}\u{1f600}"),
+        xsd("x", "string"),
+        xsd("1", "string"),
+        tagged("x", "en"),
+        tagged("x", "EN"),
+        tagged("x", "de"),
+        Term::typed_literal("x", "http://ex/unknown"),
+        Term::typed_literal("1", "http://ex/unknown"),
+        Term::typed_literal("y", "http://ex/unknown"),
+        xsd("P1D", "duration"),
+    ];
+    for lex in [
+        "1", "01", " 1 ", "2", "-1", "1.5", "1.0", "x", "1e0", "NaN", "INF",
+    ] {
+        for t in ["integer", "byte", "decimal", "float", "double", "boolean"] {
+            terms.push(xsd(lex, t));
+        }
+    }
+    for lex in ["true", "false", "TRUE"] {
+        terms.push(xsd(lex, "boolean"));
+    }
+    for lex in [
+        "2020-01-01T00:00:00Z",
+        "2020-01-01T01:00:00+01:00",
+        "2020-01-01T00:00:01Z",
+        "2020-01-01",
+        "not a date",
+    ] {
+        terms.push(xsd(lex, "dateTime"));
+        terms.push(xsd(lex, "date"));
+    }
+    terms
+}
+
+/// A conjunct that compares one variable with constants is compiled after a
+/// few evaluations: it must hold for exactly the terms the expression holds
+/// for, whatever the constant and on whichever side it is.
+#[test]
+fn compiled_checks_hold_where_the_expression_does() {
+    let terms = compared_terms();
+    let mut t: Vec<T3> = Vec::new();
+    // Twenty items of other terms first: the conjunct is compiled by then.
+    for i in 0..20 {
+        t.push((
+            iri(&format!("first{i}")),
+            iri("v"),
+            lit(&format!("first{i}")),
+        ));
+    }
+    for (i, term) in terms.iter().enumerate() {
+        t.push((iri(&format!("i{i}")), iri("v"), term.clone()));
+    }
+    let data = Data::new(&t, &[]);
+    let mut holds = 0;
+    let mut check = |filter: &str| {
+        let q = format!("{PREFIX}SELECT * WHERE {{ ?s :v ?v FILTER({filter}) }}");
+        let how = |push, streaming| Run {
+            push,
+            sip: SipMode::Off,
+            streaming,
+            tree: None,
+        };
+        let reference = data.run(&q, how(FilterPushdown::Off, false));
+        match &reference {
+            Ok(QueryResult::Select(rs)) => holds += rs.rows.len(),
+            other => panic!("{other:?}: {q}"),
+        }
+        for streaming in [false, true] {
+            assert_eq!(
+                data.run(&q, how(FilterPushdown::On, streaming)),
+                reference,
+                "streaming {streaming}: {q}"
+            );
+        }
+    };
+    let absent = [
+        lit("nowhere"),
+        iri("nowhere"),
+        Term::typed_literal("7", XSD_INTEGER),
+    ];
+    let constants: Vec<String> = terms.iter().chain(&absent).map(Term::to_ntriples).collect();
+    for (i, c) in constants.iter().enumerate() {
+        for op in ["=", "!=", "<", "<=", ">", ">="] {
+            check(&format!("?v {op} {c}"));
+            check(&format!("{c} {op} ?v"));
+        }
+        let d = &constants[(i * 31 + 7) % constants.len()];
+        let e = &constants[(i * 17 + 3) % constants.len()];
+        check(&format!("sameTerm(?v, {c})"));
+        check(&format!("sameTerm({c}, ?v)"));
+        check(&format!("?v IN ({c}, {d}, {e})"));
+        check(&format!("?v NOT IN ({c}, {d}, {e})"));
+        check(&format!("?v = {c} || {d} = ?v || sameTerm(?v, {e})"));
+        check(&format!("?v = {c} || ?s = :i{i}"));
+        check(&format!("!(?v = {c})"));
+        check(&format!("?v = {c} && ?v = {d}"));
+        check(&format!("?v = {c} || ?v > {d}"));
+        check(&format!("(?v = {c}) = true"));
+    }
+    assert!(holds > 5000, "{holds}");
+}
+
 // ---- the plan cache --------------------------------------------------------------
 
 #[test]
