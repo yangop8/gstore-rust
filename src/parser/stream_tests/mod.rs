@@ -24,12 +24,15 @@
 //! answer the SPARQL 1.1 recommendations require, run by
 //! `tests/w3c_subset.rs` on every storage layout and executor), and reader
 //! behaviour in the readers' own unit tests and `tests/dt_rdf_import.rs`.
+//! (`plain` compares the Turtle reader with itself, its shortcut for plain
+//! statements on and off, damaged documents included.)
 //! Keep this module for what it does well — streaming edge cases (chunk
 //! boundaries, buffer windows) — and add a spec-derived case, not a
 //! differential one, for a new semantic rule.
 
 mod legacy_trig;
 mod legacy_turtle;
+mod plain;
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
