@@ -2080,7 +2080,7 @@ mod tests {
         // The pairs of an early scan that may walk for `budget`, up to `stop`.
         let scan = |dt: &DiskTriples, budget: u64, stop: usize| {
             dt.list_cache().clear(dt.epoch());
-            dt.list_cache().accounts().clear(dt.epoch());
+            *dt.list_cache().accounts() = ListAccounts::default();
             let spent = Walk {
                 spent: list.cost() - budget,
                 ..Walk::within(0)

@@ -708,8 +708,8 @@ pub struct RocksStore {
     /// reads `db`.
     pool: IterPool,
     db: DB,
-    /// What early scans of the predicates have cost, as of a generation of
-    /// the pool (which moves after every change).
+    /// What early scans of the predicates have cost; its epoch is the
+    /// generation of the pool (which moves after every change).
     walks: Mutex<ListAccounts>,
     // In-memory caches of the four global counters (reloaded from the `stats` CF
     // on open) so the hot read path never touches disk for them.
@@ -4941,8 +4941,8 @@ mod tests {
     /// the list without a seam: the list's pairs in its order wherever they
     /// turn and wherever the reader stops. Walks that end in the list are
     /// entered as lost, and after one such the next scans make no more seeks
-    /// than a scan without a hint; walks their readers ended are not; and a
-    /// change of the store starts the account again.
+    /// than a scan without a hint, whether or not the store has changed since;
+    /// walks their readers ended are not.
     #[test]
     fn early_scans_walk_within_the_account_of_their_predicate() {
         let dir = Dir::new("early_scans");
@@ -5004,7 +5004,7 @@ mod tests {
             let epoch = store.pool.generation.load(Ordering::SeqCst);
             {
                 let mut accounts = store.walks.lock().unwrap();
-                accounts.clear(epoch);
+                *accounts = ListAccounts::default();
                 let walk = crate::store::list_account::Walk {
                     spent,
                     ..crate::store::list_account::Walk::within(spent)
@@ -5041,7 +5041,6 @@ mod tests {
             after: 1,
             cancelled: &|| true,
         };
-        store.walks.lock().unwrap().clear(u64::MAX);
         let (flow, made, listed) =
             store.walk_then_list(P, Seeks::of(5000), reader.cancelled, &mut |_, _| {
                 seen += 1;
@@ -5049,11 +5048,12 @@ mod tests {
             });
         assert!(flow.is_break() && !listed && made <= WALK_POLL, "{made}");
         assert!(seen <= WALK_POLL);
-        // A change of the store starts again.
+        // What walks have lost is not forgotten when the store changes.
+        *store.walks.lock().unwrap() = ListAccounts::default();
         early(&store, usize::MAX);
         assert_eq!(budget(&store), 0);
         assert!(store.insert(IdTriple::new(3, P, 3)));
-        assert_eq!(budget(&store), price);
+        assert_eq!(budget(&store), 0);
     }
 
     /// The subjects of a predicate that few triples have lie far apart: a

@@ -15,15 +15,15 @@
 //!   and says what the walk cost — whether its reader [`ended`](ListAccounts::ended)
 //!   it, or it was [`cut`](ListAccounts::cut) and the list was read after all.
 //!
-//! Both go by one price, and by one account per predicate that lasts until
-//! the store changes, so that no series of queries, and no `EXISTS` that is
-//! evaluated for every outer row, pays much more than twice what reading the
-//! list each time would cost:
+//! Both go by one price, and by one account per predicate, so that no series
+//! of queries, and no `EXISTS` that is evaluated for every outer row, pays
+//! much more than twice what reading the list each time would cost:
 //!
 //! * A list that a cache *keeps* costs its readers once, and any walk is a
 //!   price they would not have paid again. So what the walks cost is added
 //!   up, whoever made them, and when it comes to the price of the list, the
-//!   list is read: twice its price, once.
+//!   list is read: twice its price, once. A change of the store takes the
+//!   list from the cache, and starts the sum again.
 //! * A list that is *not kept* costs every reader its price. A walk its
 //!   reader ended cost less than that; only a walk that was cut is a loss.
 //!   The losses are added up, less what the ended walks saved: a walk may
@@ -31,7 +31,8 @@
 //!   half of it. Reading the list wears them off, an eighth of its price
 //!   each time, so a predicate is walked again after a while. All walks in
 //!   vain together cost at most one price, and an eighth of what the lists
-//!   themselves do.
+//!   themselves do — also when the store changes between them: what a reader
+//!   wants of a predicate seldom changes with it.
 //!
 //! Costs are in the unit of `pair_list_cost`: a lookup counts as 64.
 
@@ -98,20 +99,23 @@ impl Walk {
     }
 }
 
-/// What the readers of one predicate have done since the store changed.
+/// What the readers of one predicate have done since the store changed, but
+/// for `lost`: since it was opened.
 #[derive(Debug, Default, Clone, Copy)]
 struct Account {
     /// A star count asked for the price.
     asked: bool,
     /// The cache has held the list.
     was_kept: bool,
-    /// What walks have cost (a kept list), or cost in vain.
+    /// What walks have cost, while the cache would keep the list.
     walked: u64,
+    /// What walks have cost in vain, while it would not.
+    lost: u64,
     /// See [`Walk::first`].
     first: EntityLiteralId,
 }
 
-/// The [accounts](self) of a store's predicates, valid at one epoch of the
+/// The [accounts](self) of a store's predicates, as of one epoch of the
 /// store (whatever number moves when its contents change).
 #[derive(Debug, Default)]
 pub(crate) struct ListAccounts {
@@ -122,15 +126,16 @@ pub(crate) struct ListAccounts {
 impl ListAccounts {
     fn account(&mut self, epoch: u64, pred: PredId) -> &mut Account {
         if self.epoch != epoch {
-            self.clear(epoch);
+            self.epoch = epoch;
+            self.accounts.retain(|_, a| {
+                *a = Account {
+                    lost: a.lost,
+                    ..Account::default()
+                };
+                a.lost > 0
+            });
         }
         self.accounts.entry(pred).or_default()
-    }
-
-    /// Start again: the store changed.
-    pub(crate) fn clear(&mut self, epoch: u64) {
-        self.epoch = epoch;
-        self.accounts.clear();
     }
 
     /// What `list` costs a reader now, its account being `a`.
@@ -162,7 +167,7 @@ impl ListAccounts {
     pub(crate) fn walk(&mut self, epoch: u64, list: &PairList, after: usize) -> Walk {
         let a = *self.account(epoch, list.pred);
         let price = ListAccounts::now(&a, list);
-        let left = price.saturating_sub(a.walked);
+        let left = price.saturating_sub(if list.kept { a.walked } else { a.lost });
         let worth_it = list.pairs >= WALKED_MIN
             && (list.kept || left >= price / 2)
             && (after as u64).saturating_mul(64) < left;
@@ -176,12 +181,12 @@ impl ListAccounts {
     pub(crate) fn ended(&mut self, epoch: u64, list: &PairList, walk: &Walk) {
         let a = self.account(epoch, list.pred);
         a.first = walk.first;
-        a.walked = if list.kept {
-            a.walked.saturating_add(walk.spent)
+        if list.kept {
+            a.walked = a.walked.saturating_add(walk.spent);
         } else {
-            a.walked
-                .saturating_sub(list.cost().saturating_sub(walk.spent))
-        };
+            let saved = list.cost().saturating_sub(walk.spent);
+            a.lost = a.lost.min(list.cost()).saturating_sub(saved);
+        }
     }
 
     /// `list` is read for the reader of `walk`, which was cut, or never made
@@ -189,13 +194,13 @@ impl ListAccounts {
     pub(crate) fn cut(&mut self, epoch: u64, list: &PairList, walk: &Walk) {
         let a = self.account(epoch, list.pred);
         a.first = walk.first;
-        a.walked = if list.kept {
-            0
+        if list.kept {
+            a.walked = 0;
         } else {
-            a.walked
-                .saturating_sub(list.cost() / 8)
-                .saturating_add(walk.spent)
-        };
+            // (The list may have got shorter since the losses were made.)
+            let lost = a.lost.min(list.cost()).saturating_sub(list.cost() / 8);
+            a.lost = lost.saturating_add(walk.spent);
+        }
     }
 
     /// The list of `pred` was read: it starts with `first`. The cache has
@@ -339,16 +344,42 @@ mod tests {
             assert_eq!(a.walk(1, &list, 1).budget, PRICE);
             a.ended(1, &list, &spent(PRICE / 4));
         }
+        // A change of the store starts nothing again but the first subject.
+        a.cut(
+            1,
+            &list,
+            &Walk {
+                first: 40,
+                ..spent(PRICE)
+            },
+        );
+        for epoch in 2..6 {
+            assert_eq!(a.walk(epoch, &list, 1), Walk::within(0));
+            a.cut(epoch, &list, &spent(0));
+        }
+        assert_eq!(a.walk(6, &list, 1).budget, PRICE / 2);
+        // A list that has got shorter owes no more than its price.
+        a.cut(6, &list, &spent(PRICE));
+        let short = PairList {
+            pairs: 2500,
+            ..list
+        };
+        for epoch in 7..11 {
+            assert_eq!(a.walk(epoch, &short, 1).budget, 0);
+            a.cut(epoch, &short, &spent(0));
+        }
+        assert_eq!(a.walk(11, &short, 1).budget, PRICE / 4);
+        a.ended(11, &short, &spent(0));
         // One in four ends in the list: the others go on, unharmed.
         for round in 0..100 {
-            assert_eq!(a.walk(1, &list, 1).budget, PRICE, "{round}");
-            a.cut(1, &list, &spent(PRICE));
-            while a.walk(1, &list, 1).budget == 0 {
-                a.cut(1, &list, &spent(0));
+            assert_eq!(a.walk(11, &list, 1).budget, PRICE, "{round}");
+            a.cut(11, &list, &spent(PRICE));
+            while a.walk(11, &list, 1).budget == 0 {
+                a.cut(11, &list, &spent(0));
             }
             for _ in 0..3 {
-                assert!(a.walk(1, &list, 1).budget >= PRICE / 2);
-                a.ended(1, &list, &spent(PRICE / 4));
+                assert!(a.walk(11, &list, 1).budget >= PRICE / 2);
+                a.ended(11, &list, &spent(PRICE / 4));
             }
         }
     }
