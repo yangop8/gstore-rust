@@ -17,7 +17,9 @@
   the triples through that of the database, the dictionary and the named graphs
   through small ones that are dropped afterwards. On one cache the threads wait
   for each other's lock at every page; on a busy machine that made the open
-  slower than with one thread.
+  slower than with one thread. So where the file cannot be opened once more (a
+  very old file whose statistics the open has just rebuilt in the cache, no
+  descriptor left), one thread reads the parts in turn.
 - **A dictionary read from an on-disk or a RocksDB database takes one string for
   each term.** It used to be copied twice, once from the page and once into the
   form the dictionary keeps.
@@ -30,8 +32,9 @@
   input that is sorted already, where it used to sort it again.
 - New tests: `src/db/disk_open_tests.rs` (the same database for every number of
   threads; damaged pages and wrong counts in the header give the error that
-  reading the parts in order gives) and `tests/alloc_disk_open.rs` (one heap
-  block for each term, on disk and in RocksDB).
+  reading the parts in order gives; one thread for a store whose file cannot be
+  read beside it) and `tests/alloc_disk_open.rs` (one heap block for each term,
+  on disk and in RocksDB).
 
 No change of any result or order, of a file format, a command, an option or a
 public API.
@@ -112,6 +115,20 @@ Generated databases, in process, warm, medians in milliseconds, load 2 to 6:
 | 300 000 quads in named graphs | 264 | 226 | 164 |
 | 1 000 000 entities | 755 | 611 | 423 |
 
+Worst shapes, whole runs of `gquery` with an empty `ASK`, generated on-disk
+databases, median of 7 at load 10 (raised priority), seconds, base and branch:
+a million triples with a predicate each 1.14 and 0.84; 1.1 million triples of
+half a million terms, just above the threshold, 0.42 and 0.26; two million
+triples beside two million quads 2.6 and 2.0. On one core, where the parts are
+read in turn, 1.24 and 1.00, 0.49 and 0.34, 3.1 and 2.5; with the page cache
+evicted 1.8 and 1.6, 0.72 and 0.64, 3.6 and 3.5. The handle for the second
+thread does not load the statistics of the predicates: that saves 6 % of the
+instructions of the first of these opens.
+
+A server that loads and unloads the third of these databases again and again
+(`/api`, each load on another thread) keeps 2110 to 2170 MiB on the base after
+eight to ten rounds and 970 to 1360 MiB on the branch.
+
 Instructions of a whole open (callgrind): a database of a few
 triples 146.8 k and 145.6 k, with the same system calls; 1000 entities 7.74 M and
 6.48 M; the dictionary of 100 000 entities 346 M and 231 M. The bulk load alone:
@@ -142,5 +159,7 @@ queries is the same.
   out.
 - Reading a page of the file into the cache with one copy instead of two: no
   difference to be measured in an open. Left out.
+- Not measured: a cold open from a rotating disk, where the two threads make the
+  heads move between the parts of the file.
 - The threshold (a million terms and triples beside the longest part) comes from
   one machine: 0.1 s of work there.
