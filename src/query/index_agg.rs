@@ -55,11 +55,24 @@
 //!
 //! The rule takes the `OPTIONAL`s off the end of the WHERE clause one at a
 //! time until one does not qualify; what is left is counted from the store
-//! when it is one triple pattern, else streamed. Conditions on the query are
-//! checked before any statistic is read, and what a statistic costs before
-//! it is read: a few solutions of `L` are looked up faster than a list is
-//! gathered from shards. An `OPTIONAL` with a `FILTER` stays, and so does one
-//! that binds a variable that occurs anywhere else.
+//! when it is one triple pattern or a star (below), else streamed.
+//! Conditions on the query are checked before any statistic is read, and what
+//! a statistic costs before it is read: a few solutions of `L` are looked up
+//! faster than a list is gathered from shards. An `OPTIONAL` with a `FILTER`
+//! stays, and so does one that binds a variable that occurs anywhere else.
+//!
+//! When every count is `DISTINCT`, an `OPTIONAL` of one pattern whose own
+//! variable is not counted changes none of them, however often it matches: it
+//! only repeats solutions.
+//!
+//! # Counts of a subject star
+//!
+//! What is left when it is more than one pattern, all of them around one
+//! subject variable: `?c <p> ?a . ?c <q> ?b OPTIONAL { ?c <r> ?x }`. For one
+//! subject the patterns are independent, so its solutions are the product of
+//! the lengths of its runs in the predicates' pair lists, and a count is a
+//! sum of products — module `star_count`, which also chooses between reading
+//! a list and looking its subjects up.
 //!
 //! # `GROUP BY` one variable of one triple pattern
 //!
@@ -282,6 +295,24 @@ fn always_binds(gp: &GraphPattern, v: &str) -> bool {
     }
 }
 
+/// Whether one of `items` counts the variable in column `col`.
+fn counts_column(items: &[CountItem], col: usize) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item, CountItem::Var { col: Some(c), .. } if *c == col))
+}
+
+/// Whether one of `items` counts solutions, not different terms: whether it
+/// matters how often a solution is repeated.
+fn counts_solutions(items: &[CountItem]) -> bool {
+    items.iter().any(|item| {
+        !matches!(
+            item,
+            CountItem::Var { col: None, .. } | CountItem::Var { distinct: true, .. }
+        )
+    })
+}
+
 impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// `gp` compiled when it is one triple pattern with exactly one solution
     /// per triple it matches: its variables are distinct and none is mixed.
@@ -461,15 +492,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // already, did not name it: they would not have qualified.)
         let mut left_vars = Vec::new();
         left.collect_vars(&mut left_vars);
-        let counted = items.iter().any(
-            |item| matches!(item, CountItem::Var { col: Some(c), .. } if layout.names[*c] == free),
-        );
-        if counted || left_vars.iter().any(|v| v == free) {
+        if left_vars.iter().any(|v| v == free)
+            || layout
+                .index
+                .get(free)
+                .is_none_or(|&col| counts_column(items, col))
+        {
             return false;
         }
-        let Some(p) = self.pred_id_of(&tp.predicate) else {
+        // It may only repeat solutions of `left`, which only a count of them
+        // sees.
+        if !counts_solutions(items) {
             return true;
-        };
+        }
+        match self.pred_id_of(&tp.predicate) {
+            Some(p) => self.matches_at_most_once(p, subject_given),
+            None => true,
+        }
+    }
+
+    /// Whether `?s <p> ?o` has at most one solution for a given subject
+    /// (`subject_given`) or object, by the statistics.
+    fn matches_at_most_once(&self, p: PredId, subject_given: bool) -> bool {
         let stat = if subject_given {
             DistinctStat::SubjectsOf(p)
         } else {
@@ -998,6 +1042,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         Some(())
     }
 }
+
+/// Counts of a subject star (source `src/query/star_count.rs`).
+#[path = "star_count.rs"]
+mod star_count;
 
 #[cfg(test)]
 #[path = "index_agg_tests.rs"]

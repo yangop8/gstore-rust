@@ -717,7 +717,7 @@ fn counts_of_one_pattern_come_from_the_statistics() {
         "SELECT (COUNT(DISTINCT ?p) AS ?a) (COUNT(*) AS ?b) WHERE { :e1 ?p ?o }",
         "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s ?p ?s }",
         "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s ?p ?p }",
-        "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s :p ?o . ?s :q ?x }",
+        "SELECT (COUNT(DISTINCT ?s) AS ?a) WHERE { ?s :p ?o . ?o :q ?x }",
     ] {
         let (_, stats) = stats_of(q, TopKOptions::ALL);
         assert_eq!((stats.index_counts, stats.streamed), (0, 1), "{q}");
@@ -745,7 +745,7 @@ fn optionals_that_change_no_count_are_not_evaluated() {
         ("?s :p ?o . ?o :q ?y OPTIONAL { ?y :one ?x }", 1, false),
         // The one before it has to be evaluated.
         (
-            "?s :p ?o OPTIONAL { ?s :q ?y } OPTIONAL { ?o :one ?x }",
+            "?s :p ?o OPTIONAL { ?o :q ?y } OPTIONAL { ?o :one ?x }",
             1,
             false,
         ),
@@ -775,7 +775,9 @@ fn optionals_that_change_no_count_are_not_evaluated() {
     }
     for q in evaluated {
         let stats = run(q);
-        assert_eq!((stats.skipped_optionals, stats.streamed), (0, 1), "{q}");
+        // (From its runs, when it is an OPTIONAL of the same subject.)
+        let counted = stats.streamed + stats.star_counts;
+        assert_eq!((stats.skipped_optionals, counted), (0, 1), "{q}");
     }
     // A counted variable of the OPTIONAL.
     let q = "SELECT (COUNT(*) AS ?c) (COUNT(?x) AS ?d) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } }";

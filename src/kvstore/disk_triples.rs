@@ -58,7 +58,8 @@
 //! the same database gets an error instead of waiting for itself.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::{Entry, HashMap};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -78,7 +79,7 @@ use crate::store::{
 };
 
 use super::pager::{FailureFlag, Pager};
-use super::store::{DiskStore, TRIPLE_PASS};
+use super::store::{DiskStore, PAIR_READ_COST, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -227,6 +228,9 @@ impl TripleSource for DiskSource<'_> {
         or_true(self.store.try_has_predicate(pred))
     }
 
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        self.store.pair_list_cost(pred)
+    }
     fn object_counts(&self, pred: PredId, _first_subs: bool) -> Option<ObjectCounts> {
         Some(or_report(self.store.try_object_counts(pred)))
     }
@@ -282,6 +286,15 @@ const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
 /// The byte budget of the [`ListCache`] (entries are charged 4 or 8 bytes
 /// each, plus [`LIST_ENTRY_OVERHEAD`]).
 const LIST_CACHE_BYTES: usize = 32 << 20;
+
+/// What a pair of a list costs, in place of [`PAIR_READ_COST`], when a query
+/// has asked for the list before and the [`ListCache`] would keep it: a list
+/// wanted twice is probably wanted again, and then costs nothing. Only until
+/// it has been there once: a list that was dropped since, for others in use,
+/// would be read again and again at this price.
+const PAIR_READ_AGAIN_COST: u64 = 8;
+const _: () = assert!(PAIR_READ_AGAIN_COST < PAIR_READ_COST);
+
 /// Bytes charged per cached list on top of its entries.
 const LIST_ENTRY_OVERHEAD: usize = 64;
 
@@ -347,6 +360,9 @@ struct ListCache {
     bytes: usize,
     order: VecDeque<ListKey>,
     lists: HashMap<ListKey, CachedList>,
+    /// The predicates whose pair list was asked for ([`price`](Self::price))
+    /// or was here since the store changed; whether it was here.
+    asked: HashMap<PredId, bool>,
 }
 
 impl ListCache {
@@ -375,9 +391,37 @@ impl ListCache {
                 self.bytes -= gone.bytes();
             }
         }
+        if let ListKey::SoByP(pred) = key {
+            self.asked.insert(pred, true);
+        }
         self.bytes += cost;
         self.order.push_back(key);
         self.lists.insert(key, list);
+    }
+
+    /// What the pair list of `pred`, `pairs` long, costs a reader at `epoch`
+    /// that could do without it ([`TripleSource::pair_list_cost`]): nothing
+    /// when it is here; what reading it takes the first time it is asked for
+    /// since the store changed; less from then on if it would be kept; and
+    /// the full price again if it was kept, and dropped.
+    fn price(&mut self, epoch: u64, pred: PredId, pairs: u64) -> u64 {
+        if self.epoch != epoch {
+            self.clear(epoch);
+        }
+        if self.lists.contains_key(&ListKey::SoByP(pred)) {
+            return 0;
+        }
+        let again = match self.asked.entry(pred) {
+            Entry::Occupied(was_here) => !was_here.get(),
+            Entry::Vacant(first) => *first.insert(false),
+        };
+        let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
+        let fits = (LIST_CACHE_MIN_LEN as u64..=longest as u64).contains(&pairs);
+        pairs.saturating_mul(if again && fits {
+            PAIR_READ_AGAIN_COST
+        } else {
+            PAIR_READ_COST
+        })
     }
 
     fn clear(&mut self, epoch: u64) {
@@ -385,6 +429,7 @@ impl ListCache {
         self.bytes = 0;
         self.order.clear();
         self.lists.clear();
+        self.asked.clear();
     }
 }
 
@@ -1504,6 +1549,12 @@ impl DiskTriples {
             .map(|t| &t.overlay)
             .filter(|o| !o.is_empty())
     }
+
+    /// The transaction overlay, if it may hold changes of predicate `pred`.
+    #[inline]
+    fn overlay_of(&self, pred: PredId) -> Option<&Overlay> {
+        self.overlay().filter(|o| o.may_touch_predicate(pred))
+    }
 }
 
 impl Drop for DiskTriples {
@@ -1690,19 +1741,33 @@ impl TripleSource for DiskTriples {
 
     /// The list `so_by_p` gives, lent: from the `ListCache` when it is there
     /// (its guard is released before `f` runs), through the overlay while a
-    /// transaction holds changes. A broken store lends an empty one after
-    /// reporting.
+    /// transaction holds changes that may concern the predicate (the lists of
+    /// the others are the committed store's, which the cache holds). A broken
+    /// store lends an empty one after reporting.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         if !self.readable() {
             return f(&[]);
         }
         let base = DiskSource::new(&self.store);
-        match self.overlay() {
+        match self.overlay_of(pred) {
             Some(overlay) => OverlayView::new(&base, overlay).with_so_by_p(pred, f),
             None => f(self
                 .listed_pairs(ListKey::SoByP(pred), || base.so_by_p(pred))
                 .as_slice()),
         }
+    }
+    /// 0 for a list the `ListCache` holds, else what reading it takes, or
+    /// less when it was asked for before and will be kept.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        if !self.readable() {
+            return Some(0);
+        }
+        let base = DiskSource::new(&self.store);
+        if let Some(overlay) = self.overlay_of(pred) {
+            return OverlayView::new(&base, overlay).pair_list_cost(pred);
+        }
+        let (epoch, pairs) = (self.epoch(), base.count_so_by_p(pred));
+        Some(self.list_cache().price(epoch, pred, pairs))
     }
     /// Read from the POS leaves each time: the pair list, sorted by subject,
     /// would not be cheaper to count, and it would push other lists out of
@@ -1924,6 +1989,52 @@ mod tests {
         assert_eq!(dt.s_by_po(1, 2), after);
         drop(dt);
         cleanup(&p);
+    }
+
+    /// A list costs what reading it takes the first time it is asked for, and
+    /// less when it is asked for again and would be kept; nothing while it is
+    /// held; and all of it again when it had to make room for another, or is
+    /// too long, or too short, to be kept. After a write it starts afresh.
+    #[test]
+    fn a_list_asked_for_again_costs_less() {
+        let p = tmp("price");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let n = LIST_CACHE_MIN_LEN as u64;
+        for i in 0..n as u32 {
+            let e = dt.store.intern_entity(&format!("<m{i}>")).unwrap();
+            dt.insert_triple(IdTriple::new(e, 1, 2)).unwrap();
+        }
+        let (first, again) = (Some(n * PAIR_READ_COST), Some(n * PAIR_READ_AGAIN_COST));
+        let cost = |dt: &DiskTriples| dt.pair_list_cost(1);
+        assert_eq!((cost(&dt), cost(&dt), cost(&dt)), (first, again, again));
+        dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
+        assert_eq!(cost(&dt), Some(0));
+        // A longer one drops it: that it is asked for again says little now.
+        let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
+        let long = CachedList::Pairs(vec![(0, 0); longest].into());
+        dt.list_cache().put(dt.epoch(), ListKey::SoByP(9), long);
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
+        dt.with_so_by_p(1, &mut |_| ());
+        assert_eq!(cost(&dt), Some(0));
+        // After a write nobody has asked for anything.
+        assert!(dt.insert_triple(IdTriple::new(3, 0, 1)).unwrap());
+        assert_eq!((cost(&dt), cost(&dt)), (first, again));
+        // Lists that are never kept.
+        for pairs in [n - 1, longest as u64 + 1] {
+            for _ in 0..2 {
+                let cost = dt.list_cache().price(dt.epoch(), 7, pairs);
+                assert_eq!(cost, pairs * PAIR_READ_COST, "{pairs} pairs");
+            }
+        }
+        // In a transaction a predicate it does not touch costs the same.
+        dt.with_so_by_p(1, &mut |_| ());
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(2, 0, 1)).unwrap());
+        assert_eq!(cost(&dt), Some(0));
+        assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
+        dt.rollback();
     }
 
     #[test]

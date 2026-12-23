@@ -56,8 +56,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
 use super::{
-    read_scope, DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, TripleSource,
-    TripleStore, TripleVisitor,
+    read_scope, DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
+    TripleSource, TripleStore, TripleVisitor,
 };
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
@@ -1072,6 +1072,29 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return self.base.with_so_by_p(pred, f);
         }
         f(&self.so_by_p(pred))
+    }
+
+    /// The base's cost for a predicate no change concerns; for another one
+    /// the base's list is copied, whether the base holds it or not, and
+    /// merged with the changes.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        let base = self.base.pair_list_cost(pred)?;
+        if !self.overlay.may_touch_predicate(pred) {
+            return Some(base);
+        }
+        Some(
+            base.max(self.base.count_so_by_p(pred))
+                .saturating_add(self.removed().count_so_by_p(pred))
+                .saturating_add(self.added().count_so_by_p(pred)),
+        )
+    }
+
+    /// The base's for a predicate no change concerns; none for another one.
+    fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.subject_runs(pred)
     }
 
     /// The base's answer for a predicate no change concerns; no answer for

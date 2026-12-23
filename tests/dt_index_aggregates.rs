@@ -11,8 +11,8 @@
 //! * Random aggregate queries return the same rows in the same order with
 //!   the rules that read indexes and statistics and without them.
 //! * The whole-predicate reads agree with the lists: `with_so_by_p` lends
-//!   `so_by_p`, and `object_counts`, on the stores that answer it, is the
-//!   predicate's pairs counted by object.
+//!   `so_by_p`, and `object_counts` and `subject_runs`, on the stores that
+//!   answer them, are the predicate's pairs counted by object and by subject.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +27,8 @@ use gstore::parser::sparql;
 use gstore::query::engine::{EvalStats, Evaluator, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
-    Backend, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor, TripleSource,
+    Backend, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor, SubjectRuns,
+    TripleSource,
 };
 use gstore::{Database, DiskQueryMode, IdTriple, OpenOptions};
 
@@ -312,6 +313,37 @@ fn the_statistics_are_exact_on_every_store() {
 
 // ---- the whole-predicate reads -----------------------------------------------------
 
+/// `subject_runs`, where the store has them, are the subjects of `pairs`, the
+/// list of `p`, with their numbers of pairs, from any subject on: next to the
+/// one before, or far from it.
+fn check_subject_runs(ctx: &str, st: &dyn TripleSource, p: u32, pairs: &[(u32, u32)]) {
+    let mut rng = Rng(u64::from(p) + 1);
+    let last = pairs.last().map_or(0, |l| l.0);
+    for far in [1, 4, last / 8 + 2, last + 2] {
+        let Some(mut runs) = st.subject_runs(p) else {
+            assert!(!ctx.starts_with("rocksdb"), "{ctx}: it has counters");
+            return;
+        };
+        let mut from = 0;
+        loop {
+            let rest = &pairs[pairs.partition_point(|x| x.0 < from)..];
+            let want = rest.first().map(|&(s, _)| {
+                let n = rest.iter().take_while(|x| x.0 == s).count();
+                (s, n as u64)
+            });
+            // Asked again it gives the same.
+            for _ in 0..2 {
+                assert_eq!(runs.seek(from), want, "{ctx}: subject_runs from {from}");
+            }
+            let Some((s, n)) = want else {
+                break;
+            };
+            assert_eq!(st.count_o_by_sp(s, p), n, "{ctx}: count_o_by_sp");
+            from = s + 1 + rng.below(far);
+        }
+    }
+}
+
 /// `with_so_by_p` lends the list of `so_by_p`, once, and `object_counts`
 /// counts it by object; returns whether the store answered every predicate.
 fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
@@ -329,6 +361,7 @@ fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
             lent.push(l.to_vec());
         });
         assert!(lent == [list.clone()], "{ctx}: with_so_by_p");
+        check_subject_runs(&ctx, st, p, &list);
         let mut want: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
         for &(s, o) in &list {
             let run = want.entry(o).or_insert((0, s));
@@ -383,8 +416,10 @@ fn whole_predicate_reads_equal_the_lists_on_every_store() {
 
 // ---- the same answers as without the rules ------------------------------------------
 
-/// A store behind a reference, for an [`Evaluator`].
-struct Any<'a>(&'a dyn TripleSource);
+/// A store behind a reference, for an [`Evaluator`]; with `prices`, the lists
+/// of predicate `p` cost `prices[p % 3]` where the store names a price, so
+/// that a walk begins with lookups and goes on in a list, or never does.
+struct Any<'a>(&'a dyn TripleSource, Option<[u64; 3]>);
 
 macro_rules! forward {
     ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {$(
@@ -421,11 +456,18 @@ impl TripleSource for Any<'_> {
         distinct_stat_probes(stat: DistinctStat) -> u64;
         object_counts(p: u32, first_subs: bool) -> Option<ObjectCounts>;
     }
+    fn pair_list_cost(&self, p: u32) -> Option<u64> {
+        let cost = self.0.pair_list_cost(p)?;
+        Some(self.1.map_or(cost, |prices| prices[p as usize % 3]))
+    }
     fn with_so_by_p(&self, p: u32, f: &mut PairListVisitor<'_>) {
         self.0.with_so_by_p(p, f)
     }
     fn for_each_s_by_po(&self, p: u32, o: u32, f: &mut IdVisitor<'_>) -> ControlFlow<()> {
         self.0.for_each_s_by_po(p, o, f)
+    }
+    fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
+        self.0.subject_runs(p)
     }
 }
 
@@ -533,6 +575,60 @@ fn random_query(rng: &mut Rng) -> String {
     }
 }
 
+/// A random query that only counts the solutions of patterns around one
+/// subject variable — mostly a star whose counts are sums of products, also
+/// ones just outside — and a query of the star's own solutions with a
+/// `FILTER` that steers their order.
+fn random_star(rng: &mut Rng) -> [String; 2] {
+    const PREDICATES: &[&str] = &[
+        "p0", "p1", "p2", "p3", "p0", "p1", "one", "key", "wide", "solo", "fresh", "nope",
+    ];
+    const OBJECTS: &[&str] = &["?a", "?b", "?a", "?b", "?d", "K"];
+    const CONSTANTS: &[&str] = &[
+        "<http://ex/s5>",
+        "<http://ex/s1>",
+        "\"w3\"",
+        "<http://ex/hub0>",
+        "<http://ex/absent>",
+    ];
+    let mut pick = |from: &[&'static str]| from[rng.below(from.len() as u32) as usize];
+    let mut wanted = String::new();
+    for i in 0..pick(&["1", "2", "4"]).parse().unwrap() {
+        let of = match pick(&["*", "v"]) {
+            "*" => "*".to_string(),
+            _ => {
+                let distinct = pick(&["", "", "DISTINCT "]);
+                let of = pick(&["?c", "?a", "?b", "?x", "?x", "?y", "?unbound"]);
+                format!("{distinct}{of}")
+            }
+        };
+        wanted += &format!(" (COUNT({of}) AS ?n{i})");
+    }
+    let patterns = pick(&["1", "2", "2", "3"]).parse().unwrap();
+    let optionals = pick(&["0", "1", "2"]).parse().unwrap();
+    let mut pattern = |subjects: &[&'static str], objects: &[&'static str]| {
+        let object = match pick(objects) {
+            "K" => pick(CONSTANTS),
+            var => var,
+        };
+        let p = pick(PREDICATES);
+        format!("{} <http://ex/{p}> {object}", pick(subjects))
+    };
+    let bgp: Vec<String> = (0..patterns).map(|_| pattern(&["?c"], OBJECTS)).collect();
+    let bgp = bgp.join(" . ");
+    let mut body = bgp.clone();
+    for _ in 0..optionals {
+        // The last two are not around `?c`.
+        let subjects = &["?c", "?c", "?c", "?c", "?c", "?c", "?c", "?a", "?x"];
+        let objects = &["?x", "?x", "?y", "?y", "?a", "K", "?c"];
+        body += &format!(" OPTIONAL {{ {} }}", pattern(subjects, objects));
+    }
+    [
+        format!("SELECT{wanted} WHERE {{ {body} }}"),
+        format!("SELECT * WHERE {{ {bgp} FILTER(CONTAINS(STR(?a), \"3\")) }}"),
+    ]
+}
+
 /// The answer of `q` over `st` (an error as its text) and the work done.
 fn answer(
     db: &Database,
@@ -541,7 +637,7 @@ fn answer(
     options: TopKOptions,
 ) -> (String, EvalStats) {
     let query = sparql::parse(q).unwrap_or_else(|e| panic!("{e}: {q}"));
-    let store = Any(st);
+    let store = Any(st, None);
     let ev = Evaluator::new(db.dict(), &store).with_topk_options(options);
     let r = ev.evaluate(&query).map_err(|e| e.to_string());
     (format!("{r:?}"), ev.stats())
@@ -575,5 +671,58 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
         ("unseen keys", &unseen),
     ] {
         assert!(n.get() > 100, "{rule}: {} times", n.get());
+    }
+}
+
+/// Counts of stars are the ones of the evaluation, and a later query of the
+/// same evaluator, which takes the plan an earlier one left, gives its rows
+/// in the same order.
+#[test]
+fn random_star_counts_answer_as_without_the_rule_on_every_store() {
+    let seed = Cell::new(0x57A2);
+    let (counts, lists) = (Cell::new(0), Cell::new(0));
+    let (lookups, streamed) = (Cell::new(0), Cell::new(0));
+    on_every_store("stars", 0x57AA, &|ctx, db, st| {
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        for _ in 0..120 {
+            let queries = random_star(&mut rng);
+            // Two queries in three with prices made up: a list is worth 4, 16
+            // or 64 lookups, or not to be had.
+            let mut price = || 64 * [4, 16, 64, 1 << 40][rng.below(4) as usize];
+            let prices = [price(), price(), price()];
+            let store = Any(st, (rng.below(3) > 0).then_some(prices));
+            let [full, got] = [TopKOptions::NONE, TopKOptions::ALL].map(|options| {
+                let ev = Evaluator::new(db.dict(), &store).with_topk_options(options);
+                let rows = queries.each_ref().map(|q| {
+                    let query = sparql::parse(q).unwrap_or_else(|e| panic!("{e}: {q}"));
+                    format!("{:?}", ev.evaluate(&query).map_err(|e| e.to_string()))
+                });
+                (rows, ev.stats())
+            });
+            assert!(
+                got.0 == full.0,
+                "{ctx}: {queries:?}\n got {:?}\nwant {:?}",
+                got.0,
+                full.0
+            );
+            assert_eq!(full.1.star_counts, 0, "{ctx}: {queries:?}");
+            let stats = got.1;
+            counts.set(counts.get() + stats.star_counts);
+            lists.set(lists.get() + stats.star_lists);
+            lookups.set(lookups.get() + stats.star_lookups);
+            streamed.set(streamed.get() + u64::from(stats.star_counts == 0));
+            if ctx.contains("shards") {
+                assert_eq!(stats.star_lists, 0, "{ctx}: {queries:?}");
+            }
+        }
+    });
+    for (what, n) in [
+        ("counted stars", &counts),
+        ("lists", &lists),
+        ("lookups", &lookups),
+        ("streamed ones", &streamed),
+    ] {
+        assert!(n.get() > 200, "{what}: {} times", n.get());
     }
 }

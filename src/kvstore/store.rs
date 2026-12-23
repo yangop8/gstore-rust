@@ -319,6 +319,14 @@ const SPO_WALK_HIT: u32 = 32;
 const SPO_WALK_MISS: u32 = 16;
 const SPO_WALK_SCORE_ON: u32 = 48;
 
+/// What a pair of a predicate's list costs in the unit of
+/// [`TripleSource::pair_list_cost`]: the key is read from the POS range, the
+/// pair copied out and sorted by subject. Measured, a pair took a third of
+/// the time of a lookup where the subjects are neighbours, whose keys the
+/// [`SpoWalk`] steps over, and an eighth or less where each one is a descent
+/// of its own.
+pub(crate) const PAIR_READ_COST: u64 = 20;
+
 thread_local! {
     static SPO_WALK: RefCell<SpoWalk> = RefCell::new(SpoWalk::default());
 }
@@ -2725,6 +2733,9 @@ impl TripleSource for DiskStore {
     }
     fn count_so_by_p(&self, p: u32) -> u64 {
         DiskStore::count_so_by_p(self, p)
+    }
+    fn pair_list_cost(&self, p: u32) -> Option<u64> {
+        Some(DiskStore::count_so_by_p(self, p).saturating_mul(PAIR_READ_COST))
     }
     fn object_counts(&self, p: u32, _first_subs: bool) -> Option<ObjectCounts> {
         self.try_object_counts(p).ok()

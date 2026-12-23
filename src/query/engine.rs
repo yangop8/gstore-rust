@@ -918,6 +918,11 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// instead of re-running plan enumeration. Keyed by the compiled patterns
     /// (a hash already, so the table's own hasher only needs to be fast).
     plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan, FxBuildHasher>>,
+    /// The BGPs whose solutions were counted without preparing them, by
+    /// their plan-cache keys: planned when a BGP of the same patterns is
+    /// prepared, which then finds the plan the counted one's evaluation would
+    /// have left in the cache (see `index_agg`).
+    unplanned: std::cell::RefCell<HashMap<u64, UnplannedBgp, FxBuildHasher>>,
     /// Lazily-built full adjacency view (literal objects as nodes), shared
     /// across rows so the legacy graph built-ins that need it (`rs:WCC`,
     /// `rs:BFSCOUNT`, …) pay the O(E) build cost once per query rather than
@@ -1034,6 +1039,9 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// `value_sets`). Shared with `GRAPH` sub-evaluators.
     value_sets: Rc<value_sets::ValueSetAccount>,
 }
+
+/// A BGP and the layout of its query (see [`Evaluator`]'s `unplanned`).
+type UnplannedBgp = (Vec<TriplePattern>, VarLayout);
 
 /// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
 /// repeated property-path solutions per query.
@@ -1337,6 +1345,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             named: None,
             extras: Rc::new(std::cell::RefCell::new(Extras::default())),
             plan_cache: std::cell::RefCell::new(HashMap::default()),
+            unplanned: std::cell::RefCell::default(),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::new(FunctionRegistry::new()),
             cancel: None,
@@ -3909,6 +3918,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             named: Some(named),
             extras: Rc::clone(&self.extras),
             plan_cache: std::cell::RefCell::new(HashMap::default()),
+            unplanned: std::cell::RefCell::default(),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::clone(&self.functions),
             cancel: self.cancel.clone(), // cancellation propagates into GRAPH blocks
@@ -4622,6 +4632,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // search asks for. Any other plan is memoised (gStore `plan_cache`).
         let star = plans.len() <= 3 && constant_star(&plans) && !plain_plans();
         let plain_key = plans_key(&plans);
+        self.plan_unplanned(plain_key);
         let key = if estimates.is_empty() {
             plain_key
         } else {
@@ -4715,6 +4726,32 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             exec: plan,
             known: Vec::new(),
         })
+    }
+
+    /// Note that `tps`, compiled to `plans`, were counted without preparing
+    /// them ([`unplanned`](Self::unplanned)).
+    fn note_unplanned(&self, tps: &[TriplePattern], plans: &[PatPlan], layout: &VarLayout) {
+        if plans.len() < 2 {
+            // One pattern has one plan.
+            return;
+        }
+        let key = plans_key(plans);
+        if !self.plan_cache.borrow().contains_key(&key) {
+            self.unplanned
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| (tps.to_vec(), topk::clone_layout(layout)));
+        }
+    }
+
+    /// Prepare the BGP noted under the plan-cache key `key`, if there is one:
+    /// the first BGP of a key decides the plan of all of them, although
+    /// their candidate sets, which steer the choice, can differ.
+    fn plan_unplanned(&self, key: u64) {
+        let noted = self.unplanned.borrow_mut().remove(&key);
+        if let Some((tps, layout)) = noted {
+            self.prepare_bgp(&tps, &layout, &HashMap::new());
+        }
     }
 
     /// The left-deep pipeline of a BGP in which a *mixed* variable `x` (bound

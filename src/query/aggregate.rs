@@ -23,6 +23,8 @@
 //!   pattern they answer every one of the counts for (`index_agg`); so is an
 //!   `OPTIONAL` at the end of the WHERE clause that cannot change a count
 //!   left out first;
+//! * from the lengths of the subjects' runs in the predicates' pair lists,
+//!   when it is a star of patterns around one subject variable (`index_agg`);
 //! * anything else: the WHERE solutions are streamed one at a time
 //!   (`stream_pattern`, the executor of `LIMIT` / `ASK` / `EXISTS`) and
 //!   counted — the same solutions as the full evaluation, never stored;
@@ -33,7 +35,7 @@
 //!   executor at every BGP step; property paths hand out their copies, each
 //!   charged to the path budget, as in the full evaluation.
 //!
-//! Both are governed by [`TopKOptions::early_termination`]; with it off
+//! All are governed by [`TopKOptions::early_termination`]; with it off
 //! (and under [`TopKOptions::NONE`]) the solutions are materialized and
 //! counted as before. What the two executors do differently and the answer
 //! does not show cannot be observed here: the memory the solutions would
@@ -204,14 +206,14 @@ const ID_BITMAP_LIMIT: u32 = 1 << 28;
 /// as a scan hands a column's ids out of order. Other ids (synthetic ones,
 /// and offsets from [`ID_BITMAP_LIMIT`] on) are kept in a hash set.
 #[derive(Default)]
-struct IdSet {
+pub(super) struct IdSet {
     maps: [Vec<u64>; 2],
     others: HashSet<u32, FxBuildHasher>,
 }
 
 impl IdSet {
     /// Add `id`; whether it was not in the set yet.
-    fn insert(&mut self, id: u32) -> bool {
+    pub(super) fn insert(&mut self, id: u32) -> bool {
         let (range, offset) = (id / LITERAL_FIRST_ID, id % LITERAL_FIRST_ID);
         if range > 1 || offset >= ID_BITMAP_LIMIT {
             return self.others.insert(id);
@@ -262,7 +264,7 @@ pub(super) enum CountItem {
 /// trailing `VALUES` (see the module docs); `None` for any other query.
 /// (Two projections under one alias share its column in the plain
 /// evaluation, which shows the last one's value twice.)
-fn count_items(q: &SelectQuery, layout: &VarLayout) -> Option<Vec<CountItem>> {
+pub(super) fn count_items(q: &SelectQuery, layout: &VarLayout) -> Option<Vec<CountItem>> {
     let Projection::Items(items) = &q.projection else {
         return None;
     };
@@ -601,9 +603,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     // ---- counts without the solutions ------------------------------------
 
     /// The one result row of a query whose only results are counts
-    /// ([`count_items`]): every count from the store or from the streamed
-    /// solutions (see the module docs); `None` when `q` is not such a query
-    /// or early termination is off.
+    /// ([`count_items`]): every count from the store, from a star's runs or
+    /// from the streamed solutions (see the module docs); `None` when `q` is
+    /// not such a query or early termination is off.
     pub(super) fn count_only_row(
         &self,
         q: &SelectQuery,
@@ -617,10 +619,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return Ok(None);
         };
         let pattern = self.without_idle_optionals(&items, pattern, layout);
-        let counts = match self.store_counts(&items, pattern, layout) {
-            Some(counts) => counts,
-            None => self.stream_counts(&items, pattern, layout),
-        };
+        let counts = self
+            .store_counts(&items, pattern, layout)
+            .or_else(|| self.star_counts(&items, pattern, layout))
+            .unwrap_or_else(|| self.stream_counts(&items, pattern, layout));
         // A cancelled stream stops early: report it, never a short count.
         self.check_cancel()?;
         Ok(Some(

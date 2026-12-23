@@ -10,7 +10,7 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
 use super::{
-    DistinctStat, IdVisitor, MutableStore, ObjectCounts, PairListVisitor, PairVisitor,
+    DistinctStat, IdVisitor, MutableStore, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
     TripleSource, TripleStore, TripleVisitor,
 };
 
@@ -233,6 +233,12 @@ impl TripleSource for Backend {
 
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         backend_dispatch!(self, s, TripleSource::with_so_by_p(s, pred, f))
+    }
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
+    }
+    fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        backend_dispatch!(self, s, TripleSource::subject_runs(s, pred))
     }
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         backend_dispatch!(self, s, TripleSource::object_counts(s, pred, first_subs))

@@ -291,6 +291,15 @@ pub struct EvalStats {
     /// Count-only SELECTs over one triple pattern answered from the store's
     /// exact statistics, without producing a solution.
     pub index_counts: u64,
+    /// Count-only SELECTs over a star of triple patterns around one subject
+    /// variable, counted from the lengths of the subjects' runs in the
+    /// predicates' pair lists, without producing a solution.
+    pub star_counts: u64,
+    /// The lookups of single subjects (or triples) those made where they did
+    /// not read a predicate's list.
+    pub star_lookups: u64,
+    /// The predicates' pair lists those asked the store for.
+    pub star_lists: u64,
     /// `GROUP BY` evaluations over one triple pattern that read their groups
     /// from an index, without producing a solution. (They cut their order at
     /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does
@@ -2317,7 +2326,7 @@ fn all_variable_triple(gp: &GraphPattern) -> bool {
 }
 
 /// Clone a [`VarLayout`].
-fn clone_layout(l: &VarLayout) -> VarLayout {
+pub(super) fn clone_layout(l: &VarLayout) -> VarLayout {
     VarLayout {
         index: l.index.clone(),
         names: l.names.clone(),

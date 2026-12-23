@@ -261,8 +261,8 @@ use crate::model::id::{is_literal_id, EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_pairs, IdVisitor, MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource,
-    TripleVisitor,
+    visit_pairs, IdVisitor, MutableStore, ObjectCounts, ObjectRun, PairVisitor, SubjectRuns,
+    TripleSource, TripleVisitor,
 };
 
 pub(crate) const CF_SPO: &str = "spo";
@@ -771,6 +771,82 @@ fn counter_value(v: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(b))
 }
 
+/// The subjects of a predicate with their triple counts: its `x|p|s`
+/// counter keys, walked by an iterator bounded to them. (Not one of the pool:
+/// it is kept for a whole query, which reads many keys or few.)
+struct CounterRuns<'a> {
+    it: DBRawIterator<'a>,
+    pred: PredId,
+    /// The counter the iterator is at, once it was moved to one.
+    at: Option<(EntityLiteralId, u64)>,
+    ended: bool,
+    /// Keys stepped over, and the ids they passed: how close the subjects
+    /// are, which says how many keys a seek would skip.
+    steps: u64,
+    passed: u64,
+}
+
+impl CounterRuns<'_> {
+    /// The counter at the iterator's position; at its end, or after a read
+    /// error, which is reported, nothing any more.
+    fn read(&mut self) -> Option<(EntityLiteralId, u64)> {
+        let read = match self.it.item() {
+            Some((k, v)) => check_len(CF_STATS, k, TAG2_LEN).and_then(|()| {
+                let n = counter_value(v).ok_or("a counter that is not 8 bytes long")?;
+                Ok(Some((de(&k[5..9]), n)))
+            }),
+            None => match self.it.status() {
+                Ok(()) => Ok(None),
+                Err(e) => Err(e.into_string()),
+            },
+        };
+        self.at = read.unwrap_or_else(|e| {
+            note_read_error(format!("rocksdb read ({CF_STATS}): {e}"));
+            None
+        });
+        self.ended = self.at.is_none();
+        self.at
+    }
+}
+
+impl SubjectRuns for CounterRuns<'_> {
+    /// Steps to a subject that should be near and seeks one that should be
+    /// far, by how close the subjects it stepped over were. It takes one step
+    /// before a seek, too: that is cheap, and shows when they begin to lie
+    /// further apart, where the next one is the subject wanted again.
+    fn seek(&mut self, from: EntityLiteralId) -> Option<(EntityLiteralId, u64)> {
+        if self.ended {
+            return None;
+        }
+        if let Some((at, n)) = self.at {
+            if at >= from {
+                return Some((at, n));
+            }
+            let far = u64::from(from - at) * self.steps > self.passed * STEPS_PER_SEEK;
+            let mut reached = (at, n);
+            for _ in 0..if far { 1 } else { 2 * STEPS_PER_SEEK } {
+                self.it.next();
+                reached = self.read()?;
+                self.steps += 1;
+                if reached.0 >= from {
+                    break;
+                }
+            }
+            self.passed += u64::from(reached.0 - at);
+            if self.steps > 1024 {
+                // The last steps count more than the ones long before.
+                self.steps /= 2;
+                self.passed /= 2;
+            }
+            if reached.0 >= from {
+                return Some(reached);
+            }
+        }
+        self.it.seek(tag2(T_PS, self.pred, from));
+        self.read()
+    }
+}
+
 /// The smallest key greater than every key starting with `prefix` (the
 /// exclusive upper bound of a prefix scan); `None` when there is none (an
 /// empty or all-`0xFF` prefix).
@@ -804,6 +880,17 @@ impl ScanError {
 /// After how many keys of one predicate `distinct_p_of_s` seeks past it
 /// instead of stepping on.
 const SKIP_AFTER: u32 = 8;
+
+/// About how many keys a counter iterator steps over in the time of one seek
+/// (`CounterRuns`).
+const STEPS_PER_SEEK: u64 = 16;
+
+/// What a pair of a predicate's list costs in the unit of
+/// [`TripleSource::pair_list_cost`]: the key is read from the POS range, the
+/// pair copied out and sorted by subject. Measured, reading a list took as
+/// long as an `exists` for every three of its pairs (most are answered by a
+/// bloom filter), or as one subject's objects for every ten.
+const PAIR_READ_COST: u64 = 24;
 
 /// `so_by_p` walks a predicate's subjects with SPO seeks when it has at
 /// least this many triples per distinct subject (see the module docs).
@@ -1267,6 +1354,23 @@ impl RocksStore {
     #[doc(hidden)]
     pub fn debug_fail_reads(&self, on: bool) {
         self.fail_reads.store(on, Ordering::SeqCst);
+    }
+
+    /// The `x|p|s` counters of `pred`, from the first one on.
+    fn counter_runs(&self, pred: PredId) -> CounterRuns<'_> {
+        let failed = self.injected_read_failure();
+        if let Some(e) = &failed {
+            note_read_error(format!("rocksdb read ({CF_STATS}): {e}"));
+        }
+        let prefix = tag1(T_PS, pred);
+        CounterRuns {
+            it: self.raw_iter(CF_STATS, prefix_end(&prefix)),
+            pred,
+            at: None,
+            ended: failed.is_some(),
+            steps: 0,
+            passed: 0,
+        }
     }
 
     /// The injected read failure, while [`debug_fail_reads`](Self::debug_fail_reads) is on.
@@ -2617,6 +2721,16 @@ impl TripleSource for RocksStore {
         let objects = self.pred_counts(pred).objects;
         (objects <= max_ids as u64 && objects.saturating_mul(8) <= budget)
             .then(|| self.objs_by_p(pred))
+    }
+
+    /// The list is read, and mostly sorted, each time.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        Some(self.pred_counts(pred).card.saturating_mul(PAIR_READ_COST))
+    }
+
+    /// The predicate's `x|p|s` counters.
+    fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        Some(Box::new(self.counter_runs(pred)))
     }
 
     /// Without the subjects from the `y|p|o` counters, one key per object;
@@ -4136,6 +4250,103 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 33) % n
         }
+    }
+
+    /// The subjects of a predicate with their counts, by steps and by seeks,
+    /// where they lie close and where they lie far apart; a damaged counter
+    /// and a failing read are reported, not taken for the end.
+    #[test]
+    fn subject_runs_walk_the_counters() {
+        let dir = Dir::new("subject_runs");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        const P: PredId = 3;
+        // Every subject from 1000 on, every 97th one below, up to 3 objects
+        // each; and the predicates next to it.
+        let mut want: Vec<(u32, u64)> = Vec::new();
+        for s in (0..1000).step_by(97).chain(1000..2000) {
+            let n = 1 + s % 3;
+            for o in 0..n {
+                assert!(store.insert(IdTriple::new(s, P, o)));
+            }
+            want.push((s, u64::from(n)));
+            assert!(store.insert(IdTriple::new(s + 1, P - 1, 0)));
+            assert!(store.insert(IdTriple::new(s + 1, P + 1, 0)));
+        }
+        // A deleted stretch.
+        for s in 1200..1700 {
+            for o in 0..1 + s % 3 {
+                assert!(store.remove(IdTriple::new(s, P, o)));
+            }
+        }
+        want.retain(|&(s, _)| !(1200..1700).contains(&s));
+        let scope = crate::store::read_scope::ReadScope::enter();
+        let mut rng = Lcg(7);
+        for far in [1, 5, 40, 700] {
+            let mut runs = store.subject_runs(P).unwrap();
+            let mut from = 0;
+            loop {
+                let next = want[want.partition_point(|&(s, _)| s < from)..].first();
+                assert_eq!(runs.seek(from), next.copied(), "from {from}, by {far}");
+                let Some(&(s, _)) = next else {
+                    break;
+                };
+                from = s + 1 + rng.below(far) as u32;
+            }
+            assert_eq!(runs.seek(u32::MAX), None);
+        }
+        assert_eq!(store.subject_runs(P + 7).unwrap().seek(0), None);
+        assert_eq!(scope.take_error(), None);
+
+        // A counter without its value, then a key that is too long.
+        store.put_raw(CF_STATS, &tag2(T_PS, P, 1500));
+        let mut long = tag2(T_PS, P, 1190).to_vec();
+        long.push(0);
+        let expected = ["not 8 bytes", "corrupt rocksdb key"];
+        for (from, expected) in [1200, 1100].into_iter().zip(expected) {
+            let mut runs = store.subject_runs(P).unwrap();
+            let mut seen = runs.seek(from);
+            while let Some((s, _)) = seen {
+                seen = runs.seek(s + 1);
+            }
+            assert_eq!(runs.seek(1800), None, "nothing after an error");
+            let err = scope.take_error().expect("the damage is reported");
+            assert!(err.contains(expected), "{err}");
+            store.put_raw(CF_STATS, &long);
+        }
+        store.debug_fail_reads(true);
+        assert_eq!(store.subject_runs(P).unwrap().seek(0), None);
+        assert!(scope.take_error().is_some());
+        drop(scope);
+    }
+
+    /// Where the subjects begin to lie further apart, the next one is stepped
+    /// to again: the steps tell how close they are, also after many seeks.
+    #[test]
+    fn subject_runs_learn_how_close_the_subjects_are() {
+        let dir = Dir::new("subject_runs_learn");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        let sparse = (1..=1000).map(|i| 2000 + 100 * i);
+        for s in (0..2000).chain(sparse.clone()) {
+            assert!(store.insert(IdTriple::new(s, 3, 0)));
+        }
+        let mut runs = store.counter_runs(3);
+        for s in 0..2000 {
+            assert_eq!(runs.seek(s), Some((s, 1)));
+        }
+        assert!(runs.passed <= runs.steps, "next to each other");
+        // Another predicate asks for the very subjects this one has.
+        for s in sparse {
+            assert_eq!(runs.seek(s), Some((s, 1)));
+        }
+        assert!(runs.passed > 50 * runs.steps, "about 100 apart");
+        // Far beyond the next one it is a seek, and takes one step.
+        let mut runs = store.counter_runs(3);
+        for from in 0..1000 {
+            runs.seek(from);
+        }
+        let steps = runs.steps;
+        assert_eq!(runs.seek(1900), Some((1900, 1)));
+        assert_eq!(runs.steps, steps + 1);
     }
 
     /// Every list and count a query reads through a pooled scan (and
