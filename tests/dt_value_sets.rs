@@ -14,7 +14,7 @@
 //! streaming executor, on every storage layout — in memory, a snapshot, the
 //! on-disk store in Materialize and in Stream mode, and RocksDB with
 //! `--features rocksdb` — also inside an open transaction and after rolling
-//! it back.
+//! it back, and over the shards of a [`ShardedStore`].
 //!
 //! The work they save, and may cost: `tests/dt_value_sets_work.rs`.
 
@@ -23,11 +23,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use gstore::cluster::ShardedStore;
 use gstore::parser::sparql::parse;
 use gstore::query::engine::{
     force_streaming_on_this_thread, value_sets_on_this_thread, TopKOptions, ValueSets,
 };
 use gstore::query::Evaluator;
+use gstore::store::TripleSource;
 use gstore::{Database, DiskQueryMode, OpenOptions, QueryResult};
 
 /// A directory under the system temp dir, removed when dropped — also when
@@ -439,6 +441,7 @@ fn every_mode_gives_the_same_rows_on_every_layout() {
 }
 
 /// Many more queries, in memory; by default a good part of them has sets.
+/// The same over shards.
 #[test]
 fn many_queries_give_the_same_rows_in_every_mode() {
     let mut rng = Rng(0x5e70_f1d5);
@@ -456,4 +459,24 @@ fn many_queries_give_the_same_rows_in_every_mode() {
         cut += usize::from(ev.stats().value_sets > 0);
     }
     assert!(cut > queries.len() / 7, "{cut} queries used value sets");
+    // Over shards, which count and list nothing for the sets.
+    let shards = ShardedStore::from_triples(3, TripleSource::iter_all(db.store()));
+    for q in &queries {
+        let run = |mode, streaming| {
+            let _mode = value_sets_on_this_thread(mode);
+            let _unforce = Unforce;
+            force_streaming_on_this_thread(streaming);
+            let ev = Evaluator::new(db.dict(), &shards);
+            ev.evaluate(&parse(q).unwrap()).map_err(|e| e.to_string())
+        };
+        let reference = run(ValueSets::Off, false);
+        for mode in [ValueSets::Off, ValueSets::Auto, ValueSets::Always] {
+            for streaming in [false, true] {
+                assert!(
+                    run(mode, streaming) == reference,
+                    "over shards: {mode:?}, streaming {streaming} differs: {q}"
+                );
+            }
+        }
+    }
 }
