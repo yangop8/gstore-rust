@@ -201,8 +201,10 @@ pub enum DistinctStat {
 /// that wraps another one should forward both: their defaults are correct,
 /// but copy the list and decline. The same goes for
 /// [`pair_list_cost`](Self::pair_list_cost), which says what lending the list
-/// takes: the engine asks for the list of a predicate it could also look up
-/// subject by subject only where that says it may.
+/// takes — the engine asks for the list of a predicate it could also look up
+/// subject by subject only where that says it may — and for
+/// [`subject_runs`](Self::subject_runs), the subjects with their counts
+/// where an index has them.
 pub trait TripleSource {
     /// `s p o` — does this exact triple exist?
     fn exists(&self, sub: EntityLiteralId, pred: PredId, obj: EntityLiteralId) -> bool;
@@ -333,6 +335,15 @@ pub trait TripleSource {
         let _ = pred;
         None
     }
+    /// The subjects of `pred` with the number of its triples each, from an
+    /// index that has just that and can be entered at any subject; `None`
+    /// (the default) on a store without one. A reader that needs the counts
+    /// and no objects skips through the subjects with it where the pair list
+    /// would have to be read whole.
+    fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        let _ = pred;
+        None
+    }
     /// The triples of `pred` counted by object — exactly the runs of equal
     /// objects in [`so_by_p`](Self::so_by_p) sorted by `(o, s)` — when the
     /// store has them in an index that is cheaper to read than the list;
@@ -385,6 +396,17 @@ pub trait TripleSource {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The subjects of one predicate in ascending order
+/// ([`TripleSource::subject_runs`]).
+pub trait SubjectRuns {
+    /// The first subject from `from` on that has a triple of the predicate,
+    /// and how many it has (what `count_o_by_sp` answers); `None` when there
+    /// is none — or after a read error, which is reported as the store's
+    /// other reads report theirs. `from` must not be smaller than in the
+    /// call before.
+    fn seek(&mut self, from: EntityLiteralId) -> Option<(EntityLiteralId, u64)>;
 }
 
 /// The visitor of a lazy scan of ids ([`TripleSource::for_each_o_by_sp`],

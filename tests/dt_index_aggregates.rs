@@ -11,8 +11,8 @@
 //! * Random aggregate queries return the same rows in the same order with
 //!   the rules that read indexes and statistics and without them.
 //! * The whole-predicate reads agree with the lists: `with_so_by_p` lends
-//!   `so_by_p`, and `object_counts`, on the stores that answer it, is the
-//!   predicate's pairs counted by object.
+//!   `so_by_p`, and `object_counts` and `subject_runs`, on the stores that
+//!   answer them, are the predicate's pairs counted by object and by subject.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +27,8 @@ use gstore::parser::sparql;
 use gstore::query::engine::{EvalStats, Evaluator, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
-    Backend, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor, TripleSource,
+    Backend, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor, SubjectRuns,
+    TripleSource,
 };
 use gstore::{Database, DiskQueryMode, IdTriple, OpenOptions};
 
@@ -312,6 +313,37 @@ fn the_statistics_are_exact_on_every_store() {
 
 // ---- the whole-predicate reads -----------------------------------------------------
 
+/// `subject_runs`, where the store has them, are the subjects of `pairs`, the
+/// list of `p`, with their numbers of pairs, from any subject on: next to the
+/// one before, or far from it.
+fn check_subject_runs(ctx: &str, st: &dyn TripleSource, p: u32, pairs: &[(u32, u32)]) {
+    let mut rng = Rng(u64::from(p) + 1);
+    let last = pairs.last().map_or(0, |l| l.0);
+    for far in [1, 4, last / 8 + 2, last + 2] {
+        let Some(mut runs) = st.subject_runs(p) else {
+            assert!(!ctx.starts_with("rocksdb"), "{ctx}: it has counters");
+            return;
+        };
+        let mut from = 0;
+        loop {
+            let rest = &pairs[pairs.partition_point(|x| x.0 < from)..];
+            let want = rest.first().map(|&(s, _)| {
+                let n = rest.iter().take_while(|x| x.0 == s).count();
+                (s, n as u64)
+            });
+            // Asked again it gives the same.
+            for _ in 0..2 {
+                assert_eq!(runs.seek(from), want, "{ctx}: subject_runs from {from}");
+            }
+            let Some((s, n)) = want else {
+                break;
+            };
+            assert_eq!(st.count_o_by_sp(s, p), n, "{ctx}: count_o_by_sp");
+            from = s + 1 + rng.below(far);
+        }
+    }
+}
+
 /// `with_so_by_p` lends the list of `so_by_p`, once, and `object_counts`
 /// counts it by object; returns whether the store answered every predicate.
 fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
@@ -329,6 +361,7 @@ fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
             lent.push(l.to_vec());
         });
         assert!(lent == [list.clone()], "{ctx}: with_so_by_p");
+        check_subject_runs(&ctx, st, p, &list);
         let mut want: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
         for &(s, o) in &list {
             let run = want.entry(o).or_insert((0, s));
@@ -427,6 +460,9 @@ impl TripleSource for Any<'_> {
     }
     fn for_each_s_by_po(&self, p: u32, o: u32, f: &mut IdVisitor<'_>) -> ControlFlow<()> {
         self.0.for_each_s_by_po(p, o, f)
+    }
+    fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
+        self.0.subject_runs(p)
     }
 }
 

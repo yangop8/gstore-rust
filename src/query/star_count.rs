@@ -42,11 +42,14 @@
 //! one the other patterns say its run, or, when it has none and their list
 //! is at hand, the next subject that has one: the walk goes on there (a
 //! *leapfrog*: two predicates whose subjects hardly overlap cost a few
-//! binary searches). Each pattern reads its runs in one of two ways:
+//! binary searches). Each pattern reads its runs in one of three ways:
 //!
 //! * from its **pair list**, moving forward by galloping. A store that holds
 //!   the list lends it for nothing ([`TripleSource::pair_list_cost`] 0): in
 //!   memory, or cached;
+//! * from an index of the **subjects with their counts**, where the store
+//!   has one ([`TripleSource::subject_runs`]) and the objects do not matter:
+//!   it, too, says which subject comes next, and nothing is read whole;
 //! * by a **lookup** per subject reached (`count_o_by_sp`, `o_by_sp`, or an
 //!   `exists` per value of a shared object), charged [`LOOKUP_COST`] list
 //!   entries each. The first pattern asked hears of every subject of the
@@ -88,6 +91,7 @@ use std::ops::Range;
 
 use super::super::aggregate::IdSet;
 use super::*;
+use crate::store::SubjectRuns;
 
 /// The most the lists read in place of lookups may cost together. (From an
 /// on-disk store about 16 million pairs, 128 MiB.)
@@ -150,6 +154,8 @@ impl Factor {
 
 /// How a pattern's runs are read.
 enum Access<'l> {
+    /// From the index of the predicate's subjects.
+    Index(Box<dyn SubjectRuns + 'l>),
     /// From its pair list; `run` is the last run found.
     List {
         pairs: &'l [(u32, u32)],
@@ -435,23 +441,30 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// a predicate, or there are too many solutions.
     fn count_star(&self, star: &Star<'_>, layout: &VarLayout) -> Option<Vec<u64>> {
         /// What the store offers for one predicate.
-        struct Offer {
+        struct Offer<'s> {
             pred: PredId,
             triples: u64,
+            /// Its subjects with their counts, where that is enough.
+            index: Option<Box<dyn SubjectRuns + 's>>,
             /// What it takes to have its runs at hand.
             cost: u64,
         }
         // Per factor its predicates, the shortest first; the required factors
         // before the OPTIONALs, the one with the shortest predicate first.
-        let mut factors: Vec<(usize, Vec<Offer>)> = Vec::new();
+        let mut factors: Vec<(usize, Vec<Offer<'_>>)> = Vec::new();
         for (f, factor) in star.factors.iter().enumerate() {
+            let only_counted = factor.preds.len() == 1 && !factor.distinct;
             let mut offers = Vec::with_capacity(factor.preds.len());
             for &pred in &factor.preds {
-                let cost = self.store.pair_list_cost(pred)?;
+                let cost = self.store.pair_list_cost(pred);
+                let index = (only_counted && cost != Some(0))
+                    .then(|| self.store.subject_runs(pred))
+                    .flatten();
                 offers.push(Offer {
                     pred,
                     triples: self.store.count_so_by_p(pred),
-                    cost,
+                    cost: if index.is_some() { 0 } else { cost? },
+                    index,
                 });
             }
             offers.sort_unstable_by_key(|o| (o.triples, o.cost, o.pred));
@@ -464,7 +477,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         });
 
         // The subjects of a predicate.
-        let subjects_of = |offer: &Offer| {
+        let subjects_of = |offer: &Offer<'_>| {
             let stat = DistinctStat::SubjectsOf(offer.pred);
             if self.stats_are_cheap(&[stat]) {
                 self.distinct_stat(stat).min(offer.triples)
@@ -531,9 +544,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 arms.push(Arm {
                     pred: offer.pred,
                     cost: offer.cost,
-                    access: Access::Lookup {
-                        spent: 0,
-                        budget: if at_once { 0 } else { offer.cost },
+                    access: match offer.index {
+                        Some(index) => Access::Index(index),
+                        None => Access::Lookup {
+                            spent: 0,
+                            budget: if at_once { 0 } else { offer.cost },
+                        },
                     },
                 });
             }
@@ -630,6 +646,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     *set.get(tally.at)?
                 }
                 (None, [first, ..]) => match &mut first.access {
+                    Access::Index(runs) => runs.seek(from)?.0,
                     Access::List { pairs, run } => {
                         run.start = gallop(pairs, run.start, |p| p.0 < from);
                         pairs.get(run.start)?.0
@@ -712,6 +729,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let none = Runs::Missing(c.checked_add(1));
         let arm = &mut arms[start];
         match &mut arm.access {
+            Access::Index(runs) => {
+                return match runs.seek(c) {
+                    Some((s, n)) if s == c => Runs::Some(n),
+                    next => Runs::Missing(next.map(|(s, _)| s)),
+                };
+            }
             Access::List { pairs, run } => {
                 let runs = seek(pairs, run, c);
                 if alone || !matches!(runs, Runs::Some(_)) {
@@ -740,6 +763,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 break;
             }
             match &mut arm.access {
+                Access::Index(_) => unreachable!("an index has no objects to compare"),
                 Access::List { pairs, run } => match seek(pairs, run, c) {
                     Runs::Some(_) => self.keep_common(tally, &mut values, &pairs[run.clone()]),
                     runs => return runs,

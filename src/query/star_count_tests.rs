@@ -26,6 +26,27 @@ struct Priced<'c> {
     on_lookup: Box<dyn Fn(u64) + 'c>,
     lists: RefCell<Vec<PredId>>,
     lookups: Cell<u64>,
+    /// Whether it has an index of subjects, and how often one was moved.
+    index: bool,
+    seeks: Rc<Cell<u64>>,
+}
+
+/// The index of [`Priced`]: a copy of the pair list, read from its end.
+struct Subjects {
+    pairs: Vec<(u32, u32)>,
+    seeks: Rc<Cell<u64>>,
+}
+
+impl SubjectRuns for Subjects {
+    fn seek(&mut self, from: u32) -> Option<(u32, u64)> {
+        self.seeks.set(self.seeks.get() + 1);
+        while self.pairs.last()?.0 < from {
+            self.pairs.pop();
+        }
+        let s = self.pairs.last()?.0;
+        let run = self.pairs.iter().rev().take_while(|p| p.0 == s);
+        Some((s, run.count() as u64))
+    }
 }
 
 impl<'c> Priced<'c> {
@@ -36,6 +57,8 @@ impl<'c> Priced<'c> {
             on_lookup: Box::new(|_| ()),
             lists: RefCell::default(),
             lookups: Cell::new(0),
+            index: false,
+            seeks: Rc::default(),
         }
     }
 
@@ -92,6 +115,12 @@ impl TripleSource for Priced<'_> {
     }
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         (self.cost)(p)
+    }
+    fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
+        let mut pairs = TripleSource::so_by_p(&self.store, p);
+        pairs.reverse();
+        let seeks = Rc::clone(&self.seeks);
+        self.index.then(|| Box::new(Subjects { pairs, seeks }) as _)
     }
 }
 
@@ -348,6 +377,47 @@ fn a_list_is_read_when_its_lookups_cost_as_much() {
             "{star}: {got:?}, {n}"
         );
     }
+}
+
+/// An index of the subjects with their counts is walked where the objects do
+/// not matter: neither a list nor a lookup, and few steps where the subjects
+/// of two predicates lie apart. Where they do matter it is not enough.
+#[test]
+fn an_index_of_the_subjects_is_walked() {
+    const SUBJECTS: usize = 6400;
+    // Multiples of 4 below the half, subjects from the half on, and all.
+    let (dict, store) = data(SUBJECTS, &["low", "high", "all"], |p, i| match p {
+        0 if i >= SUBJECTS / 2 || i % 4 != 0 => 0..0,
+        1 if i < SUBJECTS / 2 => 0..0,
+        _ => 0..1 + i % 3,
+    });
+    let mut priced = Priced::new(store, |_| None);
+    priced.index = true;
+    let count = |pattern: &str| {
+        let q = format!("SELECT (COUNT(*) AS ?n) {{ {pattern} }}");
+        priced.seeks.set(0);
+        let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+        assert_eq!(
+            got,
+            eval(&dict, &priced.store, &q, TopKOptions::NONE).0,
+            "{pattern}"
+        );
+        assert!(priced.lists.take().is_empty(), "{pattern}");
+        (stats.star_counts, stats.star_lookups, priced.seeks.get())
+    };
+    assert_eq!(count("?c :low ?a ; :high ?b"), (1, 0, 4));
+    let (rule, lookups, seeks) = count("?c :low ?a ; :all ?b OPTIONAL { ?c :high ?d }");
+    assert_eq!((rule, lookups), (1, 0));
+    // Each arm once per subject, the one the walk follows twice.
+    assert!(seeks <= 4 * 800 + 1, "{seeks} seeks");
+    // The objects matter, and there is no list for them.
+    assert_eq!(count("?c :low ?a ; :all ?a").0, 0);
+    // With lists that cost something, the objects come from lookups or lists.
+    priced.cost = Box::new(|p| Some(if p == 2 { LIST_LIMIT + 1 } else { 0 }));
+    let q = "SELECT (COUNT(DISTINCT ?b) AS ?n) { ?c :low ?a ; :all ?b }";
+    let (got, stats) = eval(&dict, &priced, q, TopKOptions::ALL);
+    assert_eq!(got, eval(&dict, &priced.store, q, TopKOptions::NONE).0);
+    assert_eq!((stats.star_lists, stats.star_lookups), (1, 800));
 }
 
 /// Where a predicate has few subjects, the VS-tree is asked for the entities
