@@ -2598,6 +2598,20 @@ impl TripleSource for RocksStore {
         self.pred_counts(pred).card
     }
 
+    // (The bounded counts keep the defaults: a count is one point read.)
+
+    /// The `y|p|o` counter keys, one per object.
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        let objects = self.pred_counts(pred).objects;
+        (objects <= max_ids as u64 && objects.saturating_mul(8) <= budget)
+            .then(|| self.objs_by_p(pred))
+    }
+
     /// Without the subjects from the `y|p|o` counters, one key per object;
     /// with them from the predicate's POS keys, whose first one per object
     /// holds the smallest subject.
@@ -4159,7 +4173,14 @@ mod tests {
         for p in 0..=preds + 1 {
             assert_eq!(rocks.so_by_p(p), model.so_by_p(p), "{step}: so_by_p({p})");
             assert_eq!(rocks.subs_by_p(p), model.subs_by_p(p), "{step}: subs({p})");
-            assert_eq!(rocks.objs_by_p(p), model.objs_by_p(p), "{step}: objs({p})");
+            let objs = model.objs_by_p(p);
+            assert_eq!(rocks.objs_by_p(p), objs, "{step}: objs({p})");
+            let (n, work) = (objs.len(), objs.len() as u64 * 8);
+            assert_eq!(rocks.objs_by_p_within(p, n, work), Some(objs));
+            if n > 0 {
+                assert_eq!(rocks.objs_by_p_within(p, n - 1, u64::MAX), None);
+                assert_eq!(rocks.objs_by_p_within(p, n, work - 1), None);
+            }
         }
         assert_eq!(rocks.subject_keys(), model.subject_keys(), "{step}");
         assert_eq!(rocks.object_keys(), model.object_keys(), "{step}");

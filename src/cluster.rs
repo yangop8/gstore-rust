@@ -441,6 +441,15 @@ impl TripleSource for ShardedStore {
         }
         out
     }
+
+    // Each count would ask every shard, most of them for its whole list: no
+    // bounded reads (and no value lists, the default).
+    fn count_s_by_po_within(&self, _: PredId, _: EntityLiteralId, _: u64) -> Option<u64> {
+        None
+    }
+    fn count_o_by_sp_within(&self, _: EntityLiteralId, _: PredId, _: u64) -> Option<u64> {
+        None
+    }
 }
 
 // ===========================================================================
@@ -1280,6 +1289,15 @@ impl<T: TryTripleSource + ?Sized> TripleSource for Checked<'_, T> {
     }
     fn iter_all(&self) -> Vec<IdTriple> {
         self.guard(|s| s.try_iter_all())
+    }
+
+    // Each count would ask every shard, most of them for its whole list: no
+    // bounded reads (and no value lists, the default).
+    fn count_s_by_po_within(&self, _: PredId, _: EntityLiteralId, _: u64) -> Option<u64> {
+        None
+    }
+    fn count_o_by_sp_within(&self, _: EntityLiteralId, _: PredId, _: u64) -> Option<u64> {
+        None
     }
 }
 
@@ -4794,6 +4812,13 @@ mod tests {
             base.iter_all().collect::<Vec<_>>(),
             "iter_all"
         );
+
+        // No bounded read over shards: each would ask all of them.
+        for &p in &base.predicates().collect::<Vec<_>>() {
+            assert_eq!(sharded.count_s_by_po_within(p, 0, u64::MAX), None);
+            assert_eq!(sharded.count_o_by_sp_within(0, p, u64::MAX), None);
+            assert_eq!(sharded.objs_by_p_within(p, usize::MAX, u64::MAX), None);
+        }
 
         // Subject-rooted accesses over every id that appears anywhere.
         let mut ids: Vec<EntityLiteralId> = base.subject_keys().collect();

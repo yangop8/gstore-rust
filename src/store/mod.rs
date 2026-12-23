@@ -15,9 +15,9 @@
 //! Value vectors are kept sorted and de-duplicated, enabling binary-search
 //! range scans and sort-merge joins in the query engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +192,21 @@ pub enum DistinctStat {
 /// would); a visitor never runs while a backend holds a lock a nested read
 /// would need.
 ///
+/// ## Bounded reads (provided)
+///
+/// The query engine weighs an access path before it takes it, and the
+/// weighing must cost less than what it can save. It asks with a limit:
+/// [`count_s_by_po_within`](Self::count_s_by_po_within) and
+/// [`count_o_by_sp_within`](Self::count_o_by_sp_within) stop counting past
+/// it — an on-disk store counts a key range by reading it, and a value held
+/// by most subjects has a range as long as its predicate — and
+/// [`objs_by_p_within`](Self::objs_by_p_within) lists a predicate's distinct
+/// objects only if they are few and cheap to find. `None` says that the
+/// store will not do it; the engine then leaves the access path alone. A
+/// store over shards, for which each count is a request that gathers a
+/// list, answers `None` always. The defaults count in full (right for a
+/// store whose counts are cheap) and list nothing.
+///
 /// ## Whole-predicate reads (provided)
 ///
 /// [`with_so_by_p`](Self::with_so_by_p) lends the list of
@@ -295,6 +310,32 @@ pub trait TripleSource {
     /// Whether some triple has predicate `pred`. `true` when the read failed.
     fn has_predicate(&self, pred: PredId) -> bool {
         read_scope::true_on_read_error(|| !self.so_by_p(pred).is_empty())
+    }
+
+    // ---- provided bounded reads (see the trait docs) -----------------------
+
+    /// [`count_s_by_po`](Self::count_s_by_po) if it is at most `limit`, else
+    /// `limit + 1`: what it reads is bounded by `limit`, not by the count.
+    /// `None`: the store cannot count within a bound.
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        Some(self.count_s_by_po(pred, obj).min(limit.saturating_add(1)))
+    }
+    /// [`count_o_by_sp`](Self::count_o_by_sp), bounded as
+    /// [`count_s_by_po_within`](Self::count_s_by_po_within) is.
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        Some(self.count_o_by_sp(sub, pred).min(limit.saturating_add(1)))
+    }
+    /// [`objs_by_p`](Self::objs_by_p) — exactly its list — when it has at
+    /// most `max_ids` ids and the store can make it for about `budget` list
+    /// entries of work (a lookup counts as 64), else `None`.
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        let _ = (pred, max_ids, budget);
+        None
     }
 
     /// How many keys the store would look at to answer the distinct-value
@@ -566,6 +607,24 @@ impl TripleSource for TripleStore {
     fn count_so_by_p(&self, pred: PredId) -> u64 {
         TripleStore::so_by_p(self, pred).len() as u64
     }
+    // (Counts are binary searches here: the bounded ones keep the defaults.)
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        let distinct = TripleStore::pred_distinct_obj(self, pred);
+        if distinct > max_ids {
+            return None;
+        }
+        if distinct as u64 <= budget {
+            if let Some(list) = self.data.object_lists.get(pred) {
+                return Some(list.to_vec());
+            }
+        }
+        (self.pred_card(pred) as u64 <= budget).then(|| TripleStore::objs_by_p(self, pred))
+    }
     fn distinct_p_of_s(&self, sub: EntityLiteralId) -> u64 {
         distinct_first(TripleStore::po_by_s(self, sub))
     }
@@ -686,6 +745,108 @@ struct StoreData {
     /// that has triples.
     #[serde(skip)]
     pred_stats: BTreeMap<PredId, (usize, usize)>,
+    /// The distinct objects of predicates that have few, listed once.
+    #[serde(skip)]
+    object_lists: ObjectLists,
+}
+
+/// The distinct objects of the predicates with few of them for their
+/// triples (a year, a type, a country), as asked for: the indexes have no
+/// `pred → obj` order, so making such a list reads the whole predicate. An
+/// entry is the list as of the indexes it stands beside: whatever changes a
+/// predicate's number of distinct objects drops its entry, and nothing else
+/// changes the list. A copy of the indexes takes the entries along (they are
+/// shared), so a store published after a small write keeps them.
+///
+/// Bounded: only the list of a predicate with at least
+/// [`OBJECT_LIST_TRIPLES`] triples is kept, if it has at most
+/// [`OBJECT_LIST_IDS`] ids and at most one per [`OBJECT_LIST_SAVING`]
+/// triples; so all lists together stay well below the indexes, and they
+/// never exceed [`OBJECT_LISTS_BYTES`].
+/// The lock is held to look up or to add an entry, never while a list is
+/// made; after a panic under it the lists are not used again.
+#[derive(Default)]
+struct ObjectLists(Mutex<ObjectListsInner>);
+
+#[derive(Default, Clone)]
+struct ObjectListsInner {
+    lists: HashMap<PredId, Arc<[EntityLiteralId]>>,
+    /// The bytes the lists are charged ([`ObjectLists::cost`]).
+    bytes: usize,
+}
+
+/// The triples of the smallest predicate whose list [`ObjectLists`] keeps.
+const OBJECT_LIST_TRIPLES: usize = 4096;
+/// The longest list [`ObjectLists`] keeps, in ids.
+const OBJECT_LIST_IDS: usize = 1 << 16;
+/// A list is kept when its predicate has at least this many triples per id.
+const OBJECT_LIST_SAVING: usize = 16;
+/// The most bytes the lists of one store may take together; when a list
+/// would exceed it, the others are dropped.
+const OBJECT_LISTS_BYTES: usize = 16 << 20;
+
+impl ObjectLists {
+    /// What an entry of `ids` ids costs: they, and the entry around them.
+    fn cost(ids: usize) -> usize {
+        ids * std::mem::size_of::<EntityLiteralId>() + 64
+    }
+
+    /// Whether the list of a predicate with `triples` triples and `ids`
+    /// distinct objects is worth keeping.
+    fn keeps(triples: usize, ids: usize) -> bool {
+        triples >= OBJECT_LIST_TRIPLES
+            && ids <= OBJECT_LIST_IDS
+            && ids.saturating_mul(OBJECT_LIST_SAVING) <= triples
+    }
+
+    fn get(&self, pred: PredId) -> Option<Arc<[EntityLiteralId]>> {
+        let inner = self.0.lock().ok()?;
+        inner.lists.get(&pred).cloned()
+    }
+
+    fn put(&self, pred: PredId, list: &[EntityLiteralId]) {
+        let list: Arc<[EntityLiteralId]> = list.into();
+        let cost = ObjectLists::cost(list.len());
+        let Ok(mut inner) = self.0.lock() else {
+            return;
+        };
+        if inner.lists.contains_key(&pred) {
+            return;
+        }
+        if inner.bytes + cost > OBJECT_LISTS_BYTES {
+            *inner = ObjectListsInner::default();
+        }
+        inner.bytes += cost;
+        inner.lists.insert(pred, list);
+    }
+
+    /// `pred` gained or lost a distinct object.
+    fn forget(&mut self, pred: PredId) {
+        if let Ok(inner) = self.0.get_mut() {
+            if !inner.lists.is_empty() {
+                if let Some(gone) = inner.lists.remove(&pred) {
+                    inner.bytes -= ObjectLists::cost(gone.len());
+                }
+            }
+        }
+    }
+}
+
+impl Clone for ObjectLists {
+    fn clone(&self) -> ObjectLists {
+        ObjectLists(Mutex::new(
+            self.0.lock().map(|inner| inner.clone()).unwrap_or_default(),
+        ))
+    }
+}
+
+impl std::fmt::Debug for ObjectLists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lists = self.0.lock().map_or(0, |inner| inner.lists.len());
+        f.debug_struct("ObjectLists")
+            .field("lists", &lists)
+            .finish()
+    }
 }
 
 /// The serialized form of a [`TripleStore`] (its four index fields, as
@@ -708,6 +869,7 @@ impl From<TripleStoreData> for StoreData {
             p2so: d.p2so,
             triple_count: d.triple_count,
             pred_stats: BTreeMap::new(),
+            object_lists: ObjectLists::default(),
         };
         store.recompute_pred_stats();
         store
@@ -993,6 +1155,9 @@ impl StoreData {
         let stat = self.pred_stats.entry(pred).or_default();
         stat.0 += usize::from(new_subject);
         stat.1 += usize::from(new_object);
+        if new_object {
+            self.object_lists.forget(pred);
+        }
         self.triple_count += 1;
         true
     }
@@ -1020,6 +1185,9 @@ impl StoreData {
         if let Some(stat) = self.pred_stats.get_mut(&pred) {
             stat.0 -= usize::from(last_subject);
             stat.1 -= usize::from(last_object);
+        }
+        if last_object {
+            self.object_lists.forget(pred);
         }
         self.prune_empty(sub, pred, obj);
         self.triple_count -= 1;
@@ -1051,6 +1219,7 @@ impl StoreData {
             for same in group.chunk_by(|a, b| a.pred == b.pred) {
                 if range_by_first(list, same[0].pred).is_empty() {
                     self.pred_stats.entry(same[0].pred).or_default().1 += 1;
+                    self.object_lists.forget(same[0].pred);
                 }
             }
             run.clear();
@@ -1107,6 +1276,7 @@ impl StoreData {
                     if let Some(stat) = self.pred_stats.get_mut(&same[0].pred) {
                         stat.1 -= 1;
                     }
+                    self.object_lists.forget(same[0].pred);
                 }
             }
             if list.is_empty() {
@@ -1167,6 +1337,7 @@ impl StoreData {
             }
         }
         self.pred_stats = stats;
+        self.object_lists = ObjectLists::default();
     }
 
     /// See [`TripleStore::bulk_load`].
@@ -1516,11 +1687,34 @@ impl TripleStore {
         subs
     }
 
-    /// Distinct objects appearing with this predicate.
+    /// Distinct objects appearing with this predicate, ascending. The list
+    /// of a predicate with few objects for its triples is remembered until
+    /// it changes.
     pub fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        let mut objs: Vec<EntityLiteralId> = self.so_by_p(pred).iter().map(|&(_, o)| o).collect();
-        objs.sort_unstable();
-        objs.dedup();
+        let pairs = self.so_by_p(pred);
+        let keep = ObjectLists::keeps(pairs.len(), self.pred_distinct_obj(pred));
+        if keep {
+            if let Some(list) = self.data.object_lists.get(pred) {
+                return list.to_vec();
+            }
+        }
+        let sort = |objs: &mut Vec<EntityLiteralId>| {
+            objs.sort_unstable();
+            objs.dedup();
+        };
+        if !keep {
+            let mut objs: Vec<EntityLiteralId> = pairs.iter().map(|&(_, o)| o).collect();
+            sort(&mut objs);
+            return objs;
+        }
+        // Few objects: sorted a part of the predicate at a time, which holds
+        // on to few of its entries.
+        let mut objs = Vec::new();
+        for part in pairs.chunks(OBJECT_LIST_IDS) {
+            objs.extend(part.iter().map(|&(_, o)| o));
+            sort(&mut objs);
+        }
+        self.data.object_lists.put(pred, &objs);
         objs
     }
 
@@ -1755,6 +1949,115 @@ mod tests {
         let s = sample();
         // object node0(=1): (contain=1, root=0)
         assert_eq!(s.ps_by_o(1), &[(1, 0)]);
+    }
+
+    /// The remembered lists of distinct objects are the lists of the store
+    /// they are asked of: through inserts, removes and batches that add or
+    /// drop an object, in copies made before and after them.
+    #[test]
+    fn remembered_object_lists_follow_every_change() {
+        let lists = |s: &TripleStore| s.data.object_lists.0.lock().unwrap().lists.len();
+        let fresh = |s: &TripleStore, p: PredId| {
+            let mut objs: Vec<u32> = s.so_by_p(p).iter().map(|x| x.1).collect();
+            objs.sort_unstable();
+            objs.dedup();
+            objs
+        };
+        let mut s = TripleStore::new();
+        s.bulk_load((0..90_000).map(|i| {
+            // Predicate 1 has 60 objects, 2 has 20,000, 3 is small.
+            match i % 9 {
+                0..=5 => IdTriple::new(i, 1, 3 * (i % 60)),
+                8 if i < 900 => IdTriple::new(i, 3, 5),
+                _ => IdTriple::new(i, 2, i % 20_000),
+            }
+        }));
+        let before = s.clone();
+        for p in 0..4 {
+            assert_eq!(s.objs_by_p(p), fresh(&s, p));
+        }
+        assert_eq!(lists(&s), 1, "few objects for many triples");
+        // A copy shares the lists; a budget that does not pay for reading the
+        // predicate does for a remembered list.
+        assert_eq!(lists(&s.clone()), 1);
+        let within =
+            |s: &TripleStore, max, budget| TripleSource::objs_by_p_within(s, 1, max, budget);
+        assert_eq!(within(&s, 60, 60), Some(fresh(&s, 1)));
+        assert_eq!(within(&s, 59, u64::MAX), None);
+        assert_eq!(within(&s, 60, 59), None);
+
+        let mut asked = 0;
+        let mut check = |s: &TripleStore, kept: bool, what: &str| {
+            assert_eq!(lists(s), usize::from(kept), "{what}");
+            assert_eq!(s.objs_by_p(1), fresh(s, 1), "{what}");
+            assert_eq!(lists(s), 1, "{what}: listed again");
+            asked += 1;
+        };
+        // A triple with a known object leaves the list, a new object does not.
+        assert!(s.insert(IdTriple::new(1_000_000, 1, 3)));
+        check(&s, true, "insert, known object");
+        assert!(s.insert(IdTriple::new(1_000_000, 1, 4)));
+        check(&s, false, "insert, new object");
+        let with_4 = s.clone();
+        assert!(s.remove(IdTriple::new(1_000_000, 1, 3)));
+        check(&s, true, "remove, object left");
+        assert!(s.remove(IdTriple::new(1_000_000, 1, 4)));
+        check(&s, false, "remove, last of its object");
+        // One object swapped for another: as many as before.
+        let swap = [IdTriple::new(7, 1, 1), IdTriple::new(8, 1, 1)];
+        assert_eq!(MutableStore::insert_many(&mut s, &swap), [true, true]);
+        check(&s, false, "batch, new object");
+        assert_eq!(MutableStore::remove_many(&mut s, &swap), [true, true]);
+        check(&s, false, "batch, last of its object");
+        s.bulk_load([IdTriple::new(9, 1, 2)]);
+        check(&s, false, "bulk load");
+        assert_eq!(asked, 7);
+        // Other predicates' changes leave it alone.
+        assert!(s.insert(IdTriple::new(9, 2, 7_000_000)));
+        assert_eq!(lists(&s), 1);
+
+        // The copies have the lists of the stores they were copied from.
+        assert!(with_4.objs_by_p(1).contains(&4));
+        assert!(!before.objs_by_p(1).contains(&4) && !before.objs_by_p(1).contains(&2));
+        assert_eq!(before.objs_by_p(1), fresh(&before, 1));
+    }
+
+    /// What the remembered lists take is bounded, and a poisoned lock means
+    /// none, not a panic.
+    #[test]
+    fn remembered_object_lists_are_bounded() {
+        let mut lists = ObjectLists::default();
+        let ids: Vec<u32> = (0..OBJECT_LIST_IDS as u32).collect();
+        let cost = ObjectLists::cost(ids.len());
+        for p in 0..200 {
+            lists.put(p, &ids);
+            let inner = lists.0.lock().unwrap();
+            assert!(inner.bytes <= OBJECT_LISTS_BYTES);
+            assert_eq!(inner.bytes, inner.lists.len() * cost);
+            assert!(inner.lists.contains_key(&p));
+        }
+        lists.put(199, &ids);
+        lists.forget(199);
+        lists.forget(1_000);
+        let left = lists.0.lock().unwrap().lists.len();
+        assert_eq!(lists.0.lock().unwrap().bytes, left * cost);
+        assert!(lists.get(199).is_none() && lists.get(198).is_some());
+
+        let poisoned = Arc::new(lists);
+        let other = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _held = other.0.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(poisoned.0.is_poisoned());
+        assert!(poisoned.get(198).is_none());
+        poisoned.put(7, &ids);
+        assert!(poisoned.get(7).is_none());
+        let copy = ObjectLists::clone(&poisoned);
+        assert!(copy.get(198).is_none());
+        copy.put(7, &ids);
+        assert!(copy.get(7).is_some());
     }
 
     #[test]

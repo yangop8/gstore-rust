@@ -135,6 +135,25 @@ fn check_counts<S: TripleSource>(store: &S, label: &str) {
             !so.is_empty(),
             "{label} has_predicate({p})"
         );
+        // The bounded counts are the counts up to their limit, and tell any
+        // larger one from them.
+        for limit in [0, 1, 3, u64::MAX] {
+            let most = limit.saturating_add(1);
+            for s in 0..70u32 {
+                assert_eq!(
+                    store.count_o_by_sp_within(s, p, limit),
+                    Some(store.count_o_by_sp(s, p).min(most)),
+                    "{label} count_o_by_sp_within({s},{p},{limit})"
+                );
+            }
+            for &o in &objects {
+                assert_eq!(
+                    store.count_s_by_po_within(p, o, limit),
+                    Some(store.count_s_by_po(p, o).min(most)),
+                    "{label} count_s_by_po_within({p},{o},{limit})"
+                );
+            }
+        }
     }
 }
 
@@ -143,6 +162,7 @@ fn counts_equal_list_lengths_for_triple_store_and_backend() {
     for seed in 0..6u64 {
         let store = random_store(seed, 900);
         check_counts(&store, &format!("TripleStore seed {seed}"));
+        check_counts(&Defaults(&store), &format!("defaults seed {seed}"));
         let backend = Backend::Memory(store);
         check_counts(&backend, &format!("Backend seed {seed}"));
     }

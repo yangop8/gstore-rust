@@ -1243,6 +1243,27 @@ impl BTree {
         Ok(n)
     }
 
+    /// [`count_prefix`](Self::count_prefix) if it is at most `limit`, else
+    /// `limit + 1`: the leaves after the one that takes the count past
+    /// `limit` are not read. Read-only.
+    pub(crate) fn count_prefix_within(
+        &self,
+        pager: &Pager,
+        prefix: &[u8],
+        limit: u64,
+    ) -> Result<u64> {
+        let mut n = 0u64;
+        self.for_each_run_leaf(pager, prefix, |_, from, to| {
+            n += (to - from.idx) as u64;
+            Ok(if n > limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        Ok(n.min(limit.saturating_add(1)))
+    }
+
     /// Whether *any* entry has a key starting with `prefix`. Descends to the first
     /// key `>= prefix` and checks it — `O(height)`, touching a single leaf (or
     /// its successor) — so it is far cheaper than a scan when the caller only
@@ -2398,6 +2419,49 @@ mod tests {
         };
         pg.write_page(root, &node.serialize()).unwrap();
         assert!(t.get(&pg, &be32(1)).is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A bounded count equals the full one up to its limit, tells any larger
+    /// one from them, and does not read the leaves past the one that decides.
+    #[test]
+    fn a_bounded_count_stops_at_its_limit() {
+        let path = tmp("count_within");
+        let mut pg = Pager::open(&path, 256).unwrap();
+        let t = BTree::with_fixed_shape(0, 8, 0);
+        let key = |a: u32, b: u32| {
+            let mut k = be32(a).to_vec();
+            k.extend_from_slice(&be32(b));
+            k
+        };
+        let runs = [(1, 1u32), (2, 700), (3, 5000), (5, 3)];
+        for (a, n) in runs {
+            for b in 0..n {
+                t.insert(&mut pg, &key(a, b), &[]).unwrap();
+            }
+        }
+        for a in 0..7 {
+            let n = t.count_prefix(&pg, &be32(a)).unwrap() as u64;
+            for limit in [0, 1, 2, 3, 699, 700, 701, 4999, 5000, u64::MAX] {
+                assert_eq!(
+                    t.count_prefix_within(&pg, &be32(a), limit).unwrap(),
+                    n.min(limit.saturating_add(1)),
+                    "{a} within {limit}"
+                );
+            }
+        }
+        // Damage the third leaf of the long run: only a count that gets
+        // there fails.
+        let (mut leaf, _) = t.find_leaf_ge(&pg, &key(3, 0)).unwrap().unwrap();
+        for _ in 0..2 {
+            leaf = Node::parse(&pg.read_page(leaf).unwrap()).link;
+        }
+        let mut page = pg.read_page(leaf).unwrap();
+        page[0] = 0;
+        pg.write_page(leaf, &page).unwrap();
+        assert!(t.count_prefix(&pg, &be32(3)).is_err());
+        assert!(t.count_prefix_within(&pg, &be32(3), u64::MAX).is_err());
+        assert_eq!(t.count_prefix_within(&pg, &be32(3), 100).unwrap(), 101);
         std::fs::remove_file(&path).ok();
     }
 
