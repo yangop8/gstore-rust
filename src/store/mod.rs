@@ -924,6 +924,95 @@ fn group_sorted(pairs: impl Iterator<Item = (u32, (u32, u32))> + Clone) -> AdjMa
     runs.into_iter().collect()
 }
 
+/// The number of predicate ids up to the largest in `triples`, if it is small
+/// beside the number of triples: then [`deal_by_predicate`] is faster than a
+/// sort. With a predicate for every few triples it is not, and its counters
+/// would take more room than the triples of a small store with a few large
+/// predicate ids (a named graph of a large database).
+fn few_predicates(triples: &[IdTriple]) -> Option<usize> {
+    const TRIPLES_PER_ID: usize = 16;
+    let most = triples.len() / TRIPLES_PER_ID;
+    let ids = triples.iter().map(|t| t.pred as usize + 1).max()?;
+    (ids <= most).then_some(ids)
+}
+
+/// The predicate map of a store from its subject map: `(sub, obj)` pairs per
+/// predicate, exactly sized lists. The subject map lists its triples in
+/// `(sub, pred, obj)` order, so each predicate gets its pairs in their order.
+/// Every predicate id is below `preds`.
+fn deal_by_predicate(s2po: &AdjMap<EntityLiteralId>, preds: usize) -> AdjMap<PredId> {
+    let mut counts = vec![0usize; preds];
+    for &(pred, _) in s2po.values().flatten() {
+        counts[pred as usize] += 1;
+    }
+    let mut lists: Vec<Vec<(u32, u32)>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for (&sub, po) in s2po {
+        for &(pred, obj) in po {
+            lists[pred as usize].push((sub, obj));
+        }
+    }
+    (0..)
+        .zip(lists)
+        .filter(|(_, list)| !list.is_empty())
+        .collect()
+}
+
+/// Sort triples that are in `(sub, pred, obj)` order by `(obj, pred, sub)`:
+/// long inputs by a stable sort by predicate, then by object, which leaves
+/// equal ones in subject order. An input whose objects ascend or descend with
+/// its subjects is one run for the comparison sort, which only passes over it.
+fn sort_spo_by_object(triples: &mut Vec<IdTriple>) {
+    // Below this the counters of the radix sort cost more than it saves.
+    const RADIX_MIN: usize = 1 << 13;
+    let ops_key = |t: &IdTriple| (t.obj, t.pred, t.sub);
+    let one_run = triples.is_sorted_by_key(ops_key)
+        || triples.is_sorted_by_key(|t| std::cmp::Reverse(ops_key(t)));
+    if one_run || triples.len() < RADIX_MIN {
+        triples.sort_unstable_by_key(ops_key);
+        return;
+    }
+    let mut spare = Vec::new();
+    radix_sort_by_id(triples, &mut spare, |t| t.pred);
+    radix_sort_by_id(triples, &mut spare, |t| t.obj);
+}
+
+/// Sort `triples` by the id `id` picks, keeping the order of those it is equal
+/// for: a least-significant-digit radix sort in up to three passes of eleven
+/// bits, skipping the digits all ids share (dense ids share the high ones).
+/// `spare` takes the place of `triples` and back.
+fn radix_sort_by_id(
+    triples: &mut Vec<IdTriple>,
+    spare: &mut Vec<IdTriple>,
+    id: impl Fn(&IdTriple) -> u32,
+) {
+    const BITS: usize = 11;
+    let digit = |t: &IdTriple, pass: usize| (id(t) >> (pass * BITS)) as usize % (1 << BITS);
+    let mut counts = vec![[0usize; 1 << BITS]; u32::BITS.div_ceil(BITS as u32) as usize];
+    for t in triples.iter() {
+        for (pass, counts) in counts.iter_mut().enumerate() {
+            counts[digit(t, pass)] += 1;
+        }
+    }
+    for (pass, counts) in counts.iter_mut().enumerate() {
+        if counts.contains(&triples.len()) {
+            continue;
+        }
+        // From the number of triples with each digit to the place of the
+        // first of them.
+        let mut start = 0;
+        for count in counts.iter_mut() {
+            start += std::mem::replace(count, start);
+        }
+        spare.resize(triples.len(), IdTriple::new(0, 0, 0));
+        for t in triples.iter() {
+            let at = &mut counts[digit(t, pass)];
+            spare[*at] = *t;
+            *at += 1;
+        }
+        std::mem::swap(triples, spare);
+    }
+}
+
 /// The `(sub, pred, obj)` order of a triple.
 fn spo_key(t: &IdTriple) -> (u32, u32, u32) {
     (t.sub, t.pred, t.obj)
@@ -1201,20 +1290,39 @@ impl StoreData {
         self.recompute_pred_stats();
     }
 
-    /// [`bulk_load`](Self::bulk_load) into an empty store: sort the triples
-    /// once per index order and build each map from its sorted runs (exactly
-    /// sized lists, maps built from sorted input) instead of a map lookup per
-    /// triple and index. The result equals the general path's.
+    /// [`bulk_load`](Self::bulk_load) into an empty store: each map is built
+    /// from the triples in its own order (exactly sized lists, maps built from
+    /// sorted input) instead of a map lookup per triple and index. The result
+    /// equals the general path's.
+    ///
+    /// Only the subject order is sorted for from scratch (and an input that is
+    /// in it already, as an open reads it, is not sorted at all). The object
+    /// order follows from that one, and the predicate lists are the subject
+    /// lists dealt out by predicate, unless a sort is as good (see
+    /// [`few_predicates`]). Dealing does not need the triples any more: they
+    /// are freed first, so that the finished maps do not stand beside them.
     fn bulk_load_into_empty(&mut self, mut triples: Vec<IdTriple>) {
         count_bulk_load_sorted(triples.len() as u64);
-        triples.sort_unstable_by_key(|t| (t.sub, t.pred, t.obj));
+        triples.sort_unstable_by_key(spo_key);
         triples.dedup();
         self.triple_count = triples.len() as u64;
         self.s2po = group_sorted(triples.iter().map(|t| (t.sub, (t.pred, t.obj))));
-        triples.sort_unstable_by_key(|t| (t.obj, t.pred, t.sub));
+        sort_spo_by_object(&mut triples);
         self.o2ps = group_sorted(triples.iter().map(|t| (t.obj, (t.pred, t.sub))));
-        triples.sort_unstable_by_key(|t| (t.pred, t.sub, t.obj));
-        self.p2so = group_sorted(triples.iter().map(|t| (t.pred, (t.sub, t.obj))));
+        let pso_key = |t: &IdTriple| (t.pred, t.sub, t.obj);
+        let in_order = triples.is_sorted_by_key(pso_key);
+        match few_predicates(&triples).filter(|_| !in_order) {
+            Some(preds) => {
+                drop(triples);
+                self.p2so = deal_by_predicate(&self.s2po, preds);
+            }
+            None => {
+                if !in_order {
+                    triples.sort_unstable_by_key(pso_key);
+                }
+                self.p2so = group_sorted(triples.iter().map(|t| (t.pred, (t.sub, t.obj))));
+            }
+        }
         self.recompute_pred_stats();
     }
 }
@@ -1880,6 +1988,103 @@ mod tests {
         }
         assert!(store.data.pred_stats.is_empty());
         check(&store);
+    }
+
+    /// A bulk load into an empty store against maps filled triple by triple:
+    /// sizes on both sides of the radix sort's bound, duplicates, input in
+    /// order and not, object ids of both spaces (which differ in every digit
+    /// of the sort), few and many predicates for the triples, and a few with
+    /// ids so large that a counter for every smaller one could not be
+    /// allocated.
+    #[test]
+    fn a_bulk_load_builds_the_maps_of_single_inserts() {
+        fn check(triples: Vec<IdTriple>, what: &str) {
+            let mut want: [AdjMap<u32>; 3] = Default::default();
+            for t in &triples {
+                for (map, key, pair) in [
+                    (0, t.sub, (t.pred, t.obj)),
+                    (1, t.obj, (t.pred, t.sub)),
+                    (2, t.pred, (t.sub, t.obj)),
+                ] {
+                    want[map].entry(key).or_default().push(pair);
+                }
+            }
+            for list in want.iter_mut().flat_map(BTreeMap::values_mut) {
+                list.sort_unstable();
+                list.dedup();
+            }
+            let (before, len) = (bulk_load_sorted(), triples.len() as u64);
+            let mut store = TripleStore::new();
+            store.bulk_load(triples);
+            assert_eq!(bulk_load_sorted() - before, len);
+            let distinct: usize = want[0].values().map(Vec::len).sum();
+            assert_eq!(store.triple_count(), distinct as u64, "{what}");
+            assert!(store.data.s2po == want[0], "{what}: by subject");
+            assert!(store.data.o2ps == want[1], "{what}: by object");
+            assert!(store.data.p2so == want[2], "{what}: by predicate");
+        }
+        let mut seed = 5u64;
+        let mut next = move |n: u32| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % u64::from(n)) as u32
+        };
+        for n in [0, 1, 2, 40, 8191, 8192, 30_000] {
+            for (preds, largest) in [(1, 0), (6, 6), (3000, 3000), (4, 1_999_999_999)] {
+                for sorted in [false, true] {
+                    let mut triples: Vec<IdTriple> = (0..n)
+                        .map(|_| {
+                            let obj = match next(3) {
+                                0 => next(5000),
+                                1 => crate::model::id::LITERAL_FIRST_ID + next(5000),
+                                _ => next(20),
+                            };
+                            let pred = next(preds);
+                            let pred = if pred == 0 { largest } else { pred };
+                            IdTriple::new(next(3000), pred, obj)
+                        })
+                        .collect();
+                    if sorted {
+                        triples.sort_unstable_by_key(spo_key);
+                    }
+                    check(
+                        triples,
+                        &format!("{n} triples, {preds} predicates to {largest}"),
+                    );
+                }
+            }
+            // In the order of every index at once, and against that of the
+            // object index.
+            let ascending = |i| IdTriple::new(i, i / 100, i + 7);
+            check(
+                (0..n).map(ascending).collect(),
+                &format!("{n} ascending triples"),
+            );
+            let descending = |i| IdTriple::new(i, i / 100, n - i);
+            check(
+                (0..n).map(descending).collect(),
+                &format!("{n} triples of descending objects"),
+            );
+        }
+    }
+
+    /// The predicate lists are dealt out, with a counter per predicate id,
+    /// only when the ids are few beside the triples: neither a small graph
+    /// with large ids nor a predicate for every few triples pays for counters.
+    #[test]
+    fn predicate_counters_are_few_beside_the_triples() {
+        let ids = |n: u32, id: fn(u32) -> u32| -> Option<usize> {
+            let triples: Vec<IdTriple> = (0..n).map(|i| IdTriple::new(i, id(i), i)).collect();
+            few_predicates(&triples)
+        };
+        assert_eq!(ids(0, |_| 0), None);
+        assert_eq!(ids(15, |_| 0), None);
+        assert_eq!(ids(16, |_| 0), Some(1));
+        assert_eq!(ids(1600, |i| i % 100), Some(100));
+        assert_eq!(ids(1600, |i| i % 101), None);
+        assert_eq!(ids(1600, |i| i), None);
+        assert_eq!(ids(5000, |_| 1_999_999_999), None);
     }
 
     #[test]

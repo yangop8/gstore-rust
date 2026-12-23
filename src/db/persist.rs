@@ -104,6 +104,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::dirlock::{DirLock, SideLock};
 use super::fsutil::{self, SnapshotWriter};
+use super::load_threads::{LoadThreads, Part};
 use super::open_options::{default_open_options, DiskQueryMode, OpenOptions};
 use super::{
     build_vstree, disk_vstree_entries, memory_vstree_entries, Database, Meta, BACKUP_OFFSET_FILE,
@@ -144,6 +145,11 @@ const RESTORE_LOCK_SUFFIX: &str = ".restore-lock";
 /// frees per batch.
 #[cfg(feature = "rocksdb")]
 const PENDING_BATCH: usize = 65_536;
+
+/// Bytes of snapshot members, without the largest, from which they are decoded
+/// on threads beside it: some 0.2 s of work. A shorter open would gain little,
+/// and lose on a busy machine, where a new thread waits for a core.
+pub(super) const SIDE_BY_SIDE_FROM: u64 = 64 << 20;
 
 /// What a restore holds from before it stages a backup until the staged copy
 /// is installed ([`Database::lock_restore_target`]): the target directory's
@@ -966,13 +972,55 @@ impl Database {
     /// Read the snapshot files of `dir` (no recovery, see
     /// [`load_snapshot`](Self::load_snapshot)).
     fn read_snapshot(dir: &Path) -> Result<Database> {
+        Database::read_snapshot_with(dir, LoadThreads::of_process(), SIDE_BY_SIDE_FROM)
+    }
+
+    /// [`read_snapshot`](Self::read_snapshot), its members decoded side by side
+    /// on `threads` if they are large enough: if all but the largest have at
+    /// least `side_by_side_from` bytes together.
+    pub(super) fn read_snapshot_with(
+        dir: &Path,
+        threads: &LoadThreads,
+        side_by_side_from: u64,
+    ) -> Result<Database> {
         let meta: Meta = fsutil::read_bincode(&dir.join(META_FILE))?;
-        let dict: Dictionary = fsutil::read_bincode(&dir.join(DICT_FILE))?;
-        let store: TripleStore = fsutil::read_bincode(&dir.join(STORE_FILE))?;
+        let (mut dict, mut store, mut named, mut vstree) = (None, None, None, None);
+        let size = |file: &str| fs::metadata(dir.join(file)).map_or(0, |m| m.len());
+        let parts: [Part; 4] = [
+            (
+                size(DICT_FILE),
+                Box::new(|| dict = Some(fsutil::read_bincode(&dir.join(DICT_FILE)))),
+            ),
+            (
+                size(STORE_FILE),
+                Box::new(|| store = Some(fsutil::read_bincode(&dir.join(STORE_FILE)))),
+            ),
+            (
+                size(NAMED_FILE),
+                Box::new(|| named = Some(Database::read_named_graphs(dir))),
+            ),
+            (
+                size(VSTREE_FILE),
+                Box::new(|| vstree = Some(fsutil::read_bincode(&dir.join(VSTREE_FILE)))),
+            ),
+        ];
+        let largest = parts.iter().map(|&(size, _)| size).max().unwrap_or(0);
+        if parts.iter().map(|&(size, _)| size).sum::<u64>() - largest >= side_by_side_from {
+            threads.run(parts.into());
+        } else {
+            for (_, part) in parts {
+                part();
+            }
+        }
+        // Of several unreadable members the first in this order is reported,
+        // whichever failed first.
+        const RUN: &str = "every part has run";
+        let dict: Dictionary = dict.expect(RUN)?;
+        let store: TripleStore = store.expect(RUN)?;
         // Only a missing named.bin means "no named graphs" (databases written
         // before named graphs existed); any other read error fails the open
         // (review db#1 / robust#4 / durability#3).
-        let named = Database::read_named_graphs(dir)?;
+        let named = named.expect(RUN)?;
         // Sanity check that the snapshot is internally consistent.
         if store.triple_count() != meta.triple_num {
             return Err(GStoreError::Database(format!(
@@ -1003,7 +1051,8 @@ impl Database {
             )));
         }
         // The VS-tree is rebuilt from the store if absent or unreadable.
-        let vstree = fsutil::read_bincode(&dir.join(VSTREE_FILE))
+        let vstree: VsTree = vstree
+            .expect(RUN)
             .unwrap_or_else(|_| VsTree::build(memory_vstree_entries(&store)));
         let mut db = Database::new(meta.name);
         db.dict = dict;

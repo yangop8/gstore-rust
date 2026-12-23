@@ -19,7 +19,7 @@
 //!   [`recover_dir_swap`] finishes an interrupted swap.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -345,12 +345,51 @@ pub(crate) fn read_bincode<T: for<'de> serde::Deserialize<'de>>(path: &Path) -> 
     use bincode::Options;
     let file = File::open(path)?;
     let limit = file.metadata()?.len();
-    let reader = io::BufReader::new(file);
+    // Fewer reads of a large file than with the default of 8 KiB. (A much
+    // larger buffer saves little more, and glibc keeps more freed memory once
+    // a block of a megabyte has been freed.)
+    let buffer = limit.clamp(8 << 10, 64 << 10) as usize;
+    let reader = DecodeReader(io::BufReader::with_capacity(buffer, file));
     Ok(bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .allow_trailing_bytes()
         .with_limit(limit)
         .deserialize_from(reader)?)
+}
+
+/// A `BufReader` whose `read_exact` is always compiled into its caller.
+///
+/// The decoder calls it for every integer of a snapshot. Inlined, with the
+/// length known, that is a comparison and a load; as a call with a `memcpy` of
+/// a length known only at run time, it is a quarter of the instructions of an
+/// open. For `BufReader` itself the compiler chooses, and it chooses
+/// differently as unrelated code changes.
+struct DecodeReader<R>(io::BufReader<R>);
+
+impl<R: Read> DecodeReader<R> {
+    #[cold]
+    #[inline(never)]
+    fn read_past_buffer(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact(buf)
+    }
+}
+
+impl<R: Read> Read for DecodeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+
+    #[inline(always)]
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match self.0.buffer().get(..buf.len()) {
+            Some(ready) => {
+                buf.copy_from_slice(ready);
+                self.0.consume(buf.len());
+                Ok(())
+            }
+            None => self.read_past_buffer(buf),
+        }
+    }
 }
 
 /// Atomically replace `dst` with a copy of the file `src`.
@@ -1362,6 +1401,36 @@ mod tests {
         fs::write(&bad, b"definitely not bincode").unwrap();
         assert!(read_bincode::<(String, u64)>(&bad).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The reader of the decoder gives the bytes of the file whatever the
+    /// lengths asked for: within the buffer, up to its end, across it and
+    /// longer than all of it; past the end of the file it is an error.
+    #[test]
+    fn decode_reader_reads_across_its_buffer() {
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for capacity in [1, 7, 8, 64] {
+            for lengths in [&[8usize][..], &[1, 2, 4, 8, 0, 3], &[capacity], &[65, 1]] {
+                let input = io::BufReader::with_capacity(capacity, &bytes[..]);
+                let mut reader = DecodeReader(input);
+                let mut read = Vec::new();
+                for &n in lengths.iter().cycle() {
+                    if read.len() + n > bytes.len() {
+                        break;
+                    }
+                    let mut part = vec![0; n];
+                    reader.read_exact(&mut part).unwrap();
+                    read.extend_from_slice(&part);
+                    if read.len() == bytes.len() {
+                        break;
+                    }
+                }
+                assert_eq!(read, bytes[..read.len()], "{capacity} {lengths:?}");
+                let mut past = vec![0; bytes.len() - read.len() + 1];
+                let error = reader.read_exact(&mut past).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
     }
 
     /// Round-2 review (durability): a RocksDB build whose swap failed past
