@@ -959,15 +959,15 @@ fn deal_by_predicate(s2po: &AdjMap<EntityLiteralId>, preds: usize) -> AdjMap<Pre
 
 /// Sort triples that are in `(sub, pred, obj)` order by `(obj, pred, sub)`:
 /// long inputs by a stable sort by predicate, then by object, which leaves
-/// equal ones in subject order.
+/// equal ones in subject order. An input whose objects ascend or descend with
+/// its subjects is one run for the comparison sort, which only passes over it.
 fn sort_spo_by_object(triples: &mut Vec<IdTriple>) {
     // Below this the counters of the radix sort cost more than it saves.
     const RADIX_MIN: usize = 1 << 13;
     let ops_key = |t: &IdTriple| (t.obj, t.pred, t.sub);
-    if triples.is_sorted_by_key(ops_key) {
-        return;
-    }
-    if triples.len() < RADIX_MIN {
+    let one_run = triples.is_sorted_by_key(ops_key)
+        || triples.is_sorted_by_key(|t| std::cmp::Reverse(ops_key(t)));
+    if one_run || triples.len() < RADIX_MIN {
         triples.sort_unstable_by_key(ops_key);
         return;
     }
@@ -2054,11 +2054,17 @@ mod tests {
                     );
                 }
             }
-            // In the order of every index at once.
+            // In the order of every index at once, and against that of the
+            // object index.
             let ascending = |i| IdTriple::new(i, i / 100, i + 7);
             check(
                 (0..n).map(ascending).collect(),
                 &format!("{n} ascending triples"),
+            );
+            let descending = |i| IdTriple::new(i, i / 100, n - i);
+            check(
+                (0..n).map(descending).collect(),
+                &format!("{n} triples of descending objects"),
             );
         }
     }
