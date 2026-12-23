@@ -89,7 +89,8 @@
 //! indexed by id while the dictionary's id ranges are at most
 //! [`DENSE_IDS_PER_PAIR`] times as long as the list, in a hash map
 //! otherwise. By `?s`: the runs of the lent list. By `?p`: the predicates'
-//! counts.
+//! counts, in a store with [`TRIPLES_PER_PREDICATE`] triples or more for each
+//! predicate of the dictionary; a smaller one is scanned (general path).
 //!
 //! **Order.** The general path numbers the groups by their first solutions,
 //! and the solutions of `?s <p> ?o` come as the pairs of `so_by_p`, ascending
@@ -120,6 +121,12 @@ pub(super) const STAT_PROBE_LIMIT: u64 = 4096;
 /// Objects are counted in a table indexed by id when the dictionary has at
 /// most this many ids per pair counted (four bytes each).
 const DENSE_IDS_PER_PAIR: u64 = 8;
+
+/// `GROUP BY ?p` asks the store for the count of every predicate of the
+/// dictionary when it has at least this many triples for each: a named graph
+/// shares its dictionary with every other graph, and a small one is read
+/// faster than it is asked.
+const TRIPLES_PER_PREDICATE: u64 = 4;
 
 /// The smallest subjects of tied groups are looked up one by one when there
 /// are at least this many pairs per such group; else the index is read again.
@@ -681,13 +688,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// The groups of `gq`, in any order, and whether they know the smallest
     /// subjects they are ordered by; `None` when a predicate has too many
-    /// triples to be counted here. A cancelled read gives some of them.
+    /// triples to be counted here, or the dictionary too many predicates
+    /// ([`TRIPLES_PER_PREDICATE`]). A cancelled read gives some of them.
     fn index_groups(&self, gq: &GroupQuery) -> Option<(Vec<Group>, bool)> {
         match gq.grouped_by {
             GroupedBy::Nothing => Some((Vec::new(), true)),
             GroupedBy::Predicate => {
+                let predicates = self.dict.id_limit(Space::Predicate);
+                let counts = u64::from(predicates).saturating_mul(TRIPLES_PER_PREDICATE);
+                if counts > self.store.triple_count() {
+                    return None;
+                }
                 let mut groups = Vec::new();
-                for p in 0..self.dict.id_limit(Space::Predicate) {
+                for p in 0..predicates {
                     if (p as usize).is_multiple_of(POLL) && self.cancelled() {
                         break;
                     }

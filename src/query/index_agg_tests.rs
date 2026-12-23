@@ -195,6 +195,23 @@ fn groups_of_one_pattern_come_from_the_index() {
     }
 }
 
+/// The predicates are asked for their counts one by one only in a store that
+/// has enough triples for each predicate of the dictionary: a small named
+/// graph under a dictionary of many predicates is scanned.
+#[test]
+fn few_triples_are_not_grouped_by_asking_every_predicate() {
+    let q = "SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p ORDER BY ?n";
+    for (unused, rule) in [(0, 1), (200, 0)] {
+        let (mut dict, store) = data(13, 30, |i| 1 + i % 5);
+        for i in 0..unused {
+            dict.intern_predicate(&format!("<http://ex/unused{i}>"));
+        }
+        let (got, stats) = eval(&dict, &store, q, TopKOptions::ALL);
+        assert_eq!(stats.index_groups, rule, "{unused} unused predicates");
+        assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);
+    }
+}
+
 /// Over shards a distinct-value statistic is a list to gather: it answers a
 /// count, or takes an `OPTIONAL` away, only while the list is short. (A
 /// single left solution would else have the whole predicate gathered.)
