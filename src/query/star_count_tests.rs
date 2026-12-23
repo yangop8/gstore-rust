@@ -718,3 +718,59 @@ fn galloping_finds_the_first_position() {
         }
     }
 }
+
+/// Leaping stops at the first subject of both lists, wherever it may start,
+/// and after the steps it may take before one.
+#[test]
+fn leaping_finds_the_first_common_subject() {
+    // Interleaved, then apart, with runs, and with 3 subjects in common.
+    let list = |subjects: &mut dyn Iterator<Item = u32>| -> Vec<(u32, u32)> {
+        subjects
+            .flat_map(|s| (0..=s % 3).map(move |o| (s, o)))
+            .collect()
+    };
+    let a = list(&mut (0..60).map(|i| i * 2).chain([151, 300]));
+    let b = list(
+        &mut [40]
+            .into_iter()
+            .chain((25..50).map(|i| i * 2 + 1))
+            .chain(120..152),
+    );
+    let b = [&b[..], &[(300, 7)]].concat();
+    let starts = |list: &[(u32, u32)]| -> Vec<usize> {
+        let first = |&i: &usize| i == 0 || i == list.len() || list[i - 1].0 != list[i].0;
+        (0..=list.len()).filter(first).collect()
+    };
+    let mut found = Vec::new();
+    for i in starts(&a) {
+        for j in starts(&b) {
+            let want = a[i..]
+                .iter()
+                .map(|p| p.0)
+                .find(|&s| b[j..].iter().any(|p| p.0 == s));
+            let (mut x, mut y) = (i, j);
+            let steps = leap(&a, &mut x, &b, &mut y, usize::MAX);
+            let got = a.get(x).zip(b.get(y)).map(|(p, q)| (p.0, q.0));
+            assert_eq!(got, want.map(|s| (s, s)), "from {i} and {j}");
+            assert!(
+                got.is_none() || (a[x].1, b[y].1 % 7) == (0, 0),
+                "a whole run"
+            );
+            found.extend(want);
+            // In parts of a few steps it comes to the same place.
+            let (mut u, mut v, mut taken) = (i, j, 0);
+            loop {
+                let more = leap(&a, &mut u, &b, &mut v, 3);
+                taken += more;
+                assert!(more <= 3);
+                if more < 3 {
+                    break;
+                }
+            }
+            assert_eq!((u, v, taken), (x, y, steps), "from {i} and {j}");
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    assert_eq!(found, [40, 151, 300]);
+}

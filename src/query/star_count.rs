@@ -89,6 +89,7 @@
 //! patterns turns up: every plan, and with it the order of every query, is
 //! the one it was.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use super::super::aggregate::IdSet;
@@ -252,6 +253,24 @@ fn seek(pairs: &[(u32, u32)], run: &mut Range<usize>, c: u32) -> Runs {
         }
         next => Runs::Missing(next.map(|p| p.0)),
     }
+}
+
+/// Move `i` and `j` on to the first subject that the lists `a` and `b` both
+/// have, by `most` steps at most; how many it took. No subject passed over is
+/// in both lists.
+#[inline]
+fn leap(a: &[(u32, u32)], i: &mut usize, b: &[(u32, u32)], j: &mut usize, most: usize) -> usize {
+    for steps in 0..most {
+        let (Some(x), Some(y)) = (a.get(*i), b.get(*j)) else {
+            return steps;
+        };
+        match x.0.cmp(&y.0) {
+            Ordering::Less => *i = gallop(a, *i + 1, |p| p.0 < y.0),
+            Ordering::Greater => *j = gallop(b, *j + 1, |p| p.0 < x.0),
+            Ordering::Equal => return steps,
+        }
+    }
+    most
 }
 
 /// Charge lookups that cost `step`, or refuse them (`false`) when reading the
@@ -654,6 +673,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .counts
             .iter()
             .any(|c| matches!(c, StarCount::Solutions | StarCount::Matched(_)));
+        // Whether every subject needs the second arm, too.
+        let both = arms.len() > 1
+            && match tally.order[..] {
+                [f, ..] if tally.arms[f].len() > 1 => true,
+                [_, f, ..] => !star.factors[f].optional,
+                _ => false,
+            };
         'subjects: while !self.star_cancelled(tally, 1) {
             let from = tally.from;
             let c = match (&tally.candidates, &mut arms[..]) {
@@ -661,10 +687,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     tally.at = gallop(set, tally.at, |&x| x < from);
                     *set.get(tally.at)?
                 }
-                (None, [first, ..]) => match &mut first.access {
+                (None, [first, rest @ ..]) => match &mut first.access {
                     Access::Index(runs) => runs.seek(from)?.0,
                     Access::List { pairs, run } => {
                         run.start = gallop(pairs, run.start, |p| p.0 < from);
+                        if let (true, [second, ..]) = (both, rest) {
+                            if let Access::List { pairs: b, run: at } = &mut second.access {
+                                let most = POLL.saturating_sub(tally.steps);
+                                let (i, j) = (&mut run.start, &mut at.start);
+                                tally.steps += leap(pairs, i, b, j, most);
+                            }
+                        }
                         pairs.get(run.start)?.0
                     }
                     Access::Lookup { .. } => return Some(0),
