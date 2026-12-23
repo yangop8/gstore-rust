@@ -234,6 +234,12 @@ fn key_term(s: &str) -> Option<Term> {
 #[path = "topk.rs"]
 mod topk;
 
+// The bound a full top-k heap puts on the evaluation of its pattern: partial
+// solutions whose first ORDER BY key is already too bad are dropped where the
+// plan binds it. A child module for the same reason as `topk`.
+#[path = "key_bound.rs"]
+mod key_bound;
+
 // Aggregation and sorting without full-materialization costs: counts from
 // the store or streamed, COUNT(?v) on ids, cheap GROUP BY keys, the best
 // group rows in a heap, ORDER BY keys computed once. A child module for the

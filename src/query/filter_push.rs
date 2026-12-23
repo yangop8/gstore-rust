@@ -99,6 +99,7 @@
 
 use std::cell::RefCell;
 
+use super::key_bound::{Bound, Derived};
 use super::topk::{Flow, Sink};
 use super::*;
 
@@ -295,6 +296,14 @@ impl BgpFilter<'_> {
     /// Whether no conjunct is pushed.
     pub(super) fn is_inert(&self) -> bool {
         self.pushed.is_empty()
+    }
+
+    /// Whether a conjunct is left for the complete solutions.
+    fn has_rest(&self) -> bool {
+        match &self.rest {
+            Rest::Whole(filters) => !filters.is_empty(),
+            Rest::Groups(groups) => !groups.is_empty(),
+        }
     }
 
     /// Where each pushed conjunct is checked under the plan `exec` of the
@@ -903,19 +912,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The streaming counterpart of [`eval_filter`](Self::eval_filter):
-    /// the solutions of `FILTER(filters)` over `inner`, in the same order.
+    /// the solutions of `FILTER(filters)` over `inner`, in the same order —
+    /// without some that `bound` excludes, when there is one
+    /// ([`stream_pattern`](Self::stream_pattern)).
     pub(super) fn stream_filter(
         &self,
         filters: &[Expr],
         inner: &GraphPattern,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
+        let bound = bound.filter(|_| self.filters_are_skippable(filters));
         match inner {
             GraphPattern::Bgp(tps) => {
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
                 let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, false);
-                self.stream_prepared_bgp(prepared, layout, Some(&bf), &mut |b| {
+                let bound = below_rest(bound, &bf);
+                self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
                         return ControlFlow::Break(());
                     }
@@ -930,12 +944,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let groups = groups_of(filters);
                 match self.below_bind(&groups, var, expr) {
                     Some((below, above)) => {
-                        self.stream_below_bind(below, above, x, var, expr, layout, sink)
+                        self.stream_below_bind(below, above, x, var, expr, layout, bound, sink)
                     }
-                    None => self.stream_filter_plain(filters, inner, layout, sink),
+                    None => self.stream_filter_plain(filters, inner, layout, bound, sink),
                 }
             }
-            _ => self.stream_filter_plain(filters, inner, layout, sink),
+            _ => self.stream_filter_plain(filters, inner, layout, bound, sink),
         }
     }
 
@@ -946,9 +960,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         filters: &[Expr],
         inner: &GraphPattern,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
-        self.stream_pattern(inner, layout, &mut |b| {
+        let bound = bound.map(Bound::below_work);
+        self.stream_pattern(inner, layout, bound, &mut |b| {
             if self.cancelled() {
                 return ControlFlow::Break(());
             }
@@ -974,10 +990,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         var: &str,
         expr: &Expr,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         let vi = layout.index[var];
-        self.stream_filtered_groups(below, x, layout, &mut |mut b| {
+        let bind = Derived {
+            col: vi,
+            expr,
+            layout,
+        };
+        let mut below_bind = None;
+        let bound = self.bound_below_bind(bound, bind, x, &mut below_bind);
+        self.stream_filtered_groups(below, x, layout, bound, &mut |mut b| {
             self.bind_one(&mut b, vi, expr, layout);
             if above.is_empty() {
                 return sink(b);
@@ -1000,13 +1024,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         groups: Groups<'_>,
         inner: &GraphPattern,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
                 let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, false);
-                self.stream_prepared_bgp(prepared, layout, Some(&bf), &mut |b| {
+                let bound = below_rest(bound, &bf);
+                self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
                         return ControlFlow::Break(());
                     }
@@ -1019,11 +1045,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphPattern::Extend(x, var, expr) => match self.below_bind(&groups, var, expr) {
                 Some((below, above)) => {
-                    self.stream_below_bind(below, above, x, var, expr, layout, sink)
+                    self.stream_below_bind(below, above, x, var, expr, layout, bound, sink)
                 }
-                None => self.stream_groups_plain(&groups, inner, layout, sink),
+                None => self.stream_groups_plain(&groups, inner, layout, bound, sink),
             },
-            _ => self.stream_groups_plain(&groups, inner, layout, sink),
+            _ => self.stream_groups_plain(&groups, inner, layout, bound, sink),
         }
     }
 
@@ -1033,9 +1059,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         groups: &[Vec<&Expr>],
         inner: &GraphPattern,
         layout: &VarLayout,
+        bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {
-        self.stream_pattern(inner, layout, &mut |b| {
+        let bound = bound.map(Bound::below_work);
+        self.stream_pattern(inner, layout, bound, &mut |b| {
             if self.cancelled() {
                 return ControlFlow::Break(());
             }
@@ -1062,6 +1090,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
         self.retain_rest(&mut rows, &bf, layout);
         rows
+    }
+}
+
+/// `bound` for the BGP `bf` is over: what `bf` leaves for the complete
+/// solutions is work above it.
+fn below_rest<'b>(bound: Option<Bound<'b>>, bf: &BgpFilter<'_>) -> Option<Bound<'b>> {
+    if bf.has_rest() {
+        bound.map(Bound::below_work)
+    } else {
+        bound
     }
 }
 

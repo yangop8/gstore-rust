@@ -417,6 +417,15 @@ pub(super) struct TopRows<'q> {
 }
 
 impl TopRows<'_> {
+    /// The first key of the worst row kept, once the heap is full.
+    pub(super) fn worst_first_key(&self) -> Option<&OrderKey> {
+        let worst = self.heap.peek().filter(|_| self.heap.len() >= self.k)?;
+        worst
+            .key
+            .first()
+            .map(|(Dir::Asc(k) | Dir::Desc(Reverse(k)))| k)
+    }
+
     /// The rows kept, best first.
     pub(super) fn into_rows(self) -> Vec<Binding> {
         self.heap
@@ -495,7 +504,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut counts = vec![0u64; items.len()];
         let mut seen: Vec<IdSet> = items.iter().map(|_| IdSet::default()).collect();
         let mut n = 0u64;
-        let _ = self.stream_pattern(pattern, layout, &mut |b| {
+        let _ = self.stream_pattern(pattern, layout, None, &mut |b| {
             for (i, item) in items.iter().enumerate() {
                 match *item {
                     CountItem::Star => counts[i] += 1,
@@ -712,7 +721,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// key may be computed later or not at all (the group heap's lazy
     /// keys): variables, constants, the operators and the built-ins — not
     /// `EXISTS` (it evaluates a pattern, which can fail the query), an IRI
-    /// call (an XSD cast, a user function or a legacy `rs:` function), a
+    /// call (a user function or a legacy `rs:` function; an XSD cast has no
+    /// effect either, which `Evaluator::expr_is_skippable` knows), a
     /// bare legacy graph built-in, a user function, `BNODE`, `RAND`, `UUID`
     /// or `STRUUID`, an aggregate, a graph function or a PFN call.
     pub(super) fn order_key_is_pure(&self, e: &Expr) -> bool {
@@ -885,7 +895,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// An empty heap of the best `k` rows of `layout` by `order_by`, whose
-    /// keys must all be pure ([`order_key_is_pure`](Self::order_key_is_pure));
+    /// keys must all be free of effects
+    /// ([`expr_is_skippable`](Self::expr_is_skippable));
     /// `memoize`: compute a bare variable's key once per id.
     pub(super) fn top_rows<'q>(
         &self,
@@ -913,7 +924,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) {
         match rows {
             GroupRows::All(all) => all.push(row),
-            GroupRows::Best(top) => self.push_top(top, row, glayout),
+            GroupRows::Best(top) => {
+                self.push_top(top, row, glayout);
+            }
         }
     }
 
@@ -968,8 +981,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Offer `row` to the heap: kept if it is among the best `k` so far,
     /// its keys computed only as far as the comparison with the worst row
-    /// kept needs them (see the module docs).
-    pub(super) fn push_top(&self, top: &mut TopRows<'_>, row: Binding, layout: &VarLayout) {
+    /// kept needs them (see the module docs). Returns whether it is kept.
+    pub(super) fn push_top(&self, top: &mut TopRows<'_>, row: Binding, layout: &VarLayout) -> bool {
         let TopRows {
             k,
             order_by,
@@ -981,12 +994,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let this = *seq;
         *seq += 1;
         if *k == 0 {
-            return;
+            return false;
         }
         let mut got: Vec<Got> = Vec::with_capacity(order_by.len());
         if heap.len() >= *k {
             let Some(worst) = heap.peek() else {
-                return;
+                return false;
             };
             let mut ord = Ordering::Equal;
             for j in 0..order_by.len() {
@@ -999,7 +1012,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             // A tie on every key loses: it arrived later.
             if ord != Ordering::Less {
-                return;
+                return false;
             }
         }
         for j in got.len()..order_by.len() {
@@ -1028,6 +1041,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         } else if let Some(mut worst) = heap.peek_mut() {
             *worst = entry;
         }
+        true
     }
 }
 

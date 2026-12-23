@@ -792,6 +792,469 @@ fn dpb_auto_mode_skips_one_to_one_chains() {
     assert_eq!((forced.dpb_topk, forced.heap_topk), (1, 0), "{forced:?}");
 }
 
+// ---- the heap's bound --------------------------------------------------------
+
+/// WHERE clauses over the generator's vocabulary, each with variables a first
+/// key can be made of: bound by the first, a middle or the last step of a
+/// plan, on the left and on the right of the operators that pass the heap's
+/// bound on, and by the ones that do not.
+const BOUND_SHAPES: &[(&str, &[&str])] = &[
+    ("?a :val ?x . ?a :p0 ?b", &["?x", "?a", "?b"]),
+    ("?a :val ?x", &["?x", "?a"]),
+    ("?a :p0 ?b . ?b :val ?x . ?b :p1 ?c", &["?x", "?a", "?c"]),
+    (
+        "?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?d . ?d :val ?x",
+        &["?x", "?b", "?c"],
+    ),
+    ("?a :p0 ?b . ?b :p1 ?a . ?a :val ?x", &["?x", "?b"]),
+    ("?a :p0 ?a . ?a :val ?x . ?a :p1 ?b", &["?a", "?x"]),
+    ("?a :val ?x . ?b :w ?y", &["?x", "?y", "?a"]),
+    ("?a :val ?x . ?a :p0 ?b FILTER(?x != 1)", &["?x", "?b"]),
+    (
+        "?a :val ?x . ?a :p0 ?b . ?b :val ?y FILTER(?x <= ?y)",
+        &["?x", "?y"],
+    ),
+    (
+        "?a :val ?x . ?a :p0 ?b FILTER(EXISTS { ?b :val ?z } || ?x > 0)",
+        &["?x", "?b"],
+    ),
+    (
+        "?a :val ?x . ?a :p0 ?b FILTER NOT EXISTS { ?b :type ?t }",
+        &["?x", "?b"],
+    ),
+    ("?a :val ?x . ?a :p0 ?b FILTER(RAND() < 2)", &["?x", "?b"]),
+    ("?a :val ?x OPTIONAL { ?a :p0 ?b }", &["?x", "?b", "?a"]),
+    (
+        "?a :type ?t OPTIONAL { ?a :val ?x } OPTIONAL { ?a :p0 ?b . ?b :w ?y }",
+        &["?x", "?y", "?t"],
+    ),
+    (
+        "?a :val ?x OPTIONAL { ?a :p0 ?b FILTER(?x > 0) }",
+        &["?x", "?b"],
+    ),
+    ("?a :val ?x OPTIONAL { ?a :p0+ ?b }", &["?x"]),
+    (
+        "{ { ?a :val ?x } UNION { ?a :type ?t } } OPTIONAL { ?a :val ?x }",
+        &["?x", "?t"],
+    ),
+    ("?a :val ?x . ?a :p0 ?b MINUS { ?b :p1 ?c }", &["?x", "?b"]),
+    ("?a :val ?x MINUS { ?a :val ?x . ?a :w ?y }", &["?x", "?a"]),
+    ("?a :val ?x MINUS { ?c :w ?y }", &["?x"]),
+    (
+        "{ ?a :val ?x . ?a :p0 ?b } UNION { ?a :w ?x }",
+        &["?x", "?b"],
+    ),
+    ("{ ?a :val ?x } UNION { ?x ?p ?b }", &["?x", "?p"]),
+    (
+        "{ ?a :val ?x . ?a :p0 ?b } UNION { ?c ?a ?x }",
+        &["?x", "?a"],
+    ),
+    ("?a :val ?x . ?a :p0 ?b BIND(?x + 1 AS ?y)", &["?x", "?y"]),
+    (
+        "?a :val ?x BIND(?x * -1 AS ?y) BIND(STR(?y) AS ?z) OPTIONAL { ?a :p0 ?b }",
+        &["?z", "?y", "?x"],
+    ),
+    ("?a :val ?x . ?a :w ?z BIND(?x + ?z AS ?y)", &["?y", "?x"]),
+    ("?a :val ?x BIND(RAND() < 2 AS ?y)", &["?x", "?y"]),
+    (
+        "?a :val ?x BIND(?x + 1 AS ?y) FILTER(?y != 2 && ?x != 0)",
+        &["?x", "?y"],
+    ),
+    (
+        "{ ?a :val ?x } UNION { ?a :w ?z } BIND(COALESCE(?x, 0) AS ?y)",
+        &["?y", "?x"],
+    ),
+    ("GRAPH ?g { ?a :val ?x . ?a :p0 ?b }", &["?x", "?g", "?b"]),
+    (
+        "GRAPH ?g { ?a :val ?x BIND(?x + 1 AS ?y) OPTIONAL { ?a :p0 ?b } }",
+        &["?x", "?y"],
+    ),
+    (
+        "GRAPH :g1 { ?a :val ?x . ?a :p0 ?b } OPTIONAL { ?a :val ?y }",
+        &["?x", "?y"],
+    ),
+    (
+        "?a :val ?x . { { ?a :p0 ?b } UNION { ?a :p1 ?b } }",
+        &["?x", "?b"],
+    ),
+    (
+        "{ SELECT ?a ?x { ?a :val ?x } ORDER BY ?x ?a LIMIT 9 } ?a :p0 ?b",
+        &["?x", "?b"],
+    ),
+    (
+        "VALUES (?a ?x) { (:e1 1) (:e2 UNDEF) (:e3 3) (:e1 0) (:e0 -1) } ?a ?p ?b",
+        &["?x", "?b"],
+    ),
+    ("?a :val ?x . ?a ?p ?b . ?b ?q ?c", &["?x", "?p", "?c"]),
+    ("?a :val ?x . ?a ?p ?b . ?p ?q ?c", &["?x", "?p", "?c"]),
+    (
+        "{ ?a :val ?x . ?a :p0 ?b } { ?b :val ?y OPTIONAL { ?b :w ?z } }",
+        &["?x", "?y", "?z"],
+    ),
+];
+
+/// First keys: expressions of one variable, `?k`, which can be unbound or of
+/// any kind.
+const BOUND_KEYS: &[&str] = &[
+    "?k",
+    "?k",
+    "?k",
+    "STR(?k)",
+    "(?k * 2)",
+    "(-?k)",
+    "(?k + ?k)",
+    "ABS(?k)",
+    "(?k = 1)",
+    "(?k > 0 && ?k < 3)",
+    "COALESCE(?k + 1, 0)",
+    "IF(ISIRI(?k), 1, ?k)",
+    "BOUND(?k)",
+    "DATATYPE(?k)",
+    "xsd:integer(?k)",
+    "xsd:double(?k)",
+    "(?k IN (1, 2, \"s1\"))",
+    "RAND() < 2",
+];
+
+fn bound_query(rng: &mut Rng) -> String {
+    let (w, vars) = *rng.pick(BOUND_SHAPES);
+    let var = *rng.pick(vars);
+    let mut key = rng.pick(BOUND_KEYS).replace("?k", var);
+    // The key through SELECT aliases.
+    let mut aliases = String::new();
+    match rng.below(8) {
+        0 => {
+            aliases = format!(" ({key} AS ?key)");
+            key = "?key".into();
+        }
+        1 => {
+            aliases = format!(" ({key} AS ?key0) (COALESCE(?key0, 1) AS ?key)");
+            key = "?key".into();
+        }
+        2 => aliases = " (BNODE() AS ?fresh)".into(),
+        _ => {}
+    }
+    let mut order = dir(rng, &format!("({key})"));
+    for _ in 0..rng.below(3) {
+        let later = rng.pick(&["?a", "STR(?a)", "?x", "?b", "?c"]).to_string();
+        order += &format!(" {}", dir(rng, &later));
+    }
+    let distinct = if rng.chance(35) && !aliases.contains("BNODE") {
+        "DISTINCT "
+    } else {
+        ""
+    };
+    let proj = match rng.below(4) {
+        0 => var.to_string(),
+        1 => format!("?a {var}"),
+        2 => "?a ?x ?b".into(),
+        _ => "?a ?b ?c ?x ?y ?z ?t ?g".into(),
+    };
+    let limit = *rng.pick(&[1usize, 1, 2, 3, 5, 8, 20, 60, 1000]);
+    let offset = *rng.pick(&[0usize, 0, 0, 1, 3]);
+    let proj = if aliases.contains("BNODE") {
+        // (Fresh labels cannot be compared: count the column in only.)
+        format!("{proj} (ISBLANK(BNODE()) AS ?fresh)")
+    } else {
+        proj + &aliases
+    };
+    format!("{PREFIX}SELECT {distinct}{proj} WHERE {{ {w} }} ORDER BY {order} LIMIT {limit} OFFSET {offset}")
+}
+
+#[test]
+fn a_full_heap_bounds_its_pattern_without_changing_a_row() {
+    let mut rng = Rng(seed(23));
+    let mut total = EvalStats::default();
+    let mut dropping = 0;
+    for round in 0..60 * scale() {
+        let kind = if round % 3 == 0 {
+            Values::Integers
+        } else {
+            Values::Mixed
+        };
+        let n = 6 + rng.below(40);
+        let data = random_data(&mut rng, n, kind);
+        for _ in 0..60 {
+            let q = bound_query(&mut rng);
+            let (full, _) = data.run(&q, TopKOptions::NONE);
+            let (heap, stats) = data.run(&q, HEAP_ONLY);
+            assert_eq!(heap, full, "the bounded heap differs:\n{q}");
+            assert!(stats.bound_dropped <= stats.bound_checked, "{stats:?}");
+            total.heap_topk += stats.heap_topk;
+            total.bound_checked += stats.bound_checked;
+            total.bound_dropped += stats.bound_dropped;
+            dropping += usize::from(stats.bound_dropped > 0);
+        }
+    }
+    assert!(total.heap_topk > 2000, "{total:?}");
+    assert!(total.bound_dropped > 10_000, "{total:?}");
+    assert!(dropping > 500, "{dropping}");
+}
+
+/// `n` items `:iJ` with `:val` J — in the order the scans give them — a
+/// `:group` of 100 each, `fan` `:link`s to nodes of their own with a `:name`,
+/// and a `:next` item.
+fn items(n: usize, fan: usize) -> Data {
+    let mut t = Vec::new();
+    for i in 0..n {
+        let item = iri(&format!("i{i}"));
+        t.push((item.clone(), iri("val"), int(i as i64)));
+        t.push((item.clone(), iri("group"), int((i / 100) as i64)));
+        t.push((item.clone(), iri("next"), iri(&format!("i{}", (i + 1) % n))));
+        for j in 0..fan {
+            let node = iri(&format!("n{i}_{j}"));
+            t.push((item.clone(), iri("link"), node.clone()));
+            t.push((node, iri("name"), Term::plain_literal(format!("N{j}"))));
+        }
+    }
+    Data::new(&t, &[(iri("g"), t.clone())])
+}
+
+/// Every operator that passes the bound on evaluates the rest of its pattern
+/// for a small part of the solutions only — the full evaluation, and a heap
+/// without the bound, do for all of them.
+#[test]
+fn the_bound_skips_the_joins_of_rows_that_cannot_win() {
+    let data = items(2000, 6);
+    // (WHERE, ORDER BY, the most partial solutions the BGPs may produce)
+    let cases = [
+        // the first step of a left-deep plan, with one and two after it
+        ("?i :val ?v . ?i :link ?n", "?v", 500),
+        ("?i :val ?v . ?i :link ?n . ?n :name ?m", "?v ?n", 500),
+        // ties on the first key: the group of 100 is evaluated in full
+        ("?i :group ?v . ?i :link ?n", "?v DESC(?n)", 1600),
+        // the variable of the first step's subject, and an expression
+        ("?i :val ?v . ?i :link ?n", "STRLEN(STR(?i)) ?v", 1600),
+        ("?i :val ?v . ?i :link ?n", "(?v * 3 + 1) ?n", 500),
+        ("?i :val ?v . ?i :link ?n", "xsd:decimal(?v) ?n", 500),
+        // FILTER: pushed, and left for the complete solutions
+        ("?i :val ?v . ?i :link ?n FILTER(?v > 10)", "?v", 500),
+        (
+            "?i :val ?v . ?i :link ?n FILTER(EXISTS { ?n :name ?m })",
+            "?v",
+            1500,
+        ),
+        // BIND above the pattern, and its variable as the key
+        ("?i :val ?v . ?i :link ?n BIND(?v + 1 AS ?w)", "?v", 500),
+        ("?i :val ?v . ?i :link ?n BIND(?v + 1 AS ?w)", "?w", 500),
+        (
+            "?i :val ?v . ?i :link ?n BIND(?v + 1 AS ?w) BIND(?w * 2 AS ?u) FILTER(?u > 5)",
+            "?u",
+            500,
+        ),
+        // UNION: each branch
+        (
+            "{ ?i :val ?v . ?i :link ?n } UNION { ?i :group ?v . ?i :link ?n }",
+            "?v",
+            2200,
+        ),
+        // GRAPH
+        ("GRAPH :g { ?i :val ?v . ?i :link ?n }", "?v", 500),
+        ("GRAPH ?g { ?i :val ?v . ?i :link ?n }", "?v", 500),
+    ];
+    for (w, order, most) in cases {
+        for distinct in ["", "DISTINCT "] {
+            let (full, opt) = compare(
+                &data,
+                &format!("SELECT {distinct}* WHERE {{ {w} }} ORDER BY {order} LIMIT 5 OFFSET 2"),
+            );
+            assert!(full.bgp_bindings >= 12_000, "{w}: {full:?}");
+            assert_eq!(opt.heap_topk, 1, "{w}: {opt:?}");
+            assert!(opt.bgp_bindings <= most, "{w}: {opt:?}");
+            assert!(opt.bound_dropped >= 1500, "{w}: {opt:?}");
+        }
+    }
+    // SELECT aliases as the key.
+    let (_, opt) = compare(
+        &data,
+        "SELECT ?i (?v + 1 AS ?a) (?a * 2 AS ?b) WHERE { ?i :val ?v . ?i :link ?n } ORDER BY ?b LIMIT 5",
+    );
+    assert!(opt.bgp_bindings <= 500, "{opt:?}");
+}
+
+/// What runs for each left solution of an OPTIONAL or a MINUS, and for each
+/// row a group of conjuncts starts with, runs for few of them.
+#[test]
+fn the_bound_reaches_the_left_side_and_the_start_rows() {
+    let data = items(2000, 3);
+    for (w, order) in [
+        // the last step binds the variable, but there is work above
+        ("?i :val ?v OPTIONAL { ?i :link ?n . ?n :name ?m }", "?v"),
+        ("?i :next ?j . ?j :val ?v OPTIONAL { ?i :link ?n }", "?v ?n"),
+        ("?i :val ?v MINUS { ?i :link ?n . ?n :name \"X\" }", "?v"),
+        ("?i :val ?v MINUS { ?i :group 3 }", "?v"),
+        // an OPTIONAL path walked from each left solution
+        ("?i :val ?v OPTIONAL { ?i :next/:next ?j }", "?v"),
+        ("?i :val ?v OPTIONAL { ?i :link|:next ?j }", "?v"),
+        // groups: a UNION, a sub-SELECT, a path walked from the start rows
+        (
+            "?i :val ?v . { { ?i :link ?n } UNION { ?i :next ?n } }",
+            "?v ?n",
+        ),
+        (
+            "{ SELECT ?i ?v { ?i :val ?v } LIMIT 1999 } ?i :next/:next ?j",
+            "?v",
+        ),
+        ("?i :val ?v . ?i :next/:next ?j", "?v"),
+    ] {
+        for distinct in ["", "DISTINCT "] {
+            let (_, opt) = compare(
+                &data,
+                &format!("SELECT {distinct}* WHERE {{ {w} }} ORDER BY {order} LIMIT 5"),
+            );
+            assert_eq!(opt.heap_topk, 1, "{w}: {opt:?}");
+            assert!(opt.bound_dropped >= 1900, "{w}: {opt:?}");
+        }
+    }
+    // Fewer path walks and look-ups; the partial solutions show the latter.
+    let (full, opt) = compare(
+        &data,
+        "SELECT * WHERE { ?i :val ?v . ?i :group ?g OPTIONAL { ?i :link ?n } } \
+         ORDER BY ?v LIMIT 5",
+    );
+    assert!(full.bgp_bindings >= 10_000, "{full:?}");
+    // The first step gives all 2000 items, the second their values.
+    assert!(opt.bgp_bindings <= 2100, "{opt:?}");
+}
+
+/// Where the bound would change an answer, or a check would save nothing,
+/// there is none.
+#[test]
+fn no_bound_where_a_dropped_row_could_be_seen() {
+    let data = items(600, 2);
+    for (q, why) in [
+        (
+            "SELECT * WHERE { ?i :group 2 OPTIONAL { ?i :val ?v } } ORDER BY ?v LIMIT 3",
+            "bound on the right of an OPTIONAL only",
+        ),
+        (
+            "SELECT * WHERE { { SELECT ?i ?v { ?i :val ?v . ?i :link ?n } LIMIT 900 } } ORDER BY ?v LIMIT 3",
+            "one inside a sub-SELECT",
+        ),
+        (
+            "SELECT ?i (RAND() < 2 AS ?r) WHERE { ?i :val ?v . ?i :link ?n } ORDER BY ?v ?r LIMIT 3",
+            "a value per solution in the SELECT clause",
+        ),
+        (
+            "SELECT DISTINCT ?i (ISBLANK(BNODE()) AS ?r) WHERE { ?i :val ?v . ?i :link ?n } ORDER BY ?v LIMIT 3",
+            "a value per solution in the SELECT clause, DISTINCT",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :link ?n FILTER(RAND() < 2) } ORDER BY ?v LIMIT 3",
+            "a value per solution in a FILTER",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :link ?n BIND(RAND() < 2 AS ?r) } ORDER BY ?v LIMIT 3",
+            "a value per solution in a BIND",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :group ?g . ?i :link ?n } ORDER BY (?v + ?g) LIMIT 3",
+            "two variables",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :link ?n } ORDER BY (EXISTS { ?i :group ?v }) LIMIT 3",
+            "an EXISTS key",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :link ?n } ORDER BY ?v (EXISTS { ?i :group ?v }) LIMIT 3",
+            "an EXISTS key later",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i ?p ?n } ORDER BY ?p LIMIT 3",
+            "a predicate variable",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :link ?n } ORDER BY (1 + 1) LIMIT 3",
+            "a constant",
+        ),
+        (
+            "SELECT * WHERE { ?i :val ?v . ?i :link ?n } ORDER BY ?missing LIMIT 3",
+            "a variable the pattern does not have",
+        ),
+        (
+            "SELECT * WHERE { ?i :group 2 . ?i :val ?v } ORDER BY ?v LIMIT 3",
+            "bound by the last step, nothing above",
+        ),
+    ] {
+        let q = format!("{PREFIX}{q}");
+        let (full, _) = data.run(&q, TopKOptions::NONE);
+        let (heap, stats) = data.run(&q, HEAP_ONLY);
+        assert_eq!(heap, full, "{why}: {q}");
+        assert_eq!(stats.bound_checked, 0, "{why}: {q}: {stats:?}");
+    }
+}
+
+/// Rows arriving in improving order: nothing can be dropped, so the checks
+/// pause, twice as long each time.
+#[test]
+fn checks_that_drop_nothing_pause() {
+    let data = items(60_000, 1);
+    let (_, opt) = compare(
+        &data,
+        "SELECT * WHERE { ?i :val ?v OPTIONAL { ?i :nothing ?n } } ORDER BY DESC(?v) LIMIT 5",
+    );
+    assert_eq!(opt.bound_dropped, 0, "{opt:?}");
+    // Windows of 8192 checks, with pauses of 8192, 16384 and 32768 rows
+    // between them.
+    assert_eq!(opt.bound_checked, 3 * 8192, "{opt:?}");
+    // The other direction drops (nearly) all, and never pauses.
+    let (_, opt) = compare(
+        &data,
+        "SELECT * WHERE { ?i :val ?v OPTIONAL { ?i :nothing ?n } } ORDER BY ?v LIMIT 5",
+    );
+    assert_eq!(opt.bound_checked, 60_000 - 5, "{opt:?}");
+    assert_eq!(opt.bound_dropped, 60_000 - 5, "{opt:?}");
+}
+
+/// Work above the check no longer runs for a dropped row, and neither do its
+/// failures: a query can succeed that fails when every solution is
+/// evaluated, as one with a `LIMIT` that stops early can.
+#[test]
+fn a_dropped_row_no_longer_fails_the_query() {
+    // Item J reaches J pairs of duplicates over the path below: only the
+    // items late in the order exceed the budget.
+    let mut t = Vec::new();
+    for i in 0..60 {
+        let item = iri(&format!("i{i}"));
+        t.push((item.clone(), iri("val"), int(i)));
+        for j in 0..i {
+            let hop = iri(&format!("h{i}_{j}"));
+            t.push((item.clone(), iri("p"), hop.clone()));
+            t.push((hop, iri("q"), iri("end")));
+        }
+    }
+    let data = Data::new(&t, &[]);
+    let run = |q: &str, opts: TopKOptions| {
+        let q = parse(&format!("{PREFIX}{q}")).unwrap();
+        Evaluator::new(&data.dict, &data.store)
+            .with_topk_options(opts)
+            .with_service_allowed(false)
+            .with_path_max_duplicates(200)
+            .evaluate(&q)
+    };
+    let rows = |r: gstore::Result<QueryResult>| match r {
+        Ok(QueryResult::Select(rs)) => rs.rows.len(),
+        other => panic!("{other:?}"),
+    };
+    let path = "SELECT ?v ?e WHERE { ?i :val ?v OPTIONAL { ?i :p/:q ?e } } ORDER BY ?v LIMIT 4";
+    assert!(run(path, TopKOptions::NONE).is_err());
+    assert_eq!(rows(run(path, TopKOptions::ALL)), 4);
+    // Rows that do matter still fail the query.
+    let worst = path.replace("ORDER BY ?v", "ORDER BY DESC(?v)");
+    assert!(run(&worst, TopKOptions::NONE).is_err());
+    assert!(run(&worst, TopKOptions::ALL).is_err());
+
+    // An EXISTS that asks a forbidden SERVICE, from the tenth item on.
+    let service = "SELECT ?v WHERE { ?i :val ?v FILTER(IF(?v < 9, true, \
+                   EXISTS { SERVICE <http://example.invalid/sparql> { ?s ?p ?o } })) } \
+                   ORDER BY ?v LIMIT 4";
+    assert!(run(service, TopKOptions::NONE).is_err());
+    assert_eq!(rows(run(service, TopKOptions::ALL)), 4);
+    let service = service.replace("LIMIT 4", "LIMIT 10");
+    assert!(run(&service, TopKOptions::NONE).is_err());
+    assert!(run(&service, TopKOptions::ALL).is_err());
+}
+
 // ---- cancellation ----------------------------------------------------------
 
 /// A function `STOP()` that raises the evaluator's cancel flag and is true.
