@@ -219,7 +219,9 @@ pub enum DistinctStat {
 /// but copy the list and decline. The same goes for
 /// [`pair_list_cost`](Self::pair_list_cost), which says what lending the list
 /// takes — the engine asks for the list of a predicate it could also look up
-/// subject by subject only where that says it may — and for
+/// subject by subject only where that says it may — for
+/// [`with_so_by_p_for_lookups`](Self::with_so_by_p_for_lookups), which such
+/// a reader may take the list with, and for
 /// [`subject_runs`](Self::subject_runs), the subjects with their counts
 /// where an index has them, and [`by_object`](Self::by_object), the triples
 /// in the order of their objects.
@@ -375,6 +377,14 @@ pub trait TripleSource {
     /// default does). As for the lazy scans, `f` may read the store.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         f(&self.so_by_p(pred))
+    }
+    /// [`with_so_by_p`](Self::with_so_by_p) for a reader that takes the list
+    /// in place of lookups about as dear as
+    /// [`pair_list_cost`](Self::pair_list_cost): a store that caches lists
+    /// should not drop one others use for it time and again, which would cost
+    /// them more than this reader saves.
+    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        self.with_so_by_p(pred, f)
     }
     /// What [`with_so_by_p`](Self::with_so_by_p) of `pred` costs the store
     /// now, before it can lend the list: 0 when it holds the list. The unit

@@ -365,8 +365,18 @@ struct ListCache {
     order: VecDeque<ListKey>,
     lists: HashMap<ListKey, CachedList>,
     /// The predicates whose pair list was asked for ([`price`](Self::price))
-    /// or was here since the store changed; whether it was here.
-    asked: HashMap<PredId, bool>,
+    /// or was here since the store changed.
+    asked: HashMap<PredId, Asked>,
+}
+
+/// How a predicate's pair list was wanted since the store changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Once,
+    /// More than once, and it has not been in the cache.
+    Again,
+    /// It is in the cache, or was and had to make room.
+    Kept,
 }
 
 impl ListCache {
@@ -396,11 +406,25 @@ impl ListCache {
             }
         }
         if let ListKey::SoByP(pred) = key {
-            self.asked.insert(pred, true);
+            self.asked.insert(pred, Asked::Kept);
         }
         self.bytes += cost;
         self.order.push_back(key);
         self.lists.insert(key, list);
+    }
+
+    /// Whether to [`put`](Self::put) the pair list of `pred`, `pairs` long,
+    /// which a reader took in place of lookups: where there is room for it, or
+    /// others have to make some once, when it is asked for again. After that
+    /// the ones that are here stay. (Lists that do not fit in together and
+    /// are wanted in turns would push each other out each time, and none
+    /// would ever be here.)
+    fn has_place(&mut self, epoch: u64, pred: PredId, pairs: usize) -> bool {
+        if self.epoch != epoch {
+            self.clear(epoch);
+        }
+        self.bytes + LIST_ENTRY_OVERHEAD + pairs * 8 <= LIST_CACHE_BYTES
+            || self.asked.get(&pred) == Some(&Asked::Again)
     }
 
     /// What the pair list of `pred`, `pairs` long, costs a reader at `epoch`
@@ -415,13 +439,19 @@ impl ListCache {
         if self.lists.contains_key(&ListKey::SoByP(pred)) {
             return 0;
         }
-        let again = match self.asked.entry(pred) {
-            Entry::Occupied(was_here) => !was_here.get(),
-            Entry::Vacant(first) => *first.insert(false),
+        let asked = match self.asked.entry(pred) {
+            Entry::Occupied(before) => {
+                let before = before.into_mut();
+                if *before == Asked::Once {
+                    *before = Asked::Again;
+                }
+                *before
+            }
+            Entry::Vacant(first) => *first.insert(Asked::Once),
         };
         let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
         let fits = (LIST_CACHE_MIN_LEN as u64..=longest as u64).contains(&pairs);
-        pairs.saturating_mul(if again && fits {
+        pairs.saturating_mul(if asked == Asked::Again && fits {
             PAIR_READ_AGAIN_COST
         } else {
             PAIR_READ_COST
@@ -1473,14 +1503,16 @@ impl DiskTriples {
         key: ListKey,
         read: impl FnOnce() -> Vec<(u32, u32)>,
     ) -> Vec<(u32, u32)> {
-        self.listed_pairs(key, read).into_vec()
+        self.listed_pairs(key, |_| true, read).into_vec()
     }
 
     /// [`cached_pairs`](Self::cached_pairs), lending a cached list (see
-    /// [`listed_ids`](Self::listed_ids)).
+    /// [`listed_ids`](Self::listed_ids)). A long one is cached if `keep` says
+    /// so, asked with its length.
     fn listed_pairs(
         &self,
         key: ListKey,
+        keep: impl FnOnce(usize) -> bool,
         read: impl FnOnce() -> Vec<(u32, u32)>,
     ) -> Listed<(u32, u32)> {
         let epoch = self.epoch();
@@ -1490,11 +1522,33 @@ impl DiskTriples {
             return Listed::Cached(hit);
         }
         let list = read();
-        if list.len() >= LIST_CACHE_MIN_LEN {
+        if list.len() >= LIST_CACHE_MIN_LEN && keep(list.len()) {
             self.list_cache()
                 .put(epoch, key, CachedList::Pairs(Arc::from(list.as_slice())));
         }
         Listed::Read(list)
+    }
+
+    /// The list `so_by_p` gives, lent as [`with_so_by_p`] says; a long one
+    /// that had to be read is cached if `keep` says so, asked with its length.
+    ///
+    /// [`with_so_by_p`]: TripleSource::with_so_by_p
+    fn lend_pairs(
+        &self,
+        pred: PredId,
+        keep: impl FnOnce(usize) -> bool,
+        f: &mut PairListVisitor<'_>,
+    ) {
+        if !self.readable() {
+            return f(&[]);
+        }
+        let base = DiskSource::new(&self.store);
+        match self.overlay_of(pred) {
+            Some(overlay) => OverlayView::new(&base, overlay).with_so_by_p(pred, f),
+            None => f(self
+                .listed_pairs(ListKey::SoByP(pred), keep, || base.so_by_p(pred))
+                .as_slice()),
+        }
     }
 
     /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
@@ -1749,16 +1803,13 @@ impl TripleSource for DiskTriples {
     /// the others are the committed store's, which the cache holds). A broken
     /// store lends an empty one after reporting.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
-        if !self.readable() {
-            return f(&[]);
-        }
-        let base = DiskSource::new(&self.store);
-        match self.overlay_of(pred) {
-            Some(overlay) => OverlayView::new(&base, overlay).with_so_by_p(pred, f),
-            None => f(self
-                .listed_pairs(ListKey::SoByP(pred), || base.so_by_p(pred))
-                .as_slice()),
-        }
+        self.lend_pairs(pred, |_| true, f)
+    }
+    /// The same, but the lists in the `ListCache` make room for this one once
+    /// only ([`ListCache::has_place`]).
+    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        let keep = |pairs| self.list_cache().has_place(self.epoch(), pred, pairs);
+        self.lend_pairs(pred, keep, f)
     }
     /// 0 for a list the `ListCache` holds, else what reading it takes, or
     /// less when it was asked for before and will be kept.
@@ -1830,9 +1881,11 @@ impl TripleSource for DiskTriples {
 
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         visit_list!(self, f, |s| s.for_each_ps_by_o(obj, f), visit_pairs, {
-            self.listed_pairs(ListKey::PsByO(obj), || {
-                DiskSource::new(&self.store).ps_by_o(obj)
-            })
+            self.listed_pairs(
+                ListKey::PsByO(obj),
+                |_| true,
+                || DiskSource::new(&self.store).ps_by_o(obj),
+            )
         })
     }
     fn for_each_s_by_po(
@@ -1849,9 +1902,11 @@ impl TripleSource for DiskTriples {
     }
     fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         visit_list!(self, f, |s| s.for_each_so_by_p(pred, f), visit_pairs, {
-            self.listed_pairs(ListKey::SoByP(pred), || {
-                DiskSource::new(&self.store).so_by_p(pred)
-            })
+            self.listed_pairs(
+                ListKey::SoByP(pred),
+                |_| true,
+                || DiskSource::new(&self.store).so_by_p(pred),
+            )
         })
     }
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
@@ -2047,6 +2102,51 @@ mod tests {
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
+    }
+
+    /// A list read in place of lookups is kept where there is room, and else
+    /// makes the others go once, when it is asked for again: a reader that
+    /// takes turns with others leaves them theirs from then on.
+    #[test]
+    fn a_list_read_for_lookups_drops_others_once() {
+        let p = tmp("for_lookups");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        for i in 0..LIST_CACHE_MIN_LEN as u32 {
+            for pred in [1, 2] {
+                dt.insert_triple(IdTriple::new(i, pred, 2)).unwrap();
+            }
+        }
+        let price = |pred| dt.pair_list_cost(pred).unwrap() / dt.count_so_by_p(pred);
+        // A step: it asks for the price, and takes the list.
+        let step = |pred| {
+            let cost = price(pred);
+            let mut pairs = 0;
+            dt.with_so_by_p_for_lookups(pred, &mut |l| pairs = l.len());
+            assert_eq!(pairs as u64, dt.count_so_by_p(pred));
+            cost
+        };
+        // Everything another reader wants, but for `free` bytes.
+        let fill = |free: usize| {
+            let long = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD - free) / 8;
+            let long = CachedList::Pairs(vec![(0, 0); long].into());
+            dt.list_cache().put(dt.epoch(), ListKey::SoByP(9), long);
+        };
+        assert_eq!((step(1), step(1)), (PAIR_READ_COST, 0), "there is room");
+        fill(8);
+        let other = || dt.list_cache().lists.contains_key(&ListKey::SoByP(9));
+        assert_eq!(step(2), PAIR_READ_COST);
+        assert!(other(), "a list wanted for the first time drops none");
+        assert_eq!((step(2), other()), (PAIR_READ_AGAIN_COST, false));
+        assert_eq!(step(2), 0);
+        fill(8);
+        for pred in [1, 2, 1, 2] {
+            assert_eq!((step(pred), other()), (PAIR_READ_COST, true));
+        }
+        // A reader that has no other way gets its place each time.
+        dt.with_so_by_p(1, &mut |_| ());
+        assert_eq!((step(1), other()), (0, false));
+        assert_eq!((step(2), step(2)), (PAIR_READ_COST, 0), "room again");
     }
 
     /// The triples by object: the tree is searched for the first one and for

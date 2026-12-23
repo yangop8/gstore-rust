@@ -1073,6 +1073,12 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         }
         f(&self.so_by_p(pred))
     }
+    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.with_so_by_p_for_lookups(pred, f);
+        }
+        f(&self.so_by_p(pred))
+    }
 
     /// The base's cost for a predicate no change concerns; for another one
     /// the base's list is copied, whether the base holds it or not, and
