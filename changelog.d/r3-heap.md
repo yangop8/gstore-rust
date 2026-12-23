@@ -27,9 +27,16 @@
   - There is no bound when the query has an expression whose evaluation could
     be observed for a dropped row (`RAND`, `UUID`, `BNODE`, a user function, an
     `EXISTS` in a key, …), or when the key's variable holds predicates.
+  - It is checked after the FILTER conjuncts pushed to the same step, so a row
+    a FILTER drops costs no look at its sort key.
   - The check stops where it does not pay: after each 1,024 checks of which
     fewer than a quarter dropped a row it pauses for 8,192 rows, then twice as
-    many each time.
+    many each time. A key that is an expression is not checked at all when,
+    until the heap was full, more than four rows passed the check's place for
+    each that reached the heap.
+  - What it remembers is bounded: the verdicts of 65,536 values with at most
+    8 MiB of key texts, and over an out-of-core dictionary up to 917,504
+    dropped values (5 MiB).
 - Sort keys holding XSD casts (`ORDER BY xsd:integer(?v) LIMIT …`) are
   computed for the first key only until a row needs the others, as the keys
   without casts already were.
@@ -49,10 +56,9 @@
   read from the slices of its dictionary key (`Value::from_dict_key`), which
   gives the value of the key's term for every literal form.
 - The SPARQL JSON writer (`sparql_results::write_select` and with it the
-  server) builds rows
-  in one buffer that is passed on every 8 KiB, before a longer row and before
-  the closing brackets, instead of several strings per cell and one write per
-  row. The output is byte for byte the same, and the byte budget of a response
+  server) builds rows in one buffer that is passed on every 8 KiB, before a
+  longer row and before the closing brackets, instead of several strings per
+  cell and one write per row. The output is byte for byte the same, and the byte budget of a response
   refuses the same results.
 - API: `EvalStats` has two new public fields, `bound_checked` and
   `bound_dropped`. A program that builds the struct field by field without
@@ -63,7 +69,8 @@
   run more of it) and work counters for each place the bound reaches; in
   `tests/dt_filter_plan.rs` compiled against evaluated checks over every
   literal form; in `tests/dt_dict_backends.rs` the strings an equality filter
-  reads; unit tests of the key decoder and the JSON writer.
+  and a bounded heap read; unit tests of the key decoder, the size of what a
+  bound remembers and the JSON writer.
 
 ## GAP_PLAN status line
 none
@@ -105,6 +112,29 @@ Instructions of one warm request (callgrind), branch / base:
 | JSON result of 60 MB | 0.45 | 0.68 |
 | improving order, nothing to drop | 0.99 | 0.99 |
 
+Shapes added in the review, warm medians in ms on the same kit (load 7 to
+13 on the 4 vCPUs, so compare the ratios), base → branch. The tables above are from before
+the review's changes, which do not touch what they measure except that keys
+that are texts became cheaper.
+
+| query (`LIMIT 10` or `100`) | snapshot | on disk, stream | RocksDB |
+|---|---|---|---|
+| `startYear` equal to a constant, `ORDER BY ?m` | 16 → 17 | 24 → 24 | 124 → 122 |
+| `numVotes` above a constant, `ORDER BY ?m` | 66 → 34 | 70 → 58 | 120 → 107 |
+| `primaryTitle`, `ORDER BY ?t` | 183 → 133 | 935 → 386 | |
+| `averageRating`, then a FILTER on `runtimeMinutes` that keeps few, `ORDER BY ?m` | 110 → 49 | 356 → 242 | |
+| the same, `ORDER BY` a `REPLACE` of `STR(?m)` | 78 → 81 | 358 → 369 | 822 → 714 |
+| `numVotes`, then a `CONTAINS` on `primaryTitle` that keeps few, `ORDER BY ?m` | 300 → 37 | 722 → 268 | |
+| `primaryTitle`, then a `CONTAINS` on `genre` that keeps few, `ORDER BY ?t` | 153 → 195 | 465 → 577 | 1152 → 525 |
+| the same, `ORDER BY DESC(?t)` | 177 → 218 | 493 → 646 | 1514 → 931 |
+
+- The last two are the worst case found: a sort key that is another long text
+  in every row, read for all rows although a cheap later step loses most of
+  them. It costs one read of the dictionary per row, 1.2 to 1.3 times the
+  base's time in all, except on RocksDB, where the next step costs more.
+- Before the review's changes the first shape took 2.3 times the base's time
+  on the snapshot and 13 times in stream mode (the bound was checked before
+  the FILTER), and the `REPLACE` twice on the snapshot.
 - q06 and q17 gain little or nothing: their year ranges have few distinct
   values, whose verdicts were remembered before, and the time goes to the
   scans.
@@ -123,6 +153,9 @@ Instructions of one warm request (callgrind), branch / base:
 - The literal equality and range filters still visit every triple of their
   predicate. `Evaluator::equal_ids` (`src/query/filter_push.rs`) gives the ids
   an equality conjunct can hold for, for a rule that starts from them.
+- The check does not know what the steps below it will cost, so a text key is
+  also read for rows a cheap later step would have lost (last two shapes of
+  the review's table).
 - XML, CSV and TSV results still build a term per cell; only JSON was a cost
   in the measured queries.
 - A row the bound admits has its first key computed again by the heap. Handing
