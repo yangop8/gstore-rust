@@ -986,7 +986,7 @@ impl Database {
         let meta: Meta = fsutil::read_bincode(&dir.join(META_FILE))?;
         let (mut dict, mut store, mut named, mut vstree) = (None, None, None, None);
         let size = |file: &str| fs::metadata(dir.join(file)).map_or(0, |m| m.len());
-        let mut parts: [(u64, Part); 4] = [
+        let parts: [Part; 4] = [
             (
                 size(DICT_FILE),
                 Box::new(|| dict = Some(fsutil::read_bincode(&dir.join(DICT_FILE)))),
@@ -1006,9 +1006,7 @@ impl Database {
         ];
         let largest = parts.iter().map(|&(size, _)| size).max().unwrap_or(0);
         if parts.iter().map(|&(size, _)| size).sum::<u64>() - largest >= side_by_side_from {
-            // The largest first, for the calling thread.
-            parts.sort_by_key(|&(size, _)| std::cmp::Reverse(size));
-            threads.run(parts.into_iter().map(|(_, part)| part).collect());
+            threads.run(parts.into());
         } else {
             for (_, part) in parts {
                 part();

@@ -6,10 +6,12 @@
 //! several at once: the cores are shared by all opens of the process, so there
 //! is one limit for the process ([`MAX_LOADING`]) and not one for each open.
 //!
-//! The limit is a limit on *additional* threads: the thread that opens a
-//! database counts, but never waits. An open that finds the limit reached (or
-//! runs on a machine with one core) loads its parts one after the other on its
-//! own thread. The result is the same either way.
+//! The limit is a limit on *additional* threads: a thread that opens a
+//! database and has parts to share out counts, but never waits. An open that
+//! finds the limit reached (or runs on a machine with one core) loads its parts
+//! one after the other on its own thread. The result is the same either way.
+//! An open without such parts (a small snapshot, another layout) does not come
+//! here and is not counted.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -18,8 +20,22 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// included; fewer on a machine with fewer cores.
 const MAX_LOADING: usize = 4;
 
-/// One part of a load: leaves its result where its maker finds it.
-pub(crate) type Part<'a> = Box<dyn FnOnce() + Send + 'a>;
+/// One part of a load: about how long it takes, in any unit the parts of a load
+/// share (the bytes to decode), and what to do, which leaves its result where
+/// its maker finds it.
+pub(crate) type Part<'a> = (u64, Box<dyn FnOnce() + Send + 'a>);
+
+/// How many threads are worth starting beside the calling one, which takes the
+/// longest of `parts`: as many as it takes that each has at most a third more to
+/// do than that. One more would hardly end the load earlier, and it costs
+/// memory: what a thread allocated stays with the process when the database is
+/// closed, in an area of glibc's that another thread of the next open may not
+/// get.
+fn helpers(parts: &[Part<'_>]) -> usize {
+    let total: u64 = parts.iter().map(|&(size, _)| size).sum();
+    let longest = parts.iter().map(|&(size, _)| size).max().unwrap_or(0);
+    (3 * (total - longest)).div_ceil(4 * longest.max(1)) as usize
+}
 
 /// The threads that are loading, and how many there may be.
 pub(crate) struct LoadThreads {
@@ -57,26 +73,28 @@ impl LoadThreads {
         }
     }
 
-    /// Run `parts`, each once: the first one on the calling thread, the others
-    /// on whichever thread is free next, the calling one or those the limit
-    /// leaves. Put the longest first: the calling thread's allocations are the
-    /// cheapest (glibc extends the heap of any other thread page by page).
-    /// Returns when all have ended; a panic in one is passed on.
-    pub(crate) fn run(&self, parts: Vec<Part<'_>>) {
+    /// Run `parts`, each once: the longest one on the calling thread, the others,
+    /// longest first, on whichever thread is free next, the calling one or those
+    /// the limit leaves of the ones worth starting. (The calling thread's
+    /// allocations are the cheapest: glibc extends the heap of any other
+    /// thread page by page.) Returns when all have ended; a panic in one is
+    /// passed on.
+    pub(crate) fn run(&self, mut parts: Vec<Part<'_>>) {
         self.loading.fetch_add(1, Ordering::Relaxed);
         let _caller = Loading(self);
-        let others = parts.len().saturating_sub(1);
+        let helpers = helpers(&parts);
+        parts.sort_by_key(|&(size, _)| std::cmp::Reverse(size));
         let queue = Mutex::new(parts.into_iter());
         let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
         let first = next();
         let work = || {
-            while let Some(part) = next() {
+            while let Some((_, part)) = next() {
                 part();
             }
         };
         std::thread::scope(|scope| {
             let mut started = Vec::new();
-            for _ in 0..others {
+            for _ in 0..helpers {
                 let Some(another) = self.begin_another() else {
                     break;
                 };
@@ -95,8 +113,8 @@ impl LoadThreads {
                 self.started.fetch_add(1, Ordering::Relaxed);
                 started.push(thread);
             }
-            if let Some(first) = first {
-                first();
+            if let Some((_, longest)) = first {
+                longest();
             }
             work();
             for thread in started {
@@ -151,21 +169,50 @@ mod tests {
     }
 
     #[test]
-    fn parts_run_at_the_same_time_the_first_on_the_calling_thread() {
+    fn parts_run_at_the_same_time_the_longest_on_the_calling_thread() {
         let threads = LoadThreads::new(4);
         let all = Barrier::new(4);
         let ran_on: Vec<OnceLock<bool>> = (0..4).map(|_| OnceLock::new()).collect();
-        let parts = ran_on.iter().map(|slot| -> Part {
-            Box::new(|| {
+        let sizes = [97, 98, 99, 98];
+        let parts = ran_on.iter().zip(sizes).map(|(slot, size)| -> Part {
+            let run = || {
                 // Passed only when the other parts are running too.
                 all.wait();
                 slot.set(on_load_thread()).unwrap();
-            })
+            };
+            (size, Box::new(run))
         });
-        threads.run(parts.collect());
+        let parts: Vec<Part> = parts.collect();
+        // With fewer threads the parts would wait for each other for ever.
+        assert_eq!(helpers(&parts), 3);
+        threads.run(parts);
         let ran_on: Vec<bool> = ran_on.iter().map(|slot| *slot.get().unwrap()).collect();
-        assert_eq!(ran_on, [false, true, true, true]);
+        assert_eq!(ran_on, [true, true, false, true]);
         assert_eq!((count(&threads.started), count(&threads.loading)), (3, 0));
+    }
+
+    #[test]
+    fn only_threads_worth_starting_are_started() {
+        let started = |sizes: &[u64]| {
+            let threads = LoadThreads::new(9);
+            let ran = AtomicUsize::new(0);
+            let run = || {
+                ran.fetch_add(1, Ordering::Relaxed);
+            };
+            let parts = sizes.iter().map(|&size| -> Part { (size, Box::new(run)) });
+            threads.run(parts.collect());
+            assert_eq!(count(&ran), sizes.len());
+            count(&threads.started)
+        };
+        assert_eq!(started(&[]), 0);
+        assert_eq!(started(&[5]), 0);
+        assert_eq!(started(&[0, 0]), 0);
+        assert_eq!(started(&[5, 5]), 1);
+        // One thread takes both of the shorter parts, and an empty one.
+        assert_eq!(started(&[90, 60, 60, 0]), 1);
+        assert_eq!(started(&[0, 60, 61, 90]), 2);
+        assert_eq!(started(&[9, 9, 9, 1]), 2);
+        assert_eq!(started(&[9, 9, 9, 9]), 3);
     }
 
     #[test]
@@ -174,7 +221,8 @@ mod tests {
             let order = Mutex::new(Vec::new());
             let parts = (0..4).map(|n| -> Part {
                 let order = &order;
-                Box::new(move || order.lock().unwrap().push((n, on_load_thread())))
+                let run = move || order.lock().unwrap().push((n, on_load_thread()));
+                (9 - n, Box::new(run))
             });
             threads.run(parts.collect());
             let in_order: Vec<_> = (0..4).map(|n| (n, false)).collect();
@@ -198,22 +246,20 @@ mod tests {
             AtomicUsize::new(0),
             AtomicUsize::new(0),
         );
-        let part = || -> Part {
-            Box::new(|| {
-                if on_load_thread() {
-                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                    most.fetch_max(now, Ordering::SeqCst);
-                    std::thread::yield_now();
-                    running.fetch_sub(1, Ordering::SeqCst);
-                }
-                ran.fetch_add(1, Ordering::SeqCst);
-            })
+        let part = || {
+            if on_load_thread() {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::yield_now();
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+            ran.fetch_add(1, Ordering::SeqCst);
         };
         std::thread::scope(|scope| {
             for _ in 0..6 {
                 scope.spawn(|| {
                     for _ in 0..200 {
-                        threads.run((0..4).map(|_| part()).collect());
+                        threads.run((0..4).map(|_| -> Part { (1, Box::new(part)) }).collect());
                     }
                 });
             }
@@ -232,11 +278,12 @@ mod tests {
             let both = Barrier::new(limit);
             let parts = (0..2).map(|n| -> Part {
                 let (ended, both) = (&ended, &both);
-                Box::new(move || {
+                let run = move || {
                     both.wait();
                     assert!(n != bad, "part {n}");
                     ended.fetch_add(1, Ordering::SeqCst);
-                })
+                };
+                (9 - n, Box::new(run))
             });
             let run = std::panic::AssertUnwindSafe(|| threads.run(parts.collect()));
             let panic = std::panic::catch_unwind(run).unwrap_err();

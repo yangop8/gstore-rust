@@ -29,7 +29,8 @@ impl Drop for TempDir {
     }
 }
 
-/// A database with two named graphs and freed ids, saved in `dir`.
+/// A database with two named graphs and freed ids, saved in `dir`. Its members
+/// are about equally large, so two threads beside the opening one pay.
 fn saved(dir: &Path) {
     let mut db = Database::new("side");
     let mut n = 7u32;
@@ -37,9 +38,13 @@ fn saved(dir: &Path) {
         n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (n >> 16) % below
     };
-    for graph in ["", "GRAPH <http://ex/g1>", "GRAPH <http://ex/g2>"] {
+    for (graph, triples) in [
+        ("", 400),
+        ("GRAPH <http://ex/g1>", 200),
+        ("GRAPH <http://ex/g2>", 200),
+    ] {
         let mut data = String::new();
-        for _ in 0..400 {
+        for _ in 0..triples {
             let (s, p, o) = (next(90), next(6), next(60));
             let object = match next(2) {
                 0 => format!("<http://ex/n{o}>"),
@@ -73,12 +78,13 @@ fn members_decoded_side_by_side_are_the_database_saved() {
     let tmp = TempDir::new("equal");
     let dir = tmp.0.join("side.db");
     saved(&dir);
-    for (limit, threads) in [(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (9, 3)] {
+    for (limit, threads) in [(0, 0), (1, 0), (2, 1), (3, 2), (4, 2), (9, 2)] {
         let (db, started) = open(&dir, limit);
         let db = db.unwrap();
-        // One thread for each place left; more only if one has ended before
-        // the next was started.
-        assert!(started >= threads && started <= 3, "{limit}: {started}");
+        // One thread for each place left, up to the two the sizes of the
+        // members call for; the second only if the first has ended when there
+        // is one place.
+        assert!(started >= threads && started <= 2, "{limit}: {started}");
         assert!(limit > 1 || started == 0, "{limit}: {started}");
         let copy = tmp.0.join(format!("copy{limit}.db"));
         db.save(&copy).unwrap();
