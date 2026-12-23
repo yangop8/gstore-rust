@@ -67,6 +67,7 @@ pub mod isarray;
 pub mod ivarray;
 pub mod overflow;
 pub mod pager;
+mod pos_order;
 pub mod store;
 pub mod string_index;
 pub mod vlist;

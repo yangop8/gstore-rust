@@ -413,7 +413,7 @@ fn malformed(what: &str) -> GStoreError {
 
 /// The big-endian `u32` at byte `i` of a key whose length was checked.
 #[inline]
-fn id_at(k: &[u8], i: usize) -> u32 {
+pub(super) fn id_at(k: &[u8], i: usize) -> u32 {
     u32::from_be_bytes([k[i], k[i + 1], k[i + 2], k[i + 3]])
 }
 
@@ -1659,6 +1659,11 @@ impl DiskStore {
     /// failed, so reads go on and writes are refused ([`Pager::lock_read`]).
     fn read_pager(&self) -> RwLockReadGuard<'_, Pager> {
         Pager::lock_read(&self.pager)
+    }
+
+    /// The POS tree with the pager to read it.
+    pub(super) fn pos_index(&self) -> (BTree, RwLockReadGuard<'_, Pager>) {
+        (self.pos, self.read_pager())
     }
 
     /// The SPO keys in `[lo, hi]`, read through this thread's [`SpoWalk`]

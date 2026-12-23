@@ -74,11 +74,12 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_ids, visit_pairs, DistinctStat, IdVisitor, MutableStore, ObjectCounts, Overlay,
+    visit_ids, visit_pairs, ByObject, DistinctStat, IdVisitor, MutableStore, ObjectCounts, Overlay,
     OverlayChanges, OverlayView, PairListVisitor, PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
+use super::pos_order::PosOrder;
 use super::store::{DiskStore, PAIR_READ_COST, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
@@ -233,6 +234,9 @@ impl TripleSource for DiskSource<'_> {
     }
     fn object_counts(&self, pred: PredId, _first_subs: bool) -> Option<ObjectCounts> {
         Some(or_report(self.store.try_object_counts(pred)))
+    }
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        Some(Box::new(PosOrder::new(self.store, pred)))
     }
 
     // The bounded reads: a failed one is reported, and no answer.
@@ -1775,6 +1779,14 @@ impl TripleSource for DiskTriples {
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         read!(self, None, |s| s.object_counts(pred, first_subs))
     }
+    /// Read from the POS leaves; none for a predicate that a transaction
+    /// may have changed.
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return None;
+        }
+        Some(Box::new(PosOrder::new(&self.store, pred)))
+    }
 
     fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
         read!(self, None, |s| s.count_s_by_po_within(pred, obj, limit))
@@ -2035,6 +2047,62 @@ mod tests {
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
+    }
+
+    /// The triples by object: the tree is searched for the first one and for
+    /// ones far off, not for the ones that follow; a predicate that a
+    /// transaction changed, and a broken store, have none.
+    #[test]
+    fn a_walk_by_object_searches_for_far_triples_only() {
+        let p = tmp("by_object");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 1);
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        for o in 0..100 {
+            for s in 0..100 {
+                want.push((o, s));
+                dt.insert_triple(IdTriple::new(s, 5, o)).unwrap();
+            }
+            dt.insert_triple(IdTriple::new(o, 4, 1)).unwrap();
+            dt.insert_triple(IdTriple::new(o, 6, 1)).unwrap();
+        }
+        let scope = ReadScope::enter();
+        // (Some 200 keys fit in a leaf. The first batches are shorter, so a
+        // step may lead past the rest of one's leaf.)
+        for (step, most) in [(1, 1), (7, 3), (5000, 2)] {
+            let mut walk = PosOrder::new(&dt.store, 5);
+            for &t in want.iter().step_by(step) {
+                assert_eq!(walk.seek(t), Some(t));
+            }
+            assert!(walk.searches <= most, "every {step}th: {}", walk.searches);
+            assert_eq!(walk.seek((100, 0)), None);
+        }
+        // After a stretch read leaf by leaf the ones up to a far triple are
+        // not, but for one.
+        let mut walk = PosOrder::new(&dt.store, 5);
+        for &t in &want[..2000] {
+            assert_eq!(walk.seek(t), Some(t));
+        }
+        let read = walk.batches;
+        assert_eq!(walk.seek(want[9000]), Some(want[9000]));
+        assert!(walk.searches <= 2 && walk.batches - read <= 2);
+        let mut walk = dt.by_object(4).unwrap();
+        assert_eq!(walk.seek((1, 98)), Some((1, 98)));
+        assert_eq!(walk.seek((1, 100)), None);
+        assert_eq!(walk.seek((u32::MAX, u32::MAX)), None);
+        assert_eq!(dt.by_object(7).unwrap().seek((0, 0)), None);
+        drop(walk);
+        assert_eq!(scope.take_error(), None);
+
+        dt.begin().unwrap();
+        assert!(dt.by_object(5).is_some());
+        assert!(dt.insert_triple(IdTriple::new(1, 5, 1000)).unwrap());
+        assert!(dt.by_object(5).is_none() && dt.by_object(4).is_some());
+        dt.rollback();
+        assert!(dt.by_object(5).is_some());
+        dt.debug_fail_next_write();
+        assert!(dt.insert_triple(IdTriple::new(0, 0, 1)).is_err());
+        assert!(dt.by_object(5).is_none(), "a broken store");
     }
 
     #[test]

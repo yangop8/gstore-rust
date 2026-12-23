@@ -13,7 +13,7 @@ use crate::cluster::ShardedStore;
 use crate::dict::Dictionary;
 use crate::model::IdTriple;
 use crate::parser::sparql::parse;
-use crate::store::{PairListVisitor, TripleStore};
+use crate::store::{ByObject, PairListVisitor, TripleStore};
 
 const PREFIX: &str = "PREFIX : <http://ex/> ";
 
@@ -31,6 +31,11 @@ struct Priced<'c> {
     /// Whether it has an index of subjects, and how often one was moved.
     index: bool,
     seeks: Rc<Cell<u64>>,
+    /// Whether it has the triples by object, how often a walk through them was
+    /// moved, and what is called with the number of each move.
+    objects: bool,
+    moves: Cell<u64>,
+    on_move: Box<dyn Fn(u64) + 'c>,
 }
 
 /// The index of [`Priced`]: a copy of the pair list, read from its end.
@@ -51,6 +56,31 @@ impl SubjectRuns for Subjects {
     }
 }
 
+/// The triples of a predicate of [`Priced`] by object, and the position in
+/// them.
+struct Objects<'a> {
+    store: &'a Priced<'a>,
+    triples: Vec<(u32, u32)>,
+    at: usize,
+}
+
+impl ByObject for Objects<'_> {
+    fn step_cost(&self) -> u64 {
+        8
+    }
+    fn seek_cost(&self) -> u64 {
+        LOOKUP_COST
+    }
+    fn seek(&mut self, from: (u32, u32)) -> Option<(u32, u32)> {
+        let moves = &self.store.moves;
+        moves.set(moves.get() + 1);
+        (self.store.on_move)(moves.get());
+        let rest = &self.triples[self.at..];
+        self.at += rest.partition_point(|&t| t < from);
+        self.triples.get(self.at).copied()
+    }
+}
+
 impl<'c> Priced<'c> {
     fn new(store: TripleStore, cost: impl Fn(PredId) -> Option<u64> + 'c) -> Priced<'c> {
         Priced {
@@ -62,6 +92,9 @@ impl<'c> Priced<'c> {
             probes: 0,
             index: false,
             seeks: Rc::default(),
+            objects: false,
+            moves: Cell::new(0),
+            on_move: Box::new(|_| ()),
         }
     }
 
@@ -127,6 +160,14 @@ impl TripleSource for Priced<'_> {
         pairs.reverse();
         let seeks = Rc::clone(&self.seeks);
         self.index.then(|| Box::new(Subjects { pairs, seeks }) as _)
+    }
+    fn by_object(&self, p: u32) -> Option<Box<dyn ByObject + '_>> {
+        let pairs = TripleSource::so_by_p(&self.store, p);
+        let mut triples: Vec<(u32, u32)> = pairs.into_iter().map(|(s, o)| (o, s)).collect();
+        triples.sort_unstable();
+        let (store, at) = (self, 0);
+        self.objects
+            .then(|| Box::new(Objects { store, triples, at }) as _)
     }
 }
 
@@ -804,4 +845,155 @@ fn leaping_finds_the_first_common_subject() {
     found.sort_unstable();
     found.dedup();
     assert_eq!(found, [40, 151, 300]);
+}
+
+/// Patterns that have only one object in common are walked by it where no list
+/// is at hand and none would be cheaper, without a list and a lookup; a few
+/// triples are asked for in a long predicate, not the long one read.
+#[test]
+fn one_shared_object_is_walked_in_its_order() {
+    const SUBJECTS: usize = 6400;
+    let names = ["few", "all", "more", "none"];
+    let (dict, store) = data(SUBJECTS, &names, |p, i| match p {
+        0 if i % 640 == 3 => i % 7..i % 7 + 2,
+        0 => 0..0,
+        1 => i % 5..i % 5 + 3,
+        2 => 2..4 + i % 2,
+        _ => 100..101,
+    });
+    let of = |p: &str| {
+        let id = dict.predicate_id(&format!("<http://ex/{p}>")).unwrap();
+        TripleSource::count_so_by_p(&store, id)
+    };
+    let (few, all, more) = (of("few"), of("all"), of("more"));
+    let both = "?c :all ?a ; :more ?a";
+    let read = Some(20);
+    // What a pair of a list costs, the pattern, whether the triples are walked
+    // by object, and in how many moves at most.
+    let cases: &[(Option<u64>, &str, bool, u64)] = &[
+        (read, both, true, 2 * all + 1),
+        (Some(8), both, true, 2 * all + 1),
+        (Some(7), both, false, 0),
+        (Some(0), both, false, 0),
+        (None, both, false, 0),
+        (read, "?c :few ?a ; :all ?a", true, 2 * few + 1),
+        (read, "?c :all ?a ; :few ?a ; :more ?a", true, 3 * few + 1),
+        // Nothing in common: over after the first look at each.
+        (read, "?c :all ?a ; :none ?a", true, 3),
+        // Not one object that all the patterns share, or something besides.
+        (read, "?c :all ?a ; :more ?b", false, 0),
+        (read, "?c :all ?a ; :more ?a ; :few ?b", false, 0),
+        (read, "?c :all ?a ; :more ?a ; :few :o3", false, 0),
+        (
+            read,
+            "?c :all ?a ; :more ?a OPTIONAL { ?c :few ?b }",
+            false,
+            0,
+        ),
+        (read, "?c :all ?a", false, 0),
+    ];
+    let mut priced = Priced::new(TripleStore::new(), |_| None);
+    priced.store.bulk_load(store.iter_all());
+    priced.objects = true;
+    let counts = "(COUNT(*) AS ?n) (COUNT(?a) AS ?m) (COUNT(DISTINCT ?a) AS ?d) \
+                  (COUNT(DISTINCT ?c) AS ?s) (COUNT(?z) AS ?z0)";
+    for &(pair, pattern, walked, most) in cases {
+        let priced_store = &store;
+        priced.cost = Box::new(move |p| Some(pair? * priced_store.count_so_by_p(p)));
+        let q = format!("SELECT {counts} WHERE {{ {pattern} }}");
+        priced.moves.set(0);
+        let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+        let want = eval(&dict, &store, &q, TopKOptions::NONE).0;
+        assert_eq!(got, want, "{pattern}, {pair:?}");
+        assert_eq!(stats.star_walks, u64::from(walked), "{pattern}, {pair:?}");
+        assert!(
+            priced.moves.get() <= most,
+            "{pattern}: {}",
+            priced.moves.get()
+        );
+        if walked {
+            let (lists, lookups) = (priced.lists.take(), priced.lookups.take());
+            assert!(lists.is_empty() && lookups == 0, "{pattern}: {lists:?}");
+        }
+        priced.lists.take();
+        priced.lookups.take();
+    }
+    // Where only the different objects are counted, the rest of an object's
+    // triples is not looked at.
+    priced.cost = Box::new(|_| Some(LIST_LIMIT));
+    priced.moves.set(0);
+    let q = "SELECT (COUNT(DISTINCT ?a) AS ?d) { ?c :all ?a ; :more ?a }";
+    let (got, stats) = eval(&dict, &priced, q, TopKOptions::ALL);
+    assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);
+    assert_eq!(stats.star_walks, 1);
+    assert!(priced.moves.get() < more / 100, "{}", priced.moves.get());
+}
+
+/// The walk by object stops soon after a cancel, whether the predicates have
+/// triples in common or not.
+#[test]
+fn the_walk_by_object_stops_when_cancelled() {
+    const SUBJECTS: usize = 20_000;
+    let (dict, store) = data(SUBJECTS, &["p", "q", "r"], |p, i| match p {
+        2 => 0..1,
+        p => 0..usize::from(i % 2 == p),
+    });
+    let mut store = Some(store);
+    for star in ["?c :p ?a ; :q ?a", "?c :p ?a ; :r ?a"] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let raise = Arc::clone(&cancel);
+        let mut priced = Priced::new(store.take().unwrap(), |_| Some(LIST_LIMIT));
+        priced.objects = true;
+        priced.on_move = Box::new(move |n| {
+            if n == 10 {
+                raise.store(true, AtomicOrdering::SeqCst);
+            }
+        });
+        let q = parse(&format!("{PREFIX}SELECT (COUNT(*) AS ?n) {{ {star} }}")).unwrap();
+        let ev = Evaluator::new(&dict, &priced).with_cancel(cancel);
+        let r = ev.evaluate(&q);
+        assert!(matches!(r, Err(GStoreError::Cancelled)), "{star}: {r:?}");
+        let moves = priced.moves.get();
+        assert!((10..10 + POLL as u64).contains(&moves), "{star}: {moves}");
+        drop(ev);
+        store = Some(priced.store);
+    }
+}
+
+/// When walking by object is worth it.
+#[test]
+fn a_walk_by_object_is_weighed_against_the_subjects() {
+    let pays = |step: u64, seek: u64, preds: &[(u64, u64)], candidates: Option<u64>| {
+        let preds: Vec<Walked> = preds
+            .iter()
+            .map(|&(triples, list)| Walked {
+                triples,
+                list,
+                step,
+                seek,
+            })
+            .collect();
+        walk_pays(&preds, candidates)
+    };
+    // A step costs as much as a pair of the lists: a tie is a walk, cheaper
+    // lists are read.
+    assert!(pays(8, 64, &[(1000, 8000), (1000, 8000)], None));
+    assert!(!pays(8, 64, &[(1000, 7999), (1000, 8000)], None));
+    assert!(!pays(9, 64, &[(1000, 8000), (1000, 8000)], None));
+    // At hand: one of the two is little help, both are all.
+    assert!(!pays(8, 64, &[(1000, 0), (1000, 8000)], None));
+    assert!(pays(8, 64, &[(1000, 0), (1000, 16_000)], None));
+    assert!(!pays(0, 0, &[(1000, 0), (1000, 0)], None));
+    // A long second one is not read by either: a search for each of the first,
+    // or a lookup, whichever costs less.
+    let long = (1 << 40, 1 << 43);
+    assert!(pays(8, 64, &[(1000, 8000), long], None));
+    assert!(!pays(8, 64, &[(1000, 7999), long], None));
+    assert!(!pays(8, 65, &[(1000, 8000), long], None));
+    // Few known subjects are looked up.
+    assert!(!pays(8, 64, &[(1000, 8000), (1000, 8000)], Some(100)));
+    assert!(pays(8, 64, &[(1000, 8000), (1000, 8000)], Some(125)));
+    // Beyond every number.
+    assert!(pays(8, 64, &[(u64::MAX, u64::MAX); 2], None));
+    assert!(!pays(8, 64, &[], None));
 }

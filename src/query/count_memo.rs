@@ -19,8 +19,8 @@ use std::ops::ControlFlow;
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::{
-    DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
-    TripleVisitor,
+    ByObject, DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
+    TripleSource, TripleVisitor,
 };
 
 use super::candidates::ConstEdge;
@@ -231,6 +231,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         self.inner.subject_runs(pred)
     }
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        self.inner.by_object(pred)
+    }
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         self.inner.object_counts(pred, first_subs)
     }
@@ -265,6 +268,18 @@ mod tests {
 
     /// Subject 1 with this many triples.
     struct OneRun(u32);
+
+    impl ByObject for OneRun {
+        fn step_cost(&self) -> u64 {
+            1
+        }
+        fn seek_cost(&self) -> u64 {
+            1
+        }
+        fn seek(&mut self, from: (u32, u32)) -> Option<(u32, u32)> {
+            (from <= (9, self.0)).then_some((9, self.0))
+        }
+    }
 
     impl SubjectRuns for OneRun {
         fn seek(&mut self, from: u32) -> Option<(u32, u64)> {
@@ -352,6 +367,9 @@ mod tests {
         fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
             Some(Box::new(OneRun(p)))
         }
+        fn by_object(&self, p: u32) -> Option<Box<dyn ByObject + '_>> {
+            Some(Box::new(OneRun(p)))
+        }
         fn object_counts(&self, p: u32, first_subs: bool) -> Option<ObjectCounts> {
             let runs = vec![ObjectRun {
                 obj: 9,
@@ -392,6 +410,7 @@ mod tests {
             assert_eq!(lent, [[(7, 7)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
             assert_eq!(wrapper.subject_runs(3).unwrap().seek(1), Some((1, 3)));
+            assert_eq!(wrapper.by_object(3).unwrap().seek((0, 0)), Some((9, 3)));
             for first_subs in [false, true] {
                 let counts = wrapper.object_counts(3, first_subs);
                 assert_eq!(counts, src.object_counts(3, first_subs));
@@ -419,6 +438,7 @@ mod tests {
         // (The base's list, which is empty but costs 43, and the change.)
         assert_eq!(view.pair_list_cost(3), Some(44));
         assert!(view.subject_runs(3).is_none());
+        assert!(view.by_object(3).is_none());
         let mut lent = Vec::new();
         view.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
         assert_eq!(lent, [[(5, 9)]]);

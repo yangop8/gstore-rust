@@ -300,6 +300,9 @@ pub struct EvalStats {
     pub star_lookups: u64,
     /// The predicates' pair lists those asked the store for.
     pub star_lists: u64,
+    /// Those counted from the triples their predicates share, walked in the
+    /// order of the objects.
+    pub star_walks: u64,
     /// `GROUP BY` evaluations over one triple pattern that read their groups
     /// from an index, without producing a solution. (They cut their order at
     /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does
