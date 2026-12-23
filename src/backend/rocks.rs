@@ -226,9 +226,9 @@
 //! before it reads the rest of the predicate from its sorted POS range (a
 //! predicate of at most 2048 triples is read sorted at once);
 //! `for_each_so_by_p_early`, for a reader that will probably stop, goes on
-//! seeking until that has cost what the list does — unless walks of the
-//! predicate have lately ended in the list more often than not
-//! (`store::list_account`);
+//! seeking until that has cost what the list does, the blocks counted that
+//! it had to read — unless walks of the predicate have lately ended in the
+//! list more often than not (`store::list_account`);
 //! `for_each_triple` walks every predicate's subjects that way, through the
 //! `x|p|s` counter keys in `(p, s)` order, for at most one subject per 256
 //! triples and 64 in all before it reads the rest as `iter_all` does, past
@@ -257,8 +257,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rocksdb::{
-    checkpoint::Checkpoint, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    DBRawIterator, ErrorKind, IngestExternalFileOptions, Options, ReadOptions, WriteBatch, DB,
+    checkpoint::Checkpoint,
+    perf::{PerfContext, PerfMetric},
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBRawIterator, ErrorKind,
+    IngestExternalFileOptions, Options, ReadOptions, WriteBatch, DB,
 };
 
 use crate::error::{GStoreError, Result};
@@ -905,9 +907,15 @@ const PAIR_READ_COST: u64 = 24;
 
 /// What a subject of a lazy walk costs in the same unit: its counter key, and
 /// a seek to its run in SPO. Measured with the blocks in memory, a walk took
-/// two thirds of the time this says; blocks from the device cost it more
-/// than they cost a list.
+/// two thirds of the time this says.
 const WALK_SEEK_COST: u64 = 300;
+
+/// What a block that a walk had to read, as the block cache did not hold it,
+/// costs in seeks: as much as the pairs in a block of the list (some 300 in
+/// 4 KiB). The subjects of a predicate that few have lie far apart in SPO,
+/// so every seek may read a block of its own; a walk within its account then
+/// still reads no more blocks than the list.
+const WALK_BLOCK_SEEKS: u64 = 300 * PAIR_READ_COST / WALK_SEEK_COST;
 
 /// After how many subjects a lazy walk looks at its reader's cancel flag.
 const WALK_POLL: u64 = 1024;
@@ -2852,11 +2860,13 @@ impl TripleSource for RocksStore {
     fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         let card = self.pred_counts(pred).card;
         if self.long_object_runs(pred) {
-            self.walk_then_list(pred, u64::MAX, &|| false, f).0
+            self.walk_then_list(pred, Seeks::of(u64::MAX), &|| false, f)
+                .0
         } else if card <= LAZY_SCAN_MIN {
             visit_pairs(self.so_by_p_scan(pred), f)
         } else {
-            self.walk_then_list(pred, lazy_seeks(card), &|| false, f).0
+            let seeks = Seeks::of(lazy_seeks(card));
+            self.walk_then_list(pred, seeks, &|| false, f).0
         }
     }
 
@@ -2874,7 +2884,7 @@ impl TripleSource for RocksStore {
         } else {
             0
         };
-        self.walk_then_all(seeks, &|| false, f).0
+        self.walk_then_all(Seeks::of(seeks), &|| false, f).0
     }
 
     /// The same walk for as many seeks as the predicate's account allows
@@ -2916,13 +2926,75 @@ impl TripleSource for RocksStore {
 /// How far a lazy walk of subjects' SPO runs
 /// ([`RocksStore::walk_spo_runs`]) went.
 enum SeekWalk {
-    /// The visitor broke.
+    /// The visitor broke, or the scan was cancelled.
     Stopped,
     /// Every subject was walked (or a read error, reported, ended the walk).
     Done,
     /// The seek budget ran out before the next subject; the last triple
     /// visited, if any (the walk stops between two subjects' runs).
     Cut(Option<IdTriple>),
+}
+
+/// What a lazy walk of subjects' SPO runs may still spend, in seeks.
+struct Seeks {
+    left: u64,
+    /// For a walk that pays for the blocks it reads as well
+    /// ([`WALK_BLOCK_SEEKS`]): this thread's counters of RocksDB, and the
+    /// blocks among them that are settled.
+    blocks: Option<(PerfContext, u64)>,
+}
+
+impl Seeks {
+    /// `n` seeks, whatever they read.
+    fn of(n: u64) -> Seeks {
+        Seeks {
+            left: n,
+            blocks: None,
+        }
+    }
+
+    /// Up to `n` seeks, fewer where they read blocks.
+    fn or_blocks(n: u64) -> Seeks {
+        let counters = PerfContext::default();
+        let read = blocks_read(&counters);
+        Seeks {
+            left: n,
+            blocks: Some((counters, read)),
+        }
+    }
+
+    /// Settle what the walk has read, and take a seek; `false`: there is none
+    /// left.
+    fn take(&mut self) -> bool {
+        if let Some((counters, settled)) = &mut self.blocks {
+            let read = blocks_read(counters);
+            let more = read.saturating_sub(*settled);
+            self.left = self
+                .left
+                .saturating_sub(more.saturating_mul(WALK_BLOCK_SEEKS));
+            *settled = read;
+        }
+        let one = self.left > 0;
+        self.left -= u64::from(one);
+        one
+    }
+
+    /// Run the walk's visitor: the blocks it reads are not the walk's.
+    fn visit(&mut self, f: impl FnOnce() -> ControlFlow<()>) -> ControlFlow<()> {
+        let Some((counters, settled)) = &mut self.blocks else {
+            return f();
+        };
+        let before = blocks_read(counters);
+        let flow = f();
+        *settled += blocks_read(counters).saturating_sub(before);
+        flow
+    }
+}
+
+/// How many blocks this thread has read because the block cache did not hold
+/// them.
+fn blocks_read(counters: &PerfContext) -> u64 {
+    counters.metric(PerfMetric::BlockReadCount)
 }
 
 /// The most SPO seeks a lazy `so_by_p` of a predicate with short object
@@ -2970,17 +3042,18 @@ impl RocksStore {
     /// Visit `pred`'s pairs in `(s, o)` order: through its `x|p` subjects for
     /// at most `seeks` seeks, then the rest from its sorted POS range, past
     /// the last pair visited (the walk stops between two subjects' runs).
-    /// With the outcome: the seeks made, and whether the range was read.
+    /// With the outcome: what of `seeks` was spent, and whether the range was
+    /// read.
     fn walk_then_list(
         &self,
         pred: PredId,
-        seeks: u64,
+        mut seeks: Seeks,
         cancelled: &dyn Fn() -> bool,
         f: &mut PairVisitor<'_>,
     ) -> (ControlFlow<()>, u64, bool) {
-        let mut left = seeks;
-        let end = self.walk_so_by_p(pred, &mut left, cancelled, f);
-        let made = seeks - left;
+        let budget = seeks.left;
+        let end = self.walk_so_by_p(pred, &mut seeks, cancelled, f);
+        let made = budget - seeks.left;
         match end {
             SeekWalk::Stopped => (ControlFlow::Break(()), made, false),
             SeekWalk::Done => (ControlFlow::Continue(()), made, false),
@@ -2997,17 +3070,17 @@ impl RocksStore {
     /// `(p, s, o)` order: the rest is what `iter_all` reads.
     fn walk_then_all(
         &self,
-        seeks: u64,
+        mut seeks: Seeks,
         cancelled: &dyn Fn() -> bool,
         f: &mut TripleVisitor<'_>,
     ) -> (ControlFlow<()>, u64, bool) {
         let key = |t: &IdTriple| (t.pred, t.sub, t.obj);
-        let mut left = seeks;
-        let end = match seeks {
+        let budget = seeks.left;
+        let end = match budget {
             0 => SeekWalk::Cut(None),
-            _ => self.walk_spo_runs(&[T_PS], &mut left, cancelled, &mut |t| f(t)),
+            _ => self.walk_spo_runs(&[T_PS], &mut seeks, cancelled, &mut |t| f(t)),
         };
-        let made = seeks - left;
+        let made = budget - seeks.left;
         let last = match end {
             SeekWalk::Stopped => return (ControlFlow::Break(()), made, false),
             SeekWalk::Done => return (ControlFlow::Continue(()), made, false),
@@ -3032,7 +3105,7 @@ impl RocksStore {
         pred: PredId,
         pairs: u64,
         reader: &EarlyReader<'_>,
-        scan: impl FnOnce(u64) -> (ControlFlow<()>, u64, bool),
+        scan: impl FnOnce(Seeks) -> (ControlFlow<()>, u64, bool),
     ) -> ControlFlow<()> {
         let list = PairList {
             pred,
@@ -3044,7 +3117,11 @@ impl RocksStore {
         let accounts = || self.walks.lock().unwrap_or_else(PoisonError::into_inner);
         let mut walk = accounts().walk(epoch, &list, reader.after);
         let least = lazy_seeks(pairs);
-        let (flow, seeks, listed) = scan(least.max(walk.budget / WALK_SEEK_COST));
+        let budget = walk.budget / WALK_SEEK_COST;
+        let (flow, seeks, listed) = scan(match budget > least {
+            true => Seeks::or_blocks(budget),
+            false => Seeks::of(least),
+        });
         walk.spent = seeks.saturating_sub(least) * WALK_SEEK_COST;
         if listed {
             accounts().cut(epoch, &list, &walk);
@@ -3070,7 +3147,7 @@ impl RocksStore {
     fn so_by_p_seek(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
         let mut out = reserved(self.pred_counts(pred).card);
         // No seek budget: every subject is walked.
-        let mut seeks = u64::MAX;
+        let mut seeks = Seeks::of(u64::MAX);
         self.walk_so_by_p(pred, &mut seeks, &|| false, &mut |s, o| {
             out.push((s, o));
             ControlFlow::Continue(())
@@ -3084,7 +3161,7 @@ impl RocksStore {
     fn walk_so_by_p(
         &self,
         pred: PredId,
-        seeks: &mut u64,
+        seeks: &mut Seeks,
         cancelled: &dyn Fn() -> bool,
         f: &mut PairVisitor<'_>,
     ) -> SeekWalk {
@@ -3097,15 +3174,15 @@ impl RocksStore {
     /// start with `prefix` (`[T_PS]`: every predicate's; `x|p`: one
     /// predicate's), in `(p, s, o)` order — the keys ascending, each run's
     /// objects from one SPO seek to `(s, p)` — until `f` breaks or the
-    /// `seeks` budget is spent (one per subject walked; the walk then stops
-    /// before the next subject). One counter iterator and one SPO iterator,
-    /// both leased from the pool (see the module docs), serve the whole
-    /// walk. A read error is reported and ends the walk
+    /// `seeks` budget is spent (one per subject walked, see [`Seeks`]; the walk
+    /// then stops before the next subject). One counter iterator and one SPO
+    /// iterator, both leased from the pool (see the module docs), serve the
+    /// whole walk. A read error is reported and ends the walk
     /// ([`SeekWalk::Done`]).
     fn walk_spo_runs(
         &self,
         prefix: &[u8],
-        seeks: &mut u64,
+        seeks: &mut Seeks,
         cancelled: &dyn Fn() -> bool,
         f: &mut dyn FnMut(IdTriple) -> ControlFlow<()>,
     ) -> SeekWalk {
@@ -3118,14 +3195,15 @@ impl RocksStore {
         let spo_cf = pooled_cf(CF_SPO).expect("SPO scans are pooled");
         let mut spo: Option<Lease<'_>> = None;
         let mut last = None;
+        let mut walked = 0u64;
         let mut end = SeekWalk::Done;
         let res = self.try_scan(CF_STATS, prefix, |k, _| {
-            if *seeks == 0 {
+            if !seeks.take() {
                 end = SeekWalk::Cut(last);
                 return Ok(false);
             }
-            *seeks -= 1;
-            if seeks.is_multiple_of(WALK_POLL) && cancelled() {
+            walked += 1;
+            if walked.is_multiple_of(WALK_POLL) && cancelled() {
                 end = SeekWalk::Stopped;
                 return Ok(false);
             }
@@ -3138,7 +3216,7 @@ impl RocksStore {
                 check_len(CF_SPO, key, KEY3_LEN)?;
                 let t = IdTriple::new(s, pred, de(&key[8..12]));
                 last = Some(t);
-                stopped = f(t).is_break();
+                stopped = seeks.visit(|| f(t)).is_break();
                 Ok(!stopped)
             })
             .map_err(|e| match e {
@@ -4964,10 +5042,11 @@ mod tests {
             cancelled: &|| true,
         };
         store.walks.lock().unwrap().clear(u64::MAX);
-        let (flow, made, listed) = store.walk_then_list(P, 5000, reader.cancelled, &mut |_, _| {
-            seen += 1;
-            ControlFlow::Continue(())
-        });
+        let (flow, made, listed) =
+            store.walk_then_list(P, Seeks::of(5000), reader.cancelled, &mut |_, _| {
+                seen += 1;
+                ControlFlow::Continue(())
+            });
         assert!(flow.is_break() && !listed && made <= WALK_POLL, "{made}");
         assert!(seen <= WALK_POLL);
         // A change of the store starts again.
@@ -4975,6 +5054,74 @@ mod tests {
         assert_eq!(budget(&store), 0);
         assert!(store.insert(IdTriple::new(3, P, 3)));
         assert_eq!(budget(&store), price);
+    }
+
+    /// The subjects of a predicate that few triples have lie far apart: a
+    /// walk pays for the blocks it has to read, so that it reads no more of
+    /// them than the list does; not for the ones its visitor reads.
+    #[test]
+    fn early_scans_pay_for_the_blocks_they_read() {
+        const P: PredId = 5;
+        const N: u32 = 2100;
+        let dir = Dir::new("early_blocks");
+        let open = || {
+            let tuning = RocksTuning {
+                block_cache_bytes: 8 << 20,
+                ..RocksTuning::rocksdb_defaults()
+            };
+            RocksStore::open_with(&dir.0, &tuning).unwrap()
+        };
+        {
+            let mut store = open();
+            let triples = (0..N).flat_map(|s| {
+                let others = (0..60).map(move |o| IdTriple::new(s, 1, (s + o) % 5000));
+                others.chain([IdTriple::new(s, P, s % 7)])
+            });
+            store.bulk_load(triples.collect());
+            store.flush().unwrap();
+        }
+        let counters = PerfContext::default();
+        let reads = |f: &mut dyn FnMut(&RocksStore)| {
+            let store = open();
+            let before = blocks_read(&counters);
+            f(&store);
+            blocks_read(&counters) - before
+        };
+        let list = reads(&mut |store| assert_eq!(store.so_by_p(P).len(), N as usize));
+        let reader = EarlyReader {
+            after: 1,
+            cancelled: &|| false,
+        };
+        let early = reads(&mut |store| {
+            let mut n = 0;
+            let _ = store.for_each_so_by_p_early(P, &reader, &mut |_, _| {
+                n += 1;
+                ControlFlow::Continue(())
+            });
+            assert_eq!(n, N);
+        });
+        assert!(list > 5 && early <= 3 * list, "{early} against {list}");
+        // As many seeks as the account allows, and nothing for the blocks.
+        let budget = u64::from(N) * PAIR_READ_COST / WALK_SEEK_COST;
+        let walk = |store: &RocksStore, seeks: Seeks, visitor_reads: bool| {
+            let (_, made, listed) = store.walk_then_list(P, seeks, &|| false, &mut |s, _| {
+                if visitor_reads {
+                    assert!(!store.ps_by_o(s).is_empty());
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(listed);
+            made
+        };
+        let free = reads(&mut |store| assert_eq!(walk(store, Seeks::of(budget), false), budget));
+        assert!(free > early, "{free} against {early}");
+        reads(&mut |store| {
+            // The walk's own blocks are in the cache the second time.
+            walk(store, Seeks::of(budget), false);
+            let before = blocks_read(&counters);
+            assert_eq!(walk(store, Seeks::or_blocks(budget), true), budget);
+            assert!(blocks_read(&counters) > before, "the visitor's");
+        });
     }
 
     /// The rows of a query (an ASK as one row holding its answer).
