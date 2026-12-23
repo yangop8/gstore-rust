@@ -523,6 +523,28 @@ impl DiskStore {
         Arc::clone(&self.pager)
     }
 
+    /// A read-only view of this store's file (`path`) with a small page cache of
+    /// its own, for a pass over a part of the file beside another thread's: on
+    /// one pager the two would wait for each other's cache lock at every page.
+    /// `None` if the file does not hold this store (it has pages that are not
+    /// committed yet, or the path names another file) or cannot be opened once
+    /// more; the pass can read this store then.
+    pub(crate) fn second_reader(&self, path: &Path) -> Option<DiskStore> {
+        // A pass reads each page once: the cache holds the way to it.
+        const CACHE_PAGES: usize = 256;
+        // Opening a missing file would create it.
+        if self.read_pager().dirty_pages() > 0 || !path.is_file() {
+            return None;
+        }
+        let pager = Pager::open(path, CACHE_PAGES).ok()?;
+        let reader = DiskStore::with_pager(Arc::new(RwLock::new(pager)), true).ok()?;
+        let counts = |ds: &DiskStore| {
+            let terms = (ds.entity_count, ds.literal_count, ds.pred_count);
+            (ds.triple_count, ds.quad_count, terms)
+        };
+        (counts(&reader) == counts(self)).then_some(reader)
+    }
+
     /// Whether this is a read-only view (see
     /// [`from_shared_pager`](Self::from_shared_pager)).
     pub fn is_read_only(&self) -> bool {
@@ -2519,10 +2541,18 @@ impl DiskStore {
     /// identical to having built in memory — allowing the existing query engine
     /// (and VS-tree) to run against a disk-built database.
     pub fn to_memory(&self) -> Result<(Dictionary, TripleStore)> {
-        let dict = self.dictionary()?;
+        Ok((self.dictionary()?, self.default_graph_to_memory()?))
+    }
+
+    /// Reconstruct just the in-memory [`TripleStore`] of the default graph, in
+    /// this store's ids. Like [`dictionary`](Self::dictionary) and
+    /// [`named_to_memory`](Self::named_to_memory) it only reads, under the
+    /// pager's read lock, so the three can run side by side on threads of their
+    /// own (see [`second_reader`](Self::second_reader)).
+    pub(crate) fn default_graph_to_memory(&self) -> Result<TripleStore> {
         let mut store = TripleStore::new();
         store.bulk_load(self.try_iter_spo().map_err(GStoreError::Io)?);
-        Ok((dict, store))
+        Ok(store)
     }
 
     /// Reconstruct just the in-memory [`Dictionary`] (ids in disk order, so they
@@ -4640,6 +4670,42 @@ mod tests {
         assert_eq!(view.triple_count(), 6);
         assert_eq!(TripleSource::num_predicates(&view), 4);
         ds.commit().unwrap();
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_second_reader_reads_the_committed_file_through_its_own_cache() {
+        let path = tmp("second_reader");
+        let content = |ds: &DiskStore| {
+            let (dict, store) = ds.to_memory().unwrap();
+            let bytes = bincode::serialize(&dict).unwrap();
+            (bytes, bincode::serialize(&store).unwrap())
+        };
+        let want = content(&DiskStore::build_str(&path, 64, SMALL).unwrap());
+        let mut ds = DiskStore::open(&path, 64).unwrap();
+        let cached = |ds: &DiskStore| ds.read_pager().cached_pages();
+        let before = cached(&ds);
+        let mut reader = ds.second_reader(&path).unwrap();
+        assert!(content(&reader) == want);
+        assert_eq!(cached(&ds), before);
+        assert!(cached(&reader) > before);
+        assert!(reader.is_read_only());
+        assert!(reader.insert_keys("<a>", "<b>", "<c>", false).is_err());
+        drop(reader);
+        // What is not in the file yet is read from the store itself.
+        assert!(ds.insert_keys("<a>", "<b>", "<c>", false).unwrap());
+        assert!(ds.second_reader(&path).is_none());
+        ds.commit().unwrap();
+        assert_eq!(ds.second_reader(&path).unwrap().triple_count(), 6);
+        // And so is a store whose path names another file by now.
+        let other = tmp("second_reader_other");
+        drop(DiskStore::open(&other, 64).unwrap());
+        assert!(ds.second_reader(&other).is_none());
+        // Nor is a file made where there is none.
+        cleanup(&other);
+        assert!(ds.second_reader(&other).is_none());
+        assert!(!other.exists());
+        drop(ds);
         cleanup(&path);
     }
 
