@@ -186,9 +186,9 @@ type Plan = (Vec<usize>, Option<JoinTree>);
 /// The candidate sets and the plan `prepare_bgp` hands the executors under
 /// `policy` for `tps` in `layout` (`None` when the BGP is empty or
 /// trivial), with the decisions it counted.
-fn prepared_under(
+fn prepared_under<S: TripleSource>(
     d: &Dictionary,
-    store: &TripleStore,
+    store: &S,
     tree: &VsTree,
     tps: &[TriplePattern],
     layout: &VarLayout,
@@ -201,9 +201,9 @@ fn prepared_under(
 /// [`prepared_under`] for a BGP into which FILTER conjuncts with the filter
 /// `estimates` are pushed (`prepare_bgp_est`, as module `filter_push`
 /// calls it).
-fn prepared_est_under(
+fn prepared_est_under<S: TripleSource>(
     d: &Dictionary,
-    store: &TripleStore,
+    store: &S,
     tree: &VsTree,
     tps: &[TriplePattern],
     layout: &VarLayout,
@@ -453,6 +453,13 @@ fn retain_sorted_equals_a_binary_search_filter() {
             .copied()
             .filter(|x| members.binary_search(x).is_ok())
             .collect();
+        // A candidate set of the query's own, and one the store has lent.
+        let lent = Arc::new(set.clone());
+        for mut cands in [Arc::new(set.clone()), Arc::clone(&lent)] {
+            narrow(&mut cands, &members);
+            assert_eq!(*cands, want);
+        }
+        assert_eq!(*lent, set, "the store's is as it was");
         retain_sorted(&mut set, &members);
         assert_eq!(set, want);
     }
@@ -1023,7 +1030,9 @@ fn candidates_from_pass1(
         .iter()
         .map(|tp| ev.compile_pattern(tp, layout))
         .collect();
-    candidates::generate(&plans?, store).remove(&v)
+    candidates::generate(&plans?, store)
+        .remove(&v)
+        .map(Arc::unwrap_or_clone)
 }
 
 /// The greedy planner reads the sets of its nodes: a variable of one
@@ -1362,6 +1371,9 @@ fn a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off() {
     let tmp = TempDir::new("populations");
     let mem = VsTree::build(entries(&store));
     let disk = VsTree::build_disk(tmp.0.join("vstree.kv"), entries(&store)).unwrap();
+    let ds = crate::kvstore::DiskStore::open(tmp.0.join("kvstore.kv"), 64).unwrap();
+    let mut on_disk = crate::kvstore::DiskTriples::new(ds).unwrap();
+    on_disk.insert_many(TripleSource::iter_all(&store)).unwrap();
     let _limit = scoped_seed_limit(10);
     let pat = |s: &str, p: usize, o: PatternTerm| TriplePattern {
         subject: PatternTerm::Var(s.into()),
@@ -1386,8 +1398,16 @@ fn a_disk_seed_above_the_limit_is_listed_where_the_listing_pays_off() {
             if kind == "disk" && disk_lists {
                 assert_eq!((st.listed, st.declined_large), (1, 0), "{what}");
                 assert_eq!(got.0.get(&x), want.0.get(&x), "{what}");
-                assert_eq!(got.0.get(&x).map(Vec::len), Some(20), "{what}");
+                assert_eq!(got.0.get(&x).map(|set| set.len()), Some(20), "{what}");
                 assert_eq!(got.1, want.1, "the plan differs: {what}");
+                // A store on disk lends the set it was listed to the next query.
+                let [first, again] = [(); 2]
+                    .map(|()| prepared_under(&d, &on_disk, tree, tps, &layout, VsPolicy::Auto));
+                assert_eq!((first.1, again.1), (st, st), "{what}");
+                let (first, again) = (first.0.unwrap(), again.0.unwrap());
+                assert_eq!((&first.0, &first.1), (&got.0, &got.1), "{what}");
+                assert_eq!((&again.0, &again.1), (&got.0, &got.1), "{what}");
+                assert!(Arc::ptr_eq(&first.0[&x], &again.0[&x]), "{what}");
             } else {
                 assert_eq!(st.declined_large, 1, "{what}");
                 assert!(!got.0.contains_key(&x), "{what}");

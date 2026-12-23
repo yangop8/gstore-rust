@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 
 mod backend;
 pub(crate) mod list_account;
@@ -398,6 +399,21 @@ pub trait TripleSource {
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         let _ = pred;
         None
+    }
+    /// The entities with every predicate bit of `bits` — a query's seed, see
+    /// [`vs_policy`](crate::query::vs_policy) — which `list` makes from the
+    /// lists of this store, reading about `price` entries of them. Those may
+    /// be whole predicates, so a store that knows when its contents change
+    /// may keep the set, and lend it until then without calling `list`. The
+    /// default calls it.
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        price: u64,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        let _ = (bits, price);
+        Arc::new(list())
     }
     /// The subjects of `pred` with the number of its triples each, from an
     /// index that has just that and can be entered at any subject; `None`

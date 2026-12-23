@@ -446,6 +446,15 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     });
 }
 
+/// [`retain_sorted`] for a candidate set. One the store keeps is left as it
+/// is; the variable gets the members in both as a set of its own.
+fn narrow(set: &mut Arc<Vec<u32>>, members: &[u32]) {
+    match Arc::get_mut(set) {
+        Some(own) => retain_sorted(own, members),
+        None => *set = Arc::new(candidates::sorted_intersect(set, members)),
+    }
+}
+
 /// The cost, in posting-list entries, of testing `members` entities for
 /// `class` by looking each up (`retain_with_classes`): one `po_by_s` of
 /// `out_degree` entries per member for an out-direction class (one covers
@@ -5045,7 +5054,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // non-entity (a literal object) has no entry. An empty
                         // tree filters nothing (as a walk of it).
                         if !vstree.is_empty() {
-                            existing.retain(|&x| is_entity_id(x));
+                            Arc::make_mut(existing).retain(|&x| is_entity_id(x));
                         }
                         vs_policy::count(|s| s.skipped += 1);
                         continue;
@@ -5055,6 +5064,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // every page whose union holds the query: test the
                         // predicate bits against the store instead.
                         if !vstree.is_empty() {
+                            let existing = Arc::make_mut(existing);
                             existing.retain(|&x| is_entity_id(x));
                             self.retain_with_predicate_bits(existing, &residual);
                         }
@@ -5093,9 +5103,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                         if !vstree.can_probe() {
                             // An out-of-core tree: the entities with those
-                            // bits come from the posting lists.
+                            // bits come from the posting lists, or from the
+                            // store that kept them when a query listed them
+                            // before.
                             if !vstree.is_empty() {
-                                let set = self.entities_with_predicate_bits(&sig);
+                                let list = &mut || self.entities_with_predicate_bits(&sig);
+                                let price = self.listing_price(&sig, bound);
+                                let set = self.store.listed_entities(&sig, price, list);
                                 candidates.insert(vidx, set);
                             }
                             vs_policy::count(|s| s.listed += 1);
@@ -5116,7 +5130,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if let Some(existing) = candidates.get_mut(&vidx) {
                 if vstree.can_probe() && existing.len() <= probe_limit {
                     if !vstree.is_empty() {
-                        existing.retain(|&x| vstree.probe(x, &sig));
+                        Arc::make_mut(existing).retain(|&x| vstree.probe(x, &sig));
                     }
                     vs_policy::count(|s| s.probed += 1);
                     continue;
@@ -5134,9 +5148,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 vs.sort_unstable();
                 vs.dedup();
                 match candidates.get_mut(&vidx) {
-                    Some(existing) => retain_sorted(existing, &vs),
+                    Some(existing) => narrow(existing, &vs),
                     None => {
-                        candidates.insert(vidx, vs);
+                        candidates.insert(vidx, Arc::new(vs));
                     }
                 }
             }
@@ -5472,10 +5486,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The store is read through its lazy scans
     /// ([`TripleSource::for_each_triple`] and the other `for_each_*`), so a
     /// caller that stops early (the streaming executor of `ASK`, `EXISTS`,
-    /// `LIMIT`) reads only as far as it went; and the cancel flag is polled
-    /// at every [`SCAN_POLL`]-th triple or candidate looked at, handed out
-    /// or not, so even one unbounded scan stops soon after a cancel
-    /// (`Break`; the caller reports it).
+    /// `LIMIT`) reads only as far as it went — and `wanted` tells the store
+    /// that it may, for a predicate it would read whole before the first
+    /// triple ([`TripleSource::for_each_so_by_p_early`]); and the cancel flag
+    /// is polled at every [`SCAN_POLL`]-th triple or candidate looked at,
+    /// handed out or not, so even one unbounded scan stops soon after a
+    /// cancel (`Break`; the caller reports it).
     pub(super) fn scan_candidates(
         &self,
         binding: &Binding,
@@ -9374,7 +9390,7 @@ fn slot_known(slot: &Slot, binding: &Binding) -> Option<u32> {
 /// The candidate set of a variable slot, if it has one.
 fn slot_candidates<'c>(slot: &Slot, cands: &'c Candidates) -> Option<&'c [u32]> {
     match slot {
-        Slot::Var(v) => cands.get(v).map(Vec::as_slice),
+        Slot::Var(v) => cands.get(v).map(|set| set.as_slice()),
         Slot::Const(_) => None,
     }
 }
@@ -10887,14 +10903,14 @@ mod join_method_tests {
             let mut cands = Candidates::default();
             match round % 3 {
                 0 => {
-                    cands.insert(0, set(20, 400));
+                    cands.insert(0, set(20, 400).into());
                 }
                 1 => {
-                    cands.insert(1, set(15, 500));
+                    cands.insert(1, set(15, 500).into());
                 }
                 _ => {
-                    cands.insert(0, set(30, 400));
-                    cands.insert(1, set(200, 500));
+                    cands.insert(0, set(30, 400).into());
+                    cands.insert(1, set(200, 500).into());
                 }
             }
             let binding = Binding::unbound(2);
@@ -10949,18 +10965,18 @@ mod join_method_tests {
             let mut cands = Candidates::default();
             match round % 4 {
                 0 => {
-                    cands.insert(0, set(12, 450));
+                    cands.insert(0, set(12, 450).into());
                 }
                 1 => {
-                    cands.insert(2, set(9, 450));
+                    cands.insert(2, set(9, 450).into());
                 }
                 2 => {
-                    cands.insert(0, set(30, 450));
-                    cands.insert(2, set(300, 450));
+                    cands.insert(0, set(30, 450).into());
+                    cands.insert(2, set(300, 450).into());
                 }
                 _ => {
                     // Too many candidates to look up: the scan.
-                    cands.insert(0, set(4000, 450));
+                    cands.insert(0, set(4000, 450).into());
                 }
             }
             let binding = Binding::unbound(3);

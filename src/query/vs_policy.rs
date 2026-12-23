@@ -28,7 +28,10 @@
 //!     of predicate `p` in direction `d` iff the entity has an edge in `d`
 //!     whose predicate encodes to that bit, which the store answers exactly
 //!     (looking candidates up or merging posting lists, whichever its exact
-//!     counts make cheaper);
+//!     counts make cheaper). A store that knows when it changes keeps the
+//!     sets listed for it, and lends them to the queries with the same bits
+//!     ([`TripleSource::listed_entities`](crate::store::TripleSource::listed_entities));
+//!     that is a *listed* seed as well: the same set, wherever it comes from;
 //!   - a variable without a set is not seeded at all — by either kind of
 //!     tree — where the seed cannot pay off:
 //!     - *declined (single)*: the plan cannot read the variable's set: it
@@ -299,8 +302,9 @@ pub struct VsStats {
     pub skipped: u64,
     /// Candidate set tested against the store (out-of-core tree).
     pub store_checked: u64,
-    /// First set taken from the store's posting lists (out-of-core tree;
-    /// above [`SEED_LIMIT`] only where the listing pays off, see the
+    /// First set taken from the store's posting lists, or lent by the store
+    /// that kept it since a query took it from them (out-of-core tree; above
+    /// [`SEED_LIMIT`] only where the listing pays off, see the
     /// [module docs](self)).
     pub listed: u64,
     /// Candidate set probed entry by entry in an in-memory tree.

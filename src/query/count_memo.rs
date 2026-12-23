@@ -15,9 +15,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 use crate::store::{
     DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
     TripleSource, TripleVisitor,
@@ -243,6 +245,14 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         self.inner.pair_list_cost(pred)
     }
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        price: u64,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        self.inner.listed_entities(bits, price, list)
+    }
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         self.inner.subject_runs(pred)
     }
@@ -364,6 +374,14 @@ mod tests {
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
+        fn listed_entities(
+            &self,
+            _: &Signature,
+            price: u64,
+            _: &mut dyn FnMut() -> Vec<u32>,
+        ) -> Arc<Vec<u32>> {
+            Arc::new(vec![price as u32])
+        }
         fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
             Some(Box::new(OneRun(p)))
         }
@@ -421,6 +439,8 @@ mod tests {
             wrapper.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
             assert_eq!(lent, [[(7, 7)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
+            let list = &mut || vec![1];
+            assert_eq!(*wrapper.listed_entities(&Signature::new(), 99, list), [99]);
             assert_eq!(wrapper.subject_runs(3).unwrap().seek(1), Some((1, 3)));
             for first_subs in [false, true] {
                 let counts = wrapper.object_counts(3, first_subs);
@@ -448,11 +468,16 @@ mod tests {
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();
         check(&OverlayView::new(&src, &overlay));
-        // Changes to another predicate change nothing; changes to this one
-        // are counted in, so the base's answers no longer do.
+        // Changes to another predicate change nothing (but the entities with
+        // some edges, listed anew); changes to this one are counted in, so
+        // the base's answers no longer do.
         overlay.insert(&src, IdTriple::new(5, 1, 9));
         let view = OverlayView::new(&src, &overlay);
         assert!(view.object_counts(3, false).is_some());
+        assert_eq!(
+            *view.listed_entities(&Signature::new(), 99, &mut || vec![1]),
+            [1]
+        );
         overlay.insert(&src, IdTriple::new(5, 3, 9));
         let view = OverlayView::new(&src, &overlay);
         assert_eq!(view.object_counts(3, false), None);

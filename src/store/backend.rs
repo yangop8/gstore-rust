@@ -5,9 +5,11 @@
 //! of a Stream-mode database, and RocksDB (feature `rocksdb`).
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 
 use super::{
     DistinctStat, EarlyReader, IdVisitor, MutableStore, ObjectCounts, PairListVisitor, PairVisitor,
@@ -236,6 +238,14 @@ impl TripleSource for Backend {
     }
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
+    }
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        price: u64,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        backend_dispatch!(self, s, TripleSource::listed_entities(s, bits, price, list))
     }
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         backend_dispatch!(self, s, TripleSource::subject_runs(s, pred))

@@ -50,10 +50,11 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 
 use super::{
     read_scope, DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor,
@@ -1124,6 +1125,19 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
                 .saturating_add(self.removed().count_so_by_p(pred))
                 .saturating_add(self.added().count_so_by_p(pred)),
         )
+    }
+
+    /// The base's while there are no changes.
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        price: u64,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        if self.overlay.is_empty() {
+            return self.base.listed_entities(bits, price, list);
+        }
+        Arc::new(list())
     }
 
     /// The base's for a predicate no change concerns; none for another one.

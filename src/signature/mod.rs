@@ -124,7 +124,7 @@ const PRED_OUT_MASK: [u64; LIMBS] = range_mask(
 pub(crate) const SIG_BYTES: usize = LIMBS * 8;
 
 /// A fixed-width bit signature (gStore `EntityBitSet`).
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Signature {
     bits: [u64; LIMBS],
 }

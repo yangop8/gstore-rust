@@ -70,8 +70,9 @@ use crate::dict::{DiskTermSource, Space, TermId};
 use crate::error::{GStoreError, Result};
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 use crate::store::list_account::{ListAccounts, Walk};
-use crate::store::read_scope::note_read_error;
+use crate::store::read_scope::{note_read_error, ReadScope};
 use crate::store::{
     visit_ids, visit_pairs, DistinctStat, EarlyReader, IdVisitor, MutableStore, ObjectCounts,
     Overlay, OverlayChanges, OverlayView, PairListVisitor, PairVisitor, TripleSource,
@@ -80,7 +81,7 @@ use crate::store::{
 
 use super::list_cache::{pair_list, CachedList, ListCache, ListKey, Listed, LIST_CACHE_MIN_LEN};
 use super::pager::{FailureFlag, Pager};
-use super::store::{DiskStore, WalkEnd, TRIPLE_PASS};
+use super::store::{DiskStore, WalkEnd, ENTRY_READ_COST, PAIR_READ_COST, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -1397,10 +1398,27 @@ impl DiskTriples {
         }
         let list = read();
         if list.len() >= LIST_CACHE_MIN_LEN {
-            self.list_cache()
-                .put(epoch, key, CachedList::Ids(Arc::from(list.as_slice())));
+            let cost = self.reading_cost(key, list.len());
+            self.list_cache().put(
+                epoch,
+                key,
+                CachedList::Ids(Arc::from(list.as_slice())),
+                cost,
+            );
         }
         Listed::Read(list)
+    }
+
+    /// What reading the posting list of `key`, `len` long, takes: a range of
+    /// an index, or a predicate from it, sorted unless its objects are wanted
+    /// (in the unit of [`PAIR_READ_COST`]).
+    fn reading_cost(&self, key: ListKey, len: usize) -> u64 {
+        let pairs = |p| self.store.pred_num(p) as u64;
+        match key {
+            ListKey::SoByP(p) | ListKey::SubsByP(p) => pairs(p) * PAIR_READ_COST,
+            ListKey::ObjsByP(p) => pairs(p) * ENTRY_READ_COST,
+            _ => len as u64 * ENTRY_READ_COST,
+        }
     }
 
     /// A pair list of the committed store (see [`cached_ids`](Self::cached_ids)).
@@ -1427,8 +1445,13 @@ impl DiskTriples {
         }
         let list = read();
         if list.len() >= LIST_CACHE_MIN_LEN {
-            self.list_cache()
-                .put(epoch, key, CachedList::Pairs(Arc::from(list.as_slice())));
+            let cost = self.reading_cost(key, list.len());
+            self.list_cache().put(
+                epoch,
+                key,
+                CachedList::Pairs(Arc::from(list.as_slice())),
+                cost,
+            );
         }
         Listed::Read(list)
     }
@@ -1738,6 +1761,39 @@ impl TripleSource for DiskTriples {
         let (epoch, pairs) = (self.epoch(), base.count_so_by_p(pred));
         Some(self.list_cache().price(epoch, pred, pairs))
     }
+    /// Kept in the `ListCache` — also a set of few entities, or of none, for
+    /// it takes the lists of whole predicates to find that out — unless a
+    /// transaction holds changes, or a read failed.
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        price: u64,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        if !self.readable() || self.overlay().is_some() {
+            return Arc::new(list());
+        }
+        let (epoch, key) = (self.epoch(), ListKey::Entities(*bits));
+        let hit = self.list_cache().get(epoch, key);
+        if let Some(CachedList::Set(hit)) = hit {
+            return hit;
+        }
+        let scope = ReadScope::enter();
+        let mut set = list();
+        let failed = scope.take_error();
+        drop(scope);
+        set.shrink_to_fit();
+        let set = Arc::new(set);
+        match failed {
+            Some(e) => note_read_error(e),
+            None => {
+                let kept = CachedList::Set(Arc::clone(&set));
+                let cost = price.saturating_mul(PAIR_READ_COST);
+                self.list_cache().put(epoch, key, kept, cost);
+            }
+        }
+        set
+    }
     /// Read from the POS leaves each time: the pair list, sorted by subject,
     /// would not be cheaper to count, and it would push other lists out of
     /// the `ListCache`.
@@ -1894,7 +1950,6 @@ fn disk_triples_are_send_and_sync() {
 #[cfg(test)]
 mod tests {
     use super::super::list_cache::{LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD};
-    use super::super::store::PAIR_READ_COST;
     use super::*;
     use crate::store::list_account::PAIR_READ_AGAIN_COST;
     use crate::store::read_scope::ReadScope;
@@ -2207,6 +2262,66 @@ mod tests {
         assert!(all > 130, "{all} pages");
     }
 
+    /// The entities with some predicate bits are listed once until the store
+    /// changes, also when there are none; not while a transaction holds
+    /// changes, and not kept when a read failed.
+    #[test]
+    fn entities_with_the_same_bits_are_listed_once() {
+        use crate::signature::EdgeDir;
+        let p = tmp("entities");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 5);
+        let bits = |p: u32| {
+            let mut bits = Signature::new();
+            bits.encode_query_edge(Some(p), None, EdgeDir::Out);
+            bits
+        };
+        let made = std::cell::Cell::new(0);
+        let ask = |dt: &DiskTriples, p: u32, ids: &[u32]| {
+            made.set(0);
+            let set = dt.listed_entities(&bits(p), 7, &mut || {
+                made.set(made.get() + 1);
+                ids.to_vec()
+            });
+            (set, made.get())
+        };
+        let (first, n) = ask(&dt, 1, &[3, 4]);
+        assert_eq!((first.as_slice(), n), (&[3, 4][..], 1));
+        let (again, n) = ask(&dt, 1, &[]);
+        assert_eq!(n, 0);
+        assert!(Arc::ptr_eq(&first, &again), "lent, not copied");
+        // Whoever narrows a set that was lent narrows a copy.
+        let mut narrowed = again;
+        Arc::make_mut(&mut narrowed).clear();
+        assert_eq!(ask(&dt, 1, &[]), (first, 0));
+        // Other bits; and an empty set is kept, too.
+        assert_eq!(ask(&dt, 2, &[]), (Arc::new(vec![]), 1));
+        assert_eq!(ask(&dt, 2, &[9]), (Arc::new(vec![]), 0));
+        // The changes of a transaction, and what it leaves behind.
+        dt.begin().unwrap();
+        assert_eq!(ask(&dt, 2, &[9]).1, 0, "no changes yet");
+        assert!(dt.insert_triple(IdTriple::new(0, 2, 1)).unwrap());
+        for _ in 0..2 {
+            assert_eq!(ask(&dt, 2, &[900]), (Arc::new(vec![900]), 1));
+        }
+        dt.rollback();
+        assert_eq!(ask(&dt, 2, &[9]), (Arc::new(vec![]), 0));
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(0, 2, 1)).unwrap());
+        dt.commit().unwrap();
+        assert_eq!(ask(&dt, 2, &[900]), (Arc::new(vec![900]), 1));
+        assert_eq!(ask(&dt, 2, &[]), (Arc::new(vec![900]), 0));
+        // A set made while a read failed is neither kept nor unreported.
+        let scope = ReadScope::enter();
+        let set = dt.listed_entities(&bits(3), 7, &mut || {
+            note_read_error("no such page");
+            vec![1]
+        });
+        assert_eq!(set.as_slice(), [1]);
+        assert_eq!(scope.take_error().as_deref(), Some("no such page"));
+        assert_eq!(ask(&dt, 3, &[1, 2]), (Arc::new(vec![1, 2]), 1));
+    }
+
     /// A list costs what reading it takes the first time it is asked for, and
     /// less when it is asked for again and would be kept; nothing while it is
     /// held; and all of it again when it had to make room for another, or is
@@ -2229,7 +2344,8 @@ mod tests {
         // A longer one drops it: that it is asked for again says little now.
         let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
         let long = CachedList::Pairs(vec![(0, 0); longest].into());
-        dt.list_cache().put(dt.epoch(), ListKey::SoByP(9), long);
+        dt.list_cache()
+            .put(dt.epoch(), ListKey::SoByP(9), long, u64::MAX);
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
         dt.with_so_by_p(1, &mut |_| ());
         assert_eq!(cost(&dt), Some(0));
