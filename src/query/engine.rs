@@ -209,7 +209,7 @@ use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::{self, note_read_error};
-use crate::store::{IdVisitor, TripleSource, TripleStore};
+use crate::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
 
 use super::candidates::{self, Candidates, MergeCursor};
 use super::count_memo::CountMemo;
@@ -5541,7 +5541,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
         if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
-            return self.scan_triples(binding, plan, &mut |s, p, o| {
+            return self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
                 if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
                     f(s, p, o)?;
@@ -5698,7 +5698,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 let mut subjects = s_cands.map(MergeCursor::new);
                 let mut past_last = false;
-                let flow = self.store.for_each_so_by_p(p, &mut |s, o| {
+                let flow = self.scan_predicate(p, wanted, &mut |s, o| {
                     step()?;
                     match subjects.as_mut().map_or(Some(true), |c| c.seek(s)) {
                         Some(true) if in_candidates(o_cands, o) => f(s, p, o)?,
@@ -5749,7 +5749,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                     }
                 } else {
-                    return self.store.for_each_triple(&mut |t| {
+                    return self.scan_store(wanted, &mut |t| {
                         step()?;
                         if in_candidates(s_cands, t.sub) && in_candidates(o_cands, t.obj) {
                             f(t.sub, t.pred, t.obj)?;
@@ -5764,7 +5764,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 DONE
             }
-            _ => self.scan_triples(binding, plan, &mut |s, p, o| {
+            _ => self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
                 if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
                     f(s, p, o)?;
@@ -5780,7 +5780,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// (The executors read them lazily: [`scan_triples`](Self::scan_triples).)
     fn candidate_triples(&self, binding: &Binding, plan: &PatPlan) -> Vec<(u32, PredId, u32)> {
         let mut out = Vec::new();
-        let _ = self.scan_triples(binding, plan, &mut |s, p, o| {
+        let _ = self.scan_triples(binding, plan, None, &mut |s, p, o| {
             out.push((s, p, o));
             ControlFlow::Continue(())
         });
@@ -5789,11 +5789,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// [`candidate_triples`](Self::candidate_triples), handed to `f` one at a
     /// time from the tightest index's lazy scan until it breaks (`Break`
-    /// then).
+    /// then). `wanted`: after how many solutions the caller may stop (see the
+    /// field).
     fn scan_triples(
         &self,
         binding: &Binding,
         plan: &PatPlan,
+        wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let ks = slot_known(&plan.s, binding);
@@ -5818,10 +5820,36 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             (None, Some(p), Some(o)) => self.store.for_each_s_by_po(p, o, &mut |s| f(s, p, o)),
             (Some(s), None, None) => self.store.for_each_po_by_s(s, &mut |p, o| f(s, p, o)),
-            (None, Some(p), None) => self.store.for_each_so_by_p(p, &mut |s, o| f(s, p, o)),
+            (None, Some(p), None) => self.scan_predicate(p, wanted, &mut |s, o| f(s, p, o)),
             (None, None, Some(o)) => self.store.for_each_ps_by_o(o, &mut |p, s| f(s, p, o)),
-            (None, None, None) => self.store.for_each_triple(&mut |t| f(t.sub, t.pred, t.obj)),
+            (None, None, None) => self.scan_store(wanted, &mut |t| f(t.sub, t.pred, t.obj)),
         }
+    }
+
+    /// The pairs of predicate `p`: as a store hands them out that expects its
+    /// reader to stop early, if `wanted` says that it may.
+    fn scan_predicate(
+        &self,
+        p: PredId,
+        wanted: Option<usize>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let Some(after) = wanted else {
+            return self.store.for_each_so_by_p(p, f);
+        };
+        let cancelled = &|| self.cancelled();
+        let reader = EarlyReader { after, cancelled };
+        self.store.for_each_so_by_p_early(p, &reader, f)
+    }
+
+    /// [`scan_predicate`](Self::scan_predicate) for every triple.
+    fn scan_store(&self, wanted: Option<usize>, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        let Some(after) = wanted else {
+            return self.store.for_each_triple(f);
+        };
+        let cancelled = &|| self.cancelled();
+        let reader = EarlyReader { after, cancelled };
+        self.store.for_each_triple_early(&reader, f)
     }
 
     // ---- value resolution -------------------------------------------------

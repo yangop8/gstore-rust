@@ -56,8 +56,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
 use super::{
-    read_scope, DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
-    TripleSource, TripleStore, TripleVisitor,
+    read_scope, DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor,
+    SubjectRuns, TripleSource, TripleStore, TripleVisitor,
 };
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
@@ -211,6 +211,41 @@ impl Overlay {
     #[inline]
     pub fn may_touch_predicate(&self, p: PredId) -> bool {
         self.predicates.may_contain(p)
+    }
+
+    /// Visit the `(s, o)` pairs of `pred` as seen through the overlay, in
+    /// order, where `base` visits the base's: the changes are merged in as
+    /// it goes, and it stops when `f` breaks.
+    pub(crate) fn visit_so_by_p(
+        &self,
+        pred: PredId,
+        base: impl FnOnce(&mut PairVisitor<'_>) -> ControlFlow<()>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.may_touch_predicate(pred) {
+            return base(f);
+        }
+        merge_visit_pairs(
+            base,
+            self.removed.so_by_p(pred),
+            self.added.so_by_p(pred),
+            f,
+        )
+    }
+
+    /// [`visit_so_by_p`](Self::visit_so_by_p) for every triple, in
+    /// `(p, s, o)` order.
+    pub(crate) fn visit_all(
+        &self,
+        base: impl FnOnce(&mut TripleVisitor<'_>) -> ControlFlow<()>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if self.is_empty() {
+            return base(f);
+        }
+        let removed: Vec<IdTriple> = self.removed.iter_all().collect();
+        let added: Vec<IdTriple> = self.added.iter_all().collect();
+        merge_visit(base, &removed, &added, |t| (t.pred, t.sub, t.obj), f)
     }
 
     /// Insert `t` as seen through the overlay over `base`. Returns `true`
@@ -961,30 +996,32 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
     }
 
     fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
-        if !self.overlay.may_touch_predicate(pred) {
-            return self.base.for_each_so_by_p(pred, f);
-        }
-        merge_visit_pairs(
-            |g| self.base.for_each_so_by_p(pred, g),
-            self.removed().so_by_p(pred),
-            self.added().so_by_p(pred),
-            f,
-        )
+        self.overlay
+            .visit_so_by_p(pred, |g| self.base.for_each_so_by_p(pred, g), f)
     }
 
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
-        if self.plain() {
-            return self.base.for_each_triple(f);
-        }
-        let removed: Vec<IdTriple> = self.removed().iter_all().collect();
-        let added: Vec<IdTriple> = self.added().iter_all().collect();
-        merge_visit(
-            |g| self.base.for_each_triple(g),
-            &removed,
-            &added,
-            |t| (t.pred, t.sub, t.obj),
-            f,
-        )
+        self.overlay.visit_all(|g| self.base.for_each_triple(g), f)
+    }
+
+    // (The base's early scan, the changes merged into it as it goes.)
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let base = |g: &mut PairVisitor<'_>| self.base.for_each_so_by_p_early(pred, reader, g);
+        self.overlay.visit_so_by_p(pred, base, f)
+    }
+
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let base = |g: &mut TripleVisitor<'_>| self.base.for_each_triple_early(reader, g);
+        self.overlay.visit_all(base, f)
     }
 
     // ---- C1: exact arithmetic, probes over the touched keys only ---------

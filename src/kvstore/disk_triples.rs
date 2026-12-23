@@ -58,8 +58,6 @@
 //! the same database gets an error instead of waiting for itself.
 
 use std::cell::RefCell;
-use std::collections::hash_map::{Entry, HashMap};
-use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -72,14 +70,17 @@ use crate::dict::{DiskTermSource, Space, TermId};
 use crate::error::{GStoreError, Result};
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::store::list_account::{ListAccounts, Walk};
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_ids, visit_pairs, DistinctStat, IdVisitor, MutableStore, ObjectCounts, Overlay,
-    OverlayChanges, OverlayView, PairListVisitor, PairVisitor, TripleSource, TripleVisitor,
+    visit_ids, visit_pairs, DistinctStat, EarlyReader, IdVisitor, MutableStore, ObjectCounts,
+    Overlay, OverlayChanges, OverlayView, PairListVisitor, PairVisitor, TripleSource,
+    TripleVisitor,
 };
 
+use super::list_cache::{pair_list, CachedList, ListCache, ListKey, Listed, LIST_CACHE_MIN_LEN};
 use super::pager::{FailureFlag, Pager};
-use super::store::{DiskStore, PAIR_READ_COST, TRIPLE_PASS};
+use super::store::{DiskStore, WalkEnd, TRIPLE_PASS};
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -263,6 +264,103 @@ impl TripleSource for DiskSource<'_> {
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         or_report_flow(self.store.try_for_each_triple(f))
     }
+    /// Nothing is remembered from one scan to the next here, so each may walk
+    /// for as much as the list costs.
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let list = pair_list(pred, self.count_so_by_p(pred));
+        let mut walk = ListAccounts::default().walk(0, &list, reader.after);
+        match walk_pairs(self.store, pred, &mut walk, reader, f) {
+            WalkEnd::Stopped => ControlFlow::Break(()),
+            WalkEnd::Done => ControlFlow::Continue(()),
+            WalkEnd::Cut(last) => visit_after(&self.so_by_p(pred), last, f),
+        }
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let mut early = true;
+        scan_passes(self.store, f, |p, f| {
+            let walks = early && self.store.pred_num(p) > TRIPLE_PASS;
+            walks.then(|| {
+                early = false;
+                self.for_each_so_by_p_early(p, reader, &mut |s, o| f(IdTriple::new(s, p, o)))
+            })
+        })
+    }
+}
+
+/// Make the `walk` over the pairs of `pred` in `store`
+/// ([`DiskStore::try_walk_so_by_p`]), reporting a read error.
+fn walk_pairs(
+    store: &DiskStore,
+    pred: PredId,
+    walk: &mut Walk,
+    reader: &EarlyReader<'_>,
+    f: &mut PairVisitor<'_>,
+) -> WalkEnd {
+    let end = store.try_walk_so_by_p(pred, walk, reader.cancelled, f);
+    end.unwrap_or_else(|e| {
+        report(e);
+        WalkEnd::Done
+    })
+}
+
+/// Visit the ascending `pairs` behind `last`, all of them if there is none.
+fn visit_after(
+    pairs: &[(u32, u32)],
+    last: Option<(u32, u32)>,
+    f: &mut PairVisitor<'_>,
+) -> ControlFlow<()> {
+    let from = last.map_or(0, |last| pairs.partition_point(|&x| x <= last));
+    visit_pairs(pairs[from..].iter().copied(), f)
+}
+
+/// Every triple of `store` in `(p, s, o)` order, a pass at a time as
+/// [`DiskStore::try_for_each_triple`] reads them — one predicate, or a run of
+/// small ones. `own` is given the predicate that starts a pass, and visits
+/// its triples alone if it has a better way.
+fn scan_passes(
+    store: &DiskStore,
+    f: &mut TripleVisitor<'_>,
+    mut own: impl FnMut(PredId, &mut TripleVisitor<'_>) -> Option<ControlFlow<()>>,
+) -> ControlFlow<()> {
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let p = match store.try_next_predicate(start) {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(e) => {
+                report(e);
+                break;
+            }
+        };
+        if let Some(flow) = own(p, f) {
+            flow?;
+            from = p.checked_add(1);
+            continue;
+        }
+        let (pass, next) = match store.try_triple_pass(p, TRIPLE_PASS) {
+            Ok(pass) => pass,
+            Err(e) => {
+                report(e);
+                break;
+            }
+        };
+        for (q, pairs) in pass {
+            for (s, o) in pairs {
+                f(IdTriple::new(s, q, o))?;
+            }
+        }
+        from = next;
+    }
+    ControlFlow::Continue(())
 }
 
 /// The outcome of a lazy scan; a read error is reported and ends the scan
@@ -273,164 +371,6 @@ fn or_report_flow(r: io::Result<ControlFlow<()>>) -> ControlFlow<()> {
         report(e);
         ControlFlow::Continue(())
     })
-}
-
-// ---- long posting lists --------------------------------------------------------
-
-/// Lists with at least this many entries are kept in the [`ListCache`].
-const LIST_CACHE_MIN_LEN: usize = 2048;
-// A full scan's pass holds a cacheable list only as its first predicate,
-// where `for_each_committed_triple` looks the list up.
-const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
-
-/// The byte budget of the [`ListCache`] (entries are charged 4 or 8 bytes
-/// each, plus [`LIST_ENTRY_OVERHEAD`]).
-const LIST_CACHE_BYTES: usize = 32 << 20;
-
-/// What a pair of a list costs, in place of [`PAIR_READ_COST`], when a query
-/// has asked for the list before and the [`ListCache`] would keep it: a list
-/// wanted twice is probably wanted again, and then costs nothing. Only until
-/// it has been there once: a list that was dropped since, for others in use,
-/// would be read again and again at this price.
-const PAIR_READ_AGAIN_COST: u64 = 8;
-const _: () = assert!(PAIR_READ_AGAIN_COST < PAIR_READ_COST);
-
-/// Bytes charged per cached list on top of its entries.
-const LIST_ENTRY_OVERHEAD: usize = 64;
-
-/// Which long posting list a [`ListCache`] entry holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ListKey {
-    SByPo(PredId, EntityLiteralId),
-    PsByO(EntityLiteralId),
-    SoByP(PredId),
-    SubsByP(PredId),
-    ObjsByP(PredId),
-}
-
-/// A cached posting list.
-#[derive(Clone)]
-enum CachedList {
-    Ids(Arc<[u32]>),
-    Pairs(Arc<[(u32, u32)]>),
-}
-
-impl CachedList {
-    fn bytes(&self) -> usize {
-        LIST_ENTRY_OVERHEAD
-            + match self {
-                CachedList::Ids(v) => v.len() * 4,
-                CachedList::Pairs(v) => v.len() * 8,
-            }
-    }
-}
-
-/// A posting list lent by the [`ListCache`] or just read from the store.
-enum Listed<T> {
-    Cached(Arc<[T]>),
-    Read(Vec<T>),
-}
-
-impl<T: Copy> Listed<T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Listed::Cached(list) => list,
-            Listed::Read(list) => list,
-        }
-    }
-
-    fn into_vec(self) -> Vec<T> {
-        match self {
-            Listed::Cached(list) => list.to_vec(),
-            Listed::Read(list) => list,
-        }
-    }
-}
-
-/// The long posting lists of the committed store (a class's members, a
-/// predicate's pairs), decoded once from their B+ tree leaves and kept until
-/// the store changes: the epoch they were read at is checked on every
-/// lookup, and a write moves it. Bounded by [`LIST_CACHE_BYTES`] (the oldest
-/// entries go first); lists shorter than [`LIST_CACHE_MIN_LEN`] are never
-/// cached (a point read of them is cheap). An answer from the cache is the
-/// very list the decode gave, so results and their order do not change.
-#[derive(Default)]
-struct ListCache {
-    epoch: u64,
-    bytes: usize,
-    order: VecDeque<ListKey>,
-    lists: HashMap<ListKey, CachedList>,
-    /// The predicates whose pair list was asked for ([`price`](Self::price))
-    /// or was here since the store changed; whether it was here.
-    asked: HashMap<PredId, bool>,
-}
-
-impl ListCache {
-    /// The cached list of `key` at `epoch` (emptying a cache of an older one).
-    fn get(&mut self, epoch: u64, key: ListKey) -> Option<CachedList> {
-        if self.epoch != epoch {
-            self.clear(epoch);
-            return None;
-        }
-        self.lists.get(&key).cloned()
-    }
-
-    fn put(&mut self, epoch: u64, key: ListKey, list: CachedList) {
-        if self.epoch != epoch {
-            self.clear(epoch);
-        }
-        let cost = list.bytes();
-        if cost > LIST_CACHE_BYTES || self.lists.contains_key(&key) {
-            return;
-        }
-        while self.bytes + cost > LIST_CACHE_BYTES {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(gone) = self.lists.remove(&old) {
-                self.bytes -= gone.bytes();
-            }
-        }
-        if let ListKey::SoByP(pred) = key {
-            self.asked.insert(pred, true);
-        }
-        self.bytes += cost;
-        self.order.push_back(key);
-        self.lists.insert(key, list);
-    }
-
-    /// What the pair list of `pred`, `pairs` long, costs a reader at `epoch`
-    /// that could do without it ([`TripleSource::pair_list_cost`]): nothing
-    /// when it is here; what reading it takes the first time it is asked for
-    /// since the store changed; less from then on if it would be kept; and
-    /// the full price again if it was kept, and dropped.
-    fn price(&mut self, epoch: u64, pred: PredId, pairs: u64) -> u64 {
-        if self.epoch != epoch {
-            self.clear(epoch);
-        }
-        if self.lists.contains_key(&ListKey::SoByP(pred)) {
-            return 0;
-        }
-        let again = match self.asked.entry(pred) {
-            Entry::Occupied(was_here) => !was_here.get(),
-            Entry::Vacant(first) => *first.insert(false),
-        };
-        let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
-        let fits = (LIST_CACHE_MIN_LEN as u64..=longest as u64).contains(&pairs);
-        pairs.saturating_mul(if again && fits {
-            PAIR_READ_AGAIN_COST
-        } else {
-            PAIR_READ_COST
-        })
-    }
-
-    fn clear(&mut self, epoch: u64) {
-        self.epoch = epoch;
-        self.bytes = 0;
-        self.order.clear();
-        self.lists.clear();
-        self.asked.clear();
-    }
 }
 
 // ---- the writer gate -----------------------------------------------------------
@@ -1493,52 +1433,81 @@ impl DiskTriples {
         Listed::Read(list)
     }
 
-    /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
-    /// store, a pass at a time as
-    /// [`DiskStore::try_for_each_triple`] reads it — one predicate, or a run
-    /// of small ones — except that a pass's first predicate (found by a POS
-    /// seek) is visited from the [`ListCache`] when it holds the predicate's
-    /// pairs: a list long enough to be cached starts a pass of its own (its
-    /// statistics permitting). What a pass reads is not cached: a full scan
-    /// would push the lists queries reuse out of the cache, and `iter_all`,
-    /// the list it visits, never used the cache either.
-    fn for_each_committed_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+    /// The pairs of `pred` in the committed store for a reader that may stop
+    /// early. The list, where the [`ListCache`] holds it. Else a walk from
+    /// subject to subject, as far as the predicate's
+    /// [account](crate::store::list_account) allows, then the list — read,
+    /// and kept if it is long — from where the walk stopped.
+    fn for_each_committed_pair(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
         let epoch = self.epoch();
-        let mut from = Some(0);
-        while let Some(start) = from {
-            let p = match self.store.try_next_predicate(start) {
-                Ok(Some(p)) => p,
-                Ok(None) => break,
-                Err(e) => {
-                    report(e);
-                    break;
-                }
-            };
+        let list = pair_list(pred, self.store.pred_num(pred) as u64);
+        // (The cache's guard is released before the visitor runs.)
+        let (hit, mut walk) = {
+            let mut cache = self.list_cache();
+            let hit = cache.get(epoch, ListKey::SoByP(pred));
+            (hit, cache.accounts().walk(epoch, &list, reader.after))
+        };
+        if let Some(CachedList::Pairs(hit)) = hit {
+            return visit_pairs(hit.iter().copied(), f);
+        }
+        let last = match walk_pairs(&self.store, pred, &mut walk, reader, f) {
+            WalkEnd::Cut(last) => last,
+            ended => {
+                self.list_cache().accounts().ended(epoch, &list, &walk);
+                return match ended {
+                    WalkEnd::Stopped => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                };
+            }
+        };
+        self.list_cache().accounts().cut(epoch, &list, &walk);
+        let pairs = self.listed_pairs(ListKey::SoByP(pred), || {
+            DiskSource::new(&self.store).so_by_p(pred)
+        });
+        let pairs = pairs.as_slice();
+        if let (false, Some(first)) = (list.kept, pairs.first()) {
+            let mut cache = self.list_cache();
+            cache.accounts().read(epoch, pred, first.0, false);
+        }
+        visit_after(pairs, last, f)
+    }
+
+    /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
+    /// store, a pass at a time ([`scan_passes`]), except that a pass's first
+    /// predicate is visited from the [`ListCache`] when it holds the
+    /// predicate's pairs: a list long enough to be cached starts a pass of
+    /// its own (its statistics permitting). What a pass reads is not cached:
+    /// a full scan would push the lists queries reuse out of the cache, and
+    /// `iter_all`, the list it visits, never used the cache either.
+    ///
+    /// For an `early` reader the first long predicate is not read at once
+    /// ([`for_each_committed_pair`](Self::for_each_committed_pair)), unless
+    /// it wants a good part of it. A reader that goes on after it is taken
+    /// to read the rest.
+    fn for_each_committed_triple(
+        &self,
+        mut early: Option<&EarlyReader<'_>>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let epoch = self.epoch();
+        scan_passes(&self.store, f, |p, f| {
             // The cache's guard is released at the end of this statement,
             // before the visitor runs: it may read through the cache too.
             let hit = self.list_cache().get(epoch, ListKey::SoByP(p));
+            let f = &mut |s, o| f(IdTriple::new(s, p, o));
             if let Some(CachedList::Pairs(hit)) = hit {
-                for &(s, o) in hit.iter() {
-                    f(IdTriple::new(s, p, o))?;
-                }
-                from = p.checked_add(1);
-                continue;
+                return Some(visit_pairs(hit.iter().copied(), f));
             }
-            let (pass, next) = match self.store.try_triple_pass(p, TRIPLE_PASS) {
-                Ok(pass) => pass,
-                Err(e) => {
-                    report(e);
-                    break;
-                }
-            };
-            for (q, pairs) in pass {
-                for (s, o) in pairs {
-                    f(IdTriple::new(s, q, o))?;
-                }
-            }
-            from = next;
-        }
-        ControlFlow::Continue(())
+            let pairs = self.store.pred_num(p);
+            let reader = early.filter(|r| pairs > TRIPLE_PASS && r.after < pairs / 4)?;
+            early = None;
+            Some(self.for_each_committed_pair(p, reader, f))
+        })
     }
 
     /// The transaction overlay to read through, if it holds anything.
@@ -1850,7 +1819,38 @@ impl TripleSource for DiskTriples {
             Some(overlay) => {
                 OverlayView::new(&DiskSource::new(&self.store), overlay).for_each_triple(f)
             }
-            None => self.for_each_committed_triple(f),
+            None => self.for_each_committed_triple(None, f),
+        }
+    }
+    // The early scans go over the committed store, whose lists the cache
+    // holds, with a transaction's changes merged in.
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.readable() {
+            return ControlFlow::Continue(());
+        }
+        let committed = |g: &mut PairVisitor<'_>| self.for_each_committed_pair(pred, reader, g);
+        match self.overlay() {
+            Some(overlay) => overlay.visit_so_by_p(pred, committed, f),
+            None => committed(f),
+        }
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.readable() {
+            return ControlFlow::Continue(());
+        }
+        let committed = |g: &mut TripleVisitor<'_>| self.for_each_committed_triple(Some(reader), g);
+        match self.overlay() {
+            Some(overlay) => overlay.visit_all(committed, f),
+            None => committed(f),
         }
     }
 }
@@ -1893,7 +1893,10 @@ fn disk_triples_are_send_and_sync() {
 
 #[cfg(test)]
 mod tests {
+    use super::super::list_cache::{LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD};
+    use super::super::store::PAIR_READ_COST;
     use super::*;
+    use crate::store::list_account::PAIR_READ_AGAIN_COST;
     use crate::store::read_scope::ReadScope;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
@@ -1968,12 +1971,12 @@ mod tests {
         }
         let first = dt.s_by_po(1, 2);
         assert_eq!(first.len(), n as usize);
-        assert_eq!(dt.list_cache().lists.len(), 1, "a long list is cached");
+        assert_eq!(dt.list_cache().len(), 1, "a long list is cached");
         assert_eq!(dt.s_by_po(1, 2), first, "served from the cache");
         assert_eq!(dt.so_by_p(1).len(), n as usize);
         // A short list is not cached.
         assert!(dt.s_by_po(0, 1).is_empty());
-        assert_eq!(dt.list_cache().lists.len(), 2);
+        assert_eq!(dt.list_cache().len(), 2);
 
         // A write moves the epoch: the cached lists are not used again.
         assert!(dt.insert_triple(IdTriple::new(3, 1, 2)).unwrap());
@@ -1989,6 +1992,219 @@ mod tests {
         assert_eq!(dt.s_by_po(1, 2), after);
         drop(dt);
         cleanup(&p);
+    }
+
+    /// An early scan of a long predicate gives the pairs of its list in
+    /// order, whether it walks to its end, turns to the list anywhere on the
+    /// way, or finds the list in the cache; also with a transaction's changes
+    /// merged in, before and after the turn. The scan of every triple does so
+    /// for its first long predicate.
+    #[test]
+    fn early_scans_turn_from_the_walk_to_the_list_without_a_seam() {
+        let p = tmp("early");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for i in 0..1500u32 {
+            a.extend([(3 * i, 1, i % 40), (3 * i, 1, 50 + i % 7)]);
+            b.push((3 * i + i % 2, 0, i % 5));
+            b.push((3 * i, 2, i));
+        }
+        let all: Vec<IdTriple> = a
+            .iter()
+            .chain(&b)
+            .map(|&(s, p, o)| IdTriple::new(s, p, o))
+            .collect();
+        dt.insert_many(all).unwrap();
+        let list = pair_list(1, 3000);
+        assert_eq!(dt.count_so_by_p(1), 3000);
+        let reader = EarlyReader {
+            after: 1,
+            cancelled: &|| false,
+        };
+        // The pairs of an early scan that may walk for `budget`, up to `stop`.
+        let scan = |dt: &DiskTriples, budget: u64, stop: usize| {
+            dt.list_cache().clear(dt.epoch());
+            dt.list_cache().accounts().clear(dt.epoch());
+            let spent = Walk {
+                spent: list.cost() - budget,
+                ..Walk::within(0)
+            };
+            dt.list_cache().accounts().ended(dt.epoch(), &list, &spent);
+            let mut seen = Vec::new();
+            let flow = dt.for_each_so_by_p_early(1, &reader, &mut |s, o| {
+                seen.push((s, o));
+                match seen.len() == stop {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            });
+            assert_eq!(flow.is_break(), seen.len() == stop);
+            (seen, dt.list_cache().len())
+        };
+        let check = |dt: &DiskTriples, ctx: &str| {
+            let want = dt.so_by_p(1);
+            let n = want.len();
+            let (mut walked, mut turned) = (0, 0);
+            for budget in (0..list.cost()).step_by(331).chain([list.cost()]) {
+                let (seen, cached) = scan(dt, budget, 0);
+                assert_eq!(seen, want, "{ctx}, budget {budget}");
+                turned += cached;
+                // Again: from the cache, or by a second walk.
+                let mut again = Vec::new();
+                let _ = dt.for_each_so_by_p_early(1, &reader, &mut |s, o| {
+                    again.push((s, o));
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(again, want, "{ctx}, after budget {budget}");
+                for stop in [1, 2, n / 3, n - 1, n] {
+                    let (seen, cached) = scan(dt, budget, stop);
+                    walked += usize::from(cached == 0);
+                    assert_eq!(seen, want[..stop], "{ctx}, budget {budget}, stop {stop}");
+                }
+                let mut all = Vec::new();
+                scan(dt, budget, 1);
+                let _ = dt.for_each_triple_early(&reader, &mut |t| {
+                    all.push(t);
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(all, dt.iter_all(), "{ctx}, budget {budget}");
+            }
+            assert!(walked > 100 && turned > 100, "{ctx}: {walked}, {turned}");
+        };
+        check(&dt, "committed");
+        dt.begin().unwrap();
+        for i in 0..1500u32 {
+            match i % 5 {
+                0 => dt.remove_triple(IdTriple::new(3 * i, 1, i % 40)).unwrap(),
+                1 => dt
+                    .insert_triple(IdTriple::new(3 * i + 1, 1, i % 9))
+                    .unwrap(),
+                2 => dt.insert_triple(IdTriple::new(3 * i, 1, i % 40)).unwrap(),
+                3 => dt.insert_triple(IdTriple::new(3 * i, 1, 45)).unwrap(),
+                _ => dt.insert_triple(IdTriple::new(3 * i, 3, 1)).unwrap(),
+            };
+        }
+        check(&dt, "in a transaction");
+        dt.rollback();
+    }
+
+    /// What a series of early scans costs, in page reads' worth of work: no
+    /// more than twice what one read of the list does, however far each of
+    /// them goes; and one that finds what it wants at once never reads the
+    /// list.
+    #[test]
+    fn early_scans_buy_the_list_when_their_walks_have_cost_it() {
+        let p = tmp("series");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let pairs = (0..4000u32).map(|i| IdTriple::new(i, 1, i % 9));
+        dt.insert_many(pairs).unwrap();
+        let list = pair_list(1, 4000);
+        let reader = EarlyReader {
+            after: 1,
+            cancelled: &|| false,
+        };
+        let scan = |stop: usize| {
+            let mut n = 0;
+            let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| {
+                n += 1;
+                match n == stop {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            });
+            let mut cache = dt.list_cache();
+            let held = cache.len();
+            (
+                held,
+                list.cost() - cache.accounts().walk(dt.epoch(), &list, 1).budget,
+            )
+        };
+        // One pair each: many scans walk.
+        for _ in 0..100 {
+            assert_eq!(scan(1).0, 0);
+        }
+        let (_, spent) = scan(1);
+        assert!(spent < list.cost() / 2, "{spent}");
+        // A quarter of the subjects each: soon the list is there.
+        let mut before = spent;
+        let mut scans = 0;
+        loop {
+            let (held, spent) = scan(1000);
+            scans += 1;
+            if held == 1 {
+                break;
+            }
+            assert!(spent > before && spent <= list.cost() + 4096, "{spent}");
+            before = spent;
+        }
+        assert!((2..=8).contains(&scans), "{scans}");
+        // Most of the list is wanted: it is read without a walk.
+        dt.insert_triple(IdTriple::new(9999, 1, 1)).unwrap();
+        let reader = EarlyReader {
+            after: 3000,
+            cancelled: &|| false,
+        };
+        let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| ControlFlow::Break(()));
+        assert_eq!(dt.list_cache().len(), 1);
+    }
+
+    /// The first query on a database just opened that needs a few solutions
+    /// reads a few pages; a list read whole and sorted for it took hundreds.
+    #[test]
+    fn a_first_query_that_stops_early_reads_few_pages() {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(tmp("first_query").with_extension("db"));
+        let mut nt = String::new();
+        for i in 0..30_000 {
+            nt += &format!(
+                "<http://s/{i}> <http://p> <http://o/{}> .\n",
+                i * 7 % 30_000
+            );
+            nt += &format!("<http://o/{i}> <http://q> \"{}\" .\n", i % 50);
+        }
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (file, db) = (dir.0.join("data.nt"), dir.0.join("db"));
+        std::fs::write(&file, &nt).unwrap();
+        crate::Database::build_disk(&db, &[&file]).unwrap();
+        let stream = crate::OpenOptions::new().with_disk_query_mode(crate::DiskQueryMode::Stream);
+        let reads = |q: &str, rows: usize| {
+            let mut db = crate::Database::open_with(&db, &stream).unwrap();
+            let before = Pager::file_reads();
+            let got = match db.query(q).unwrap() {
+                crate::QueryResult::Select(r) => r.rows.len(),
+                crate::QueryResult::Ask(yes) => usize::from(yes),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(got, rows, "{q}");
+            Pager::file_reads() - before
+        };
+        for (q, rows) in [
+            ("SELECT * { ?s ?p ?o } LIMIT 1", 1),
+            ("SELECT ?s { ?s <http://p> ?o } LIMIT 5", 5),
+            (
+                "SELECT ?s { ?s <http://p> ?o OPTIONAL { ?o <http://q> ?x } } LIMIT 5",
+                5,
+            ),
+            (
+                "SELECT ?s { ?s <http://p> ?o FILTER NOT EXISTS { ?s <http://q> ?x } } LIMIT 5",
+                5,
+            ),
+        ] {
+            let n = reads(q, rows);
+            assert!(n < 60, "{n} pages read for {q}");
+        }
+        let all = reads(
+            "SELECT (MAX(?o) AS ?m) { ?s <http://p> ?o FILTER(1 = 1) }",
+            1,
+        );
+        assert!(all > 130, "{all} pages");
     }
 
     /// A list costs what reading it takes the first time it is asked for, and

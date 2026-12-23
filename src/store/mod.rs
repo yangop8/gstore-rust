@@ -25,6 +25,7 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 
 mod backend;
+pub(crate) mod list_account;
 pub mod overlay;
 pub mod read_scope;
 
@@ -191,6 +192,15 @@ pub enum DistinctStat {
 /// as the list method handles it (reported, and the visit ends as the list
 /// would); a visitor never runs while a backend holds a lock a nested read
 /// would need.
+///
+/// [`for_each_so_by_p_early`](Self::for_each_so_by_p_early) and
+/// [`for_each_triple_early`](Self::for_each_triple_early) are the same scans
+/// for a reader that will probably break long before the end
+/// ([`EarlyReader`]). A store that reads and sorts a whole predicate before
+/// its first pair can then go from subject to subject instead, for as long as
+/// that is the cheaper way; what the visitor sees is the same. They alone may
+/// return `Break` without the visitor's: when the reader says it was
+/// cancelled. A store that wraps another one should forward both.
 ///
 /// ## Bounded reads (provided)
 ///
@@ -449,6 +459,49 @@ pub trait TripleSource {
             f(t)?;
         }
         ControlFlow::Continue(())
+    }
+    /// [`for_each_so_by_p`](Self::for_each_so_by_p) for a `reader` that may
+    /// stop early. A hint: the pairs and their order are the same.
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let _ = reader;
+        self.for_each_so_by_p(pred, f)
+    }
+    /// [`for_each_triple`](Self::for_each_triple) for a `reader` that may
+    /// stop early. A hint: the triples and their order are the same.
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let _ = reader;
+        self.for_each_triple(f)
+    }
+}
+
+/// The reader of a lazy scan that will probably not read it to its end
+/// ([`TripleSource::for_each_so_by_p_early`]).
+#[derive(Clone, Copy)]
+pub struct EarlyReader<'a> {
+    /// After how many entries it may stop, at the soonest: with most of a
+    /// predicate wanted, reading all of it at once costs the least.
+    pub after: usize,
+    /// Whether it was cancelled. A store asks now and then while it looks
+    /// for entries, also when it finds none, and ends the scan with `Break`
+    /// when it says yes (visitors look at their cancel flag themselves, but
+    /// only when they are called).
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+impl std::fmt::Debug for EarlyReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EarlyReader")
+            .field("after", &self.after)
+            .finish_non_exhaustive()
     }
 }
 

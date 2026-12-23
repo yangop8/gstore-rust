@@ -19,8 +19,8 @@ use std::ops::ControlFlow;
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::store::{
-    DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
-    TripleVisitor,
+    DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
+    TripleSource, TripleVisitor,
 };
 
 use super::candidates::ConstEdge;
@@ -175,6 +175,21 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     }
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         self.inner.for_each_triple(f)
+    }
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_so_by_p_early(pred, reader, f)
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_triple_early(reader, f)
     }
     fn count_po_by_s(&self, sub: EntityLiteralId) -> u64 {
         self.memo((Count::PoByS, sub, 0), || self.inner.count_po_by_s(sub))
@@ -372,6 +387,21 @@ mod tests {
         fn scan_per_lookup(&self) -> usize {
             17
         }
+        fn for_each_so_by_p_early(
+            &self,
+            p: u32,
+            reader: &EarlyReader<'_>,
+            f: &mut PairVisitor<'_>,
+        ) -> ControlFlow<()> {
+            f(p, reader.after as u32)
+        }
+        fn for_each_triple_early(
+            &self,
+            reader: &EarlyReader<'_>,
+            f: &mut TripleVisitor<'_>,
+        ) -> ControlFlow<()> {
+            f(IdTriple::new(reader.after as u32, 8, 8))
+        }
     }
 
     /// The methods with a correct default a wrapper would only be slow with
@@ -404,6 +434,16 @@ mod tests {
             assert_eq!(wrapper.objs_by_p_within(3, 8, 70), Some(vec![3, 8, 70]));
             assert_eq!(wrapper.objs_by_p_within(4, 8, 70), None);
             assert_eq!(wrapper.scan_per_lookup(), 17);
+            let reader = EarlyReader {
+                after: 70,
+                cancelled: &|| false,
+            };
+            let mut seen = Vec::new();
+            let flow = wrapper.for_each_so_by_p_early(3, &reader, &mut |s, o| {
+                seen.push((s, o));
+                ControlFlow::Break(())
+            });
+            assert_eq!((flow.is_break(), seen), (true, vec![(3, 70)]));
         };
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();

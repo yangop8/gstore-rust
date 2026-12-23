@@ -1,8 +1,9 @@
 //! stream-scan: the lazy scans (`TripleSource::for_each_*`) and the
 //! executors that read through them.
 //!
-//! * Every store's lazy scans visit exactly the lists of its list methods,
-//!   in order, and stop exactly where the visitor breaks: the in-memory
+//! * Every store's lazy scans — the ones for a reader that will stop early
+//!   included — visit exactly the lists of its list methods, in order, and
+//!   stop exactly where the visitor breaks: the in-memory
 //!   store and backend, the transaction overlay (over memory, over the
 //!   on-disk store and over RocksDB), the on-disk store (`DiskStore`,
 //!   `DiskSource`, `DiskTriples` cold, warm and in a transaction) and
@@ -46,7 +47,7 @@ use gstore::query::engine::{
 use gstore::query::{DpbMode, Evaluator, QueryResult, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
-    Backend, IdVisitor, Overlay, PairVisitor, TripleSource, TripleStore, TripleVisitor,
+    Backend, EarlyReader, IdVisitor, Overlay, PairVisitor, TripleSource, TripleStore, TripleVisitor,
 };
 use gstore::{Database, DiskQueryMode, GStoreError, IdTriple, OpenOptions};
 
@@ -477,6 +478,12 @@ fn check_scan<T: PartialEq + Debug>(
     }
 }
 
+/// A reader that may stop after its first triple, and is not cancelled.
+const EARLY: EarlyReader<'static> = EarlyReader {
+    after: 1,
+    cancelled: &|| false,
+};
+
 /// Every lazy scan of `st` visits the list `want` holds for it.
 fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &str) {
     let scope = ReadScope::enter();
@@ -526,6 +533,12 @@ fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &st
             &|| format!("{ctx}: for_each_so_by_p({p})"),
             |f| st.for_each_so_by_p(p, &mut |s, o| f((s, o))),
         );
+        check_scan(
+            want,
+            &runs,
+            &|| format!("{ctx}: for_each_so_by_p_early({p})"),
+            |f| st.for_each_so_by_p_early(p, &EARLY, &mut |s, o| f((s, o))),
+        );
     }
     // Every predicate's first triples, and every stop among the first 300
     // (a RocksDB full scan seeks its first subjects — one per 256 triples,
@@ -549,6 +562,12 @@ fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &st
         &stops,
         &|| format!("{ctx}: for_each_triple"),
         |f| st.for_each_triple(&mut |t| f(t)),
+    );
+    check_scan(
+        &want.all,
+        &stops,
+        &|| format!("{ctx}: for_each_triple_early"),
+        |f| st.for_each_triple_early(&EARLY, &mut |t| f(t)),
     );
     assert_eq!(scope.take_error(), None, "{ctx}: a read error was noted");
 }
