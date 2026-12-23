@@ -765,10 +765,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 tally.lookups += 1;
                 if alone && !factor.distinct {
-                    return match self.store.count_o_by_sp(c, arm.pred) {
-                        0 => none,
-                        n => Runs::Some(n),
-                    };
+                    // As the evaluation reads them: a store may go on from
+                    // the subject before, where a count starts afresh.
+                    let mut n = 0;
+                    let _ = self.store.for_each_o_by_sp(c, arm.pred, &mut |_| {
+                        n += 1;
+                        if self.star_cancelled(tally, 1) {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    });
+                    return if n == 0 { none } else { Runs::Some(n) };
                 }
                 tally.values[f] = self.store.o_by_sp(c, arm.pred);
             }
