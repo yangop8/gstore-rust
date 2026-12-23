@@ -1,10 +1,11 @@
 //! Rows ordered by several keys, one key at a time, as far as a cut needs.
 //!
 //! A child module of the evaluator, used by `index_agg` for `ORDER BY` over
-//! many groups and by `aggregate` for every sort of whole solutions. A caller that shows only the first `k` rows needs a later
-//! key only for the rows that tie on the earlier ones, and no key at all
-//! for the rows that are behind the cut already. So the keys are computed a
-//! level at a time ([`order_by_keys`]):
+//! many groups and by `aggregate` for every sort of whole solutions. A later
+//! key is needed only for the rows that tie on the earlier ones, and when the
+//! caller shows only the first `k` rows, no key at all for the rows that are
+//! behind the cut already. So the keys are computed a level at a time
+//! ([`order_by_keys`]):
 //!
 //! 1. the rows that still tie form *runs*; at first all rows are one run;
 //! 2. the caller computes the level's key for all rows in runs at once (a
@@ -30,7 +31,9 @@
 //! number's bits made order-preserving. In a column that holds keys of
 //! several groups (blank nodes, IRIs, numbers, strings, …) the first three
 //! of those bits are the group. The eight bytes order the keys except for
-//! ties, which the whole keys decide.
+//! ties, which the whole keys decide. A column with far fewer keys than rows
+//! (a class, a year) is sorted by itself first, and the eight bytes become
+//! the keys' ranks: then no two rows compare whole keys.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -41,6 +44,10 @@ use crate::query::value::{order_key_tuple, OrdF64};
 /// How many rows or runs the ordering handles between two polls of the
 /// caller's stop flag.
 const POLL: usize = 1024;
+
+/// The keys of a column are ranked before its rows are sorted when it has at
+/// least this many rows per key.
+const ROWS_PER_RANKED_KEY: usize = 4;
 
 /// The `OrderKey` group of IRIs.
 const IRI_GROUP: u8 = 2;
@@ -76,7 +83,7 @@ fn first_bytes(text: &[u8]) -> u64 {
 /// One key of a [`KeyColumn`].
 struct Key {
     /// Orders the keys of the column except for ties (after
-    /// [`KeyColumn::seal`]).
+    /// [`KeyColumn::seal`]; after [`KeyColumn::rank`] equal keys only tie).
     short: u64,
     /// Where the text begins, or the number's position in the list.
     at: usize,
@@ -91,6 +98,8 @@ pub(super) struct KeyColumn {
     keys: Vec<Key>,
     texts: Vec<u8>,
     numbers: Vec<(OrdF64, i128)>,
+    /// Whether the keys' short forms are their ranks.
+    ranked: bool,
 }
 
 impl KeyColumn {
@@ -175,6 +184,33 @@ impl KeyColumn {
         }
     }
 
+    /// Replace the short forms of a sealed column by the keys' ranks: equal
+    /// for equal keys, so that they decide every comparison.
+    fn rank(&mut self) {
+        let mut order: Vec<u32> = (0..self.keys.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| self.order(a, b));
+        let mut ranks = vec![0u64; order.len()];
+        for (i, pair) in order.windows(2).enumerate() {
+            let rises = self.order(pair[0], pair[1]).is_ne();
+            ranks[pair[1] as usize] = if rises {
+                i as u64 + 1
+            } else {
+                ranks[pair[0] as usize]
+            };
+        }
+        for (k, rank) in self.keys.iter_mut().zip(ranks) {
+            k.short = rank;
+        }
+        self.ranked = true;
+    }
+
+    /// The order of two keys of a sealed column, by their short forms if
+    /// those tell.
+    fn order(&self, a: u32, b: u32) -> Ordering {
+        let short = |i: u32| self.keys[i as usize].short;
+        short(a).cmp(&short(b)).then_with(|| self.compare(a, b))
+    }
+
     /// The order of two whole keys: the one of their `OrderKey`s.
     fn compare(&self, a: u32, b: u32) -> Ordering {
         let (a, b) = (&self.keys[a as usize], &self.keys[b as usize]);
@@ -235,9 +271,12 @@ pub(super) fn order_by_keys<R: Copy>(
         let RowKeys { mut column, of_row } = keys(level, &tied)?;
         debug_assert_eq!(of_row.len(), tied.len());
         column.seal();
+        if column.len().saturating_mul(ROWS_PER_RANKED_KEY) <= tied.len() {
+            column.rank();
+        }
         let compare = |a: &Entry, b: &Entry| {
             let ord = a.short.cmp(&b.short).then_with(|| {
-                if a.key == b.key {
+                if column.ranked || a.key == b.key {
                     Ordering::Equal
                 } else {
                     column.compare(a.key, b.key)
@@ -558,6 +597,14 @@ mod tests {
                     assert_eq!(c.compare(i as u32, j as u32), want, "{a:?} {b:?}");
                     let short = c.keys[i].short.cmp(&c.keys[j].short);
                     assert!(short == want || short == Ordering::Equal, "{a:?} {b:?}");
+                }
+            }
+            let mut ranked = column(&keys);
+            ranked.rank();
+            for (i, a) in ranked.keys.iter().enumerate() {
+                for (j, b) in ranked.keys.iter().enumerate() {
+                    let want = c.compare(i as u32, j as u32);
+                    assert_eq!(a.short.cmp(&b.short), want, "{:?} {:?}", keys[i], keys[j]);
                 }
             }
         }
