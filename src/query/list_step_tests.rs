@@ -3,53 +3,24 @@
 //! step does about a cancel. That the rows are those of the look-ups, in their
 //! order, is checked on every store by `tests/dt_step_lists.rs`.
 
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::*;
-use crate::dict::{Dictionary, DiskTermSource, Space};
-use crate::error::Result;
+use crate::dict::Dictionary;
 use crate::model::IdTriple;
 use crate::store::{PairListVisitor, TripleStore};
-
-/// A dictionary that is out of core, and empty.
-#[derive(Debug)]
-struct NoTerms;
-
-impl DiskTermSource for NoTerms {
-    fn lookup(&self, _: Space, _: &str) -> Result<Option<u32>> {
-        Ok(None)
-    }
-    fn resolve(&self, _: Space, _: u32) -> Result<Option<Arc<str>>> {
-        Ok(None)
-    }
-    fn for_each(
-        &self,
-        _: Space,
-        _: u32,
-        _: &mut dyn FnMut(u32, &str) -> ControlFlow<()>,
-    ) -> Result<()> {
-        Ok(())
-    }
-    fn count(&self, _: Space) -> usize {
-        0
-    }
-    fn id_limit(&self, space: Space) -> u32 {
-        space.first_id()
-    }
-}
 
 /// What the lists of a store cost, and what kind of store that is.
 #[derive(Clone, Copy)]
 struct Kind {
-    /// The dictionary is on disk.
-    disk: bool,
+    /// It reads its triples by object, from an index.
+    index: bool,
     cost: Option<u64>,
 }
 
 const MEMORY: Kind = Kind {
-    disk: false,
+    index: false,
     cost: Some(0),
 };
 
@@ -119,6 +90,24 @@ impl TripleSource for Priced<'_> {
     fn count_so_by_p(&self, p: u32) -> u64 {
         add_one(&self.asked);
         TripleSource::count_so_by_p(self.store, p)
+    }
+    fn by_object(&self, _: u32) -> Option<Box<dyn ByObject + '_>> {
+        self.kind.index.then(|| Box::new(Untouched) as _)
+    }
+}
+
+/// A walk by object nobody takes: the steps of [`Priced`] bind the subject.
+struct Untouched;
+
+impl ByObject for Untouched {
+    fn step_cost(&self) -> u64 {
+        unreachable!("no step of a bound subject walks by object")
+    }
+    fn seek_cost(&self) -> u64 {
+        self.step_cost()
+    }
+    fn seek(&mut self, _: (u32, u32)) -> Option<(u32, u32)> {
+        unreachable!("no step of a bound subject walks by object")
     }
 }
 
@@ -229,11 +218,7 @@ struct Went {
 }
 
 fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel: bool) -> Went {
-    let dict = if kind.disk {
-        Dictionary::from_backing(Arc::new(NoTerms))
-    } else {
-        Dictionary::new()
-    };
+    let dict = Dictionary::new();
     let flag = Arc::new(AtomicBool::new(false));
     let priced = Priced {
         store,
@@ -268,15 +253,11 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     let store = store((0..PAIRS).map(|s| (s, s / 3)));
     let cost = u64::from(PAIRS) * 20;
     let disk = |cost| Kind {
-        disk: true,
-        cost: Some(cost),
-    };
-    let rocks = Kind {
-        disk: false,
+        index: true,
         cost: Some(cost),
     };
     let shards = Kind {
-        disk: false,
+        index: false,
         cost: None,
     };
     let never = usize::MAX;
@@ -288,14 +269,18 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     for (what, kind, apart, neighbours) in [
         ("in memory", MEMORY, never, never),
         ("a cached list", disk(0), MIN_ROWS, MIN_ROWS),
-        ("on disk", disk(cost), scattered(cost), next(cost)),
+        (
+            "on disk, or RocksDB",
+            disk(cost),
+            scattered(cost),
+            next(cost),
+        ),
         (
             "on disk, asked again",
             disk(again),
             scattered(again),
             next(again),
         ),
-        ("RocksDB", rocks, scattered(cost), next(cost)),
         ("a list too long", disk(LIST_LIMIT + 1), never, never),
         ("shards", shards, scattered(gathered), next(gathered)),
     ] {
@@ -332,7 +317,7 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
 #[test]
 fn a_step_from_a_list_stops_when_cancelled() {
     let cached = Kind {
-        disk: true,
+        index: true,
         ..MEMORY
     };
     let hubs = store((0..16u32).flat_map(|s| (0..200).map(move |o| (s, o))));

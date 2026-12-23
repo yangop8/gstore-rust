@@ -286,11 +286,13 @@ fn run<S: TripleSource>(
     let _mode = step_lists_on_this_thread(mode);
     let _unforce = Unforce;
     force_streaming_on_this_thread(streaming);
-    let ev = Evaluator::new(db.dict(), store).with_topk_options(if streaming {
-        TopKOptions::ALL
-    } else {
-        TopKOptions::NONE
-    });
+    let ev = Evaluator::new(db.dict(), store)
+        .with_named(db.named_graphs())
+        .with_topk_options(if streaming {
+            TopKOptions::ALL
+        } else {
+            TopKOptions::NONE
+        });
     let rows = ev.evaluate(&parse(q).unwrap()).map_err(|e| e.to_string());
     (rows, [ev.stats().step_lists, ev.stats().step_walks])
 }
@@ -371,6 +373,38 @@ fn pair_lists_give_the_rows_of_the_look_ups_on_every_layout() {
             assert!(listed > queries.len() / 4, "{listed} queries read a list");
             assert!(by_default[0] > queries.len() / 10, "{by_default:?}");
             assert_eq!(by_default[1], 0, "no walk by object");
+        }
+    }
+}
+
+/// Named graphs are held in memory whatever the layout of the database, also
+/// where its dictionary is on disk: their rows are looked up.
+#[test]
+fn steps_in_a_named_graph_are_looked_up_on_every_layout() {
+    let mut rng = Rng(0x6e61_6d65);
+    let scratch = TempDir::new("named");
+    let data = scratch.path().join("data.trig");
+    fs::write(&data, dataset(&mut rng)).unwrap();
+    let step = "?i :maker ?a ; :title ?t";
+    let [own, named] = [step.to_string(), format!("GRAPH :g {{ {step} }}")]
+        .map(|body| format!("{PREFIXES}SELECT * WHERE {{ {body} }}"));
+    for &layout in LAYOUTS {
+        let db = open_layout(layout, &data, scratch.path());
+        for (q, listed) in [
+            (&own, matches!(layout, "stream" | "rocksdb")),
+            (&named, false),
+        ] {
+            let (want, _) = run(&db, db.backend(), q, StepLists::Off, false);
+            match &want {
+                Ok(QueryResult::Select(rs)) => assert!(rs.rows.len() > 300, "{layout}: {q}"),
+                other => panic!("{layout}: {other:?}: {q}"),
+            }
+            // (Asked twice: a store may have a list in its cache by then.)
+            for _ in 0..2 {
+                let (got, [lists, walks]) = run(&db, db.backend(), q, StepLists::Auto, false);
+                assert!(got == want, "{layout}: {q}");
+                assert_eq!((lists, walks), (u64::from(listed), 0), "{layout}: {q}");
+            }
         }
     }
 }

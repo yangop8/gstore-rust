@@ -21,10 +21,12 @@
 //!   on-disk store, RocksDB, a transaction that changed the predicate). It is
 //!   where the look-ups of these rows ([`Evaluator::lookups_cost`]) cost more,
 //!   and it is not longer than [`LIST_LIMIT`] allows.
-//! * It is 0 and the dictionary is on disk: the store has the list in its
-//!   cache. It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
+//! * It is 0 and the store reads the predicate's index
+//!   ([`TripleSource::by_object`]): an on-disk store has the list in its cache.
+//!   It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
 //!   comparisons.
-//! * It is 0 otherwise: the store is in memory, and rows are looked up.
+//! * It is 0 otherwise: the store is in memory, as every named graph is, and
+//!   rows are looked up.
 //! * There is none: the triples lie on shards, and a list is gathered from all
 //!   of them. So is the answer to each look-up, over the network a request to
 //!   every shard for each row anew. From [`MANY_ROWS`] rows on the length of
@@ -418,7 +420,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         let cost = match self.store.pair_list_cost(p) {
-            Some(0) => return self.dict.is_disk_backed().then_some(p),
+            Some(0) => return self.store.by_object(p).map(|_| p),
             Some(cost) => cost,
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),

@@ -380,12 +380,13 @@ pub trait TripleSource {
     /// now, before it can lend the list: 0 when it holds the list. The unit
     /// is one list entry copied in memory; one lookup of a subject
     /// (`count_o_by_sp`, `exists`) is taken to cost 64, so an entry that is
-    /// read and sorted costs several. `None` (the default) when a
-    /// reader that has the choice should look subjects up rather than ask
-    /// for the list, whatever its length: a store over shards gathers it
-    /// from all of them. A store that keeps lists may name less for one it
-    /// is asked about again: the reader may want it once more. A hint,
-    /// itself cheap to give: it never changes an answer.
+    /// read and sorted costs several. `None` (the default) when the store
+    /// has no list of its own to price: one over shards gathers it from all
+    /// of them. A reader that has the choice should look subjects up then,
+    /// unless they are so many that their lookups, each of which asks the
+    /// shards too, come dearer still. A store that keeps lists may name less
+    /// for one it is asked about again: the reader may want it once more. A
+    /// hint, itself cheap to give: it never changes an answer.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         let _ = pred;
         None
