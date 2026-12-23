@@ -129,7 +129,7 @@ impl KeyColumn {
     pub(super) fn push_dict_key(&mut self, key: &str) {
         match key.strip_prefix('<').and_then(|k| k.strip_suffix('>')) {
             Some(iri) => self.push_text(IRI_GROUP, iri),
-            None => self.push(&key_term(key).map(|t| Value::from_term(&t))),
+            None => self.push(&Value::from_dict_key(key)),
         }
     }
 
