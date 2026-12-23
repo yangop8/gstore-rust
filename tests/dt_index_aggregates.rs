@@ -520,7 +520,17 @@ fn random_query(rng: &mut Rng) -> String {
         "LIMIT 400",
         "OFFSET 2",
     ]);
-    format!("SELECT {items} WHERE {{ {body} }} GROUP BY ?g {having} {order} {cut}").replace("?g", g)
+    let q = format!("SELECT {items} WHERE {{ {body} }} GROUP BY ?g {having} {order} {cut}")
+        .replace("?g", g);
+    // As it is, or read by another query.
+    match pick(&["", "", "sum", "n", "count", "all", "groups"]).as_str() {
+        "sum" => format!("SELECT (SUM(?n) AS ?t) (COUNT(*) AS ?k) WHERE {{ {{ {q} }} }}"),
+        "n" => format!("SELECT ?n WHERE {{ {{ {q} }} }}"),
+        "count" => format!("SELECT (COUNT(?o) AS ?t) WHERE {{ {{ {q} }} }}"),
+        "all" => format!("SELECT * WHERE {{ {{ {q} }} }}"),
+        "groups" => format!("SELECT ?n (COUNT(*) AS ?k) WHERE {{ {{ {q} }} }} GROUP BY ?n"),
+        _ => q,
+    }
 }
 
 /// The answer of `q` over `st` (an error as its text) and the work done.
@@ -540,7 +550,8 @@ fn answer(
 #[test]
 fn random_aggregates_answer_as_without_the_rules_on_every_store() {
     let seed = Cell::new(0xC0FFEE);
-    let (groups, counts, optionals) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    let (groups, counts) = (Cell::new(0), Cell::new(0));
+    let (optionals, unseen) = (Cell::new(0), Cell::new(0));
     on_every_store("queries", 0xD1FF, &|ctx, db, st| {
         // Other queries for every store.
         seed.set(seed.get() + 1);
@@ -553,6 +564,7 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
             groups.set(groups.get() + stats.index_groups);
             counts.set(counts.get() + stats.index_counts);
             optionals.set(optionals.get() + stats.skipped_optionals);
+            unseen.set(unseen.get() + stats.unseen_keys);
         }
     });
     // Each rule was at work many times.
@@ -560,6 +572,7 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
         ("groups", &groups),
         ("counts", &counts),
         ("optionals", &optionals),
+        ("unseen keys", &unseen),
     ] {
         assert!(n.get() > 100, "{rule}: {} times", n.get());
     }

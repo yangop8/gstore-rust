@@ -96,6 +96,32 @@
 //! 940,000 group rows written out, ran about 10 to 30 % faster than with
 //! the cached decode, on a fresh server and when repeated.
 //!
+//! # `ORDER BY` keys of a sub-`SELECT` that nobody can see
+//!
+//! `SELECT (SUM(?n) AS ?all) { SELECT ?s (COUNT(*) AS ?n) … GROUP BY ?s
+//! ORDER BY DESC(?n) ?s LIMIT 1000 }` shows which subjects are counted
+//! nowhere: whichever of the ones that tie on `?n` the `LIMIT` keeps, the
+//! outer query sees the same numbers in the same order. So when the whole
+//! WHERE clause is one sub-`SELECT`, only the first of its `ORDER BY` keys
+//! are kept, up to where they decide every column the outer query uses; the
+//! rest are not computed (`without_unseen_keys`).
+//!
+//! A column is decided by a kept key when the key is the column itself and
+//! the column the alias of a `COUNT`: equal keys are then one integer, one
+//! term. A column that holds other terms is not (`1` and `01` are equal
+//! keys), and keeps all keys. The rows sorted by all keys and by the kept
+//! ones list the same classes of equal kept keys in the same order and
+//! sizes, and within a class the used columns are equal; so the outer query
+//! reads the same sequence of used columns, whatever `OFFSET` and `LIMIT`
+//! cut from it. With no used column only the number of rows is left, and no
+//! key is kept; neither is one when nothing is cut and the outer query is
+//! only counts (`count_items`), which do not depend on the order.
+//!
+//! Every key left out must be pure (as for the group heap below), and
+//! everything that is not plainly "uses these variables" keeps all keys:
+//! `SELECT *`, `EXISTS`, `COUNT(DISTINCT *)`, graph functions and PFN calls,
+//! `DISTINCT` in the sub-`SELECT`, a trailing `VALUES` of either query.
+//!
 //! # The best group rows in a heap
 //!
 //! An aggregate query with `ORDER BY` and `LIMIT` (and no `DISTINCT`) keeps
@@ -433,7 +459,128 @@ pub(super) enum GroupRows<'q> {
     Best(Box<TopRows<'q>>),
 }
 
+/// Add the variables `e` reads to `used`; `false` when it may read others,
+/// too: a pattern inside it, or `COUNT(DISTINCT *)`.
+fn reads_only<'e>(e: &'e Expr, used: &mut HashSet<&'e str>) -> bool {
+    match e {
+        Expr::Var(v) => {
+            used.insert(v);
+            true
+        }
+        Expr::Const(_) => true,
+        Expr::Or(a, b) | Expr::And(a, b) | Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
+            reads_only(a, used) && reads_only(b, used)
+        }
+        Expr::Not(a) | Expr::Unary(_, a) => reads_only(a, used),
+        Expr::Builtin(_, args) | Expr::IriCall { args, .. } => {
+            args.iter().all(|a| reads_only(a, used))
+        }
+        Expr::In { expr, list, .. } => {
+            reads_only(expr, used) && list.iter().all(|x| reads_only(x, used))
+        }
+        Expr::Aggregate { distinct, arg, .. } => match arg {
+            Some(a) => reads_only(a, used),
+            None => !distinct,
+        },
+        Expr::Exists(..) | Expr::Pfn { .. } | Expr::GraphFn { .. } => false,
+    }
+}
+
+/// The variables of its solutions `q` reads; `None` when that may be all of
+/// them (see [`reads_only`]).
+fn variables_read(q: &SelectQuery) -> Option<HashSet<&str>> {
+    let Projection::Items(items) = &q.projection else {
+        return None;
+    };
+    let mut used = HashSet::new();
+    let known = items.iter().all(|it| match it {
+        SelectItem::Var(v) => {
+            used.insert(v.as_str());
+            true
+        }
+        SelectItem::Expr(e, _) => reads_only(e, &mut used),
+    }) && q
+        .group_by
+        .iter()
+        .chain(&q.having)
+        .chain(q.order_by.iter().map(|o| &o.expr))
+        .all(|e| reads_only(e, &mut used));
+    known.then_some(used)
+}
+
+/// How many of the `ORDER BY` keys of `sq` decide the columns `used`: the
+/// shortest prefix that holds each of them as a bare key, if they are all
+/// aliases of counts (see the module docs); `None` when no prefix does.
+fn deciding_keys(sq: &SelectQuery, used: &HashSet<&str>) -> Option<usize> {
+    let names = sq.result_vars();
+    let layout = VarLayout::build(&sq.pattern);
+    let mut keep = 0;
+    for name in names.iter().filter(|n| used.contains(n.as_str())) {
+        let Projection::Items(items) = &sq.projection else {
+            return None;
+        };
+        let is_count = items.iter().any(|it| {
+            matches!(it, SelectItem::Expr(Expr::Aggregate { func: AggFunc::Count, .. }, alias)
+                if alias == name)
+        });
+        // One column of that name, and not a variable of its WHERE clause.
+        if !is_count
+            || names.iter().filter(|n| *n == name).count() > 1
+            || layout.index.contains_key(name)
+        {
+            return None;
+        }
+        let at = sq
+            .order_by
+            .iter()
+            .position(|o| matches!(&o.expr, Expr::Var(v) if v == name))?;
+        keep = keep.max(at + 1);
+    }
+    Some(keep)
+}
+
 impl<'a, S: TripleSource> Evaluator<'a, S> {
+    // ---- ORDER BY keys nobody can see -------------------------------------
+
+    /// `pattern`, the whole WHERE clause of `q` (with `layout`), without the
+    /// `ORDER BY` keys of its sub-`SELECT` that change nothing `q` reads
+    /// (see the module docs); `None` when there is none.
+    pub(super) fn without_unseen_keys(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Option<GraphPattern> {
+        let GraphPattern::SubSelect(sq) = pattern else {
+            return None;
+        };
+        if !self.topk.early_termination
+            || plain()
+            || sq.order_by.is_empty()
+            || sq.distinct
+            || sq.values.is_some()
+            || q.values.is_some()
+            || !graph_fn_items(sq).is_ok_and(|items| items.is_empty())
+        {
+            return None;
+        }
+        let used = variables_read(q)?;
+        let uncut = sq.limit.is_none() && sq.offset.is_none();
+        let keep = if uncut && count_items(q, layout).is_some() {
+            0
+        } else {
+            deciding_keys(sq, &used)?
+        };
+        let unseen = sq.order_by.get(keep..).filter(|keys| !keys.is_empty())?;
+        if !unseen.iter().all(|o| self.order_key_is_pure(&o.expr)) {
+            return None;
+        }
+        self.bump(|s| s.unseen_keys += unseen.len() as u64);
+        let mut sq = sq.clone();
+        sq.order_by.truncate(keep);
+        Some(GraphPattern::SubSelect(sq))
+    }
+
     // ---- counts without the solutions ------------------------------------
 
     /// The one result row of a query whose only results are counts

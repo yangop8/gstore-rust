@@ -149,9 +149,10 @@
 //! of a single triple pattern are read as the runs of an index, and sorted
 //! as far as `LIMIT` shows them (the same module); `COUNT(?v)` and
 //! `COUNT(DISTINCT ?v)` count the bound ids without decoding a term;
-//! `GROUP BY` keys on ids; `ORDER BY` computes each row's sort keys once;
-//! and `ORDER BY … LIMIT` after `GROUP BY` keeps only the best group rows in
-//! a bounded heap.
+//! `GROUP BY` keys on ids; `ORDER BY` computes each row's sort keys once —
+//! those of a sub-SELECT only if the query around it can see them; and
+//! `ORDER BY … LIMIT` after `GROUP BY` keeps only the best group rows in a
+//! bounded heap.
 //!
 //! # Arithmetic
 //!
@@ -2114,6 +2115,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             _ => &q.pattern,
         };
         let mut layout = VarLayout::build(pattern);
+        // ORDER BY keys of a sub-SELECT that is the whole WHERE clause and
+        // that change nothing this query reads are not computed (see
+        // `aggregate`).
+        let fewer_keys;
+        let pattern = match self.without_unseen_keys(q, pattern, &layout) {
+            Some(p) => {
+                fewer_keys = p;
+                &fewer_keys
+            }
+            None => pattern,
+        };
         let result_vars = q.result_vars();
         // A result column is predicate-typed only if it is a plain pattern
         // variable that occurs in predicate position.

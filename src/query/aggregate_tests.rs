@@ -468,6 +468,59 @@ const SHAPES: &[&str] = &[
      ORDER BY DESC(?c) ?o LIMIT 2 } }",
     "SELECT * WHERE { ?s :q ?o { SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o \
      ORDER BY DESC(?c) LIMIT 4 } }",
+    // ORDER BY keys of a sub-SELECT the outer query cannot see: a count that
+    // is the first key, the second, none, two of them; used in an expression,
+    // HAVING, GROUP BY, ORDER BY, a UNION-free nesting; no column used, no
+    // cut; and what keeps the keys: a used term, SELECT *, an ungrouped
+    // sub-SELECT's column, COUNT(DISTINCT *), EXISTS, a key with effects,
+    // DISTINCT, VALUES, an alias of another kind or a WHERE variable, a join.
+    "SELECT (SUM(?n) AS ?t) (COUNT(*) AS ?c) WHERE { { SELECT ?o (COUNT(*) AS ?n) \
+     WHERE { ?s ?p ?o } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 6 } }",
+    "SELECT ?n WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o \
+     ORDER BY ?n (STR(?o)) ?o LIMIT 5 OFFSET 2 } }",
+    "SELECT ?n WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o \
+     ORDER BY ?o ?n (STR(?o)) LIMIT 5 } }",
+    "SELECT ?n ?m WHERE { { SELECT ?s (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?m) \
+     WHERE { ?s ?p ?o } GROUP BY ?s ORDER BY ?m DESC(?n) DESC(?s) LIMIT 5 } }",
+    "SELECT ?n (SAMPLE(?m) AS ?x) WHERE { { SELECT ?s (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?m) \
+     WHERE { ?s ?p ?o } GROUP BY ?s ORDER BY ?m DESC(?s) LIMIT 5 } } GROUP BY ?n",
+    "SELECT ((?n + 1) AS ?m) WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) ?o } } ORDER BY DESC(?n)",
+    "SELECT ?n (COUNT(*) AS ?c) WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } \
+     GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 9 } } GROUP BY ?n HAVING (SUM(?n) > 1)",
+    "SELECT (COUNT(*) AS ?c) WHERE { { SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?o LIMIT 7 } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { { SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?o ?s } }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { { SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?o ?s } }",
+    "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { { SELECT ?s ?o WHERE { ?s ?p ?o } \
+     ORDER BY ?o ?s LIMIT 9 } }",
+    "SELECT (GROUP_CONCAT(STR(?o); SEPARATOR=\",\") AS ?all) WHERE { { SELECT ?s ?o \
+     WHERE { ?s ?p ?o } ORDER BY ?o ?s } }",
+    "SELECT ?o WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) ?o LIMIT 5 } }",
+    "SELECT * WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) ?o LIMIT 5 } }",
+    "SELECT (COUNT(DISTINCT *) AS ?c) WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } \
+     GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 9 } }",
+    "SELECT ?n (EXISTS { ?o :p ?z } AS ?e) WHERE { { SELECT ?o (COUNT(*) AS ?n) \
+     WHERE { ?s ?p ?o } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 9 } }",
+    "SELECT ?n WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) (EXISTS { ?o :p ?z }) LIMIT 9 } }",
+    "SELECT ?n WHERE { { SELECT DISTINCT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) ?o LIMIT 9 } }",
+    "SELECT ?n WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) ?o LIMIT 9 VALUES ?o { :e1 :e2 \"a\" } } }",
+    "SELECT ?n WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?n) ?o LIMIT 9 } } $ VALUES ?n { 1 2 3 }",
+    "SELECT ?n WHERE { { SELECT ?s (SUM(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s \
+     ORDER BY DESC(?n) ?s LIMIT 9 } }",
+    "SELECT ?m WHERE { { SELECT ?s (MAX(?o) AS ?m) WHERE { ?s ?p ?o } GROUP BY ?s \
+     ORDER BY DESC(?m) ?s LIMIT 9 } }",
+    "SELECT ?s WHERE { { SELECT ?o (COUNT(*) AS ?s) WHERE { ?s ?p ?o } GROUP BY ?o \
+     ORDER BY DESC(?s) ?o LIMIT 9 } }",
+    "SELECT ?n WHERE { ?s :one ?x { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s \
+     ORDER BY DESC(?n) ?s LIMIT 3 } }",
+    "SELECT ?n WHERE { { SELECT ?n ?o WHERE { { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s ?p ?o } \
+     GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 9 } } ORDER BY ?n ?o LIMIT 4 } }",
     // Review: group-row keys on a predicate column, a term from MIN/MAX,
     // a boolean and an IF key, COUNT(DISTINCT) in ORDER BY, GROUP BY
     // without an aggregate.
@@ -792,6 +845,52 @@ fn a_statistic_of_many_changed_keys_is_not_probed() {
     assert!(overlay.insert(&base, IdTriple::new(ids[7], p, ids[2])));
     assert!(overlay.remove(&base, IdTriple::new(ids[8], p, ids[2])));
     assert_eq!(skipped(&overlay), 0);
+}
+
+/// The `ORDER BY` keys of a sub-`SELECT` after those that decide every
+/// column the outer query reads are not computed; where something else may
+/// be read, all are.
+#[test]
+fn keys_nobody_can_see_are_not_computed() {
+    let inner = "SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o . ?s :q ?x } GROUP BY ?o ORDER BY";
+    // (outer SELECT, keys and cut of the sub-SELECT, keys left out)
+    for (outer, order, unseen) in [
+        ("(SUM(?n) AS ?t)", "DESC(?n) ?o LIMIT 5", 1),
+        ("?n", "?n (STR(?o)) ?o LIMIT 5 OFFSET 1", 2),
+        ("?n", "?o ?n (STR(?o)) LIMIT 5", 1),
+        ("(COUNT(*) AS ?c)", "DESC(?n) ?o LIMIT 5", 2),
+        ("(1 AS ?one)", "DESC(?n) ?o OFFSET 5", 2),
+        ("(COUNT(DISTINCT ?o) AS ?c)", "DESC(?n) ?o", 2),
+        ("(COUNT(DISTINCT ?o) AS ?c)", "DESC(?n) ?o LIMIT 5", 0),
+        ("?o", "DESC(?n) ?o LIMIT 5", 0),
+        ("?n", "?o ?n LIMIT 5", 0),
+        ("?n", "(?n + 0) ?o LIMIT 5", 0),
+        ("*", "DESC(?n) ?o LIMIT 5", 0),
+        ("(COUNT(DISTINCT *) AS ?c)", "DESC(?n) ?o LIMIT 5", 0),
+        ("?n", "DESC(?n) (xsd:string(?o)) LIMIT 5", 0),
+    ] {
+        let q = format!("SELECT {outer} WHERE {{ {{ {inner} {order} }} }}");
+        let (fast, stats) = stats_of(&q, TopKOptions::ALL);
+        let (full, full_stats) = stats_of(&q, TopKOptions::NONE);
+        assert_eq!(fast, full, "{q}");
+        assert_eq!(stats.unseen_keys, unseen, "{q}");
+        assert_eq!(full_stats.unseen_keys, 0, "{q}");
+    }
+    // A variable read by the outer query's other clauses.
+    for (clauses, unseen) in [
+        ("ORDER BY ?n", 1),
+        ("ORDER BY ?o", 0),
+        ("GROUP BY ?o", 0),
+        ("HAVING (COUNT(?o) > 1)", 0),
+        ("VALUES ?n { 1 }", 0),
+    ] {
+        let q = format!(
+            "SELECT (SUM(1) AS ?t) WHERE {{ {{ {inner} DESC(?n) (STR(?o)) LIMIT 5 }} }} {clauses}"
+        );
+        let (_, stats) = stats_of(&q, TopKOptions::ALL);
+        // (`ORDER BY` next to an aggregate reads the group's first solution.)
+        assert_eq!(stats.unseen_keys, unseen, "{q}");
+    }
 }
 
 #[test]

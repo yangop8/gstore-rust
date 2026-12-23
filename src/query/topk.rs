@@ -189,7 +189,9 @@ pub struct TopKOptions {
     /// SELECT whose only projections are counts (`COUNT(*)`, `COUNT(?v)`,
     /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, over a
     /// single triple pattern, reads the store's exact statistics, and with
-    /// `GROUP BY` one of its variables the runs of an index.
+    /// `GROUP BY` one of its variables the runs of an index; and a SELECT
+    /// over nothing but a sub-SELECT does not compute the `ORDER BY` keys of
+    /// that one it cannot see.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
     /// bounded heap instead of sorting all of them — after `GROUP BY` too
@@ -289,6 +291,9 @@ pub struct EvalStats {
     /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
     /// not change a count.
     pub skipped_optionals: u64,
+    /// `ORDER BY` keys of sub-SELECTs left out because the query around them
+    /// cannot see the difference.
+    pub unseen_keys: u64,
     /// `ORDER BY` + `LIMIT` evaluations that kept the best solutions in a
     /// bounded heap — the best group rows, after `GROUP BY`, included.
     pub heap_topk: u64,
