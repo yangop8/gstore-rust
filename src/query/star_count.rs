@@ -64,6 +64,9 @@
 //!   much again: at most about twice the cheaper way whatever the data, and
 //!   over evenly spread subjects no more than its lookups would cost.
 //!
+//! A list at hand when the star is looked at may be gone when its turn comes:
+//! a cache drops lists for the ones read since. It is priced once more then.
+//!
 //! The lists read this way for one count cost [`LIST_LIMIT`] at most: they
 //! are memory, and reads nothing can cancel. (The list the walk follows is
 //! read in any case, when there is no candidate set: evaluating the star
@@ -169,11 +172,26 @@ enum Access<'l> {
     Lookup { spent: u64, budget: u64 },
 }
 
+impl Access<'_> {
+    /// Lookups in place of a list that costs `list`, when `asked` subjects
+    /// are known to be looked up: the list is due at the first of them where
+    /// they would cost as much, else when they have.
+    fn lookups(asked: u64, list: u64) -> Self {
+        let at_once = asked.saturating_mul(LOOKUP_COST) >= list;
+        Access::Lookup {
+            spent: 0,
+            budget: if at_once { 0 } else { list },
+        }
+    }
+}
+
 /// One predicate of a factor while the star is counted.
 struct Arm<'l> {
     pred: PredId,
     /// What the predicate's list costs.
     cost: u64,
+    /// How many subjects it will be asked about, as far as is known.
+    asked: u64,
     access: Access<'l>,
 }
 
@@ -569,17 +587,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     }
                     _ => 0,
                 };
-                let at_once =
-                    (at == 0 && follows_arm) || asked.saturating_mul(LOOKUP_COST) >= offer.cost;
                 arms.push(Arm {
                     pred: offer.pred,
                     cost: offer.cost,
+                    asked,
                     access: match offer.index {
                         Some(index) => Access::Index(index),
-                        None => Access::Lookup {
-                            spent: 0,
-                            budget: if at_once { 0 } else { offer.cost },
-                        },
+                        None => Access::lookups(asked, offer.cost),
                     },
                 });
             }
@@ -636,10 +650,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// stops there, and goes on inside the call that lends the list.
     fn walk_star(&self, tally: &mut Tally<'_>, mut arms: Vec<Arm<'_>>) {
         while let Some(due) = self.step_star(tally, &mut arms) {
-            let Arm { pred, cost, .. } = arms[due];
+            let arm = &mut arms[due];
+            let pred = arm.pred;
             if tally.candidates.is_some() || due > 0 {
-                let Some(room) = tally.room.checked_sub(cost) else {
-                    if let Access::Lookup { budget, .. } = &mut arms[due].access {
+                if arm.cost == 0 {
+                    // A cache that held the list when the star was looked at
+                    // may have dropped it for one the walk has read since.
+                    arm.cost = self.store.pair_list_cost(pred).unwrap_or(u64::MAX);
+                    if arm.cost > 0 {
+                        arm.access = Access::lookups(arm.asked, arm.cost);
+                        continue;
+                    }
+                }
+                let Some(room) = tally.room.checked_sub(arm.cost) else {
+                    if let Access::Lookup { budget, .. } = &mut arm.access {
                         *budget = u64::MAX;
                     }
                     continue;

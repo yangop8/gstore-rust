@@ -58,7 +58,8 @@
 //! the same database gets an error instead of waiting for itself.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::{Entry, HashMap};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -266,8 +267,10 @@ const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
 const LIST_CACHE_BYTES: usize = 32 << 20;
 
 /// What a pair of a list costs, in place of [`PAIR_READ_COST`], when a query
-/// has asked for the list before and the [`ListCache`] will keep it: a list
-/// wanted twice is probably wanted again, and then costs nothing.
+/// has asked for the list before and the [`ListCache`] would keep it: a list
+/// wanted twice is probably wanted again, and then costs nothing. Only until
+/// it has been there once: a list that was dropped since, for others in use,
+/// would be read again and again at this price.
 const PAIR_READ_AGAIN_COST: u64 = 8;
 const _: () = assert!(PAIR_READ_AGAIN_COST < PAIR_READ_COST);
 
@@ -336,9 +339,9 @@ struct ListCache {
     bytes: usize,
     order: VecDeque<ListKey>,
     lists: HashMap<ListKey, CachedList>,
-    /// The predicates whose pair list was priced
-    /// ([`price`](Self::price)) and has not been put here since.
-    priced: HashSet<PredId>,
+    /// The predicates whose pair list was asked for ([`price`](Self::price))
+    /// or was here since the store changed; whether it was here.
+    asked: HashMap<PredId, bool>,
 }
 
 impl ListCache {
@@ -368,7 +371,7 @@ impl ListCache {
             }
         }
         if let ListKey::SoByP(pred) = key {
-            self.priced.remove(&pred);
+            self.asked.insert(pred, true);
         }
         self.bytes += cost;
         self.order.push_back(key);
@@ -378,8 +381,8 @@ impl ListCache {
     /// What the pair list of `pred`, `pairs` long, costs a reader at `epoch`
     /// that could do without it ([`TripleSource::pair_list_cost`]): nothing
     /// when it is here; what reading it takes the first time it is asked for
-    /// since the store changed, or since it was here; and less from then on
-    /// if it will be kept.
+    /// since the store changed; less from then on if it would be kept; and
+    /// the full price again if it was kept, and dropped.
     fn price(&mut self, epoch: u64, pred: PredId, pairs: u64) -> u64 {
         if self.epoch != epoch {
             self.clear(epoch);
@@ -387,10 +390,13 @@ impl ListCache {
         if self.lists.contains_key(&ListKey::SoByP(pred)) {
             return 0;
         }
-        let again = !self.priced.insert(pred);
+        let again = match self.asked.entry(pred) {
+            Entry::Occupied(was_here) => !was_here.get(),
+            Entry::Vacant(first) => *first.insert(false),
+        };
         let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
-        let kept = (LIST_CACHE_MIN_LEN as u64..=longest as u64).contains(&pairs);
-        pairs.saturating_mul(if again && kept {
+        let fits = (LIST_CACHE_MIN_LEN as u64..=longest as u64).contains(&pairs);
+        pairs.saturating_mul(if again && fits {
             PAIR_READ_AGAIN_COST
         } else {
             PAIR_READ_COST
@@ -402,7 +408,7 @@ impl ListCache {
         self.bytes = 0;
         self.order.clear();
         self.lists.clear();
-        self.priced.clear();
+        self.asked.clear();
     }
 }
 
@@ -1931,9 +1937,9 @@ mod tests {
     }
 
     /// A list costs what reading it takes the first time it is asked for, and
-    /// less when it is asked for again and will be kept; nothing while it is
-    /// held; and all of it again after a write, or when it is too long, or
-    /// too short, to be kept.
+    /// less when it is asked for again and would be kept; nothing while it is
+    /// held; and all of it again when it had to make room for another, or is
+    /// too long, or too short, to be kept. After a write it starts afresh.
     #[test]
     fn a_list_asked_for_again_costs_less() {
         let p = tmp("price");
@@ -1949,23 +1955,24 @@ mod tests {
         assert_eq!((cost(&dt), cost(&dt), cost(&dt)), (first, again, again));
         dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
         assert_eq!(cost(&dt), Some(0));
-        // A write drops it; so does a longer one, as the first one to go.
-        assert!(dt.insert_triple(IdTriple::new(3, 0, 1)).unwrap());
-        assert_eq!((cost(&dt), cost(&dt)), (first, again));
-        dt.with_so_by_p(1, &mut |_| ());
+        // A longer one drops it: that it is asked for again says little now.
         let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
         let long = CachedList::Pairs(vec![(0, 0); longest].into());
-        let epoch = dt.epoch();
-        dt.list_cache().put(epoch, ListKey::SoByP(9), long);
+        dt.list_cache().put(dt.epoch(), ListKey::SoByP(9), long);
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
+        dt.with_so_by_p(1, &mut |_| ());
+        assert_eq!(cost(&dt), Some(0));
+        // After a write nobody has asked for anything.
+        assert!(dt.insert_triple(IdTriple::new(3, 0, 1)).unwrap());
         assert_eq!((cost(&dt), cost(&dt)), (first, again));
-        // Predicates whose list is never kept.
+        // Lists that are never kept.
         for pairs in [n - 1, longest as u64 + 1] {
             for _ in 0..2 {
-                let cost = dt.list_cache().price(epoch, 7, pairs);
+                let cost = dt.list_cache().price(dt.epoch(), 7, pairs);
                 assert_eq!(cost, pairs * PAIR_READ_COST, "{pairs} pairs");
             }
         }
-        // A predicate a transaction does not touch costs the same in it.
+        // In a transaction a predicate it does not touch costs the same.
         dt.with_so_by_p(1, &mut |_| ());
         dt.begin().unwrap();
         assert!(dt.insert_triple(IdTriple::new(2, 0, 1)).unwrap());

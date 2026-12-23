@@ -488,6 +488,37 @@ fn a_list_read_in_the_middle_does_not_restart_the_walk() {
     }
 }
 
+/// A list that was at hand when the star was looked at, but not any more when
+/// its turn comes — a cache dropped it for the one the walk follows — is read
+/// or not by what it costs then.
+#[test]
+fn a_list_dropped_since_is_priced_again() {
+    const FEW: u64 = 160;
+    let (dict, store) = data(640, &["few", "all"], |p, i| match p {
+        0 if i % 4 != 0 => 0..0,
+        _ => 0..2,
+    });
+    let [few, all] =
+        ["few", "all"].map(|p| dict.predicate_id(&format!("<http://ex/{p}>")).unwrap());
+    let mut priced = Priced::new(store, |_| Some(0));
+    for (later, lists, lookups) in [
+        (0, &[few, all][..], 0),
+        (FEW * LOOKUP_COST, &[few, all], 0),
+        (FEW * LOOKUP_COST + 1, &[few], FEW),
+    ] {
+        let asked = Cell::new(false);
+        priced.cost = Box::new(move |p| {
+            let dropped = p == all && asked.replace(true);
+            Some(if dropped { later } else { 0 })
+        });
+        let ev = Evaluator::new(&dict, &priced);
+        let q = "SELECT (COUNT(*) AS ?n) { ?c :few ?a ; :all ?b }";
+        assert_eq!(counted(&ev, q), Some(vec![4 * FEW]));
+        assert_eq!(priced.lists.take(), lists, "costs {later}");
+        assert_eq!(priced.lookups.take(), lookups, "costs {later}");
+    }
+}
+
 /// Where a predicate has few subjects, the VS-tree is asked for the entities
 /// with every predicate, as when the star is evaluated: they may be hardly
 /// any. Where every predicate has many, it is not, with the runs at hand.
