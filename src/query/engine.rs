@@ -145,7 +145,9 @@
 //! rows nor their order: a SELECT whose only results are `COUNT(*)`,
 //! `COUNT(?v)` or `COUNT(DISTINCT ?v)` counts the streamed solutions
 //! without storing them, or over a single triple pattern reads the store's
-//! exact statistics (module `index_agg`); `COUNT(?v)` and
+//! exact statistics (module `index_agg`); counts per value of one variable
+//! of a single triple pattern are read as the runs of an index, and sorted
+//! as far as `LIMIT` shows them (the same module); `COUNT(?v)` and
 //! `COUNT(DISTINCT ?v)` count the bound ids without decoding a term;
 //! `GROUP BY` keys on ids; `ORDER BY` computes each row's sort keys once;
 //! and `ORDER BY … LIMIT` after `GROUP BY` keeps only the best group rows in
@@ -248,6 +250,11 @@ pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
 // producing the solutions. A child module for the same reason.
 #[path = "index_agg.rs"]
 mod index_agg;
+
+// Rows ordered by several ORDER BY keys, one key at a time. A child module
+// for the same reason.
+#[path = "key_order.rs"]
+mod key_order;
 
 // The hash index of OPTIONAL, MINUS and the joins over maybe-unbound
 // variables, shared by both executors (review sparqlconf#2 / query#10).
@@ -2130,6 +2137,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if gfns.is_empty() && has_agg {
             if let Some(row) = self.count_only_row(q, pattern, &layout)? {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, vec![row])));
+            }
+            // Counts per value of one variable of one triple pattern are the
+            // runs of an index (see `index_agg`).
+            if let Some(rows) = self.index_group_rows(q, pattern, &layout)? {
+                return Ok((result_vars, is_pred, apply_row_modifiers(q, rows)));
             }
         }
 

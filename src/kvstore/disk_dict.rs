@@ -712,6 +712,22 @@ impl DiskTermSource for DiskDict {
         self.resolve_in(space, id, false)
     }
 
+    /// Straight from the `id2*` array, a directory page at a time under one
+    /// read lock of the pager, past the term cache.
+    fn visit_sorted(&self, space: Space, ids: &[u32], f: &mut dyn FnMut(u32, &str)) -> Result<()> {
+        let first = space.first_id();
+        let limit = first.saturating_add(self.allocated(space) as u32);
+        let keys: Vec<u32> = ids
+            .iter()
+            .filter(|&&id| (first..limit).contains(&id))
+            .map(|&id| id - first)
+            .collect();
+        self.array(space)
+            .for_each_key(&self.pager(), &keys, |key, v| {
+                f(first + key, &String::from_utf8_lossy(v))
+            })
+    }
+
     /// An existing key answers its id (no write). A new one is written
     /// through the shared pager as one operation under its write lock (see
     /// the module docs), then cached and counted, and the generation moves.
@@ -1078,8 +1094,65 @@ mod tests {
         );
         assert_eq!(dd.cache_stats().term_entries, 1, "still only the one");
         assert_eq!(eager.pred_uncached(3).as_deref(), eager.pred(3).as_deref());
+        // Many ids at once: the terms of those that have one, in order, from
+        // a backend, the default of its trait and an in-memory dictionary.
+        for space in Space::ALL {
+            let first = space.first_id();
+            let limit = dd.id_limit(space);
+            let ids: Vec<u32> = (first..limit + 3)
+                .filter(|id| id % 7 != 2)
+                .chain([limit + 40_000, u32::MAX])
+                .collect();
+            let want: Vec<(u32, String)> = ids
+                .iter()
+                .filter_map(|&id| Some((id, eager.resolve(space, id)?.to_string())))
+                .collect();
+            type Visit<'v> = &'v mut dyn FnMut(u32, &str);
+            let seen = |visit: &dyn Fn(Visit<'_>)| {
+                let mut got = Vec::new();
+                visit(&mut |id, key| got.push((id, key.to_string())));
+                got
+            };
+            let direct = seen(&|f| dd.visit_sorted(space, &ids, f).unwrap());
+            assert_eq!(direct, want, "{space:?}");
+            let default = seen(&|f| OnlyRequired(&dd).visit_sorted(space, &ids, f).unwrap());
+            assert_eq!(default, want, "{space:?}");
+            assert_eq!(seen(&|f| lazy.visit_sorted(space, &ids, f)), want);
+            assert_eq!(seen(&|f| eager.visit_sorted(space, &ids, f)), want);
+        }
+        assert_eq!(dd.cache_stats().term_entries, 1, "still only the one");
         drop(lazy);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A backend with the trait's defaults.
+    #[derive(Debug)]
+    struct OnlyRequired<'a>(&'a DiskDict);
+
+    impl DiskTermSource for OnlyRequired<'_> {
+        fn resolve(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
+            self.0.resolve(space, id)
+        }
+        fn resolve_uncached(&self, space: Space, id: u32) -> Result<Option<Arc<str>>> {
+            self.0.resolve_uncached(space, id)
+        }
+        fn lookup(&self, space: Space, key: &str) -> Result<Option<u32>> {
+            self.0.lookup(space, key)
+        }
+        fn for_each(
+            &self,
+            space: Space,
+            from: u32,
+            f: &mut dyn FnMut(u32, &str) -> ControlFlow<()>,
+        ) -> Result<()> {
+            self.0.for_each(space, from, f)
+        }
+        fn count(&self, space: Space) -> usize {
+            self.0.count(space)
+        }
+        fn id_limit(&self, space: Space) -> u32 {
+            self.0.id_limit(space)
+        }
     }
 
     #[test]

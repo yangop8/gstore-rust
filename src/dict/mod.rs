@@ -378,6 +378,22 @@ pub trait DiskTermSource: fmt::Debug + Send + Sync {
         self.resolve(space, id)
     }
 
+    /// Hand the strings of `ids` (ascending, deduplicated, all in `space`) to
+    /// `f(id, key)` in that order, leaving out an id that names no term: a
+    /// one-off read of many ids like
+    /// [`resolve_uncached`](Self::resolve_uncached) (the default), which
+    /// caches nothing and need not copy the strings. A backend may hold a
+    /// lock while `f` runs, so `f` must not read the dictionary or the store,
+    /// and a caller with many ids passes them in pieces.
+    fn visit_sorted(&self, space: Space, ids: &[u32], f: &mut dyn FnMut(u32, &str)) -> Result<()> {
+        for &id in ids {
+            if let Some(key) = self.resolve_uncached(space, id)? {
+                f(id, &key);
+            }
+        }
+        Ok(())
+    }
+
     /// Intern `key` in `space`, returning its id (existing or new). A
     /// read-only backend refuses (the default).
     fn intern(&self, space: Space, key: &str) -> Result<u32> {
@@ -1940,6 +1956,28 @@ impl Dictionary {
             return None;
         }
         self.resolve_uncached(Space::Predicate, id)
+    }
+
+    /// Hand the strings of `ids` (ascending, deduplicated, all in `space`) to
+    /// `f(id, key)` in that order, leaving out an id that names no term,
+    /// without caching any ([`DiskTermSource::visit_sorted`], whose
+    /// conditions on `f` hold here too); in memory the strings themselves. A
+    /// backend's read error is noted (C2) and ends the visit.
+    pub(crate) fn visit_sorted(&self, space: Space, ids: &[u32], f: &mut dyn FnMut(u32, &str)) {
+        match &self.backing {
+            Some(b) => {
+                if let Err(e) = b.visit_sorted(space, ids, f) {
+                    note_read_error(format_args!("dictionary {}: {e}", space.name()));
+                }
+            }
+            None => {
+                for &id in ids {
+                    if let Some(key) = self.mem_resolve(space, id) {
+                        f(id, key);
+                    }
+                }
+            }
+        }
     }
 
     /// [`resolve`](Self::resolve) through the backend's

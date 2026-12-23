@@ -174,9 +174,12 @@ use super::*;
 /// query whose only projections are `COUNT(*)`, `COUNT(?v)` or
 /// `COUNT(DISTINCT ?v)` (no `GROUP BY`, `HAVING`, `ORDER BY` or trailing
 /// `VALUES`) take the counts from the store or from the streamed WHERE
-/// solutions instead of materializing them, and
-/// `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep only the
-/// best OFFSET+LIMIT group rows. The other aggregate savings (counting ids
+/// solutions instead of materializing them, and one that counts per value
+/// of one variable of a single triple pattern read the groups from an
+/// index;
+/// `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep (or, for
+/// groups read from an index, sort) only the best OFFSET+LIMIT group rows.
+/// The other aggregate savings (counting ids
 /// instead of decoded terms, grouping on ids, computing each sort key once)
 /// change no answer and are not switchable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +188,8 @@ pub struct TopKOptions {
     /// CONSTRUCT with `LIMIT` and no `ORDER BY`, `ASK`, `EXISTS`. Also: a
     /// SELECT whose only projections are counts (`COUNT(*)`, `COUNT(?v)`,
     /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, over a
-    /// single triple pattern, reads the store's exact statistics.
+    /// single triple pattern, reads the store's exact statistics, and with
+    /// `GROUP BY` one of its variables the runs of an index.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
     /// bounded heap instead of sorting all of them — after `GROUP BY` too
@@ -277,6 +281,11 @@ pub struct EvalStats {
     /// Count-only SELECTs over one triple pattern answered from the store's
     /// exact statistics, without producing a solution.
     pub index_counts: u64,
+    /// `GROUP BY` evaluations over one triple pattern that read their groups
+    /// from an index, without producing a solution. (They cut their order at
+    /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does
+    /// not count them.)
+    pub index_groups: u64,
     /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
     /// not change a count.
     pub skipped_optionals: u64,

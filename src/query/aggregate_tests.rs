@@ -411,6 +411,63 @@ const SHAPES: &[&str] = &[
     "SELECT (COUNT(*) AS ?c) WHERE { OPTIONAL { ?s :one ?x } }",
     "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } } GROUP BY ?s",
     "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o OPTIONAL { ?s :one ?x } } HAVING (COUNT(?x) > 2)",
+    // GROUP BY one variable of one pattern, read from an index: by object,
+    // by subject, by predicate; every count; HAVING over counts, and over an
+    // alias and the variable (not taken); expressions over counts, aliases
+    // and constants, an alias used before it is bound; keys over the size
+    // only (ties), the variable, functions of either, the ungrouped variable
+    // and both (not taken); an ungrouped projection (an error), an unknown
+    // predicate; repeated and mixed variables; in GRAPH and in a join.
+    "SELECT ?o (COUNT(?s) AS ?c) (COUNT(DISTINCT ?s) AS ?d) (COUNT(?o) AS ?e) \
+     (COUNT(DISTINCT ?o) AS ?f) (COUNT(*) AS ?g) WHERE { ?s :p ?o } GROUP BY ?o",
+    "SELECT ?s (COUNT(?s) AS ?c) (COUNT(DISTINCT ?s) AS ?d) (COUNT(?o) AS ?e) \
+     (COUNT(DISTINCT ?o) AS ?f) (COUNT(*) AS ?g) WHERE { ?s :p ?o } GROUP BY ?s",
+    "SELECT ?p (COUNT(?s) AS ?c) (COUNT(DISTINCT ?p) AS ?d) (COUNT(?o) AS ?e) (COUNT(*) AS ?g) \
+     WHERE { ?s ?p ?o } GROUP BY ?p",
+    "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?s ORDER BY ?c DESC(?s)",
+    "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?s ORDER BY DESC(?c)",
+    "SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p ORDER BY ?c",
+    "SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p ORDER BY DESC(STR(?p))",
+    "SELECT ?p (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?c",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY DESC(?o) ?c",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?c DESC(STR(?o)) ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY (isIRI(?o)) DESC(?c)",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY (?o + 1) (DATATYPE(?o))",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY (1) DESC(COUNT(?s) / 2)",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?s",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY (CONCAT(STR(?c), STR(?o)))",
+    "SELECT ?o ?o WHERE { ?s :p ?o } GROUP BY ?o ORDER BY DESC(COUNT(*)) DESC(?o)",
+    "SELECT ?o WHERE { ?s :p ?o } GROUP BY ?o",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?o",
+    "SELECT DISTINCT (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY DESC(?c)",
+    "SELECT DISTINCT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY DESC(?c) ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o HAVING (COUNT(?s) > 1) ORDER BY ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o \
+     HAVING (COUNT(*) > 1) (COUNT(DISTINCT ?s) < 5 && COUNT(DISTINCT ?o) = 1)",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o HAVING (1 / 0) ORDER BY ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o HAVING (?c > 1) ORDER BY ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o HAVING (isIRI(?o)) ORDER BY ?o",
+    "SELECT ?o (COUNT(?s) * -1 AS ?n) (?n / 2 AS ?m) (STR(?m) AS ?t) (\"x\" AS ?k) (1 / 0 AS ?e) \
+     WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?m ?t ?e ?k ?o",
+    "SELECT ?o (?m + 1 AS ?n) (COUNT(*) AS ?m) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?n ?o",
+    "SELECT ?o (STR(?o) AS ?t) (COUNT(*) AS ?m) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?t ?m",
+    "SELECT ?o (COUNT(*) AS ?s) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?s",
+    "SELECT ?o (SUM(1) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?c",
+    "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?nope",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :nope ?o } GROUP BY ?o ORDER BY ?c",
+    "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s :e1 ?o } GROUP BY ?s HAVING (COUNT(*) = 0)",
+    "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s :p ?s } GROUP BY ?s",
+    "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ?p ?p } GROUP BY ?s",
+    "SELECT ?p (COUNT(*) AS ?c) WHERE { ?p ?p ?o } GROUP BY ?p",
+    "SELECT ?o (COUNT(*) AS ?c) WHERE { :e1 :p ?o } GROUP BY ?o",
+    "SELECT ?p (COUNT(*) AS ?c) WHERE { :e1 ?p ?o } GROUP BY ?p",
+    "SELECT * WHERE { GRAPH ?g { SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o \
+     ORDER BY DESC(?c) ?o LIMIT 2 } }",
+    "SELECT * WHERE { ?s :q ?o { SELECT ?o (COUNT(*) AS ?c) WHERE { ?s :p ?o } GROUP BY ?o \
+     ORDER BY DESC(?c) LIMIT 4 } }",
     // Review: group-row keys on a predicate column, a term from MIN/MAX,
     // a boolean and an IF key, COUNT(DISTINCT) in ORDER BY, GROUP BY
     // without an aggregate.
@@ -839,6 +896,9 @@ fn order_by_limit_after_group_by_keeps_a_heap() {
     assert_eq!(fast, full);
     assert_eq!(stats.heap_topk, 1);
     assert_eq!(full_stats.heap_topk, 0);
+    // Groups that are read from an index are cut without a heap.
+    let (_, stats) = stats_of(&q.replace("?p", ":p"), TopKOptions::ALL);
+    assert_eq!((stats.heap_topk, stats.index_groups), (0, 1));
     // Not when the heap would keep every group, nor with a key that has
     // effects, nor with DISTINCT.
     for q in [

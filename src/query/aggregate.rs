@@ -202,7 +202,7 @@ thread_local! {
 }
 
 /// Whether this thread evaluates with the plain algorithms (tests only).
-fn plain() -> bool {
+pub(super) fn plain() -> bool {
     #[cfg(test)]
     if PLAIN.with(std::cell::Cell::get) {
         return true;

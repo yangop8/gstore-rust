@@ -8,19 +8,27 @@
 //!   (with `--features rocksdb`), after deletes that empty a subject, an
 //!   object and a predicate, inside a transaction, after its rollback and
 //!   its commit, and in the reopened store.
+//! * Random aggregate queries return the same rows in the same order with
+//!   the rules that read indexes and statistics and without them.
 //! * The whole-predicate reads agree with the lists: `with_so_by_p` lends
 //!   `so_by_p`, and `object_counts`, on the stores that answer it, is the
 //!   predicate's pairs counted by object.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gstore::cluster::ShardedStore;
 use gstore::kvstore::{DiskSource, DiskStore};
+use gstore::parser::sparql;
+use gstore::query::engine::{EvalStats, Evaluator, TopKOptions};
 use gstore::store::read_scope::ReadScope;
-use gstore::store::{Backend, Overlay, TripleSource};
+use gstore::store::{
+    Backend, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor, TripleSource,
+};
 use gstore::{Database, DiskQueryMode, IdTriple, OpenOptions};
 
 // ---- helpers -----------------------------------------------------------------
@@ -371,4 +379,188 @@ fn whole_predicate_reads_equal_the_lists_on_every_store() {
             }
         }
     });
+}
+
+// ---- the same answers as without the rules ------------------------------------------
+
+/// A store behind a reference, for an [`Evaluator`].
+struct Any<'a>(&'a dyn TripleSource);
+
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {$(
+        fn $name(&self, $($arg: $t),*) -> $r {
+            self.0.$name($($arg),*)
+        }
+    )*};
+}
+
+impl TripleSource for Any<'_> {
+    forward! {
+        exists(s: u32, p: u32, o: u32) -> bool;
+        po_by_s(s: u32) -> Vec<(u32, u32)>;
+        o_by_sp(s: u32, p: u32) -> Vec<u32>;
+        p_by_so(s: u32, o: u32) -> Vec<u32>;
+        ps_by_o(o: u32) -> Vec<(u32, u32)>;
+        s_by_po(p: u32, o: u32) -> Vec<u32>;
+        so_by_p(p: u32) -> Vec<(u32, u32)>;
+        subs_by_p(p: u32) -> Vec<u32>;
+        objs_by_p(p: u32) -> Vec<u32>;
+        subject_keys() -> Vec<u32>;
+        object_keys() -> Vec<u32>;
+        triple_count() -> u64;
+        distinct_subjects() -> usize;
+        distinct_objects() -> usize;
+        num_predicates() -> usize;
+        pred_card(p: u32) -> usize;
+        pred_distinct_subj(p: u32) -> usize;
+        pred_distinct_obj(p: u32) -> usize;
+        iter_all() -> Vec<IdTriple>;
+        count_so_by_p(p: u32) -> u64;
+        count_s_by_po(p: u32, o: u32) -> u64;
+        count_o_by_sp(s: u32, p: u32) -> u64;
+        distinct_stat_probes(stat: DistinctStat) -> u64;
+        object_counts(p: u32, first_subs: bool) -> Option<ObjectCounts>;
+    }
+    fn with_so_by_p(&self, p: u32, f: &mut PairListVisitor<'_>) {
+        self.0.with_so_by_p(p, f)
+    }
+    fn for_each_s_by_po(&self, p: u32, o: u32, f: &mut IdVisitor<'_>) -> ControlFlow<()> {
+        self.0.for_each_s_by_po(p, o, f)
+    }
+}
+
+/// A random query of the kinds the rules are for, and of kinds just outside.
+fn random_query(rng: &mut Rng) -> String {
+    const PREDICATES: &[&str] = &[
+        "p0", "p1", "p2", "p3", "one", "key", "wide", "wide", "solo", "fresh", "nope",
+    ];
+    let mut pick = |from: &[&str]| from[rng.below(from.len() as u32) as usize].to_string();
+    let p = format!("<http://ex/{}>", pick(PREDICATES));
+    let q = format!("<http://ex/{}>", pick(PREDICATES));
+    let r = format!("<http://ex/{}>", pick(PREDICATES));
+    if pick(&["count", "group", "group"]) == "count" {
+        let mut wanted = Vec::new();
+        for i in 0..1 + pick(&["", "a", "aa"]).len() {
+            let c = pick(&[
+                "*",
+                "?s",
+                "?o",
+                "DISTINCT ?s",
+                "DISTINCT ?o",
+                "DISTINCT ?p",
+                "?x",
+                "DISTINCT ?x",
+            ]);
+            wanted.push(format!("(COUNT({c}) AS ?c{i})"));
+        }
+        let mut body = match pick(&["sp", "sp", "sp", "all", "s", "o", "join"]).as_str() {
+            "sp" => format!("?s {p} ?o"),
+            "all" => "?s ?p ?o".to_string(),
+            "s" => format!("<http://ex/s4> {p} ?o"),
+            "o" => format!("?s {p} <http://ex/s5>"),
+            _ => format!("?s {p} ?o . ?s {q} ?o"),
+        };
+        for pred in [&q, &r] {
+            match pick(&["", "", "s", "o", "c", "b"]).as_str() {
+                "s" => body += &format!(" OPTIONAL {{ ?s {pred} ?x }}"),
+                "o" => body += &format!(" OPTIONAL {{ ?y {pred} ?o }}"),
+                "c" => body += &format!(" OPTIONAL {{ ?s {pred} <http://ex/s5> }}"),
+                "b" => body += &format!(" OPTIONAL {{ ?s {pred} ?o }}"),
+                _ => {}
+            }
+        }
+        return format!("SELECT {} WHERE {{ {body} }}", wanted.join(" "));
+    }
+    let (g, body) = match pick(&["o", "o", "o", "s", "p"]).as_str() {
+        "p" => ("?p", "?s ?p ?o".to_string()),
+        "s" => ("?s", format!("?s {p} ?o")),
+        _ => ("?o", format!("?s {p} ?o")),
+    };
+    let items = pick(&[
+        "?g (COUNT(*) AS ?n)",
+        "?g (COUNT(?s) AS ?n) (COUNT(DISTINCT ?g) AS ?m)",
+        "(COUNT(DISTINCT ?o) AS ?n) ?g",
+        "?g (COUNT(?o) * -1 AS ?n) (STR(?n) AS ?m)",
+        "?g (IF(COUNT(*) > 3, 3, COUNT(*)) AS ?n)",
+        "DISTINCT (COUNT(*) AS ?n)",
+        "?g (COUNT(?s) + COUNT(*) AS ?n) (?n / 4 AS ?m)",
+    ]);
+    let having = pick(&[
+        "",
+        "",
+        "HAVING (COUNT(*) > 1)",
+        "HAVING (COUNT(?s) < 4 || COUNT(*) > 900)",
+        "HAVING (?n > 1)",
+        "HAVING (isIRI(?g))",
+    ]);
+    let mut order = String::new();
+    for _ in 0..pick(&["", "a", "a", "aa", "aaa"]).len() {
+        order += &pick(&[
+            " ?n",
+            " DESC(?n)",
+            " ?g",
+            " DESC(?g)",
+            " (STR(?g))",
+            " (?g + 1)",
+            " (COUNT(*) > 2)",
+            " DESC(isLiteral(?g))",
+            " ?m",
+            " ?s",
+        ]);
+    }
+    if !order.is_empty() {
+        order.insert_str(0, "ORDER BY");
+    }
+    let cut = pick(&[
+        "",
+        "",
+        "LIMIT 1",
+        "LIMIT 7",
+        "LIMIT 5 OFFSET 3",
+        "LIMIT 400",
+        "OFFSET 2",
+    ]);
+    format!("SELECT {items} WHERE {{ {body} }} GROUP BY ?g {having} {order} {cut}").replace("?g", g)
+}
+
+/// The answer of `q` over `st` (an error as its text) and the work done.
+fn answer(
+    db: &Database,
+    st: &dyn TripleSource,
+    q: &str,
+    options: TopKOptions,
+) -> (String, EvalStats) {
+    let query = sparql::parse(q).unwrap_or_else(|e| panic!("{e}: {q}"));
+    let store = Any(st);
+    let ev = Evaluator::new(db.dict(), &store).with_topk_options(options);
+    let r = ev.evaluate(&query).map_err(|e| e.to_string());
+    (format!("{r:?}"), ev.stats())
+}
+
+#[test]
+fn random_aggregates_answer_as_without_the_rules_on_every_store() {
+    let seed = Cell::new(0xC0FFEE);
+    let (groups, counts, optionals) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    on_every_store("queries", 0xD1FF, &|ctx, db, st| {
+        // Other queries for every store.
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        for _ in 0..90 {
+            let q = random_query(&mut rng);
+            let (full, _) = answer(db, st, &q, TopKOptions::NONE);
+            let (got, stats) = answer(db, st, &q, TopKOptions::ALL);
+            assert!(got == full, "{ctx}: {q}\n got {got}\nwant {full}");
+            groups.set(groups.get() + stats.index_groups);
+            counts.set(counts.get() + stats.index_counts);
+            optionals.set(optionals.get() + stats.skipped_optionals);
+        }
+    });
+    // Each rule was at work many times.
+    for (rule, n) in [
+        ("groups", &groups),
+        ("counts", &counts),
+        ("optionals", &optionals),
+    ] {
+        assert!(n.get() > 100, "{rule}: {} times", n.get());
+    }
 }
