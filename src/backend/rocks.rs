@@ -443,6 +443,21 @@ const KEEP_LOG_FILES: usize = 4;
 /// rarely written column family keeps alive would pile up until its
 /// memtable filled.
 const MAX_TOTAL_WAL_BYTES: u64 = 256 << 20;
+/// Whether RocksDB tells the kernel, for each table file it opens, that the
+/// file will be read at random places (its default). The kernel then reads
+/// nothing ahead, and RocksDB's own read-ahead starts only once one iterator
+/// has read several blocks in a row. A join does neither: it makes many
+/// short scans whose keys mostly ascend, each with a repositioned iterator,
+/// so with a cold page cache nearly every block was a device read of its
+/// own. Without the advice the kernel sees the ascending reads and joins
+/// them. Pages in memory are read the same either way.
+///
+/// The price is reading more bytes than needed where the look-ups are really
+/// scattered: about twice as many in the smallest cold queries measured,
+/// which took as long as before. That was on a store that fits in memory. A
+/// store much larger than memory under scattered look-ups, where the extra
+/// pages also push others out of the page cache, was not measured.
+const ADVISE_RANDOM_ON_OPEN: bool = false;
 
 /// The environment variable setting the shared block cache, in MiB (`0`:
 /// RocksDB's own default, a 32 MiB cache per column family).
@@ -1081,6 +1096,7 @@ impl RocksStore {
         db_opts.set_max_open_files(tuning.max_open_files);
         db_opts.set_keep_log_file_num(KEEP_LOG_FILES);
         db_opts.set_max_total_wal_size(MAX_TOTAL_WAL_BYTES);
+        db_opts.set_advise_random_on_open(ADVISE_RANDOM_ON_OPEN);
 
         let cfs = ALL_CFS
             .iter()
