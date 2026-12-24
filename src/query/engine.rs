@@ -1311,6 +1311,9 @@ pub struct SeenSettings {
     pub vs_policy: Option<VsPolicy>,
     pub csr_provider: bool,
     pub string_index_provider: bool,
+    /// It keeps the lists of its substring filters where that index is kept
+    /// (whoever provides the index does).
+    pub substring_lists: bool,
 }
 
 impl SeenSettings {
@@ -1328,6 +1331,7 @@ impl SeenSettings {
             vs_policy: settings.vs_policy,
             csr_provider: csr,
             string_index_provider: string_index,
+            substring_lists: string_index,
         }
     }
 }
@@ -1513,6 +1517,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             vs_policy: self.vs_policy,
             csr_provider: self.csr_provider.is_some(),
             string_index_provider: self.string_index_provider.is_some(),
+            substring_lists: self.substrings.is_some(),
         };
         WATCHED.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
     }

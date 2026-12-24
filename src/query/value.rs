@@ -304,7 +304,8 @@ impl Value {
         }
     }
 
-    fn from_typed(value: &str, dt: &str) -> Value {
+    /// The value of the literal `value` of datatype `dt`.
+    pub(crate) fn from_typed(value: &str, dt: &str) -> Value {
         let t = value.trim();
         // The integer family: an `[+-]?[0-9]+` lexical whose value is within
         // the type's range. Held as i64, or exactly as i128 beyond it; an

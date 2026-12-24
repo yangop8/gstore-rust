@@ -12,7 +12,7 @@
 //! `gstore::query::engine::string_index_builds()` (per thread) counts the
 //! builds.
 
-use gstore::query::engine::string_index_builds;
+use gstore::query::engine::{string_index_builds, substring_scans, substring_scans_on_this_thread};
 use gstore::{ConcurrentDb, QueryResult, Term, Triple};
 
 /// Enough literals for a substring index to be built (and kept).
@@ -63,4 +63,27 @@ fn a_view_of_another_state_leaves_the_base_index_to_base_state_reads() {
         1,
         "the base-state view rebuilt the substring index for every query"
     );
+}
+
+/// Over a large dictionary the first questions read it, and the fourth
+/// builds the index: that one is kept by the base's cell too, so ten
+/// different ones, each asked twice, by views of the base state cost three
+/// scans and one build.
+#[test]
+fn ten_constants_over_a_large_base_build_one_index() {
+    let _large = substring_scans_on_this_thread(0, 3);
+    let c = ConcurrentDb::build_from_str("ten", &data()).unwrap();
+    let (scans, builds) = (substring_scans(), string_index_builds());
+    for n in 10..20 {
+        // (The plan reads the candidates of ?n, which two patterns bind.)
+        let q = format!(
+            "SELECT * WHERE {{ ?s <http://ex/name> ?n . ?t <http://ex/name> ?n \
+             FILTER(CONTAINS(?n, \"name {n}\")) }}"
+        );
+        for _ in 0..2 {
+            assert_eq!(rows(c.version_view().query(&q)), 11);
+        }
+    }
+    assert_eq!(substring_scans() - scans, 3);
+    assert_eq!(string_index_builds() - builds, 1);
 }

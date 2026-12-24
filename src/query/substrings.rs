@@ -23,17 +23,22 @@
 //!    set of up to 64 members: testing those is cheaper);
 //! 3. the members themselves: a candidate set of up to 4,096 ids is cut by
 //!    reading the text of each;
-//! 4. nothing, when the variable is bound by a predicate of at most 4,096
-//!    triples and the plan does not read its set (see below): the FILTER tests
-//!    those few;
+//! 4. nothing, when the plan does not read the variable's set (see below) and
+//!    the FILTER has few values to test: a predicate of at most 4,096 triples
+//!    binds the variable, or one whose other end is one of a handful of
+//!    candidates with no more of them; or the BGP has no solution;
 //! 5. an index of an earlier dictionary state, brought up to date;
-//! 6. **a scan** of the dictionary, whose list is kept; after three different
-//!    questions to one dictionary state, the index is built instead (by the
-//!    query that asks the fourth, which waits for it as every first query
-//!    did before). A query that finds another one building it scans.
+//! 6. **a scan** of the dictionary, whose list is kept; after three of them
+//!    the index is built instead (by the query that asks the fourth question,
+//!    which waits for it as every first query did before). A query that finds
+//!    another one building it scans.
 //!
-//! What 3 and 4 read is added up over the query: past a third of the
+//! What 3 and 4 test is added up over the query: past a third of the
 //! dictionary's terms, a list costs less than going on, and they stop.
+//! A change of the dictionary takes the lists, and of the scans counted only
+//! one: to extend an index takes about as long as a scan. So a writer that asks
+//! one question after each write never needs an index, and one that asks more
+//! gets it after a few writes.
 //!
 //! A smaller dictionary is indexed by the first query (a few milliseconds),
 //! one of less than 64 terms and one on disk have no lists at all.
@@ -71,16 +76,21 @@ use crate::query::value::is_numeric_or_boolean_datatype;
 /// The fewest entities and literals of a dictionary that is read for the
 /// first lists; the index of a smaller one is built in a few milliseconds.
 const LEAST_TERMS: usize = 1 << 16;
-/// The different questions to one dictionary state that are answered by a scan
-/// each; the next one gets an index. (A build costs what a dozen scans do;
+/// The different questions to a dictionary that are answered by a scan each;
+/// the next one gets an index. (A build costs what a dozen scans do;
 /// this is a compromise with how long the queries wait.)
 const SCANS: usize = 3;
 /// The largest candidate set that is cut by testing its members.
 const FEW_MEMBERS: usize = 4096;
 /// A candidate set up to this size is not worth looking a list up for.
 const HANDFUL: usize = 64;
-/// The most triples of a predicate whose values are left to the FILTER.
-const SMALL_PREDICATE: usize = 4096;
+/// The most triples whose values are left to the FILTER.
+const FEW_TRIPLES: usize = 4096;
+/// Counting the triples of one member takes as long as testing the text of so
+/// many terms (on RocksDB; less elsewhere).
+const COUNT_COST: usize = 16;
+/// How much of a term's text is looked at to tell how frequent a trigram is.
+const SAMPLE_TEXT: usize = 4096;
 /// The most lists kept, for a dictionary state or for a query ...
 const KEPT_LISTS: usize = 8;
 /// ... the most ids in them together ...
@@ -201,7 +211,7 @@ pub(crate) struct ScannedLists {
     lists: Lists,
     /// The scans whose list was not known when they ended: how many different
     /// questions were asked (and how often one whose list is too long to be
-    /// kept).
+    /// kept). See [`counted`](Self::counted).
     scans: usize,
 }
 
@@ -214,21 +224,35 @@ impl ScannedLists {
         self.lists.get(key)
     }
 
-    /// Whether so much was asked of dictionary state `generation` that the
-    /// next question should get an index.
+    /// The scans that speak for an index of dictionary state `generation`.
+    /// They are counted across the states, but the first scan of each later
+    /// state is not: to bring an index up to date takes as long.
+    fn counted(&self, generation: u64) -> usize {
+        self.scans
+            .saturating_sub(usize::from(self.generation != generation))
+    }
+
+    /// Whether the dictionary was read so often that the next question, over
+    /// its state `generation`, should get an index.
     pub(crate) fn enough(&self, generation: u64) -> bool {
-        self.generation == generation && self.scans >= when().1
+        self.counted(generation) >= when().1
+    }
+
+    /// The lists alone: what a snapshot of the dictionary starts with. It
+    /// counts its own scans (the index it would build is lost with it).
+    pub(crate) fn for_a_snapshot(&self) -> ScannedLists {
+        ScannedLists {
+            scans: 0,
+            ..self.clone()
+        }
     }
 
     /// A scan of dictionary state `generation` found `list` for `key`. One
     /// that another query found meanwhile is no news.
     pub(crate) fn add(&mut self, generation: u64, key: &ListKey, list: &IdList) {
-        if self.generation != generation {
-            *self = ScannedLists {
-                generation,
-                ..ScannedLists::default()
-            };
-        }
+        self.keep_only(generation);
+        self.scans = self.counted(generation);
+        self.generation = generation;
         if self.lists.get(key).is_some() {
             return;
         }
@@ -238,18 +262,19 @@ impl ScannedLists {
         }
     }
 
-    /// Drop what is kept for a state other than `generation`.
+    /// Drop the lists of a state other than `generation`.
     pub(crate) fn keep_only(&mut self, generation: u64) {
         if self.generation != generation {
-            self.clear();
+            self.lists = Lists::default();
         }
     }
 
+    /// There is an index: forget the lists, and the count.
     pub(crate) fn clear(&mut self) {
         *self = ScannedLists::default();
     }
 
-    /// The lists kept and the scans counted, for the state they are for.
+    /// The lists kept and the scans counted.
     #[cfg(test)]
     pub(crate) fn seen(&self) -> (usize, usize) {
         (self.lists.kept.len(), self.scans)
@@ -317,8 +342,8 @@ impl SubstringSource for StringIndexCell {
 pub(super) struct SubstringMemo {
     /// The lists it was given that did not come from an index.
     lists: RefCell<Lists>,
-    /// The members of candidate sets it tested, and the triples of small
-    /// predicates it left to the FILTER.
+    /// The members of candidate sets it tested, and the triples it left to
+    /// the FILTER.
     tested: Cell<u64>,
 }
 
@@ -365,19 +390,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         if !self.reads_dictionary() {
             if let Some(index) = self.string_index() {
-                candidates::refine_with_substrings(cand, constraints, plans, |_, needles, set| {
-                    Some(cut(set, Arc::new(index_list(&index, needles))))
+                candidates::refine_with_substrings(cand, constraints, plans, |v, needles, cand| {
+                    Some(cut(cand.get(&v), Arc::new(index_list(&index, needles))))
                 });
             }
             return;
         }
         let mut occurrences = None;
-        candidates::refine_with_substrings(cand, constraints, plans, |var, needles, set| {
+        candidates::refine_with_substrings(cand, constraints, plans, |var, needles, cand| {
             let read = !fixed
                 && occurrences
                     .get_or_insert_with(|| SeedOccurrences::new(tps, layout, estimates))
                     .plan_reads(var);
-            self.substring_candidates(var, needles, set, read, plans)
+            self.substring_candidates(var, needles, cand, read, plans)
         });
     }
 
@@ -392,13 +417,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 >= when().0.max(STRING_INDEX_MIN_ENTRIES)
     }
 
-    /// The candidate set of `var`, which had `set`, under `needles`; `None`:
-    /// as it is. `read`: the plan can depend on it.
+    /// The candidate set of `var` under `needles`, given the sets so far;
+    /// `None`: as it is. `read`: the plan can depend on it.
     fn substring_candidates(
         &self,
         var: usize,
         needles: &Needles,
-        set: Option<&IdList>,
+        cand: &Candidates,
         read: bool,
         plans: &[PatPlan],
     ) -> Option<IdList> {
@@ -406,6 +431,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let source = self.substrings.unwrap_or(own);
         let memo = &*self.substring_memo;
         let key = ListKey::new(needles, needles.literal && !read);
+        let set = cand.get(&var);
 
         let known = memo.lists.borrow().get(&key);
         if let Some(list) = known {
@@ -421,18 +447,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         if let Some(set) = set.filter(|s| s.len() <= FEW_MEMBERS) {
-            if memo.affords(set.len(), self.dict) {
-                self.bump(|s| s.substring_members += set.len() as u64);
-                let grams = Trigrams::new(key.grams);
-                let holds = |id: &u32| {
-                    let term = |id| self.dict.term(id).is_some_and(|k| grams.hold_for(&k));
-                    !(key.literals && is_entity_id(*id)) && term(*id)
-                };
-                return Some(Arc::new(set.iter().copied().filter(holds).collect()));
+            // (Where there is an index, only a handful comes here, and what it
+            // saves is a look-up as long as the list.)
+            if memo.affords(set.len(), self.dict)
+                || set.len() <= HANDFUL && source.current_index(self.dict).is_some()
+            {
+                return self.tested_members(set, key);
             }
         } else if !read {
-            let small = self.smallest_predicate(var, plans);
-            if small.is_some_and(|n| memo.affords(n.max(1), self.dict)) {
+            // There is no solution, or few values to test.
+            if cand.values().any(|set| set.is_empty())
+                || self
+                    .few_values(var, cand, plans)
+                    .is_some_and(|cost| memo.affords(cost, self.dict))
+            {
                 return None;
             }
         }
@@ -440,19 +468,60 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         Some(cut(set, list))
     }
 
-    /// The triples of the smallest predicate that binds `var` in `plans`, if
-    /// they are few.
-    fn smallest_predicate(&self, var: usize, plans: &[PatPlan]) -> Option<usize> {
-        let binds = |slot: &Slot| matches!(slot, Slot::Var(v) if *v == var);
-        plans
-            .iter()
-            .filter(|plan| binds(&plan.s) || binds(&plan.o))
-            .filter_map(|plan| match plan.p {
-                Slot::Const(p) => Some(self.store.pred_card(p)),
-                Slot::Var(_) => None,
+    /// The members of `set` that `key` asks for, by their texts. `None` when
+    /// the query was cancelled.
+    fn tested_members(&self, set: &[u32], key: ListKey) -> Option<IdList> {
+        self.bump(|s| s.substring_members += set.len() as u64);
+        let grams = Trigrams::new(key.grams);
+        let mut kept = Vec::new();
+        for part in set.chunks(STRING_INDEX_POLL) {
+            if self.cancelled() {
+                return None;
+            }
+            kept.extend(part.iter().copied().filter(|&id| {
+                !(key.literals && is_entity_id(id))
+                    && self.dict.term(id).is_some_and(|k| grams.hold_for(&k))
+            }));
+        }
+        Some(Arc::new(kept))
+    }
+
+    /// What it costs, in tests of a term, to leave the values of `var` to the
+    /// FILTER, if they are few: some pattern gives it at most [`FEW_TRIPLES`],
+    /// because its predicate has no more, or the other end is one of a
+    /// [`HANDFUL`] of candidates that have no more of them.
+    fn few_values(&self, var: usize, cand: &Candidates, plans: &[PatPlan]) -> Option<usize> {
+        let is_var = |slot: &Slot| matches!(slot, Slot::Var(v) if *v == var);
+        let binding = || {
+            plans.iter().filter_map(|plan| match plan.p {
+                Slot::Const(p) if is_var(&plan.o) => Some((p, &plan.s, true)),
+                Slot::Const(p) if is_var(&plan.s) => Some((p, &plan.o, false)),
+                _ => None,
             })
-            .min()
-            .filter(|&n| n <= SMALL_PREDICATE)
+        };
+        let all = binding().map(|(p, ..)| self.store.pred_card(p)).min()?;
+        if all <= FEW_TRIPLES {
+            return Some(all.max(1));
+        }
+        binding().find_map(|(p, other, objects)| {
+            let Slot::Var(other) = other else { return None };
+            let members = cand.get(other).filter(|m| m.len() <= HANDFUL)?;
+            let mut triples = 0;
+            for &member in members.iter() {
+                let left = FEW_TRIPLES - triples;
+                // (A store that cannot count within a bound is not asked.)
+                let n = if objects {
+                    self.store.count_o_by_sp_within(member, p, left as u64)
+                } else {
+                    self.store.count_s_by_po_within(p, member, left as u64)
+                }? as usize;
+                if n > left {
+                    return None;
+                }
+                triples += n;
+            }
+            Some(members.len() * COUNT_COST + triples)
+        })
     }
 
     /// The list of `key`, the trigrams of `needles`, that neither the query
@@ -591,8 +660,9 @@ impl Trigrams {
                 continue;
             };
             let (text, _) = substring_forms(&term);
+            let text = &text.as_bytes()[..text.len().min(SAMPLE_TEXT)];
             for (n, gram) in &mut seen {
-                *n += u32::from(has_trigram(text.as_bytes(), *gram));
+                *n += u32::from(has_trigram(text, *gram));
             }
         }
         seen.sort_unstable();
@@ -621,11 +691,12 @@ impl Trigrams {
                 // their own; it is worth making if all it could lack are there.
                 let elsewhere =
                     |gram: &[u8; 3]| in_number(gram) || has_trigram(value.as_bytes(), *gram);
-                self.numeric
-                    && datatype.is_some_and(is_numeric_or_boolean_datatype)
-                    && self.grams.iter().take(Self::PASSES).all(elsewhere)
-                    && Value::from_dict_key(key)
-                        .is_some_and(|v| self.in_texts(&[value, &v.lexical()]))
+                let Some(datatype) = datatype.filter(|_| self.numeric) else {
+                    return false;
+                };
+                self.grams.iter().take(Self::PASSES).all(elsewhere)
+                    && may_differ(value, datatype)
+                    && self.in_texts(&[value, &Value::from_typed(value, datatype).lexical()])
             }
             // Written with escapes, or damaged.
             None => match substring_forms(key) {
@@ -641,7 +712,7 @@ impl Trigrams {
     fn can_hide(&self, key: &str) -> bool {
         key.starts_with('"')
             && (memchr::memchr(b'\\', key.as_bytes()).is_some()
-                || self.numeric && key.ends_with('>') && in_number(&self.grams[0]))
+                || key.ends_with('>') && in_number(&self.grams[0]))
     }
 
     /// Whether every trigram is in one of `texts`.
@@ -672,6 +743,37 @@ impl Trigrams {
         }
         false
     }
+}
+
+/// Whether the canonical form ([`Value::lexical`]) of a literal can be another
+/// than its own: only of a number or a boolean, and not of an integer or a
+/// decimal in [plain digits](in_plain_digits) — which is told without parsing
+/// it.
+fn may_differ(value: &str, datatype: &str) -> bool {
+    matches!(datatype, xsd::DOUBLE | XSD_FLOAT | xsd::BOOLEAN)
+        || !in_plain_digits(value) && is_numeric_or_boolean_datatype(datatype)
+}
+
+/// Whether `value` is written like nearly every integer and decimal is (`12`,
+/// `-7`, `5.50`): as its canonical form, or as no value of its datatype.
+fn in_plain_digits(value: &str) -> bool {
+    let magnitude = value.strip_prefix('-').unwrap_or(value);
+    let negative = magnitude.len() < value.len();
+    let starts = match magnitude.as_bytes() {
+        [b'0'] | [b'0', b'.', ..] => !negative, // (Zero has no sign.)
+        [first, ..] => (b'1'..=b'9').contains(first),
+        [] => false,
+    };
+    let digits = magnitude.bytes().take_while(u8::is_ascii_digit).count();
+    let fraction = &magnitude.as_bytes()[digits..];
+    // (Up to 30 digits are held exactly.)
+    starts
+        && value.len() <= 30
+        && match fraction {
+            [] => true,
+            [b'.', rest @ ..] => !rest.is_empty() && rest.iter().all(u8::is_ascii_digit),
+            _ => false,
+        }
 }
 
 /// Whether every byte of `gram` occurs in the canonical forms of numbers and

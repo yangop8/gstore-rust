@@ -15,7 +15,8 @@
 //! on every storage layout — in memory, a snapshot, the on-disk store in
 //! Materialize and in Stream mode, and RocksDB with `--features rocksdb` —
 //! also inside an open transaction and after rolling it back, after updates,
-//! and in the views of a [`ConcurrentDb`].
+//! in the views of a [`ConcurrentDb`], and over the shards of a
+//! [`ShardedStore`].
 //!
 //! Where nothing was read or indexed before (a dictionary on disk, one of
 //! less than 64 terms), nothing is now.
@@ -27,12 +28,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use gstore::cluster::ShardedStore;
 use gstore::parser::sparql::parse;
 use gstore::query::engine::{
     force_streaming_on_this_thread, string_index_builds, substring_scans,
     substring_scans_on_this_thread, TopKOptions,
 };
 use gstore::query::Evaluator;
+use gstore::store::TripleSource;
 use gstore::{ConcurrentDb, Database, DiskQueryMode, OpenOptions, QueryResult};
 
 /// A directory under the system temp dir, removed when dropped — also when
@@ -305,7 +308,16 @@ fn holds(rng: &mut Rng, var: &str) -> String {
 /// One to three patterns, many with the filtered variable in two of them,
 /// under one or two substring filters.
 fn filtered(rng: &mut Rng) -> String {
-    let (patterns, vars): (&str, &[&str]) = match rng.below(13) {
+    let shape = rng.below(13);
+    filtered_as(rng, shape)
+}
+
+/// The shapes of [`filtered_as`] whose filtered variable is in two patterns:
+/// the plan reads its candidates.
+const TWICE: &[usize] = &[3, 4, 5, 8];
+
+fn filtered_as(rng: &mut Rng, shape: usize) -> String {
+    let (patterns, vars): (&str, &[&str]) = match shape {
         0 => ("?i :title ?t .", &["?t"]),
         1 => ("?i :tag ?t .", &["?t"]),
         2 => ("?i :mark ?k .", &["?k"]),
@@ -479,7 +491,7 @@ fn reading_the_dictionary_gives_the_rows_an_index_gives_on_every_layout() {
 }
 
 /// Many more queries in memory, each over a dictionary nothing is known of;
-/// all ways to a list are taken.
+/// all ways to a list are taken. Some of them over shards.
 #[test]
 fn many_queries_give_the_same_rows_in_the_same_order() {
     let mut rng = Rng(0x7e57_0f57);
@@ -488,10 +500,29 @@ fn many_queries_give_the_same_rows_in_the_same_order() {
     fs::write(&data, dataset(&mut rng, 2500)).unwrap();
     // (Opened twice, not loaded twice: the blank nodes are the same.)
     let mut db = open_layout(Layout::Snapshot, &data, scratch.path());
-    let mut scanned = Database::open(&scratch.path().join("snapshot")).unwrap();
+    let mut scanned = Database::open(scratch.path().join("snapshot")).unwrap();
+    let shard_dict = db.dict().clone();
+    // Shards have an order of their own, and nowhere to keep a list.
+    let shards = ShardedStore::from_triples(3, TripleSource::iter_all(db.store()));
+    let sharded = |q: &str, when: When, streaming| {
+        let _when = substring_scans_on_this_thread(when.0, when.1);
+        let _unforce = Unforce;
+        force_streaming_on_this_thread(streaming);
+        let ev = Evaluator::new(&shard_dict, &shards);
+        ev.evaluate(&parse(q).unwrap()).map_err(|e| e.to_string())
+    };
     let (mut found, mut scans, mut members, mut neither) = (0, 0, 0, 0);
-    for _ in 0..500 {
+    for i in 0..500 {
         let q = query(&mut rng);
+        if i % 5 == 0 {
+            let reference = sharded(&q, INDEX, false);
+            for (when, streaming) in [(SCANS, false), (SCANS, true), (BOTH, false)] {
+                assert!(
+                    sharded(&q, when, streaming) == reference,
+                    "over shards: {when:?}, streaming {streaming} differs: {q}"
+                );
+            }
+        }
         let reference = run(&mut db, &q, INDEX, false);
         if let Ok(QueryResult::Select(rs)) = &reference {
             found += usize::from(!rs.rows.is_empty());
@@ -567,8 +598,13 @@ fn where_no_index_was_none_is_read() {
     for db in [&mut stream, &mut tiny] {
         let (scans, builds) = (substring_scans(), string_index_builds());
         let mut found = 0;
-        for _ in 0..200 {
-            let q = query(&mut rng);
+        for i in 0..260 {
+            let q = if i < 200 {
+                let bgp = filtered_as(&mut rng, TWICE[i % TWICE.len()]);
+                format!("{PREFIXES}SELECT * WHERE {{ {bgp} }}")
+            } else {
+                query(&mut rng)
+            };
             let reference = run(db, &q, INDEX, false).unwrap();
             if let QueryResult::Select(rs) = &reference {
                 found += usize::from(!rs.rows.is_empty());

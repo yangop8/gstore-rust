@@ -246,14 +246,14 @@ pub(crate) type SubstringConstraints = HashMap<usize, Needles>;
 /// a superset of them (or seeded with it, when the variable had no candidates)
 /// only prunes. Predicate-position variables are skipped: they bind a separate
 /// id space. The exact FILTER still runs downstream, so results never change —
-/// only work. `cut` gets a variable, its needles and its set so far, and gives
-/// the new set, or `None` to leave things as they are; it is asked in the
-/// order of the variables.
+/// only work. `cut` gets a variable, its needles and the sets so far, and
+/// gives the variable's new set, or `None` to leave things as they are; it is
+/// asked in the order of the variables.
 pub(crate) fn refine_with_substrings(
     cand: &mut Candidates,
     constraints: &SubstringConstraints,
     plans: &[PatPlan],
-    mut cut: impl FnMut(usize, &Needles, Option<&Arc<Vec<u32>>>) -> Option<Arc<Vec<u32>>>,
+    mut cut: impl FnMut(usize, &Needles, &Candidates) -> Option<Arc<Vec<u32>>>,
 ) {
     if constraints.is_empty() {
         return;
@@ -279,7 +279,7 @@ pub(crate) fn refine_with_substrings(
         if !so_vars.contains(&v) || pred_vars.contains(&v) {
             continue;
         }
-        if let Some(set) = cut(v, &constraints[&v], cand.get(&v)) {
+        if let Some(set) = cut(v, &constraints[&v], cand) {
             debug_assert!(set.windows(2).all(|w| w[0] < w[1]));
             cand.insert(v, set);
         }
@@ -501,9 +501,9 @@ mod tests {
     #[test]
     fn substring_constraints_seed_and_tighten_candidates() {
         // The ids 10 and 12 contain "MARK".
-        let cut = |_, needles: &Needles, set: Option<&Arc<Vec<u32>>>| {
+        let cut = |v, needles: &Needles, cand: &Candidates| {
             assert_eq!(needles.texts, ["MARK"]);
-            Some(Arc::new(match set {
+            Some(Arc::new(match cand.get(&v) {
                 Some(set) => sorted_intersect(set, &[10, 12]),
                 None => vec![10, 12],
             }))

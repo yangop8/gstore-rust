@@ -50,16 +50,18 @@ fn index_first() -> SubstringScansGuard {
 const ITEMS: usize = 5000;
 
 /// `ITEMS` items with a title of their own each, a word they share with the
-/// others of their residue, a code and a maker; 50 makers with a name.
+/// others of their residue, a code, a maker and a next item; 50 makers with a
+/// name.
 fn data() -> String {
     let mut t = String::from("@prefix : <http://ex/> .\n");
     for i in 0..ITEMS {
         writeln!(
             t,
             ":i{i} :title \"title {i:04}\" ; :word \"word{:03}\" ; :code \"0{i}.50\"^^\
-             <http://www.w3.org/2001/XMLSchema#decimal> ; :maker :m{} .",
+             <http://www.w3.org/2001/XMLSchema#decimal> ; :maker :m{} ; :next :i{} .",
             i % 400,
-            i % 50
+            i % 50,
+            (i * 7 + 1) % ITEMS
         )
         .unwrap();
     }
@@ -172,9 +174,10 @@ fn a_question_is_a_set_of_trigrams() {
     assert_eq!(db.string_index_builds(), (0, 0));
 }
 
-/// The values of a small predicate, and the objects of one subject, are
-/// tested one by one: nothing else is read, and nothing is built. So are the
-/// members of a small candidate set the plan reads.
+/// The values of a small predicate, the objects of one subject and those of a
+/// handful of candidates are tested one by one: nothing else is read, and
+/// nothing is built. So are the members of a small candidate set the plan
+/// reads. Without a solution there is nothing to test.
 #[test]
 fn few_values_are_tested_without_a_list() {
     let _serial = serial();
@@ -191,6 +194,18 @@ fn few_values_are_tested_without_a_list() {
         (
             ":i7 :word ?w . ?i :word ?w FILTER(CONTAINS(?w, \"word007\"))",
             13,
+        ),
+        (
+            ":i7 :next ?i . ?i :title ?t FILTER(CONTAINS(?t, \"title 0050\"))",
+            1,
+        ),
+        (
+            "?m :name \"maker 7\" . ?i :maker ?m FILTER(STRSTARTS(STR(?i), \"http://ex/i70\"))",
+            1,
+        ),
+        (
+            "?i :maker :i7 ; :title ?t FILTER(CONTAINS(?t, \"title 0050\"))",
+            0,
         ),
     ] {
         let q = select(q);
@@ -444,14 +459,45 @@ fn what_is_kept_follows_the_dictionary() {
         "INSERT DATA { :i1 :title \"another\" , \"title 49 again\" }",
     );
     assert_eq!(found(&db), (102, 1, 0));
-    // The index, once there, is brought up to date.
+    // Each state had one question so far; the last one gets three more.
     for text in ["title 1", "title 2", "title 3"] {
         read(&db, &titled(text));
     }
     assert_eq!(db.string_index_builds(), (1, 0));
+    // The index, once there, is brought up to date.
     write(&mut db, "INSERT DATA { :i1 :title \"title 49 at last\" }");
     assert_eq!(found(&db), (103, 0, 0));
     assert_eq!(db.string_index_builds(), (1, 1));
+}
+
+/// Who asks one question after each write never gets an index, whose upkeep
+/// would cost a scan each time; who asks two gets it after a few writes.
+#[test]
+fn questions_between_writes_add_up_to_an_index() {
+    let _serial = serial();
+    let _large = as_if_large();
+    let insert = |db: &mut Database, n: usize| {
+        let u = format!("INSERT DATA {{ <http://ex/n{n}> <http://ex/title> \"title 1 new {n}\" }}");
+        db.query(&u).unwrap();
+    };
+    let mut db = open(&data());
+    for n in 0..8 {
+        insert(&mut db, n);
+        let (_, scans, _) = work(|| read(&db, &titled("title 1")));
+        assert_eq!(scans, 1, "write {n}");
+    }
+    assert_eq!(db.string_index_builds(), (0, 0));
+    let mut db = open(&data());
+    let (_, scans, builds) = work(|| {
+        for n in 0..8 {
+            insert(&mut db, n);
+            read(&db, &titled("title 1"));
+            read(&db, &titled("title 2"));
+        }
+    });
+    // Three writes with a scan more than an index would take each.
+    assert_eq!((scans, builds), (5, 1));
+    assert_eq!(db.string_index_builds(), (1, 5));
 }
 
 /// The WHERE clause of an update asks and leaves lists like a query, also in
@@ -480,9 +526,9 @@ fn updates_and_transactions_share_what_is_kept() {
     assert_eq!(db.string_index_builds(), (0, 0));
 }
 
-/// The base state of a `ConcurrentDb` starts with what its database found,
-/// and keeps the index the fourth question gets, for every view of it; a view
-/// of another state keeps to itself.
+/// The base state of a `ConcurrentDb` starts with the lists its database
+/// found, and keeps the index the fourth question of its own gets, for every
+/// view of it; a view of another state keeps to itself.
 #[test]
 fn a_snapshot_starts_with_what_its_database_found() {
     let _serial = serial();
@@ -521,7 +567,7 @@ fn a_snapshot_starts_with_what_its_database_found() {
     {
         assert_eq!(
             ask(&c.version_view_at(0), text),
-            (0, u64::from(n == 0)),
+            (u64::from(n < 2), u64::from(n == 2)),
             "{text}"
         );
     }

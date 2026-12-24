@@ -55,6 +55,15 @@ const NUMBERS: &[&str] = &[
     "+1",
     "0012",
     "12",
+    "-12",
+    "-7.50",
+    "-0.5",
+    "0.5",
+    "0.",
+    "7.",
+    "123456789012345678901234567890",
+    "123456789012345678901234567890123456789012345678",
+    "1234567890123456789012345678901234567890.25",
     "-0",
     "-0.0",
     "1200",
@@ -239,22 +248,27 @@ fn a_scan_lists_what_an_index_lists() {
 /// trigram is ruled out by, and no other literal has one of its own.
 #[test]
 fn only_numbers_and_booleans_have_a_canonical_form_of_their_own() {
-    let mut own = 0;
+    let (mut own, mut known) = (0, 0);
     for name in DATATYPES {
         let datatype = format!("http://www.w3.org/2001/XMLSchema#{name}");
         for &number in NUMBERS {
             let value = Value::from_term(&Term::typed_literal(number, datatype.clone()));
             let canonical = value.lexical();
             if canonical != number {
-                assert!(is_numeric_or_boolean_datatype(&datatype), "{number} {name}");
+                assert!(may_differ(number, &datatype), "{number} {name}");
                 for w in canonical.as_bytes().windows(3) {
                     assert!(in_number(&[w[0], w[1], w[2]]), "{canonical}");
                 }
                 own += 1;
+            } else if !may_differ(number, &datatype) {
+                known += 1;
             }
         }
     }
-    assert!(own > 100, "{own}");
+    assert!(
+        own > 100 && known > 300,
+        "{own} differ, {known} are known not to"
+    );
 }
 
 /// Over typed literals, only the numbers a missing trigram could be found in
@@ -308,7 +322,8 @@ fn what_is_kept_is_bounded_as_a_sum() {
 }
 
 /// Different questions are counted, not scans; a list too long to keep is
-/// asked for again; another dictionary state starts over.
+/// asked for again. Another dictionary state has none of the lists, and one
+/// scan of it for free; a snapshot starts the count over.
 #[test]
 fn different_questions_are_counted() {
     let mut scanned = ScannedLists::default();
@@ -324,12 +339,24 @@ fn different_questions_are_counted() {
     assert_eq!(scanned.seen(), (1, 3));
     assert!(scanned.enough(7) && !scanned.enough(8));
     scanned.keep_only(7);
-    assert!(scanned.enough(7));
+    assert_eq!(scanned.seen(), (1, 3));
+    let snapshot = scanned.for_a_snapshot();
+    assert_eq!(snapshot.seen(), (1, 0));
+    assert!(snapshot.get(7, &key_of(1)).is_some());
     scanned.add(8, &key_of(1), &list(3));
-    assert_eq!(scanned.seen(), (1, 1));
+    assert_eq!(scanned.seen(), (1, 3));
     assert!(scanned.get(7, &key_of(1)).is_none());
+    scanned.add(8, &key_of(2), &list(3));
+    assert!(scanned.enough(8) && scanned.enough(9));
     scanned.keep_only(9);
-    assert_eq!(scanned.seen(), (0, 0));
+    assert_eq!(scanned.seen(), (0, 4));
+    scanned.clear();
+    assert!(!scanned.enough(8));
+    // One question to each state never adds up.
+    for generation in 1..20 {
+        scanned.add(generation, &key_of(1), &list(3));
+        assert_eq!(scanned.seen(), (1, 1));
+    }
 }
 
 /// A raised flag ends a scan at its next check.
@@ -341,4 +368,95 @@ fn a_cancelled_scan_ends() {
     let flag = AtomicBool::new(true);
     let r = scan_dictionary(&dict, &key, Some(&flag));
     assert!(matches!(r, Err(GStoreError::Cancelled)), "{r:?}");
+}
+
+/// The plan sees what it would see with an index: every candidate set it can
+/// read is the one the index gives, IRIs included, and the order it chooses is
+/// the same. A set it cannot read may be missing, or hold only the literals.
+#[test]
+fn a_set_the_plan_reads_is_the_one_an_index_gives() {
+    let _when = substring_scans_on_this_thread(0, usize::MAX);
+    let mut data = String::from("@prefix : <http://ex/> .\n");
+    for i in 0..5000 {
+        data += &format!(
+            ":river{i} :title \"{} river {}\" ; :tag \"river {}\" , :river{} , \"0{i}.50\"^^\
+             <http://www.w3.org/2001/XMLSchema#decimal> .\n",
+            i % 90,
+            i % 70,
+            i % 50,
+            i % 40
+        );
+    }
+    data += ":a :one \"river 7\" , :river7 . :b :few :river1 , :river2 , :river3 , :c .\n";
+    let db = crate::Database::build_from_str("sets", &data).unwrap();
+    let index = dictionary_string_index(db.dict()).unwrap();
+    let (mut read, mut left, mut literals) = (0, 0, 0);
+    for body in [
+        "?i :title ?t . ?j :tag ?t .",
+        "?i :tag ?t . ?t :title ?u .",
+        "?i :tag ?t . ?i :title ?u . ?j :tag ?u .",
+        "?i :title ?u ; :tag ?t .",
+        "?i :tag ?t .",
+        ":a :one ?t . ?i :tag ?t .",
+        "?x :few ?t . ?t :title ?u .",
+        "?x :one ?t . ?i :title ?u .",
+    ] {
+        for filter in ["CONTAINS(?t, T)", "CONTAINS(STR(?t), T)", "REGEX(?t, T)"] {
+            for text in ["river", "river 7", "http://ex/river1", "7.5", "zzz"] {
+                if filter.starts_with("REGEX") && text.contains('.') {
+                    continue; // (Not plain text.)
+                }
+                let filter = filter.replace("T)", &format!("\"{text}\")"));
+                let q =
+                    format!("PREFIX : <http://ex/> SELECT * WHERE {{ {body} FILTER({filter}) }}");
+                let Query::Select(select) = crate::parser::sparql::parse(&q).unwrap() else {
+                    panic!("{q}")
+                };
+                let layout = VarLayout::build(&select.pattern);
+                let GraphPattern::Filter(filters, inner) = &select.pattern else {
+                    panic!("{q}")
+                };
+                let GraphPattern::Bgp(tps) = &**inner else {
+                    panic!("{q}")
+                };
+                let prepare = |ev: &Evaluator<'_, TripleStore>| {
+                    let constraints = ev.filter_string_constraints(filters, &layout);
+                    assert_eq!(constraints.len(), 1, "{q}");
+                    match ev.prepare_bgp_for(tps, &layout, &constraints, false) {
+                        PreparedBgp::Plan(p) => (p.cands, format!("{:?}", p.exec)),
+                        _ => panic!("{q}"),
+                    }
+                };
+                let indexed = Evaluator::new(db.dict(), db.store());
+                let (want, plan) = prepare(&indexed.with_string_index(Arc::clone(&index)));
+                let (got, same) = prepare(&Evaluator::new(db.dict(), db.store()));
+                assert_eq!(plan, same, "{q}");
+                let t = layout.index["t"];
+                let set = |of: &Candidates| of.get(&t).map(|s| s.to_vec());
+                let whole = set(&want).unwrap();
+                let occurrences = SeedOccurrences::new(tps, &layout, &FilterEstimates::default());
+                if tps.len() > 1 && occurrences.plan_reads(t) {
+                    assert_eq!(set(&got).unwrap(), whole, "{q}");
+                    read += 1;
+                } else if let Some(set) = set(&got) {
+                    let of_literals: Vec<u32> = whole
+                        .iter()
+                        .copied()
+                        .filter(|&i| !is_entity_id(i))
+                        .collect();
+                    assert!(set == whole || set == of_literals, "{q}");
+                    literals += usize::from(set != whole);
+                } else {
+                    left += 1;
+                }
+                for v in 0..layout.len() {
+                    assert!(v == t || got.get(&v) == want.get(&v), "{q}");
+                }
+            }
+        }
+    }
+    assert!(
+        read >= 45 && left > 0 && literals > 0,
+        "{read} read, {left} left out, {literals} of literals only"
+    );
 }

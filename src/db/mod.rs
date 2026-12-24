@@ -998,10 +998,10 @@ impl Database {
 
     /// The dictionary substring index for the current dictionary (see
     /// [`dictionary_string_index`](crate::query::engine::dictionary_string_index)):
-    /// built on first use and cached, so that the queries with a substring
-    /// `FILTER` use it (they do not ask for it before a large dictionary was
-    /// read for three different ones); a change
-    /// that adds or frees terms makes the next use extend it (see
+    /// built on first use and cached for the queries with a substring
+    /// `FILTER` (over a large dictionary they ask for it only after three of
+    /// them read the dictionary instead); a change that adds or frees terms
+    /// makes the next use extend it (see
     /// [`string_index_cancellable`](Self::string_index_cancellable)). `None`
     /// for an out-of-core or a small dictionary, where substring filters
     /// run without the prefilter (still exact). The build cannot be
@@ -1115,7 +1115,7 @@ impl Database {
             Some(e) if e.generation == generation => {
                 StringIndexCell::seeded(generation, Arc::clone(&e.index))
             }
-            _ => StringIndexCell::with_scanned(slot.scanned.clone()),
+            _ => StringIndexCell::with_scanned(slot.scanned.for_a_snapshot()),
         }
     }
 
