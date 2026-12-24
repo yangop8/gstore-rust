@@ -1,0 +1,344 @@
+//! The lists of substring filters: a scan of a dictionary, and a test of one
+//! term, against the index; what is kept, and how much of it.
+
+use super::*;
+
+/// SplitMix64: a small deterministic PRNG (no dependencies).
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+}
+
+/// Every datatype the engine computes with, one it compares, and others.
+const DATATYPES: &[&str] = &[
+    "integer",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "long",
+    "int",
+    "short",
+    "byte",
+    "nonNegativeInteger",
+    "positiveInteger",
+    "unsignedLong",
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+    "decimal",
+    "double",
+    "float",
+    "boolean",
+    "string",
+    "dateTime",
+    "date",
+    "gYear",
+    "unknown",
+];
+
+/// Lexical forms whose canonical form differs, for some datatype or other,
+/// and ones that are valid for none.
+const NUMBERS: &[&str] = &[
+    "0",
+    "1",
+    "-1",
+    "+1",
+    "0012",
+    "12",
+    "-0",
+    "-0.0",
+    "1200",
+    "0012.500",
+    "12.5",
+    ".5",
+    "5.",
+    "1e3",
+    "1E-3",
+    "1.5e10",
+    "12345678901234567890123",
+    "1e400",
+    "-1e400",
+    "1e300",
+    "INF",
+    "-INF",
+    "+INF",
+    "NaN",
+    "true",
+    "false",
+    " 12 ",
+    " true ",
+    "1.50",
+    "100000000000000000000.5",
+    "300",
+    "2020-01-01T00:00:00Z",
+    "2020-01-01",
+    "-00120",
+    "0.0000001",
+];
+
+/// A string of a few syllables, some with characters a key escapes.
+fn text(rng: &mut Rng) -> String {
+    const PARTS: &[&str] = &[
+        "lo",
+        "ve",
+        "ab",
+        "abc",
+        " ",
+        "12",
+        "0",
+        "1",
+        ".",
+        "e",
+        "é",
+        "\u{1f600}",
+        "\"",
+        "\\",
+        "\n",
+        "\t",
+        "\r",
+        "n",
+        "true",
+        "INF",
+        "http://",
+        "/",
+        "#",
+    ];
+    (0..rng.below(8)).map(|_| rng.pick(PARTS)).collect()
+}
+
+fn term(rng: &mut Rng) -> Term {
+    let datatype = |name: &str| format!("http://www.w3.org/2001/XMLSchema#{name}");
+    match rng.below(8) {
+        0 => Term::iri(format!("http://e/{}", text(rng))),
+        1 => Term::blank(format!("b{}", rng.below(5000))),
+        2 => Term::Literal {
+            value: text(rng),
+            datatype: None,
+            lang: Some(rng.pick(&["en", "de", "en-GB"]).to_string()),
+        },
+        3 => Term::typed_literal(text(rng), datatype(rng.pick(DATATYPES))),
+        4 | 5 => Term::typed_literal(rng.pick(NUMBERS), datatype(rng.pick(DATATYPES))),
+        _ => Term::plain_literal(text(rng)),
+    }
+}
+
+/// A dictionary of `n` random terms (some the same), a few of them freed and
+/// the ids of some of those used again, with two damaged keys.
+fn dictionary(rng: &mut Rng, n: usize) -> Dictionary {
+    let mut dict = Dictionary::new();
+    let ids: Vec<u32> = (0..n).map(|_| dict.intern_term(&term(rng))).collect();
+    for key in ["\"open abc", "\"tru\\u0065 abc\"", "\"x\"abc"] {
+        dict.try_intern_new(Space::Literal, key).unwrap();
+    }
+    for _ in 0..n / 20 {
+        let id = rng.pick(&ids);
+        dict.retire(Space::of_id(id), id);
+    }
+    for _ in 0..n / 40 {
+        dict.intern_term(&term(rng));
+    }
+    dict
+}
+
+fn needles(texts: &[String]) -> Needles {
+    Needles {
+        texts: texts.to_vec(),
+        literal: false,
+    }
+}
+
+/// Constants to look for: pieces of the texts filters compare, and others.
+fn constants(rng: &mut Rng, dict: &Dictionary, n: usize) -> Vec<Vec<String>> {
+    let mut texts = Vec::new();
+    for space in [Space::Entity, Space::Literal] {
+        let _ = dict.for_each_term(space, space.first_id(), |_, key| {
+            let (canonical, own) = substring_forms(key);
+            texts.push(canonical.into_owned());
+            texts.extend(own);
+            ControlFlow::Continue(())
+        });
+    }
+    let piece = |rng: &mut Rng| loop {
+        let whole: Vec<char> = if rng.below(6) == 0 {
+            text(rng).chars().collect()
+        } else {
+            texts[rng.below(texts.len())].chars().collect()
+        };
+        let from = rng.below(whole.len().max(1));
+        let len = match rng.below(4) {
+            0 => whole.len(),
+            _ => 1 + rng.below(6),
+        };
+        let piece: String = whole.iter().skip(from).take(len).collect();
+        if piece.len() >= 3 {
+            return piece;
+        }
+    };
+    (0..n)
+        .map(|_| (0..1 + rng.below(3) / 2).map(|_| piece(rng)).collect())
+        .collect()
+}
+
+/// A scan finds the very list the index gives, for every kind of term and of
+/// constant; its literals; and the test of a term agrees.
+#[test]
+fn a_scan_lists_what_an_index_lists() {
+    let mut rng = Rng(0x5ca0_1157);
+    let (mut found, mut long) = (0, 0);
+    for round in 0..6 {
+        let dict = dictionary(&mut rng, 300 + 500 * round);
+        let index = dictionary_string_index(&dict).unwrap();
+        for texts in constants(&mut rng, &dict, 150) {
+            let needles = needles(&texts);
+            let want = index_list(&index, &needles);
+            let key = ListKey::new(&needles, false);
+            assert_eq!(
+                scan_dictionary(&dict, &key, None).unwrap(),
+                want,
+                "{texts:?}"
+            );
+            let literals: Vec<u32> = want.iter().copied().filter(|&i| !is_entity_id(i)).collect();
+            let of_literals = ListKey::new(&needles, true);
+            assert_eq!(
+                scan_dictionary(&dict, &of_literals, None).unwrap(),
+                literals,
+                "{texts:?}"
+            );
+            long += usize::from(key.grams.len() > Trigrams::PASSES);
+            let grams = Trigrams::new(key.grams);
+            for space in [Space::Entity, Space::Literal] {
+                let _ = dict.for_each_term(space, space.first_id(), |id, term| {
+                    assert_eq!(
+                        grams.hold_for(term),
+                        want.binary_search(&id).is_ok(),
+                        "{term:?} for {texts:?}"
+                    );
+                    ControlFlow::Continue(())
+                });
+            }
+            found += want.len();
+        }
+    }
+    assert!(
+        found > 10_000 && long > 20,
+        "{found} terms, {long} long constants"
+    );
+}
+
+/// The canonical form of a number and a boolean consists of the bytes a
+/// trigram is ruled out by, and no other literal has one of its own.
+#[test]
+fn only_numbers_and_booleans_have_a_canonical_form_of_their_own() {
+    let mut own = 0;
+    for name in DATATYPES {
+        let datatype = format!("http://www.w3.org/2001/XMLSchema#{name}");
+        for &number in NUMBERS {
+            let value = Value::from_term(&Term::typed_literal(number, datatype.clone()));
+            let canonical = value.lexical();
+            if canonical != number {
+                assert!(is_numeric_or_boolean_datatype(&datatype), "{number} {name}");
+                for w in canonical.as_bytes().windows(3) {
+                    assert!(in_number(&[w[0], w[1], w[2]]), "{canonical}");
+                }
+                own += 1;
+            }
+        }
+    }
+    assert!(own > 100, "{own}");
+}
+
+/// Over typed literals, only the numbers a missing trigram could be found in
+/// are parsed: nothing else is copied out of its key.
+#[test]
+fn a_typed_literal_is_read_in_its_key() {
+    let holds = |needle: &str, value: &str, name: &str| {
+        let key = Term::typed_literal(value, format!("http://www.w3.org/2001/XMLSchema#{name}"));
+        let grams = ListKey::new(&needles(&[needle.to_string()]), false).grams;
+        Trigrams::new(grams).hold_for(&key.dict_key())
+    };
+    assert!(holds("12.5", "0012.500", "decimal"));
+    assert!(holds("0012", "0012", "integer"));
+    assert!(holds("true", "1", "boolean"));
+    assert!(!holds("true", "1", "integer"));
+    assert!(!holds("2021", "2020-01-01", "date"));
+    assert!(!holds("12a", "0012", "integer"));
+    assert!(holds("2020-01", "2020-01-01", "date"));
+}
+
+fn list(n: usize) -> IdList {
+    Arc::new((0..n as u32).collect())
+}
+
+fn key_of(i: usize) -> ListKey {
+    ListKey::new(&needles(&[format!("needle {i}")]), false)
+}
+
+/// The lists kept are bounded together, in number and in ids, not each.
+#[test]
+fn what_is_kept_is_bounded_as_a_sum() {
+    let mut lists = Lists::default();
+    for i in 0..20 {
+        lists.put(&key_of(i), &list(10));
+        assert!(lists.kept.len() <= KEPT_LISTS);
+    }
+    assert_eq!((lists.kept.len(), lists.ids), (KEPT_LISTS, 10 * KEPT_LISTS));
+    assert!(lists.get(&key_of(11)).is_none() && lists.get(&key_of(12)).is_some());
+    // Four lists of 0.7 Mi ids: two fit.
+    for i in 0..4 {
+        lists.put(&key_of(100 + i), &list(700 << 10));
+        assert!(lists.ids <= KEPT_IDS);
+        let ids: usize = lists.kept.iter().map(|(_, l)| l.len()).sum();
+        assert_eq!(ids, lists.ids);
+    }
+    assert!(lists.get(&key_of(101)).is_none() && lists.get(&key_of(102)).is_some());
+    // One that is too long for the place changes nothing.
+    let before = lists.kept.len();
+    lists.put(&key_of(200), &list(KEPT_IDS + 1));
+    assert_eq!(lists.kept.len(), before);
+}
+
+/// Different questions are counted, not scans; a list too long to keep is
+/// asked for again; another dictionary state starts over.
+#[test]
+fn different_questions_are_counted() {
+    let mut scanned = ScannedLists::default();
+    for _ in 0..4 {
+        scanned.add(7, &key_of(1), &list(3));
+    }
+    assert_eq!(scanned.seen(), (1, 1));
+    assert!(!scanned.enough(7));
+    assert!(scanned.get(7, &key_of(1)).is_some() && scanned.get(8, &key_of(1)).is_none());
+    for _ in 0..2 {
+        scanned.add(7, &key_of(2), &list(KEPT_LIST + 1));
+    }
+    assert_eq!(scanned.seen(), (1, 3));
+    assert!(scanned.enough(7) && !scanned.enough(8));
+    scanned.keep_only(7);
+    assert!(scanned.enough(7));
+    scanned.add(8, &key_of(1), &list(3));
+    assert_eq!(scanned.seen(), (1, 1));
+    assert!(scanned.get(7, &key_of(1)).is_none());
+    scanned.keep_only(9);
+    assert_eq!(scanned.seen(), (0, 0));
+}
+
+/// A raised flag ends a scan at its next check.
+#[test]
+fn a_cancelled_scan_ends() {
+    let mut rng = Rng(1);
+    let dict = dictionary(&mut rng, 3000);
+    let key = key_of(0);
+    let flag = AtomicBool::new(true);
+    let r = scan_dictionary(&dict, &key, Some(&flag));
+    assert!(matches!(r, Err(GStoreError::Cancelled)), "{r:?}");
+}

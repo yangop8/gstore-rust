@@ -211,7 +211,7 @@ use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::{self, note_read_error};
 use crate::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
 
-use super::candidates::{self, Candidates, MergeCursor};
+use super::candidates::{self, Candidates, MergeCursor, SubstringConstraints};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
@@ -294,6 +294,14 @@ use filter_push::{BgpFilter, Schedule};
 mod value_sets;
 #[doc(hidden)]
 pub use value_sets::{value_sets_on_this_thread, ValueSets, ValueSetsGuard};
+
+// The candidates of substring FILTERs: from an index of the dictionary, or
+// from reading it. A child module so it can drive the private BGP machinery.
+#[path = "substrings.rs"]
+mod substrings;
+#[doc(hidden)]
+pub use substrings::{substring_scans, substring_scans_on_this_thread, SubstringScansGuard};
+pub(crate) use substrings::{IdList, ListKey, ScannedLists, SubstringSource};
 
 // One step of a left-deep plan: a look-up per row, or the predicate's pair
 // list read once for all of them. A child module for the same reason.
@@ -961,19 +969,33 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// source node. Shared with `GRAPH` sub-evaluators is NOT desired (they run
     /// over a different store), so each evaluator gets its own.
     algo_cache: std::cell::RefCell<AlgoCache>,
-    /// Lazily-built substring/prefix index over the (in-memory) dictionary, used
-    /// to prune candidate sets for mandatory-substring `FILTER`s
-    /// (`CONTAINS`/`STRSTARTS`/`STRENDS`/plain `REGEX`). Built at most once per
-    /// query, the first time such a filter is seen. Stays `None` (disabled) for a
-    /// disk-backed dictionary (no in-memory strings) or a dictionary too small
-    /// for indexing to beat a scan; [`string_index_tried`](Self::string_index)
-    /// guards against rebuilding.
+    /// Substring index over the (in-memory) dictionary, used to prune candidate
+    /// sets for mandatory-substring `FILTER`s (`CONTAINS`/`STRSTARTS`/
+    /// `STRENDS`/plain `REGEX`): one the caller gave
+    /// ([`with_string_index`](Self::with_string_index)), or got the first time
+    /// such a filter is seen, from the provider or built. Stays `None`
+    /// (disabled) for a disk-backed dictionary (no in-memory strings) or a
+    /// dictionary too small for indexing to beat a scan;
+    /// [`string_index_tried`](Self::string_index) guards against rebuilding.
+    /// Over a large dictionary the lists come from
+    /// [`substrings`](Self::substrings) instead, unless the caller gave an
+    /// index or its own provider.
     string_index: std::cell::RefCell<Option<Arc<StringIndex>>>,
     string_index_tried: std::cell::Cell<bool>,
     /// Where the substring index comes from when the caller keeps one across
     /// queries ([`with_string_index_provider`](Self::with_string_index_provider));
     /// without one the evaluator builds its own on first use.
     string_index_provider: Option<&'a StringIndexProvider<'a>>,
+    /// Where the lists of substring filters over a large dictionary are kept
+    /// across queries (module `substrings`): the database, or the read
+    /// snapshot's cell.
+    substrings: Option<&'a dyn SubstringSource>,
+    /// The same for this query alone, where there is no such place. Shared with
+    /// `GRAPH` sub-evaluators (same dictionary).
+    own_substrings: Rc<StringIndexCell>,
+    /// The lists this query was given, and what it spent on doing without.
+    /// Shared with `GRAPH` sub-evaluators.
+    substring_memo: Rc<substrings::SubstringMemo>,
     /// Per-query memo of dictionary id → parsed term and → value, for an
     /// out-of-core dictionary only (see [`IdMemo`]): FILTER, BIND and ORDER BY
     /// see the same ids on many rows, and each look-up there costs a cache
@@ -1179,8 +1201,13 @@ impl EvalProviders<'_> {
 /// new terms) gets an index built for it and not kept (review design#9:
 /// transaction and `ConcurrentDb` reads rebuilt the index on every
 /// substring query). As the database's own cache does, a query that finds
-/// the first build still running goes on without the prefilter (exact all
-/// the same) instead of waiting for it.
+/// the first build still running goes on without the index (exact all the
+/// same) instead of waiting for it.
+///
+/// The first substring filters over a large dictionary read it instead of
+/// asking for the index (module `substrings`): what they found is kept here
+/// too, until the index is there, and a snapshot starts with what its
+/// database has.
 #[derive(Default)]
 pub struct StringIndexCell {
     slot: std::sync::Mutex<IndexSlot>,
@@ -1194,6 +1221,8 @@ struct IndexSlot {
     entry: Option<(u64, Option<Arc<StringIndex>>)>,
     /// A first build is running.
     building: bool,
+    /// What was found by reading the dictionary while there is no index.
+    scanned: ScannedLists,
 }
 
 impl StringIndexCell {
@@ -1207,7 +1236,17 @@ impl StringIndexCell {
         StringIndexCell {
             slot: std::sync::Mutex::new(IndexSlot {
                 entry: Some((generation, Some(index))),
-                building: false,
+                ..IndexSlot::default()
+            }),
+        }
+    }
+
+    /// A cell without an index, holding what was `scanned` of the dictionary.
+    pub(crate) fn with_scanned(scanned: ScannedLists) -> StringIndexCell {
+        StringIndexCell {
+            slot: std::sync::Mutex::new(IndexSlot {
+                scanned,
+                ..IndexSlot::default()
             }),
         }
     }
@@ -1239,7 +1278,10 @@ impl StringIndexCell {
                     }
                     let _building = Building(self);
                     let built = dictionary_string_index_cancellable(dict, cancel).ok()?;
-                    self.lock().entry = Some((generation, built.clone()));
+                    let mut slot = self.lock();
+                    slot.scanned.clear();
+                    slot.entry = Some((generation, built.clone()));
+                    drop(slot);
                     return built;
                 }
             }
@@ -1369,6 +1411,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             string_index: std::cell::RefCell::new(None),
             string_index_tried: std::cell::Cell::new(false),
             string_index_provider: None,
+            substrings: None,
+            own_substrings: Rc::default(),
+            substring_memo: Rc::default(),
             memo: Rc::default(),
             service_policy: crate::db::ServicePolicy::AnyHost,
             service_denied: Rc::new(std::cell::Cell::new(false)),
@@ -3756,7 +3801,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 left
             }
             // Over a plain BGP, mandatory-substring constraints (CONTAINS/
-            // STRSTARTS/…) also prune candidates through the StringIndex
+            // STRSTARTS/…) also prune candidates by the dictionary's texts
             // before the join; the exact filters still run, so both are
             // purely accelerations.
             GraphPattern::Filter(filters, inner) => self.eval_filter(filters, inner, layout),
@@ -3943,6 +3988,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             string_index: std::cell::RefCell::new(self.string_index.borrow().clone()),
             string_index_tried: std::cell::Cell::new(self.string_index_tried.get()),
             string_index_provider: self.string_index_provider,
+            substrings: self.substrings,
+            own_substrings: Rc::clone(&self.own_substrings),
+            substring_memo: Rc::clone(&self.substring_memo),
             memo: Rc::clone(&self.memo),
             service_policy: self.service_policy,
             service_denied: Rc::clone(&self.service_denied),
@@ -4474,13 +4522,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// [`eval_bgp`](Self::eval_bgp) with mandatory-substring `FILTER` constraints
     /// (variable index → substrings its value must contain) pushed down into
     /// candidate generation, so `FILTER(CONTAINS(?v, "…"))` prunes/seeds `?v`'s
-    /// candidates via the dictionary [`StringIndex`] before the join. The exact
-    /// filter still runs afterwards, so this only reduces work, never results.
+    /// candidates by the text of the dictionary's terms before the join (module
+    /// `substrings`). The exact filter still runs afterwards, so this only
+    /// reduces work, never results.
     fn eval_bgp_constrained(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
     ) -> Vec<Binding> {
         self.run_bgp(self.prepare_bgp(tps, layout, str_constraints), layout)
     }
@@ -4569,7 +4618,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
     ) -> PreparedBgp {
         self.prepare_bgp_for(tps, layout, str_constraints, false)
     }
@@ -4586,7 +4635,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         restricted: bool,
     ) -> PreparedBgp {
         self.prepare_bgp_est(
@@ -4608,7 +4657,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         estimates: &FilterEstimates,
         restricted: bool,
     ) -> PreparedBgp {
@@ -4658,14 +4707,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 &counts,
             );
         }
-        // StringIndex: mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/
-        // plain REGEX) prune or seed candidate sets — a sound superset, so only
-        // the join shrinks (the exact FILTER still verifies each row).
-        if !str_constraints.is_empty() {
-            if let Some(idx) = self.string_index() {
-                candidates::refine_with_substrings(&mut candidates, str_constraints, &idx, &plans);
-            }
-        }
+        // Mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/plain REGEX)
+        // prune or seed candidate sets — a sound superset, so only the join
+        // shrinks (the exact FILTER still verifies each row).
+        self.refine_with_substring_filters(
+            &mut candidates,
+            str_constraints,
+            tps,
+            layout,
+            estimates,
+            &plans,
+            fixed_plan,
+        );
 
         // Cost-based plan: optimal left-deep order, plus a binary-join (bushy)
         // tree when one is strictly cheaper. Memoised so a structurally-identical
@@ -4938,7 +4991,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Extract mandatory-substring constraints (variable index → substrings) from
-    /// `FILTER` expressions, for [`StringIndex`]-accelerated candidate pruning.
+    /// `FILTER` expressions, for candidate pruning (module `substrings`).
     /// Only conjuncts whose truth *requires* the variable's string value to hold a
     /// fixed ≥3-byte substring are collected — `CONTAINS`/`STRSTARTS`/`STRENDS` of
     /// `?v` or `STR(?v)` against a literal, and metacharacter-free `REGEX(?v,
@@ -4947,8 +5000,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         filters: &[Expr],
         layout: &VarLayout,
-    ) -> HashMap<usize, Vec<String>> {
-        let mut out: HashMap<usize, Vec<String>> = HashMap::new();
+    ) -> SubstringConstraints {
+        let mut out = SubstringConstraints::new();
         for f in filters {
             collect_substr_constraints(f, layout, &mut out);
         }
@@ -9768,9 +9821,9 @@ fn written_out_text(s: &str) -> Option<&str> {
 }
 
 /// Walk a `FILTER` expression collecting mandatory-substring constraints for
-/// StringIndex pruning (see [`Evaluator::filter_string_constraints`]). Recurses
+/// candidate pruning (see [`Evaluator::filter_string_constraints`]). Recurses
 /// through top-level `AND`; a disjunction (`OR`) is not mandatory, so skipped.
-fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut HashMap<usize, Vec<String>>) {
+fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut SubstringConstraints) {
     match e {
         Expr::And(a, b) => {
             collect_substr_constraints(a, layout, out);
@@ -9795,7 +9848,9 @@ fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut HashMap<us
             };
             if let (Some(vi), Some(n)) = (substr_target_var(target, layout), needle) {
                 if n.len() >= 3 {
-                    out.entry(vi).or_default().push(n);
+                    let needles = out.entry(vi).or_default();
+                    needles.texts.push(n);
+                    needles.literal |= matches!(target, Expr::Var(_));
                 }
             }
         }
@@ -9967,7 +10022,11 @@ mod builtin_tests {
             &layout,
             &mut out,
         );
-        assert_eq!(out.get(&1), Some(&vec!["marker".to_string()]));
+        let needles = |text: &str, literal| candidates::Needles {
+            texts: vec![text.to_string()],
+            literal,
+        };
+        assert_eq!(out.get(&1), Some(&needles("marker", true)));
 
         // STR(?s) wrapper + STRSTARTS, and a metacharacter-free REGEX, both extract.
         let mut out2 = HashMap::new();
@@ -9988,8 +10047,8 @@ mod builtin_tests {
             &layout,
             &mut out2,
         );
-        assert_eq!(out2.get(&0), Some(&vec!["http://ex/".to_string()]));
-        assert_eq!(out2.get(&1), Some(&vec!["plain".to_string()]));
+        assert_eq!(out2.get(&0), Some(&needles("http://ex/", false)));
+        assert_eq!(out2.get(&1), Some(&needles("plain", true)));
 
         // Skipped: metachar REGEX, case-folding wrapper, <3B needle, disjunction.
         let mut out3 = HashMap::new();

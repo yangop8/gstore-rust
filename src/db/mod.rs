@@ -33,7 +33,10 @@ use crate::parser::sparql;
 use crate::parser::sparql::ast::{
     GraphPattern, GraphTarget, GroundTriple, QuadPattern, Query, UpdateOp, RDF_TYPE,
 };
-use crate::query::engine::{dictionary_string_index_cancellable, EvalProviders};
+use crate::query::engine::{
+    dictionary_string_index_cancellable, EvalProviders, IdList, ListKey, ScannedLists,
+    StringIndexCell, SubstringSource,
+};
 use crate::query::{Evaluator, FunctionRegistry, IntegerDivision, QueryResult, TopKOptions};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::ReadScope;
@@ -460,10 +463,13 @@ pub struct Database {
     /// (see [`csr`](Self::csr)).
     csr_cache: CsrCache,
     /// The dictionary substring index the evaluator prunes `CONTAINS` /
-    /// `STRSTARTS` / `STRENDS` / plain `REGEX` candidates with, built on
-    /// first use and kept for the dictionary [`generation`](Dictionary::generation)
-    /// it was built from (see [`string_index`](Self::string_index)); a
-    /// change that adds or frees a term drops it. In-memory dictionaries only.
+    /// `STRSTARTS` / `STRENDS` / plain `REGEX` candidates with, kept for the
+    /// dictionary [`generation`](Dictionary::generation) it was built from
+    /// (see [`string_index`](Self::string_index)); a change that adds or frees
+    /// a term makes the next use extend it. Built by the first such query, or
+    /// — over a large dictionary — by the one with the fourth different
+    /// constant: what the first three found by reading the dictionary is kept
+    /// here until then. In-memory dictionaries only.
     string_index: StringIndexCache,
     /// RocksDB: dictionary terms known in memory whose write to the `dict` CF
     /// failed (e.g. interned by a reasoner run whose term write failed). The
@@ -492,9 +498,20 @@ struct StringIndexSlot {
     /// A build or refresh is running (with the lock released): other
     /// readers go on without the prefilter meanwhile (still exact).
     refreshing: bool,
+    /// What substring filters found by reading the dictionary, while there is
+    /// no index of it.
+    scanned: ScannedLists,
     /// Full builds and incremental refreshes so far (see
     /// [`Database::string_index_builds`]).
     builds: (u64, u64),
+}
+
+impl StringIndexSlot {
+    /// Put the index `made` in its place: the lists found without it go.
+    fn fill(&mut self, made: CachedStringIndex) {
+        self.scanned.clear();
+        self.entry = Some(made);
+    }
 }
 
 /// A cached substring index, current for dictionary `generation`.
@@ -514,6 +531,39 @@ impl StringIndexCache {
     fn lock(&self) -> MutexGuard<'_, StringIndexSlot> {
         // A plain value; a panicking build left the entry out (it is rebuilt).
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// (The dictionary of every query that asks is this database's own.)
+impl SubstringSource for Database {
+    fn current_index(&self, _: &Dictionary) -> Option<Arc<StringIndex>> {
+        self.cached_string_index()
+    }
+
+    fn kept_list(&self, dict: &Dictionary, key: &ListKey) -> Option<IdList> {
+        let generation = dict.generation();
+        self.string_index.lock().scanned.get(generation, key)
+    }
+
+    fn wants_index(&self, dict: &Dictionary) -> bool {
+        let slot = self.string_index.lock();
+        slot.entry.is_some() || slot.scanned.enough(dict.generation())
+    }
+
+    fn index(&self, _: &Dictionary, cancel: Option<&AtomicBool>) -> Option<Arc<StringIndex>> {
+        self.string_index_cancellable(cancel)
+    }
+
+    fn keep_list(&self, dict: &Dictionary, key: &ListKey, list: &IdList) {
+        let generation = dict.generation();
+        let mut slot = self.string_index.lock();
+        if slot
+            .entry
+            .as_ref()
+            .is_none_or(|e| e.generation != generation)
+        {
+            slot.scanned.add(generation, key, list);
+        }
     }
 }
 
@@ -943,12 +993,14 @@ impl Database {
         {
             slot.entry = None;
         }
+        slot.scanned.keep_only(generation);
     }
 
     /// The dictionary substring index for the current dictionary (see
     /// [`dictionary_string_index`](crate::query::engine::dictionary_string_index)):
-    /// built on first use and cached, so a
-    /// second query with a substring `FILTER` does not rebuild it; a change
+    /// built on first use and cached, so that the queries with a substring
+    /// `FILTER` use it (they do not ask for it before a large dictionary was
+    /// read for three different ones); a change
     /// that adds or frees terms makes the next use extend it (see
     /// [`string_index_cancellable`](Self::string_index_cancellable)). `None`
     /// for an out-of-core or a small dictionary, where substring filters
@@ -1017,7 +1069,7 @@ impl Database {
                     let index = Arc::new(index);
                     let mut slot = self.string_index.lock();
                     slot.builds.1 += 1;
-                    slot.entry = Some(CachedStringIndex {
+                    slot.fill(CachedStringIndex {
                         generation,
                         index: Arc::clone(&index),
                         base: self.dict.clone(),
@@ -1044,13 +1096,27 @@ impl Database {
             .flatten()?;
         let mut slot = self.string_index.lock();
         slot.builds.0 += 1;
-        slot.entry = Some(CachedStringIndex {
+        slot.fill(CachedStringIndex {
             generation,
             index: Arc::clone(&index),
             base: self.dict.clone(),
             posted: 0,
         });
         Some(index)
+    }
+
+    /// What a read snapshot of this database starts its substring filters
+    /// with: the cached index if it is current, else what was found without
+    /// one.
+    pub(crate) fn snapshot_string_index(&self) -> StringIndexCell {
+        let generation = self.dict.generation();
+        let slot = self.string_index.lock();
+        match &slot.entry {
+            Some(e) if e.generation == generation => {
+                StringIndexCell::seeded(generation, Arc::clone(&e.index))
+            }
+            _ => StringIndexCell::with_scanned(slot.scanned.clone()),
+        }
     }
 
     /// The cached substring index, if one is cached for the current
@@ -2920,6 +2986,7 @@ impl Database {
             },
             pfn,
         );
+        eval = eval.with_substrings(self);
         if let Some(c) = cancel {
             eval = eval.with_cancel(c);
         }
@@ -3750,7 +3817,7 @@ impl Database {
                 .and_then(|gid| self.named.get(&gid).map(|s| (gid, s)))
         };
         fn prepare<'e, S: TripleSource>(
-            db: &Database,
+            db: &'e Database,
             eval: Evaluator<'e, S>,
             providers: EvalProviders<'e>,
             cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -3764,7 +3831,9 @@ impl Database {
             // user), else the installed one, under this database's limits;
             // and the request's cancel flag stops it (a graph function in a
             // sub-SELECT included).
-            let eval = eval.with_settings(db.eval_settings(), providers, pfn);
+            let eval = eval
+                .with_settings(db.eval_settings(), providers, pfn)
+                .with_substrings(db);
             match cancel {
                 Some(c) => eval.with_cancel(std::sync::Arc::clone(c)),
                 None => eval,

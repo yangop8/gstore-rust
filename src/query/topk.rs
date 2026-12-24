@@ -360,6 +360,12 @@ pub struct EvalStats {
     /// What finding such values cost, whether or not they were used, in
     /// entries of a posting list (a lookup counts as 64).
     pub value_set_work: u64,
+    /// Scans of the whole dictionary (or of its literals) for the candidates
+    /// of substring FILTERs, made while there is no index of it.
+    pub substring_scans: u64,
+    /// Members of candidate sets whose text was tested for the constants of
+    /// such FILTERs, in place of a list for the whole dictionary.
+    pub substring_members: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -1115,7 +1121,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         bound: Option<Bound<'_>>,
         sink: &mut Sink<'_>,
     ) -> Flow {

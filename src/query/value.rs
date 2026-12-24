@@ -149,7 +149,7 @@ fn integer_type_range(dt: &str) -> Option<(Option<i128>, Option<i128>)> {
 
 /// Whether `dt` is a datatype whose valid literals the engine reads as
 /// numbers or booleans (so a [`Value::Typed`] of it is ill-typed).
-fn is_numeric_or_boolean_datatype(dt: &str) -> bool {
+pub(crate) fn is_numeric_or_boolean_datatype(dt: &str) -> bool {
     integer_type_range(dt).is_some()
         || dt == xsd::DECIMAL
         || dt == xsd::DOUBLE

@@ -1340,12 +1340,7 @@ impl ReadSnapshot {
             settings: db.eval_settings(),
             // The database's index serves the snapshot's dictionary (a
             // clone at the same generation) while it is current.
-            string_index: db.cached_string_index().map_or_else(
-                crate::query::engine::StringIndexCell::new,
-                |index| {
-                    crate::query::engine::StringIndexCell::seeded(db.dict().generation(), index)
-                },
-            ),
+            string_index: db.snapshot_string_index(),
         })
     }
 
@@ -1485,7 +1480,9 @@ impl ReadSnapshot {
         providers: EvalProviders<'a>,
         pfn: Option<&crate::pfn::PfnCaller>,
     ) -> Evaluator<'a, S> {
-        let eval = eval.with_settings(self.settings.clone(), providers, pfn);
+        let eval = eval
+            .with_settings(self.settings.clone(), providers, pfn)
+            .with_substrings(&self.string_index);
         if self.named.is_empty() {
             eval
         } else {

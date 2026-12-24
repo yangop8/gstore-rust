@@ -44,8 +44,10 @@
 //! caches it per dictionary state (extending it when terms are added), and
 //! the BGP planner intersects [`contains_candidates`](StringIndex::contains_candidates)
 //! of every mandatory needle into the variable's candidate set
-//! (`query::candidates`). An out-of-core dictionary has no index (its filters
-//! scan, still exactly).
+//! (`query::candidates`). Over a large dictionary the first few filters get
+//! the same lists by reading the dictionary once each, and only the next one
+//! builds the index (`query::engine::substrings`). An out-of-core dictionary
+//! has no index (its filters scan, still exactly).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,8 +60,9 @@ use crate::error::{GStoreError, Result};
 const GRAM: usize = 3;
 
 /// One cancellation check of a substring-index build or refresh over a
-/// dictionary (see `query::engine::dictionary_string_index_cancellable`):
-/// the [`build_hook`] (tests), then `cancel`.
+/// dictionary (see `query::engine::dictionary_string_index_cancellable`), or
+/// of a scan in its place (`query::engine::substrings`): the [`build_hook`]
+/// (tests), then `cancel`.
 pub(crate) fn poll(cancel: Option<&AtomicBool>) -> Result<()> {
     build_hook::poll(cancel);
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -70,9 +73,10 @@ pub(crate) fn poll(cancel: Option<&AtomicBool>) -> Result<()> {
 }
 
 /// A process-wide hook that runs at every cancellation check of a
-/// dictionary substring-index build or refresh with the request's cancel
-/// flag — so a test can park a build at a check and prove that a `/cancel`
-/// raised meanwhile is observed at the next one. Not for production use.
+/// dictionary substring-index build or refresh (or of a scan of the
+/// dictionary in its place) with the request's cancel flag — so a test can
+/// park a build at a check and prove that a `/cancel` raised meanwhile is
+/// observed at the next one. Not for production use.
 #[doc(hidden)]
 pub mod build_hook {
     use std::sync::atomic::{AtomicBool, Ordering};
