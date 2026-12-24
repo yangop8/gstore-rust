@@ -366,6 +366,9 @@ pub struct EvalStats {
     /// What finding such values cost, whether or not they were used, in
     /// entries of a posting list (a lookup counts as 64).
     pub value_set_work: u64,
+    /// Passes over a pair list at hand that found the subjects of such values,
+    /// in place of a list for each value.
+    pub value_set_passes: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived

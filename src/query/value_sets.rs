@@ -43,6 +43,12 @@
 //! no objects: there only an equality with one value is used, at the end of a
 //! pattern the plan starts with.
 //!
+//! The subjects of many objects are read off the predicate's pair list where the
+//! store has it at hand ([`TripleSource::with_pairs_at_hand`]), in one pass that
+//! tests each pair's object, if that costs less than counting each object's
+//! subjects and reading them. They come ascending then. How many there are shows
+//! on the way: past half of the triples the pass ends, and the set is not used.
+//!
 //! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
 //! of the start only: what sets cost for all such readers of a query together
 //! is bounded ([`EARLY_WORK`], and a start row for every solution wanted), so
@@ -132,6 +138,8 @@ const EARLY_ROW: u64 = 32;
 /// The cost of one neighbour read into a set, where one list gives them all;
 /// those of more are sorted ([`Reduction::per_neighbour`]).
 const NEIGHBOUR: u64 = 3;
+/// How many pairs of a list at hand are passed over at the cost of one entry.
+const PASSED: u64 = 2;
 /// The most neighbours read for one set (64 MiB of ids).
 const MOST_NEIGHBOURS: u64 = 1 << 24;
 /// "No limit" ([`ValueSets::Always`]), with room for sums.
@@ -472,6 +480,10 @@ struct Weight {
     found: u64,
     /// All triples of the predicate.
     all: u64,
+    /// They were not counted, and will be found in a pass over the predicate's
+    /// pair list. (`found` is a guess: one of each member, but no more than the
+    /// pass goes on for.)
+    by_pass: bool,
 }
 
 impl<S: TripleSource> Reduction<'_, '_, S> {
@@ -713,6 +725,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let store = self.ev.store;
         let members = (ids.len() as u64).saturating_mul(MEMBER);
         let worth = self.worth(at, link);
+        if let Some(all) = self.pairs_at_hand(link).filter(|n| n / PASSED < members) {
+            return Ok((all / PASSED <= worth).then_some(Weight {
+                found: (ids.len() as u64).min(all / 2),
+                all,
+                by_pass: true,
+            }));
+        }
         if members > worth {
             return Ok(None);
         }
@@ -754,12 +773,62 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             }
             total += n;
         }
-        Ok(Some(Weight { found: total, all }))
+        Ok(Some(Weight {
+            found: total,
+            all,
+            by_pass: false,
+        }))
+    }
+
+    /// The length of the pair list of the predicate of `link`, from an object to
+    /// its subjects, if the store has it at hand.
+    fn pairs_at_hand(&self, link: Link) -> Option<u64> {
+        let mut len = None;
+        if link.from_object {
+            let note = &mut |pairs: &[(u32, u32)]| len = Some(pairs.len() as u64);
+            self.ev.store.with_pairs_at_hand(link.pred, note);
+        }
+        len
+    }
+
+    /// The subjects of `ids`, objects, along `link`, ascending and distinct, and
+    /// how many triples they have: from one pass over the predicate's pair list.
+    /// `None` once these are more than half of the list: that is no selection.
+    fn pass(&self, ids: &[u32], link: Link) -> Made<Option<(Vec<u32>, u64)>> {
+        let members = Members::default();
+        let (mut found, mut triples) = (Vec::new(), 0u64);
+        // (`None` for a list that is not at hand any more.)
+        let mut end = Ok(None);
+        self.ev.store.with_pairs_at_hand(link.pred, &mut |pairs| {
+            members.note(pairs.len());
+            let tests = members.tests(ids);
+            let most = pairs.len() as u64 / 2;
+            end = Ok(Some(()));
+            for part in pairs.chunks(SCAN_POLL) {
+                if self.ev.cancelled() {
+                    end = Err(Stop::Cancelled);
+                    return;
+                }
+                for &(s, o) in part {
+                    if tests.has(o) {
+                        triples += 1;
+                        if found.last() != Some(&s) {
+                            found.push(s);
+                        }
+                    }
+                }
+                if triples > most && !self.always {
+                    end = Ok(None);
+                    return;
+                }
+            }
+        });
+        Ok(end?.map(|()| (found, triples)))
     }
 
     /// Cut the candidates of the variable at the other end of `link`, pattern
-    /// `at`, to the neighbours of `ids`, which [`weigh`](Self::weigh) counted,
-    /// if that is still worth it. The set, if it got smaller.
+    /// `at`, to the neighbours of `ids`, which [`weigh`](Self::weigh) counted
+    /// or left to a pass, if that is still worth it. The set, if it got smaller.
     fn follow(
         &mut self,
         ids: &[u32],
@@ -768,9 +837,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         link: Link,
     ) -> Made<Option<Vec<u32>>> {
         let to = link.to;
-        let Weight { found: n, all } = weight;
-        let members = (ids.len() as u64).saturating_mul(LOOKUP_COST);
-        let cost = members.saturating_add(n.saturating_mul(self.per_neighbour(ids.len(), n, at)));
+        let Weight { found: n, all, .. } = weight;
+        let cost = if weight.by_pass {
+            all / PASSED
+        } else {
+            let members = (ids.len() as u64).saturating_mul(LOOKUP_COST);
+            members.saturating_add(n.saturating_mul(self.per_neighbour(ids.len(), n, at)))
+        };
         let worth = self.worth(at, link);
         // Of the rows that could be saved, the share that is not in the set.
         let kept = u128::from(worth) * u128::from(n) / u128::from(all.max(1));
@@ -779,7 +852,15 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             return Ok(None);
         }
         self.charge(cost);
-        let mut found = self.read(ids, link)?;
+        let (mut found, n) = if weight.by_pass {
+            self.ev.bump(|s| s.value_set_passes += 1);
+            let Some(neighbours) = self.pass(ids, link)? else {
+                return Ok(None);
+            };
+            neighbours
+        } else {
+            (self.read(ids, link)?, n)
+        };
         let before = self.cands.get(&to);
         if let Some(before) = before {
             retain_sorted(&mut found, before);
