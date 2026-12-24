@@ -12,7 +12,7 @@ use crate::cluster::ShardedStore;
 use crate::dict::{Dictionary, DiskTermSource};
 use crate::model::IdTriple;
 use crate::parser::sparql::parse;
-use crate::store::group_counts::{KeptGroups, HEAD_GROUPS};
+use crate::store::group_counts::{keep_group_counts_from, KeptGroups, HEAD_GROUPS};
 use crate::store::read_scope::{note_read_error, ReadScope};
 use crate::store::TripleStore;
 
@@ -229,6 +229,22 @@ fn groups_of_one_pattern_come_from_the_index() {
     }
 }
 
+/// The rules for long predicates apply to short ones too, in this thread, until
+/// it is dropped.
+struct KeepAll(u64);
+
+impl KeepAll {
+    fn new() -> KeepAll {
+        KeepAll(keep_group_counts_from(0))
+    }
+}
+
+impl Drop for KeepAll {
+    fn drop(&mut self) {
+        keep_group_counts_from(self.0);
+    }
+}
+
 /// `S` in the queries below: the groups of `:p` by object, with their sizes.
 const COUNTED: &str = "SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o";
 
@@ -324,6 +340,11 @@ fn aggregates_of_group_counts_come_from_the_sizes() {
         // An error, reported by the general path.
         "* { { S } } GROUP BY ?n",
     ];
+    // In a store as small as this one a solution per group is cheaper.
+    let small = taken[0].replace("{ S ", &format!("{{ {COUNTED} "));
+    let (_, stats) = eval(&dict, &store, &format!("SELECT {small}"), TopKOptions::ALL);
+    assert_eq!((stats.size_aggregates, stats.index_groups), (0, 1));
+    let _keep = KeepAll::new();
     for (queries, rule) in [(&taken[..], 1), (&not_taken[..], 0)] {
         for q in queries {
             let q = format!("SELECT {}", q.replace("{ S ", &format!("{{ {COUNTED} ")));
@@ -347,6 +368,7 @@ fn sums_over_the_sizes_are_exact() {
     // Of one to five subjects.
     let (dict, store) = data(13, 45, |i| 1 + i * i % 7);
     let max = i64::MAX;
+    let _keep = KeepAll::new();
     for (of, taken) in [
         (format!("{max}"), true),
         (format!("?n - {max}"), true),
@@ -389,14 +411,14 @@ fn group_sizes_of_named_graphs_are_their_own() {
         part.bulk_load(kept.collect::<Vec<_>>());
         named.insert(id, part);
     }
-    // The last one is too small for its sizes to be kept.
+    // Two are too small for their sizes to be kept, or used for a sum.
     let small = named.values().map(|part| part.triple_count() < 2048);
     assert_eq!(small.filter(|small| *small).count(), 2);
     let empty = TripleStore::new();
     for (q, by_size) in [
         (
             "SELECT ?g ?k ?t { GRAPH ?g { SELECT (COUNT(*) AS ?k) (SUM(?n) AS ?t) { { S } } } }",
-            4,
+            2,
         ),
         ("SELECT * { GRAPH ?g { S ORDER BY DESC(?n) LIMIT 5 } }", 0),
     ] {

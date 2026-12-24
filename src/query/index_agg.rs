@@ -148,18 +148,18 @@
 //! aggregation: grouping, `HAVING`, aliases, order, cut.
 //!
 //! **When.** The WHERE clause is that sub-`SELECT` (without `DISTINCT`), or it
-//! and pure `FILTER`s. The query has no trailing `VALUES`; what it names of the
-//! sub-`SELECT` is not the grouping variable; its `GROUP BY` keys and the
-//! arguments of its aggregates are pure. The aggregates are `COUNT`, `SUM`,
-//! `AVG`, `MIN` and `MAX`, the first, the last two and no other also with
-//! `DISTINCT`, which repeated solutions do not change (nor do they a `MIN` or
-//! `MAX`, which decides between equal values by the term). The arguments of
-//! `SUM` and `AVG` are integers by their form — counts, integer constants, `+`,
-//! `-`, `*` and aliases of those —, as adding a double `k` times is not
-//! multiplying it by `k`. Whether one of them leaves the integers (the 64 bits
-//! of one) is seen only once the groups are counted: such a query takes the
-//! general path then, which asks for the groups again (a store that does not
-//! keep their sizes counts them twice).
+//! and pure `FILTER`s, in a store of 2048 triples or more (in a small named
+//! graph the groups are few). The query has no trailing `VALUES`; what it names
+//! of the sub-`SELECT` is not the grouping variable; its `GROUP BY` keys and
+//! the arguments of its aggregates are pure. The aggregates are `COUNT`,
+//! `SUM`, `AVG`, `MIN` and `MAX`; `SUM` and `AVG` without `DISTINCT`, the
+//! others also with it, as repeated solutions do not change what they give
+//! then. The arguments of `SUM` and `AVG` are integers by their form — counts,
+//! integer constants, `+`, `-`, `*` and aliases of those —, as adding a double
+//! `k` times is not multiplying it by `k`. Whether one of them leaves the
+//! integers of 64 bits is seen only once the groups are counted: such a query
+//! takes the general path then, which asks for the groups again (a store that
+//! does not keep their sizes counts them twice).
 //!
 //! **Order.** Which solution comes first matters to a query with `GROUP BY`,
 //! whose groups are numbered by their first solutions, and to one with
@@ -177,7 +177,7 @@
 use super::aggregate::{plain, reads_only, variables_read, CountItem};
 use super::key_order::{order_by_keys, order_runs_by_keys, order_ties, RowKeys};
 use super::*;
-use crate::store::group_counts::{BySize, Group, GroupCounts};
+use crate::store::group_counts::{worth_keeping, BySize, Group, GroupCounts};
 use crate::store::{DistinctStat, GroupSide, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
 
 /// The most keys a store may have to look at for a distinct-value statistic
@@ -854,6 +854,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let GraphPattern::SubSelect(sub) = inner else {
             return Ok(None);
         };
+        // A small store, as a named graph may be, has few groups: a solution
+        // for each costs less than a look at the queries.
+        if self.store.triple_count() < worth_keeping() {
+            return Ok(None);
+        }
         let Some(of) = self.size_aggregate(q, filters, sub, layout) else {
             return Ok(None);
         };
@@ -1341,6 +1346,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         if by_size {
             chosen.runs = (0..chosen.classes.len()).map(|at| at..at + 1).collect();
+            return Some(chosen);
+        }
+        if gq.size_keys() == 0 && groups > 0 && cut > 0 {
+            // They all tie.
+            chosen.runs.push(0..chosen.classes.len());
             return Some(chosen);
         }
         // Each size has a group at least, so its first `cut` are enough.

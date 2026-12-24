@@ -254,12 +254,20 @@ std::thread_local! {
     static KEPT_FROM: Cell<u64> = const { Cell::new(KEPT_GROUPS_TRIPLES) };
 }
 
-/// Keep the [`GroupCounts`] of predicates with `triples` triples or more, in
-/// the queries this thread evaluates, and return the bound before. A test
-/// hook: the stores of a randomized test are too small for the default.
+/// Keep the [`GroupCounts`] of predicates with `triples` triples or more, and
+/// compute aggregates from them in stores with as many, in the queries this
+/// thread evaluates; returns the bound before. A test hook: the stores of a
+/// randomized test are too small for the default.
 #[doc(hidden)]
 pub fn keep_group_counts_from(triples: u64) -> u64 {
     KEPT_FROM.replace(triples)
+}
+
+/// How many triples make counted groups worth more than counting them again
+/// ([`KEPT_GROUPS_TRIPLES`]).
+#[inline]
+pub(crate) fn worth_keeping() -> u64 {
+    KEPT_FROM.get()
 }
 
 /// The summaries a store made for its queries, each valid as long as the
@@ -321,7 +329,7 @@ impl KeptGroups {
         firsts: bool,
         make: &mut dyn FnMut() -> Option<GroupCounts>,
     ) -> Option<Arc<GroupCounts>> {
-        if triples < KEPT_FROM.get() {
+        if triples < worth_keeping() {
             return make().map(Arc::new);
         }
         if let Some(kept) = self.get(epoch, key, firsts) {
