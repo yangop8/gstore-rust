@@ -238,7 +238,9 @@ pub enum DistinctStat {
 /// takes — the engine asks for the list of a predicate it could also look up
 /// subject by subject only where that says it may — for
 /// [`with_so_by_p_for_lookups`](Self::with_so_by_p_for_lookups), which such
-/// a reader may take the list with, and for
+/// a reader may take the list with, for
+/// [`with_pairs_at_hand`](Self::with_pairs_at_hand), which lends the list
+/// only where that takes no work, and for
 /// [`subject_runs`](Self::subject_runs), the subjects with their counts
 /// where an index has them, and [`by_object`](Self::by_object), the triples
 /// in the order of their objects. [`group_counts`](Self::group_counts) keeps
@@ -404,6 +406,21 @@ pub trait TripleSource {
     /// them more than this reader saves.
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.with_so_by_p(pred, f)
+    }
+    /// Lend the list of [`so_by_p`](Self::so_by_p) to `f` if the store has it
+    /// at hand — whole, in memory, as of now — and say whether it did: `f` is
+    /// called once then, else not at all. For a reader that knows another way
+    /// to its triples, which the list only shortens. The question alone costs
+    /// next to nothing and has no effect: nothing is read, and unlike
+    /// [`pair_list_cost`](Self::pair_list_cost), which a store may answer
+    /// with less the next time, it is not taken for a sign that the list is
+    /// wanted. (A list that is lent counts as used where a store keeps the
+    /// ones used last.) `false` (the default) also for a list a transaction
+    /// has changed, which would have to be merged. As for the lazy scans, `f`
+    /// may read the store.
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        let _ = (pred, f);
+        false
     }
     /// What [`with_so_by_p`](Self::with_so_by_p) of `pred` costs the store
     /// now, before it can lend the list: 0 when it holds the list. The unit
@@ -817,6 +834,10 @@ impl TripleSource for TripleStore {
     }
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         f(TripleStore::so_by_p(self, pred))
+    }
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        f(TripleStore::so_by_p(self, pred));
+        true
     }
     fn pair_list_cost(&self, _pred: PredId) -> Option<u64> {
         Some(0)

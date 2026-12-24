@@ -261,13 +261,15 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
         cost: None,
     };
     let never = usize::MAX;
+    // (39 rows reach 19,968 pairs.)
+    let in_reach = PAIRS.div_ceil(512) as usize;
     let scattered = |cost: u64| cost.div_ceil(FAR) as usize;
     // (The first row counts as far from the one before it.)
     let next = |cost: u64| (cost - FAR).div_ceil(NEAR) as usize + 1;
     let again = cost / 5 * 2;
     let gathered = u64::from(PAIRS) * GATHERED_PAIR;
     for (what, kind, apart, neighbours) in [
-        ("in memory", MEMORY, never, never),
+        ("in memory", MEMORY, in_reach, in_reach),
         ("a cached list", disk(0), MIN_ROWS, MIN_ROWS),
         (
             "on disk, or RocksDB",

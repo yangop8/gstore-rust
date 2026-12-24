@@ -90,12 +90,28 @@
 //! `COUNT(DISTINCT ?m)`, the subjects seen; for `COUNT(DISTINCT ?p)` alone, the
 //! rest of an object's triples is skipped once it has one.
 //!
+//! The walk ends where one of the predicates does. Two whose objects lie apart
+//! — one points to literals, the other to entities — are at the end after a few
+//! searches, however many triples they have and however many subjects in common.
+//! So where the subjects are walked all the same, a store that has the
+//! predicates by object may try that first, for at most a [`PROBE_SHARE`]th of
+//! what the other way costs, and never more than [`PROBE_LIMIT`]; a merge of
+//! the lists (next paragraph) tries it when it did not end soon itself.
+//!
+//! **Two lists at hand.** The pair lists of two predicates that a store holds
+//! ([`TripleSource::with_pairs_at_hand`]) are merged as a whole
+//! (`pair_merge::common_pairs`), which takes a few instructions for a pair, and
+//! by far fewer than that where one list has nothing for long: the pairs they
+//! have in common are the solutions. (A walk goes over them subject by subject,
+//! and has to guess at each one which list goes on.) That is not done where a
+//! small candidate set is to be hoped for, see below.
+//!
 //! The walk goes through every triple, also where hardly a subject has all of
 //! the predicates; the candidate set (below) tells that sooner, but is not made
 //! for a walk that needs none. So a few subjects of the shortest predicate are
 //! looked up in the others first ([`SAMPLES`]): with none that has them all, the
-//! star is counted as one that has no shared object, and walked by object only
-//! where the candidates turn out to be many.
+//! star is counted as one that has no shared object, and walked by object, or
+//! tried so, only where the candidates turn out to be many.
 //!
 //! **Candidate sets.** The star's BGP is prepared as for its evaluation
 //! (`prepare_bgp`) where that may spare more than it costs: the VS-tree gives
@@ -120,6 +136,7 @@ use std::ops::Range;
 use super::super::aggregate::IdSet;
 use super::candidates::gallop;
 use super::*;
+use crate::query::pair_merge::{common_pairs, MergeWork};
 use crate::store::{ByObject, SubjectRuns};
 
 /// Predicates walked in the order of their objects.
@@ -138,6 +155,19 @@ const MAX_PATTERNS: usize = 64;
 /// one in ten has them all, some of 32 have in 97 of 100 cases.
 const SAMPLES: u64 = 32;
 const TRIPLES_PER_SAMPLE: u64 = 256;
+
+/// A walk by object that is only tried ends after the steps that a
+/// `PROBE_SHARE`th of the other way's cost pays as searches, and at this cost
+/// in any case: 32 searches of the on-disk store's index, 8 of RocksDB's. (Two
+/// predicates whose objects lie apart are at the end after 2 to 4. The limit is
+/// what keeps the trial small beside lists in a cache: they cost far less than
+/// their price then. Measured, 256 searches took 80 us, half as long as such a
+/// count of 6,000 subjects took in all.)
+const PROBE_SHARE: u64 = 10;
+const PROBE_LIMIT: u64 = 1 << 11;
+/// The runs a merge hands out before the walk by object is tried: up to a
+/// thousand leaps, or sixteen thousand steps, which take less time than that.
+const BEFORE_PROBE: usize = 16;
 
 /// How a count of the query is read off the star.
 #[derive(Clone, Copy)]
@@ -177,6 +207,21 @@ struct Star<'q> {
     /// The patterns with a variable object, required ones first.
     factors: Vec<Factor>,
     counts: Vec<StarCount>,
+}
+
+impl Star<'_> {
+    /// The counts asked for, of a star whose patterns have one object variable
+    /// in common and nothing else.
+    fn shared_counts(&self, solutions: u64, subjects: u64, objects: u64) -> Vec<u64> {
+        let count = |c: &StarCount| match c {
+            // (No pattern of such a star is an OPTIONAL.)
+            StarCount::Zero | StarCount::Matched(_) => 0,
+            StarCount::Solutions => solutions,
+            StarCount::Subjects => subjects,
+            StarCount::Objects(_) => objects,
+        };
+        self.counts.iter().map(count).collect()
+    }
 }
 
 impl Factor {
@@ -350,22 +395,38 @@ fn walk_pays(preds: &[Walked], candidates: Option<u64>) -> bool {
     let [first, rest @ ..] = preds else {
         return false;
     };
-    let sum = |a: u64, b: u64| a.saturating_add(b);
     let by_object = rest
         .iter()
         .map(|p| {
             let (steps, seeks) = (p.triples.saturating_mul(p.step), p.seek);
             steps.min(first.triples.saturating_mul(seeks))
         })
-        .fold(first.triples.saturating_mul(first.step), sum);
+        .fold(
+            first.triples.saturating_mul(first.step),
+            u64::saturating_add,
+        );
+    preds.iter().any(|p| p.list > 0) && by_object <= by_subject(preds, candidates)
+}
+
+/// What walking the subjects of `preds` costs, the shortest first, of which
+/// `candidates` may be known: the lists or the lookups.
+fn by_subject(preds: &[Walked], candidates: Option<u64>) -> u64 {
+    let [first, rest @ ..] = preds else {
+        return 0;
+    };
     let lookups = |n: u64| n.saturating_mul(LOOKUP_COST);
     let asked = candidates.unwrap_or(first.triples);
     let start = candidates.map_or(u64::MAX, lookups).min(first.list);
-    let by_subject = rest
-        .iter()
+    rest.iter()
         .map(|p| p.list.min(lookups(asked)))
-        .fold(start, sum);
-    preds.iter().any(|p| p.list > 0) && by_object <= by_subject
+        .fold(start, u64::saturating_add)
+}
+
+/// How many steps a walk of `preds` by object may take to see whether it ends
+/// at once, before another way that costs `cost`.
+fn probe_steps(preds: &[Walked], cost: u64) -> usize {
+    let search = preds.iter().map(|p| p.seek).max().unwrap_or(0).max(1);
+    ((cost / PROBE_SHARE).min(PROBE_LIMIT) / search) as usize
 }
 
 impl<'a, S: TripleSource> Evaluator<'a, S> {
@@ -589,21 +650,43 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 .min()
                 .is_some_and(|n| n <= vs_policy::seed_limit());
         let at_hand = !seeded && required().all(|o| o.cost == 0);
-        // The predicates of the one shared object by object, where the store
-        // has them so and may have to read a list otherwise.
-        let mut shared = match &factors[..] {
+        // The predicates of the one shared object, if the star is no more.
+        let shared = match &factors[..] {
             [(f, offers)] if offers.len() > 1 && !star.factors[*f].optional && !star.anchored => {
-                self.by_shared_object(offers)
+                &offers[..]
             }
-            _ => None,
+            _ => &[],
         };
+        let lists_at_hand = shared.iter().all(|o| o.cost == 0);
+        if let ([a, b], true, false) = (shared, lists_at_hand, seeded) {
+            if let Some(counts) = self.count_merged(star, a, b) {
+                self.note_unplanned(star.bgp, &star.plans, layout);
+                return Some(counts);
+            }
+        }
+        // By object, where the store has them so and may have to read a list
+        // otherwise.
+        let mut by_object = (!lists_at_hand)
+            .then(|| self.by_shared_object(shared))
+            .flatten();
+        let mut probed = false;
         let mut walk = |candidates: Option<u64>| {
-            shared
-                .take_if(|(preds, _)| {
-                    walk_pays(preds, candidates)
-                        && (candidates.is_some() || self.subjects_meet(preds))
-                })
-                .map(|(_, walks)| self.count_shared(star, walks))
+            let (preds, walks) = by_object.as_mut()?;
+            if candidates.is_none() && !self.subjects_meet(preds) {
+                return None;
+            }
+            if walk_pays(preds, candidates) {
+                if probed {
+                    // They only go forward.
+                    (*preds, *walks) = self.by_shared_object(shared)?;
+                }
+                return self.count_shared(star, walks, usize::MAX);
+            }
+            if std::mem::replace(&mut probed, true) {
+                return None;
+            }
+            let steps = probe_steps(preds, by_subject(preds, candidates));
+            self.count_shared(star, walks, steps)
         };
         if !seeded {
             if let Some(counts) = walk(None) {
@@ -725,15 +808,80 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         )
     }
 
-    /// The predicates of `offers`, whose pair lists are not all at hand, to be
-    /// walked in the order of their objects, with what that costs; `None` when
-    /// the store has not each of them so.
-    fn by_shared_object(&self, offers: &[Offer<'_>]) -> Option<(Vec<Walked>, Walks<'_>)> {
-        if offers.iter().all(|o| o.cost == 0) {
-            return None;
-        }
-        let mut preds = Vec::with_capacity(offers.len());
-        let mut walks = Vec::with_capacity(offers.len());
+    /// The counts of a `star` of two patterns that have their object variable
+    /// in common, too, from the pairs both `a` and `b` have in their lists;
+    /// `None` when the store has not both at hand (any more).
+    fn count_merged(&self, star: &Star<'_>, a: &Offer<'_>, b: &Offer<'_>) -> Option<Vec<u64>> {
+        let mut counts = None;
+        self.store.with_pairs_at_hand(a.pred, &mut |x| {
+            self.store.with_pairs_at_hand(b.pred, &mut |y| {
+                // The walk by object, where there is one.
+                let probe = &|| {
+                    let (preds, mut walks) = self.by_shared_object([a, b])?;
+                    let steps = probe_steps(&preds, (x.len() + y.len()) as u64);
+                    self.count_shared(star, &mut walks, steps)
+                };
+                counts = Some(self.count_common(star, x, y, probe));
+            });
+        });
+        counts
+    }
+
+    /// The counts of `star` when its solutions are the pairs that `a` and `b`
+    /// have in common; from `probe`, which is asked once, if the merge is not
+    /// at its end soon ([`BEFORE_PROBE`]) and that knows them.
+    fn count_common(
+        &self,
+        star: &Star<'_>,
+        a: &[(u32, u32)],
+        b: &[(u32, u32)],
+        probe: &dyn Fn() -> Option<Vec<u64>>,
+    ) -> Vec<u64> {
+        let counted = |of: fn(&StarCount) -> bool| star.counts.iter().any(of);
+        let subjects_too = counted(|c| matches!(c, StarCount::Subjects));
+        let objects_too = counted(|c| matches!(c, StarCount::Objects(_)));
+        let (mut solutions, mut subjects, mut objects) = (0u64, 0u64, 0u64);
+        let (mut last, mut seen) = (None, IdSet::default());
+        let mut work = MergeWork::default();
+        let (mut runs, mut probed) = (0, None);
+        let _ = common_pairs(a, b, &mut work, &mut |pairs| {
+            if self.cancelled() {
+                return ControlFlow::Break(());
+            }
+            runs += 1;
+            if runs == BEFORE_PROBE {
+                probed = probe();
+                if probed.is_some() {
+                    return ControlFlow::Break(());
+                }
+            }
+            solutions += pairs.len() as u64;
+            if subjects_too {
+                for &(c, _) in pairs {
+                    subjects += u64::from(last != Some(c));
+                    last = Some(c);
+                }
+            }
+            if objects_too {
+                let new = pairs.iter().filter(|&&(_, o)| seen.insert(o));
+                objects += new.count() as u64;
+            }
+            ControlFlow::Continue(())
+        });
+        self.bump(|s| {
+            s.star_merges += u64::from(probed.is_none());
+            s.star_merge_steps += work.steps + work.leaps;
+        });
+        probed.unwrap_or_else(|| star.shared_counts(solutions, subjects, objects))
+    }
+
+    /// The predicates of `offers` to be walked in the order of their objects,
+    /// with what that costs; `None` when the store has not each of them so.
+    fn by_shared_object<'o>(
+        &self,
+        offers: impl IntoIterator<Item = &'o Offer<'o>>,
+    ) -> Option<(Vec<Walked>, Walks<'_>)> {
+        let (mut preds, mut walks) = (Vec::new(), Vec::new());
         for offer in offers {
             let walk = self.store.by_object(offer.pred)?;
             preds.push(Walked {
@@ -781,9 +929,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The counts of a `star` whose patterns, one for each of `walks` (the
     /// shortest first), have one object variable in common and nothing else,
     /// from the triples the predicates share: each walk skips to the triple
-    /// another one is at.
-    fn count_shared(&self, star: &Star<'_>, mut walks: Walks<'_>) -> Vec<u64> {
-        self.bump(|s| s.star_walks += 1);
+    /// another one is at. `None` when that takes more than `most` steps.
+    fn count_shared(
+        &self,
+        star: &Star<'_>,
+        walks: &mut Walks<'_>,
+        most: usize,
+    ) -> Option<Vec<u64>> {
         let counted = |of: fn(&StarCount) -> bool| star.counts.iter().any(of);
         // Whether one triple of an object is as good as all.
         let first_only = !counted(|c| matches!(c, StarCount::Solutions | StarCount::Subjects));
@@ -793,7 +945,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (mut from, mut at, mut agree) = ((0, 0), 0, 0);
         let mut steps = 0usize;
         // `agree`: how many walks, those before `at`, have the triple `from`.
-        while let Some(next) = walks[at].seek(from) {
+        loop {
+            if steps == most {
+                return None;
+            }
+            let Some(next) = walks[at].seek(from) else {
+                break;
+            };
             steps += 1;
             if steps.is_multiple_of(POLL) && self.cancelled() {
                 break;
@@ -823,16 +981,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             };
             (from, at, agree) = (next, 0, 0);
         }
-        star.counts
-            .iter()
-            .map(|c| match c {
-                // (No pattern of such a star is an OPTIONAL.)
-                StarCount::Zero | StarCount::Matched(_) => 0,
-                StarCount::Solutions => solutions,
-                StarCount::Subjects => subjects,
-                StarCount::Objects(_) => objects,
-            })
-            .collect()
+        self.bump(|s| s.star_walks += 1);
+        Some(star.shared_counts(solutions, subjects, objects))
     }
 
     /// Walk the subjects to the end. When the list of an arm is due the walk

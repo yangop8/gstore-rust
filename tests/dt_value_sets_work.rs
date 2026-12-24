@@ -26,7 +26,7 @@ use gstore::query::engine::{
     force_streaming_on_this_thread, value_sets_on_this_thread, TopKOptions, ValueSets,
 };
 use gstore::query::{Evaluator, QueryResult};
-use gstore::store::{IdVisitor, TripleSource, TripleStore};
+use gstore::store::{IdVisitor, PairListVisitor, TripleSource, TripleStore};
 use gstore::GStoreError;
 
 const PREFIX: &str = "PREFIX : <http://ex/> ";
@@ -78,6 +78,8 @@ struct Asked {
     object_lists_given: u64,
     /// The longest list of subjects or objects read.
     longest: u64,
+    /// How often a predicate's pair list was lent.
+    lent: u64,
     /// All calls that read a list or a count.
     calls: u64,
     /// Statistics asked for: sizes of the store and of its predicates. (A
@@ -91,6 +93,8 @@ struct Probe<'a> {
     /// As the stores over shards: bounded counts and lists of a predicate's
     /// objects are declined.
     shards: bool,
+    /// As the stores that have the pair lists at hand.
+    lends: bool,
     asked: RefCell<Asked>,
     /// Raised at the `trip`-th call (`0`: never).
     flag: Arc<AtomicBool>,
@@ -103,6 +107,7 @@ impl<'a> Probe<'a> {
         Probe {
             inner,
             shards: false,
+            lends: false,
             asked: RefCell::default(),
             flag: Arc::default(),
             trip: 0,
@@ -221,6 +226,12 @@ impl TripleSource for Probe<'_> {
         });
         given
     }
+    fn with_pairs_at_hand(&self, p: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        if self.lends {
+            self.note(|a| a.lent += 1);
+        }
+        self.lends && TripleSource::with_pairs_at_hand(self.inner, p, f)
+    }
     fn for_each_s_by_po(
         &self,
         p: PredId,
@@ -248,32 +259,45 @@ struct Went {
     work: u64,
     visited: u64,
     checks: u64,
+    passes: u64,
     asked: Asked,
+}
+
+/// What the store under a query is like ([`Probe`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Like {
+    /// It counts and lists, and has no pair list at hand.
+    Plain,
+    Shards,
+    /// As a plain one, with its pair lists at hand.
+    Lending,
 }
 
 impl std::fmt::Debug for Went {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {:?}",
+            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {} passes, {:?}",
             self.rows.len(),
             self.scanned,
             self.value_sets,
             self.work,
             self.visited,
             self.checks,
+            self.passes,
             self.asked
         )
     }
 }
 
-fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, shards: bool) -> Went {
+fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, like: Like) -> Went {
     let query = parse(&format!("{PREFIX}{q}")).unwrap();
     let _mode = value_sets_on_this_thread(mode);
     let _unforce = Unforce;
     force_streaming_on_this_thread(streaming);
     let store = Probe {
-        shards,
+        shards: like == Like::Shards,
+        lends: like == Like::Lending,
         ..Probe::new(&data.store)
     };
     let ev = Evaluator::new(&data.dict, &store).with_topk_options(if streaming {
@@ -295,6 +319,7 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, shards: bool) -> W
         work: stats.value_set_work,
         visited: stats.values_visited,
         checks: stats.term_checks,
+        passes: stats.value_set_passes,
         asked,
     }
 }
@@ -304,11 +329,11 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, shards: bool) -> W
 /// same order. Calls `check` with both.
 fn compare(data: &Data, q: &str, check: impl Fn(&Went, &Went)) {
     for streaming in [false, true] {
-        let off = go(data, q, ValueSets::Off, streaming, false);
-        let on = go(data, q, ValueSets::Auto, streaming, false);
+        let off = go(data, q, ValueSets::Off, streaming, Like::Plain);
+        let on = go(data, q, ValueSets::Auto, streaming, Like::Plain);
         assert_eq!(on.rows, off.rows, "streaming {streaming}: {q}");
         assert_eq!((off.value_sets, off.work), (0, 0), "{q}");
-        let always = go(data, q, ValueSets::Always, streaming, false);
+        let always = go(data, q, ValueSets::Always, streaming, Like::Plain);
         assert_eq!(always.rows, off.rows, "always, streaming {streaming}: {q}");
         eprintln!("{streaming} {q}\n {off:?}\n {on:?}\n {always:?}");
         check(&off, &on);
@@ -565,8 +590,8 @@ fn the_probes_of_an_exists_share_one_bound() {
     let none = "?x :title ?t . ?x :kind ?k FILTER(?k = :K0)";
     let work = |inner: &str, outer: &str| {
         let q = q(inner, outer);
-        let off = go(&data, &q, ValueSets::Off, true, false);
-        let on = go(&data, &q, ValueSets::Auto, true, false);
+        let off = go(&data, &q, ValueSets::Off, true, Like::Plain);
+        let on = go(&data, &q, ValueSets::Auto, true, Like::Plain);
         eprintln!("{q}\n {off:?}\n {on:?}");
         assert_eq!(on.rows, off.rows, "{q}");
         (on.rows.len(), on.work, on.asked)
@@ -589,8 +614,8 @@ fn the_probes_of_an_exists_share_one_bound() {
 fn statistics_are_not_asked_for_each_row() {
     let data = films();
     let asked = |q: &str, streaming: bool| {
-        let off = go(&data, q, ValueSets::Off, streaming, true);
-        let on = go(&data, q, ValueSets::Auto, streaming, true);
+        let off = go(&data, q, ValueSets::Off, streaming, Like::Shards);
+        let on = go(&data, q, ValueSets::Auto, streaming, Like::Shards);
         assert_eq!(on.rows, off.rows, "{q}");
         eprintln!("{streaming} {q}\n {off:?}\n {on:?}");
         (on.rows.len(), off.asked.statistics, on.asked.statistics)
@@ -640,8 +665,8 @@ fn stores_over_shards_weigh_nothing() {
         ),
     ] {
         for streaming in [false, true] {
-            let off = go(&data, q, ValueSets::Off, streaming, true);
-            let on = go(&data, q, ValueSets::Auto, streaming, true);
+            let off = go(&data, q, ValueSets::Off, streaming, Like::Shards);
+            let on = go(&data, q, ValueSets::Auto, streaming, Like::Shards);
             assert_eq!(on.rows, off.rows, "{q}");
             assert_eq!(on.asked.object_lists_given, 0, "{q}: {on:?}");
             assert!(on.asked.counts <= 2, "{q}: {on:?}");
@@ -649,9 +674,108 @@ fn stores_over_shards_weigh_nothing() {
             if cut {
                 assert!(on.scanned < 100, "{q}: {on:?}");
             }
-            let always = go(&data, q, ValueSets::Always, streaming, true);
+            let always = go(&data, q, ValueSets::Always, streaming, Like::Shards);
             assert_eq!(always.rows, off.rows, "{q}");
         }
+    }
+}
+
+/// Where the pair lists are at hand, the subjects of many values are found in
+/// one pass over a list, without a count or a list for each value; the ones of
+/// a few values are counted and read as before. A pass that finds more than
+/// half of the triples ends, and nothing is looked up instead.
+#[test]
+fn many_values_are_found_in_one_pass() {
+    // 20,000 films of 300 makers; the first 200 of them have made a third.
+    let data = Data::new((0..FILMS).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let maker = if f % 3 == 0 {
+            f / 3 % 200
+        } else {
+            200 + f % 100
+        };
+        [
+            (film.clone(), "maker", lit(&format!("{maker:03}"))),
+            (film, "title", lit(&format!("T{f}"))),
+        ]
+    }));
+    // Whether the start is cut, the passes, and the counts asked for.
+    for (test, cut, passes, counts) in [
+        ("?m < \"200\"", 1, 1, 0),
+        ("?m > \"005\"", 0, 1, 0),
+        ("?m < \"010\"", 1, 0, 10),
+    ] {
+        let q = format!("SELECT * WHERE {{ ?f :maker ?m . ?f :title ?t FILTER({test}) }}");
+        for streaming in [false, true] {
+            let off = go(&data, &q, ValueSets::Off, streaming, Like::Lending);
+            let on = go(&data, &q, ValueSets::Auto, streaming, Like::Lending);
+            assert!(on.rows == off.rows && !on.rows.is_empty(), "{q}");
+            let went = (on.value_sets, on.passes, on.asked.counts);
+            assert_eq!(went, (cut, passes, counts), "{q}: {on:?}");
+            // (The scan of the films reads no list of a maker's, either; the
+            // step after it looks titles up.)
+            assert!(passes == 0 || on.asked.longest <= 1, "{q}: {on:?}");
+            let plain = go(&data, &q, ValueSets::Auto, streaming, Like::Plain);
+            assert!(plain.rows == off.rows && plain.passes == 0, "{q}");
+            assert!(
+                passes > 0 || on.work == plain.work,
+                "{q}: {on:?} vs {plain:?}"
+            );
+            let always = go(&data, &q, ValueSets::Always, streaming, Like::Lending);
+            assert!(always.rows == off.rows, "{q}");
+        }
+    }
+}
+
+/// A pass that would search for the object of every pair is not made: the ids of
+/// entities and literals lie too far apart for a bitmap. The set is given up, as
+/// it is where no list is at hand.
+#[test]
+fn entities_and_literals_are_not_found_in_a_pass() {
+    // 20,000 films with 600 makers, as many of them literals as not.
+    let data = Data::new((0..FILMS).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let maker = f * 7 % 600;
+        let name = format!("{maker:03}");
+        let maker = if maker % 2 == 0 {
+            lit(&name)
+        } else {
+            iri(&name)
+        };
+        [
+            (film.clone(), "maker", maker),
+            (film, "title", lit(&format!("T{f}"))),
+        ]
+    }));
+    let end = "?f :title ?t FILTER(REGEX(STR(?m), \"[0-9][0-3][0-9]$\")";
+    // All of the objects, and the literals or the entities among them.
+    for (and, passes) in [("", 0), (" && isLITERAL(?m)", 1), (" && isIRI(?m)", 1)] {
+        let q = format!("SELECT * WHERE {{ ?f :maker ?m . {end}{and}) }}");
+        for streaming in [false, true] {
+            let off = go(&data, &q, ValueSets::Off, streaming, Like::Lending);
+            let on = go(&data, &q, ValueSets::Auto, streaming, Like::Lending);
+            assert!(on.rows == off.rows && !on.rows.is_empty(), "{q}");
+            assert_eq!(on.passes, passes, "{q}: {on:?}");
+        }
+    }
+}
+
+/// What a pass finds is counted in triples, as the scan counts them, also
+/// where a subject has many: three quarters of the tags are no selection,
+/// although there are only a tenth as many films.
+#[test]
+fn a_pass_counts_triples() {
+    // 4,000 films with 10 tags each, of 500.
+    let data = Data::new((0..40_000usize).map(|i| {
+        let (film, tag) = (i / 10, i % 10 * 50 + i / 10 % 50);
+        (iri(&format!("f{film}")), "tag", lit(&format!("{tag:03}")))
+    }));
+    for (range, cut) in [("?t < \"375\"", 0), ("?t < \"200\"", 1)] {
+        let q = format!("SELECT * WHERE {{ ?f :tag ?t FILTER({range}) }}");
+        let off = go(&data, &q, ValueSets::Off, false, Like::Lending);
+        let on = go(&data, &q, ValueSets::Auto, false, Like::Lending);
+        assert!(on.rows == off.rows, "{q}");
+        assert_eq!((on.value_sets, on.passes), (cut, 1), "{q}: {on:?}");
     }
 }
 
@@ -664,9 +788,10 @@ fn a_cancelled_query_stops_making_sets() {
     let q = "SELECT * WHERE { ?f :year ?y . ?f :director ?d FILTER(STR(?d) != \"\") }";
     let query = parse(&format!("{PREFIX}{q}")).unwrap();
     let _mode = value_sets_on_this_thread(ValueSets::Always);
-    let run = |trip: u64| {
+    let run = |trip: u64, lends: bool| {
         let store = Probe {
             trip,
+            lends,
             ..Probe::new(&data.store)
         };
         let ev = Evaluator::new(&data.dict, &store)
@@ -676,17 +801,27 @@ fn a_cancelled_query_stops_making_sets() {
         let calls = store.asked.borrow().calls;
         (out, calls, store.calls_after.get())
     };
-    let (out, all, _) = run(0);
+    let (out, all, _) = run(0, false);
     out.unwrap();
     // A list of the objects, a count and a list for each of 2,000.
     assert!(all > 4000, "{all} calls");
     for trip in [1, 2, 500, 1500, 2100, 3000] {
-        let (out, _, after) = run(trip);
+        let (out, _, after) = run(trip, false);
         assert!(
             matches!(out, Err(GStoreError::Cancelled)),
             "{trip}: {out:?}"
         );
         assert!(after <= 1024, "{after} calls after a cancel at {trip}");
+    }
+    // The first calls where the lists are at hand: to weigh a pass, and to make
+    // it.
+    for trip in 1..5 {
+        let (out, _, after) = run(trip, true);
+        assert!(
+            matches!(out, Err(GStoreError::Cancelled)),
+            "{trip}: {out:?}"
+        );
+        assert!(after <= 3, "{after} calls after a cancel at {trip}");
     }
 }
 
@@ -778,7 +913,7 @@ fn a_text_test_of_some_rows_reads_no_other_string() {
         format!("ASK {{ ?f :title ?t FILTER({some}) }}"),
         format!("ASK {{ ?f :year 1900 FILTER EXISTS {{ ?f :title ?t FILTER({some}) }} }}"),
     ] {
-        let on = go(&data, &q, ValueSets::Auto, true, false);
+        let on = go(&data, &q, ValueSets::Auto, true, Like::Plain);
         assert_eq!(on.visited, 0, "{q}: {on:?}");
         assert!(on.checks < FILMS as u64 / 10, "{q}: {on:?}");
     }
@@ -787,7 +922,7 @@ fn a_text_test_of_some_rows_reads_no_other_string() {
     let sorted = |key: &str| {
         let group = "?f :year ?y . ?f :title ?t FILTER(?y > 1 && CONTAINS(?t, \"7\"))";
         let q = format!("SELECT * WHERE {{ {group} }} ORDER BY {key} ?f LIMIT 5");
-        go(&data, &q, ValueSets::Auto, true, false)
+        go(&data, &q, ValueSets::Auto, true, Like::Plain)
     };
     for key in ["DESC(?y)", "?y"] {
         let on = sorted(key);
@@ -798,7 +933,7 @@ fn a_text_test_of_some_rows_reads_no_other_string() {
     // A store over shards lists no objects.
     let q = format!("SELECT * WHERE {{ ?f :title ?t FILTER({some}) }}");
     for streaming in [false, true] {
-        let on = go(&data, &q, ValueSets::Auto, streaming, true);
+        let on = go(&data, &q, ValueSets::Auto, streaming, Like::Shards);
         assert_eq!((on.rows.len(), on.visited), (560, 0), "{on:?}");
     }
 }

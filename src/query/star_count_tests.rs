@@ -36,6 +36,9 @@ struct Priced<'c> {
     objects: bool,
     moves: Cell<u64>,
     on_move: Box<dyn Fn(u64) + 'c>,
+    /// Whether it lends the lists that cost nothing where they are only asked
+    /// for at hand.
+    lends: bool,
 }
 
 /// The index of [`Priced`]: a copy of the pair list, read from its end.
@@ -95,6 +98,7 @@ impl<'c> Priced<'c> {
             objects: false,
             moves: Cell::new(0),
             on_move: Box::new(|_| ()),
+            lends: false,
         }
     }
 
@@ -148,6 +152,9 @@ impl TripleSource for Priced<'_> {
     fn with_so_by_p(&self, p: u32, f: &mut PairListVisitor<'_>) {
         self.lists.borrow_mut().push(p);
         TripleSource::with_so_by_p(&self.store, p, f)
+    }
+    fn with_pairs_at_hand(&self, p: u32, f: &mut PairListVisitor<'_>) -> bool {
+        self.lends && TripleSource::with_pairs_at_hand(&self.store, p, f)
     }
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         (self.cost)(p)
@@ -747,6 +754,134 @@ fn a_counted_star_leaves_the_plan_its_evaluation_would_have() {
     assert_eq!(after(&[&counting], TopKOptions::ALL), (full, 1));
 }
 
+/// The kinds of count there are of the triples two predicates share.
+const SHARED: &str = "(COUNT(*) AS ?n) (COUNT(DISTINCT ?c) AS ?m) (COUNT(DISTINCT ?a) AS ?k)";
+
+/// The triples two predicates share are found by merging their lists where
+/// both are at hand, and the star is nothing else.
+#[test]
+fn two_lists_at_hand_are_merged() {
+    const SUBJECTS: usize = 6000;
+    let (dict, store) = data(SUBJECTS, &["p", "q", "r"], |p, i| match p {
+        0 => i % 11..i % 11 + 1 + i % 4,
+        1 => i % 7..i % 7 + i % 3,
+        _ => 0..i % 3,
+    });
+    let pairs = |p: &str| {
+        let p = dict.predicate_id(&format!("<http://ex/{p}>")).unwrap();
+        store.so_by_p(p).len() as u64
+    };
+    let all = pairs("p") + pairs("q");
+    let shared = [
+        format!("{SHARED} {{ ?c :p ?a ; :q ?a }}"),
+        "(COUNT(?a) AS ?n) (COUNT(?none) AS ?m) { ?c :q ?a . ?c :p ?a }".to_string(),
+        "(COUNT(DISTINCT ?a) AS ?n) { ?c :p ?a ; :q ?a ; :p ?a }".to_string(),
+        "(COUNT(DISTINCT ?c) AS ?n) { ?c :p ?a ; :q ?a }".to_string(),
+    ];
+    let more = [
+        "(COUNT(*) AS ?n) { ?c :p ?a ; :q ?a ; :r ?a }",
+        "(COUNT(*) AS ?n) { ?c :p ?a ; :q ?a ; :r ?b }",
+        "(COUNT(*) AS ?n) { ?c :p ?a ; :q ?a ; :r :o0 }",
+        "(COUNT(*) AS ?n) { ?c :p ?a ; :q ?a OPTIONAL { ?c :r ?b } }",
+        "(COUNT(*) AS ?n) { ?c :p ?a ; :q ?b }",
+    ];
+    let queries = shared.iter().map(|q| (&q[..], 1));
+    for (q, merges) in queries.chain(more.map(|q| (q, 0))) {
+        let q = format!("SELECT {q}");
+        let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+        assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+        assert_eq!((stats.star_counts, stats.star_merges), (1, merges), "{q}");
+        assert_eq!((stats.star_lookups, stats.star_walks), (0, 0), "{q}");
+        let steps = stats.star_merge_steps;
+        assert!(
+            (merges * all / 2..=merges * all).contains(&steps),
+            "{q}: {steps} steps"
+        );
+        assert_eq!(stats.star_lists == 0, merges == 1, "{q}");
+    }
+    // A list that is gone when it is to be lent: the subjects are walked.
+    let mut priced = Priced::new(store, |_| Some(0));
+    let q = format!("SELECT {}", shared[0]);
+    let ev = Evaluator::new(&dict, &priced);
+    let walked = counted(&ev, &q);
+    assert_eq!((ev.stats().star_merges, ev.stats().star_lists), (0, 2));
+    priced.lends = true;
+    let ev = Evaluator::new(&dict, &priced);
+    assert_eq!(counted(&ev, &q), walked);
+    assert_eq!((ev.stats().star_merges, ev.stats().star_lists), (1, 0));
+    assert_eq!(priced.lists.take().len(), 2);
+}
+
+/// Where the subjects of the two lists lie in stretches of their own, a merge
+/// leaps over them; and one that is cancelled ends soon, also when it finds
+/// nothing.
+#[test]
+fn a_merge_leaps_and_can_be_cancelled() {
+    const SUBJECTS: usize = 40_000;
+    let steps = |stretch: usize, cancel: bool| {
+        let of = |p: usize, i: usize| 0..usize::from(i / stretch % 2 == p);
+        let (dict, store) = data(SUBJECTS, &["p", "q"], of);
+        let ev = Evaluator::new(&dict, &store).with_cancel(Arc::new(AtomicBool::new(cancel)));
+        let got = counted(&ev, &format!("SELECT {SHARED} {{ ?c :p ?a ; :q ?a }}"));
+        assert_eq!(got, Some(vec![0, 0, 0]));
+        assert_eq!(ev.stats().star_merges, 1);
+        ev.stats().star_merge_steps
+    };
+    let merged = steps(1, false);
+    assert!(merged > SUBJECTS as u64 * 9 / 10, "{merged} steps");
+    let leapt = steps(1000, false);
+    assert!(leapt * 10 <= merged, "{leapt} of {merged} steps");
+    // (The first leaps, or as many steps as are made before the first look.)
+    assert!(steps(1, true) <= POLL as u64);
+}
+
+/// Two predicates whose objects lie apart are at the end after a few moves in
+/// the order of their objects. That is tried before their lists are read, and
+/// at the start of a merge of them, for a small part of what these cost.
+#[test]
+fn a_walk_that_ends_at_once_is_tried_first() {
+    const SUBJECTS: usize = 12_800;
+    // `:low` and `:high` have no object in common, `:low` and `:some` one in
+    // eight of their triples, but they have all subjects in common; `:few` are
+    // merged before anything is tried.
+    let (dict, store) = data(SUBJECTS, &["low", "high", "some", "few"], |p, i| match p {
+        0 => i % 40..i % 40 + 1,
+        1 => 50..58,
+        2 => i % 5..i % 5 + 1,
+        _ => i % 40..i % 40 + usize::from(i < 40),
+    });
+    let mut priced = Priced::new(store, |_| Some(0));
+    (priced.objects, priced.lends) = (true, true);
+    // The moves of the walks, and which way was taken.
+    let count = |priced: &Priced<'_>, star: &str| {
+        let q = format!("SELECT {SHARED} {{ ?c {star} }}");
+        let (got, stats) = eval(&dict, priced, &q, TopKOptions::ALL);
+        let want = eval(&dict, &priced.store, &q, TopKOptions::NONE).0;
+        assert_eq!(got, want, "{star}");
+        assert_eq!(stats.star_counts, 1, "{star}");
+        let lists = priced.lists.take().len() as u64;
+        assert_eq!(lists, stats.star_lists, "{star}");
+        (
+            priced.moves.take(),
+            stats.star_walks,
+            stats.star_merges,
+            lists,
+        )
+    };
+    // Past the first triple of `:high`, the third move, `:low` has none.
+    assert_eq!(count(&priced, ":low ?a ; :high ?a"), (3, 1, 0, 0));
+    // A tenth of the 25,600 pairs would pay 40 moves of 64.
+    let most = PROBE_LIMIT / LOOKUP_COST;
+    assert_eq!(count(&priced, ":low ?a ; :some ?a"), (most, 0, 1, 0));
+    assert_eq!(count(&priced, ":few ?a ; :low ?a"), (0, 0, 1, 0));
+
+    // With lists that are to be read, but cost less than a whole walk. (One
+    // move finds a subject that both have.)
+    priced.cost = Box::new(|_| Some(6400));
+    assert_eq!(count(&priced, ":low ?a ; :high ?a"), (1 + 3, 1, 0, 0));
+    assert_eq!(count(&priced, ":low ?a ; :some ?a"), (1 + 20, 0, 0, 2));
+}
+
 /// Inside `GRAPH`, a star is counted per graph.
 #[test]
 fn stars_of_named_graphs_are_counted() {
@@ -874,7 +1009,8 @@ fn one_shared_object_is_walked_in_its_order() {
     let cases: &[(Option<u64>, &str, bool, u64)] = &[
         (read, both, true, 2 * all + 2),
         (Some(8), both, true, 2 * all + 2),
-        (Some(7), both, false, 0),
+        // (Tried, no more: a walk may end at once.)
+        (Some(7), both, false, PROBE_LIMIT / LOOKUP_COST + 1),
         (Some(0), both, false, 0),
         (None, both, false, 0),
         (read, "?c :few ?a ; :all ?a", true, 2 * few + 1),
@@ -954,6 +1090,8 @@ fn predicates_without_a_common_subject_are_not_walked_by_object() {
         ("?c :even ?a ; :odd ?a", 20, 0, SAMPLES),
         ("?c :even ?a ; :tenth ?a", 20, 1, SAMPLES),
         ("?c :one ?a ; :other ?a", 20, 1, 0),
+        // Where the lists cost less than a walk, none is tried either.
+        ("?c :even ?a ; :odd ?a", 2, 0, SAMPLES),
         // The lists are at hand: nothing is looked into.
         ("?c :even ?a ; :odd ?a", 0, 0, 0),
     ] {
@@ -967,6 +1105,8 @@ fn predicates_without_a_common_subject_are_not_walked_by_object() {
             assert_eq!(priced.lists.take().len(), 2 - 2 * walks as usize, "{q}");
             let asked = priced.lookups.take();
             assert!(asked <= lookups, "{q}, a pair at {pair}: {asked} lookups");
+            let moves = priced.moves.take();
+            assert!(walks > 0 || moves <= SAMPLES, "{q}: {moves} moves");
         }
     }
 }

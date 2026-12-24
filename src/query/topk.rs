@@ -169,6 +169,7 @@
 //! BGP depth; the heap `O(k)` solutions; DP-B the semi-join-reduced edges
 //! of the tree plus the list elements it computed.
 
+use std::cell::OnceCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -310,6 +311,11 @@ pub struct EvalStats {
     /// Those counted from the triples their predicates share, walked in the
     /// order of the objects.
     pub star_walks: u64,
+    /// Those counted from the triples two predicates share, found by merging
+    /// their pair lists, which were at hand.
+    pub star_merges: u64,
+    /// The steps and leaps of those merges.
+    pub star_merge_steps: u64,
     /// `GROUP BY` evaluations over one triple pattern that read their groups
     /// from an index, without producing a solution. (They cut their order at
     /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does
@@ -392,6 +398,9 @@ pub struct EvalStats {
     /// in the order of the dictionary, before the BGP ran and in place of its
     /// rows.
     pub values_visited: u64,
+    /// Passes over a pair list at hand that found the subjects of such values,
+    /// in place of a list for each value.
+    pub value_set_passes: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -437,6 +446,27 @@ pub(super) struct BgpPlan {
     /// The values the pushed FILTER conjuncts of a variable admit, where they
     /// were found beforehand (`value_sets`).
     pub(super) known: value_sets::KnownValues,
+    /// Per pattern what the tests of its objects against their candidate set
+    /// have in common ([`BgpPlan::end_sets`]), once there was one.
+    pub(super) members: OnceCell<Vec<Members>>,
+}
+
+impl BgpPlan {
+    /// The candidate sets of the ends of pattern `i`, for its scans.
+    #[inline]
+    fn end_sets(&self, i: usize) -> EndSets<'_> {
+        EndSets::of(&self.plans[i], &self.cands, || self.members_of(i))
+    }
+
+    /// What the tests of pattern `i`'s objects have in common.
+    fn members_of(&self, i: usize) -> &Members {
+        let members = self.members.get_or_init(|| {
+            let mut all = Vec::new();
+            all.resize_with(self.plans.len(), Members::default);
+            all
+        });
+        &members[i]
+    }
 }
 
 impl<'a, S: TripleSource> Evaluator<'a, S> {
@@ -1246,7 +1276,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return GO;
         }
         let mut fresh = Vec::new();
-        self.extend(&binding, plan, &p.cands, &mut fresh);
+        self.extend(&binding, plan, &p.cands, p.members_of(pi), &mut fresh);
         for mut nb in fresh {
             if self.mixed_leave(&mut nb, mixed, caches) {
                 self.stream_mixed(p, mixed, caches, depth + 1, nb, sink)?;
@@ -1278,8 +1308,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // As `extend`: the candidate sets are looked up once, and the scan
         // hands out candidates only. It is lazy: it stops where the sink
         // stops (or a cancel).
-        let s_cands = slot_candidates(&plan.s, &p.cands);
-        let o_cands = slot_candidates(&plan.o, &p.cands);
+        let sets = p.end_sets(pi);
         let checks = sched.map_or(&[][..], |s| s.at_step(depth));
         // The bound is checked after the conjuncts of the same step: those cost
         // no more than without a bound, and a row they drop needs no key.
@@ -1293,7 +1322,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut dropped = 0usize;
         // `STOP` when the sink stopped or a cancel cut the scan short.
         let wanted = self.wanted();
-        self.scan_candidates(&binding, plan, s_cands, o_cands, wanted, &mut |s, pr, o| {
+        self.scan_candidates(&binding, plan, &sets, wanted, &mut |s, pr, o| {
             if checks.is_empty() && excluded(s, o) {
                 return GO;
             }
@@ -1345,8 +1374,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 let plan = &p.plans[*i];
                 let empty = Binding::unbound(layout.len());
-                let s_cands = slot_candidates(&plan.s, &p.cands);
-                let o_cands = slot_candidates(&plan.o, &p.cands);
+                let sets = p.end_sets(*i);
                 // (After the conjuncts, as in `stream_left_deep`.)
                 let here = bound.and_then(|b| b.at_leaf(plan));
                 let excluded =
@@ -1355,7 +1383,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // check themselves (the sink polls the others).
                 let mut dropped = 0usize;
                 let wanted = self.wanted();
-                self.scan_candidates(&empty, plan, s_cands, o_cands, wanted, &mut |s, pr, o| {
+                self.scan_candidates(&empty, plan, &sets, wanted, &mut |s, pr, o| {
                     if checks.is_none() && excluded(s, o) {
                         return GO;
                     }
@@ -3291,6 +3319,7 @@ mod tests {
                     tree: Some(tree.clone()),
                 },
                 known: Vec::new(),
+                members: Default::default(),
             };
             ev.stream_join_tree(&tree, &p, None, Some(bound), &layout, &mut |b| {
                 panic!("joined {b:?}")
@@ -3327,6 +3356,7 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                     known: Vec::new(),
+                    members: Default::default(),
                 };
                 for var in ["a", "b", "c", "d", "e"] {
                     let v = layout.index[var];
@@ -3380,6 +3410,7 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                     known: Vec::new(),
+                    members: Default::default(),
                 };
                 let streamed =
                     collect(|sink| ev.stream_join_tree(&tree, &p, None, None, &layout, sink));
@@ -3392,7 +3423,7 @@ mod tests {
                 for &pi in &order {
                     let mut next = Vec::new();
                     for b in &full {
-                        ev.extend(b, &plans[pi], &cands, &mut next);
+                        ev.extend(b, &plans[pi], &cands, &Members::default(), &mut next);
                     }
                     full = next;
                 }
@@ -3404,6 +3435,7 @@ mod tests {
                         tree: None,
                     },
                     known: Vec::new(),
+                    members: Default::default(),
                 };
                 let streamed = collect(|sink| {
                     ev.stream_left_deep(&p, None, None, 0, Binding::unbound(layout.len()), sink)
@@ -3481,6 +3513,7 @@ mod tests {
                     tree: None,
                 },
                 known: Vec::new(),
+                members: Default::default(),
             };
             let left_deep =
                 collect(|sink| ev.stream_left_deep(&bp, None, None, 0, empty.clone(), sink));

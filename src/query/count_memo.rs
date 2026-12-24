@@ -245,6 +245,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.inner.with_so_by_p_for_lookups(pred, f)
     }
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        self.inner.with_pairs_at_hand(pred, f)
+    }
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         self.inner.pair_list_cost(pred)
     }
@@ -400,6 +403,12 @@ mod tests {
         fn with_so_by_p_for_lookups(&self, _: u32, f: &mut PairListVisitor<'_>) {
             f(&[(7, 8)])
         }
+        fn with_pairs_at_hand(&self, p: u32, f: &mut PairListVisitor<'_>) -> bool {
+            if p != 4 {
+                f(&[(7, 9)]);
+            }
+            p != 4
+        }
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
@@ -478,7 +487,9 @@ mod tests {
             let mut lent = Vec::new();
             wrapper.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
             wrapper.with_so_by_p_for_lookups(3, &mut |l| lent.push(l.to_vec()));
-            assert_eq!(lent, [[(7, 7)], [(7, 8)]]);
+            assert!(wrapper.with_pairs_at_hand(3, &mut |l| lent.push(l.to_vec())));
+            assert!(!wrapper.with_pairs_at_hand(4, &mut |l| lent.push(l.to_vec())));
+            assert_eq!(lent, [[(7, 7)], [(7, 8)], [(7, 9)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
             let list = &mut || vec![1];
             assert_eq!(*wrapper.listed_entities(&Signature::new(), list), [99]);
@@ -545,6 +556,7 @@ mod tests {
         let mut lent = Vec::new();
         view.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
         view.with_so_by_p_for_lookups(3, &mut |l| lent.push(l.to_vec()));
+        assert!(!view.with_pairs_at_hand(3, &mut |l| lent.push(l.to_vec())));
         assert_eq!(lent, [[(5, 9)], [(5, 9)]]);
     }
 

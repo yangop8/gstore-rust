@@ -215,6 +215,7 @@ use super::candidates::{self, Candidates, MergeCursor, SubstringConstraints};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
+use super::members::{self, Members, Tests};
 use super::optimizer::{self, ExecPlan, FilterEstimates, JoinMethod, JoinTree};
 use super::results::{QueryResult, ResultSet};
 use super::value::{
@@ -4806,6 +4807,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             cands: candidates,
             exec: plan,
             known: Vec::new(),
+            members: Default::default(),
         })
     }
 
@@ -4866,13 +4868,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return Vec::new();
             }
             let plan = &plans[pi];
+            let members = Members::default();
             let mut next = Vec::new();
             for binding in &solutions {
                 let mut b = binding.clone();
                 if !self.mixed_enter(&mut b, plan, mixed, &mut caches) {
                     continue;
                 }
-                self.extend(&b, plan, cands, &mut fresh);
+                self.extend(&b, plan, cands, &members, &mut fresh);
                 for mut nb in fresh.drain(..) {
                     if self.mixed_leave(&mut nb, mixed, &mut caches) {
                         next.push(nb);
@@ -4971,7 +4974,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let plan = &plans[*i];
                 let empty = Binding::unbound(layout.len());
                 let mut out = Vec::new();
-                self.extend(&empty, plan, cands, &mut out);
+                self.extend(&empty, plan, cands, &Members::default(), &mut out);
                 if let Some(sched) = sched {
                     self.retain_at_node(&mut out, sched, filter_push::tree_mask(tree));
                 }
@@ -5497,22 +5500,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Extend a partial binding by one pattern, appending results to `out`.
-    /// `cands` (possibly empty) restricts entity variables to VS-tree candidates.
+    /// `cands` (possibly empty) restricts entity variables to VS-tree
+    /// candidates; `members` is kept for all rows extended by the pattern.
     fn extend(
         &self,
         binding: &Binding,
         plan: &PatPlan,
         cands: &Candidates,
+        members: &Members,
         out: &mut Vec<Binding>,
     ) {
         let before = out.len();
         // The subject's / object's candidate sets, looked up once per call.
-        let s_cands = slot_candidates(&plan.s, cands);
-        let o_cands = slot_candidates(&plan.o, cands);
+        let sets = EndSets::of(plan, cands, || members);
         // The scan polls the cancel flag (review robust#5): the caller turns
         // the cut-short output into Cancelled. It hands out candidates only,
         // and is read to its end here.
-        let _ = self.scan_candidates(binding, plan, s_cands, o_cands, None, &mut |s, p, o| {
+        let _ = self.scan_candidates(binding, plan, &sets, None, &mut |s, p, o| {
             let mut nb = binding.clone();
             if unify(&mut nb, &plan.s, s)
                 && unify(&mut nb, &plan.p, p)
@@ -5526,10 +5530,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The triples of [`candidate_triples`](Self::candidate_triples) whose
-    /// subject is in `s_cands` and whose object is in `o_cands` (`None` =
-    /// unconstrained), in the same order, handed to `f` one at a time until
-    /// it breaks (`Break` then). How they are found depends on the sets
-    /// (ascending, as the store's lists are); what is handed out does not:
+    /// subject and object are in their `sets` (`None` = unconstrained), in the
+    /// same order, handed to `f` one at a time until it breaks (`Break` then).
+    /// How they are found depends on the sets (ascending, as the store's lists
+    /// are); what is handed out does not:
     ///
     /// * The variable of a pattern whose other two positions are constants
     ///   (`?v p o`, `s p ?v`) had its set cut by that very list
@@ -5550,6 +5554,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ///   are candidates, a caller of the first kind gets the objects' lists if
     ///   these are short ([`lists_are_short`](Self::lists_are_short)): the
     ///   subjects may well have been made of them (`query::value_sets`).
+    /// * A caller that reads a predicate scan to its end gets it from the
+    ///   predicate's pair list where the store has that at hand
+    ///   ([`TripleSource::with_pairs_at_hand`]): the runs of the candidate
+    ///   subjects, each found by galloping on from the one before, or else all
+    ///   of it ([`scan_pairs`](Self::scan_pairs)). That is so in place of a
+    ///   scan of the predicate through the store, and in place of the look-ups
+    ///   of few subjects ([`in_reach`](Self::in_reach)), or the lists of few
+    ///   objects ([`PAIRS_PER_LIST`]), where these take longer.
     /// * A list ascending in a variable with a set is merged with the set,
     ///   and left at the set's last member.
     /// * Any other triple is tested against the sets.
@@ -5567,8 +5579,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         binding: &Binding,
         plan: &PatPlan,
-        s_cands: Option<&[u32]>,
-        o_cands: Option<&[u32]>,
+        sets: &EndSets<'_>,
         wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
@@ -5580,7 +5591,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             ControlFlow::Continue(())
         };
-        let flow = self.scan_candidates_with(binding, plan, s_cands, o_cands, wanted, &step, f);
+        let flow = self.scan_candidates_with(binding, plan, sets, wanted, &step, f);
         self.note_scanned(looked_at.get());
         flow
     }
@@ -5613,20 +5624,42 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         ControlFlow::Continue(true)
     }
 
+    /// The triples `(s, p, o)` of `pairs`, the list of `p`, whose subject and
+    /// object are in their `sets`, handed to `f` until it breaks.
+    ///
+    /// (On its own, so the compiler makes one loop of it, and still inlines
+    /// the closures of [`scan_candidates_with`](Self::scan_candidates_with).)
+    #[inline(never)]
+    fn scan_pairs(
+        &self,
+        p: PredId,
+        pairs: &[(u32, u32)],
+        sets: &EndSets<'_>,
+        f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut scan = SliceScan::new(self, sets.objects);
+        let flow = match sets.subjects {
+            Some(subjects) => scan.runs(pairs, subjects, &mut |s, o| f(s, p, o)),
+            None => scan.pass(pairs, &mut |s, o| f(s, p, o)),
+        };
+        scan.note_tests();
+        self.note_scanned(scan.looked_at);
+        flow
+    }
+
     /// [`scan_candidates`](Self::scan_candidates), calling `step` before each
     /// triple and each candidate it looks at.
-    #[allow(clippy::too_many_arguments)]
     fn scan_candidates_with(
         &self,
         binding: &Binding,
         plan: &PatPlan,
-        s_cands: Option<&[u32]>,
-        o_cands: Option<&[u32]>,
+        sets: &EndSets<'_>,
         wanted: Option<usize>,
         step: &dyn Fn() -> ControlFlow<()>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
+        let (s_cands, o_cands) = (sets.subjects, sets.objects.map(|(set, _)| set));
         if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
             return self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
@@ -5747,6 +5780,31 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 {
                     if self.lists_are_short(p, objects, subjects.len(), step)? {
                         few_subjects = None;
+                    }
+                }
+                // Whether the pair list is read if it is at hand: also in place of
+                // the look-ups of some subjects, if they are more than a handful
+                // and in its reach, and of the lists of some objects, if finding
+                // those takes longer than testing every pair's object, which must
+                // take no search then.
+                let asks = reads_all
+                    && match (few_subjects, few_objects) {
+                        (Some(subjects), _) => subjects.len() >= list_step::MIN_ROWS,
+                        (None, Some(objects)) => {
+                            card <= objects.len().saturating_mul(PAIRS_PER_LIST)
+                                && members::are_quick(objects, card)
+                        }
+                        (None, None) => true,
+                    };
+                if asks {
+                    let mut read = None;
+                    self.store.with_pairs_at_hand(p, &mut |pairs| {
+                        if few_subjects.is_none_or(|c| self.in_reach(p, pairs.len(), c.len())) {
+                            read = Some(self.scan_pairs(p, pairs, sets, f));
+                        }
+                    });
+                    if let Some(flow) = read {
+                        return flow;
                     }
                 }
                 if let Some(subjects) = few_subjects {
@@ -9466,6 +9524,32 @@ fn slot_candidates<'c>(slot: &Slot, cands: &'c Candidates) -> Option<&'c [u32]> 
     }
 }
 
+/// The candidate sets of a pattern's ends, looked up once for a scan (`None`:
+/// any value).
+#[derive(Clone, Copy)]
+pub(super) struct EndSets<'c> {
+    subjects: Option<&'c [u32]>,
+    /// The objects' set, with what the tests against it have in common in all
+    /// scans by the pattern.
+    objects: Option<(&'c [u32], &'c Members)>,
+}
+
+impl<'c> EndSets<'c> {
+    /// The sets for a scan by `plan`. (Once for each row of the steps before,
+    /// most of which have none: `members` is asked for only where it is used.)
+    #[inline(always)]
+    fn of(
+        plan: &PatPlan,
+        cands: &'c Candidates,
+        members: impl FnOnce() -> &'c Members,
+    ) -> EndSets<'c> {
+        EndSets {
+            subjects: slot_candidates(&plan.s, cands),
+            objects: slot_candidates(&plan.o, cands).map(|set| (set, members())),
+        }
+    }
+}
+
 /// Whether `value` passes a (sorted) candidate set; `None` admits anything.
 /// `cand_ok` with the set looked up beforehand.
 fn in_candidates(set: Option<&[u32]>, value: u32) -> bool {
@@ -9584,6 +9668,131 @@ fn constant_star(plans: &[PatPlan]) -> bool {
 /// store says ([`TripleSource::scan_per_lookup`]; see
 /// [`Evaluator::scan_candidates`]).
 const CANDIDATE_LOOKUP_FACTOR: usize = 8;
+
+/// A scan of a slice of pairs: what it has looked at, and how it tests their
+/// objects.
+struct SliceScan<'e, 'a, 'c, S: TripleSource> {
+    of: &'e Evaluator<'a, S>,
+    objects: Option<(&'c [u32], &'c Members)>,
+    /// The tests in the set of `objects`, until the next poll.
+    tests: Option<Tests<'c>>,
+    /// The subjects and pairs looked at: until now, until the last poll of the
+    /// cancel flag, and when the next one is due.
+    looked_at: usize,
+    polled: usize,
+    due: usize,
+}
+
+impl<'e, 'a, 'c, S: TripleSource> SliceScan<'e, 'a, 'c, S> {
+    fn new(of: &'e Evaluator<'a, S>, objects: Option<(&'c [u32], &'c Members)>) -> Self {
+        SliceScan {
+            of,
+            objects,
+            tests: objects.map(|(set, members)| members.tests(set)),
+            looked_at: 0,
+            polled: 0,
+            due: SCAN_POLL,
+        }
+    }
+
+    /// Before `n` more are looked at, [`SCAN_POLL`] at most: `Break` once the
+    /// query is cancelled. (Fewer than that many are looked at from one poll to
+    /// the next.)
+    #[inline(always)]
+    fn before(&mut self, n: usize) -> ControlFlow<()> {
+        self.looked_at += n;
+        if self.looked_at < self.due {
+            return ControlFlow::Continue(());
+        }
+        self.poll(n)
+    }
+
+    #[cold]
+    fn poll(&mut self, n: usize) -> ControlFlow<()> {
+        self.due = self.looked_at - n + SCAN_POLL;
+        if self.of.cancelled() {
+            return ControlFlow::Break(());
+        }
+        // (The tests made since the last time may be worth a bitmap now.)
+        self.note_tests();
+        self.tests = self.objects.map(|(set, members)| members.tests(set));
+        ControlFlow::Continue(())
+    }
+
+    /// Count the tests since the last poll: one for each looked at, at most.
+    fn note_tests(&mut self) {
+        if let Some((_, members)) = self.objects {
+            members.note(self.looked_at - self.polled);
+        }
+        self.polled = self.looked_at;
+    }
+
+    /// All `pairs`, those with a candidate for their object handed to `f`.
+    #[inline(always)]
+    fn pass(
+        &mut self,
+        pairs: &[(u32, u32)],
+        f: &mut impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for part in pairs.chunks(SCAN_POLL) {
+            self.before(part.len())?;
+            match self.tests {
+                None => part.iter().try_for_each(|&(s, o)| f(s, o))?,
+                Some(Tests::Bitmap(bits)) => {
+                    let mut found = part.iter().filter(|q| bits.has(q.1));
+                    found.try_for_each(|&(s, o)| f(s, o))?;
+                }
+                Some(tests) => {
+                    let mut found = part.iter().filter(|q| tests.has(q.1));
+                    found.try_for_each(|&(s, o)| f(s, o))?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The same for the `pairs` of `subjects`, both ascending: from each of the
+    /// two on to the first one that is not before the other's, by galloping.
+    /// (Most often that is the next one, and a subject has one pair: so what
+    /// comes next is looked at before anything is searched.)
+    #[inline(always)]
+    fn runs(
+        &mut self,
+        pairs: &[(u32, u32)],
+        subjects: &[u32],
+        f: &mut impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let (mut next, mut at) = (0, 0);
+        while let (Some(&s), Some(&(mut found, _))) = (subjects.get(next), pairs.get(at)) {
+            self.before(1)?;
+            if found < s {
+                at = candidates::gallop(pairs, at + 1, |q| q.0 < s);
+                match pairs.get(at) {
+                    Some(q) => found = q.0,
+                    None => break,
+                }
+            }
+            next += 1;
+            if found > s {
+                next = candidates::gallop(subjects, next, |&s| s < found);
+                continue;
+            }
+            while let Some(&(_, o)) = pairs.get(at).filter(|q| q.0 == s) {
+                self.before(1)?;
+                if self.tests.is_none_or(|tests| tests.has(o)) {
+                    f(s, o)?;
+                }
+                at += 1;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// How many pairs of a list at hand are passed over, with a test of each
+/// object, in the time it takes to find the subjects of one object and to begin
+/// to read them; reading and sorting them comes on top.
+const PAIRS_PER_LIST: usize = 128;
 
 /// A pattern's scan ([`Evaluator::scan_candidates`]) polls the cancel flag
 /// at every `SCAN_POLL`-th triple or candidate it looks at.
@@ -10992,7 +11201,7 @@ mod join_method_tests {
             }
             let binding = Binding::unbound(2);
             let mut fast = Vec::new();
-            ev.extend(&binding, &plan, &cands, &mut fast);
+            ev.extend(&binding, &plan, &cands, &Members::default(), &mut fast);
             let mut slow = Vec::new();
             for (s, pr, o) in ev.candidate_triples(&binding, &plan) {
                 if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {
@@ -11058,7 +11267,7 @@ mod join_method_tests {
             }
             let binding = Binding::unbound(3);
             let mut fast = Vec::new();
-            ev.extend(&binding, &plan, &cands, &mut fast);
+            ev.extend(&binding, &plan, &cands, &Members::default(), &mut fast);
             let mut slow = Vec::new();
             for (s, pr, o) in ev.candidate_triples(&binding, &plan) {
                 if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {

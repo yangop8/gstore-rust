@@ -1119,6 +1119,11 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         f(&self.so_by_p(pred))
     }
 
+    /// The base's for a predicate no change concerns; none for another one.
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        !self.overlay.may_touch_predicate(pred) && self.base.with_pairs_at_hand(pred, f)
+    }
+
     /// The base's cost for a predicate no change concerns; for another one
     /// the base's list is copied, whether the base holds it or not, and
     /// merged with the changes.

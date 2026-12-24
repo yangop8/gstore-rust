@@ -1110,7 +1110,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         bf: &BgpFilter<'_>,
         bound: Option<Bound<'_>>,
     ) -> PreparedBgp {

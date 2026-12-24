@@ -240,6 +240,9 @@ impl TripleSource for Backend {
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         backend_dispatch!(self, s, TripleSource::with_so_by_p_for_lookups(s, pred, f))
     }
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        backend_dispatch!(self, s, TripleSource::with_pairs_at_hand(s, pred, f))
+    }
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
     }

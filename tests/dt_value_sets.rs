@@ -452,13 +452,26 @@ fn many_queries_give_the_same_rows_in_every_mode() {
     let queries: Vec<String> = (0..400).map(|_| query(&mut rng)).collect();
     let found = check(&mut db, Layout::Memory, "many", &queries);
     assert!(found > queries.len() / 3, "{found} queries have rows");
-    let mut cut = 0;
-    for q in &queries {
-        let ev = Evaluator::new(db.dict(), db.store());
-        ev.evaluate(&parse(q).unwrap()).unwrap();
-        cut += usize::from(ev.stats().value_sets > 0);
-    }
+    // How many use sets by default, and how many find one in a pass over a
+    // pair list wherever sets are possible (as `check` compared them).
+    let used = |mode| {
+        let _mode = value_sets_on_this_thread(mode);
+        let mut of = [0; 2];
+        for q in &queries {
+            let ev = Evaluator::new(db.dict(), db.store());
+            ev.evaluate(&parse(q).unwrap()).unwrap();
+            of[0] += usize::from(ev.stats().value_sets > 0);
+            of[1] += usize::from(ev.stats().value_set_passes > 0);
+        }
+        of
+    };
+    let [cut, _] = used(ValueSets::Auto);
     assert!(cut > queries.len() / 7, "{cut} queries used value sets");
+    let [_, passed] = used(ValueSets::Always);
+    assert!(
+        passed > queries.len() / 7,
+        "{passed} queries passed over a list"
+    );
     // Over shards, which count and list nothing for the sets.
     let shards = ShardedStore::from_triples(3, TripleSource::iter_all(db.store()));
     for q in &queries {

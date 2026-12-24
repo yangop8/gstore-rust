@@ -14,8 +14,8 @@
 //!
 //! The pattern is `?s <p> ?o` with `?s` bound by the steps before (in every
 //! row or in none, as each step binds its pattern's variables) and `?o` free
-//! or bound: a bound one is searched for in the subject's run. A list pays on
-//! stores that are out of core or remote; which one this is, the store tells:
+//! or bound: a bound one is searched for in the subject's run. A list pays most
+//! on stores that are out of core or remote; which one this is, the store tells:
 //!
 //! * [`TripleSource::pair_list_cost`] is above 0: the list has to be read (an
 //!   on-disk store, RocksDB, a transaction that changed the predicate). It is
@@ -25,8 +25,13 @@
 //!   ([`TripleSource::by_object`]): an on-disk store has the list in its cache.
 //!   It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
 //!   comparisons.
-//! * It is 0 otherwise: the store is in memory, as every named graph is, and
-//!   rows are looked up.
+//! * It is 0 otherwise: the store is in memory, as every named graph is. A
+//!   look-up is a search there, too, in an index smaller than the list, so the
+//!   list is used from [`MIN_ROWS`] rows on that are not few for it: it has no
+//!   more than [`IN_REACH`] pairs for each of them. (Rows that ascend by
+//!   subject find the next one close by. Rows in any other order take a search
+//!   of the whole list each, which starts with the same pairs every time and
+//!   makes no call to the store.)
 //! * There is none: the triples lie on shards, and a list is gathered from all
 //!   of them. So is the answer to each look-up, over the network a request to
 //!   every shard for each row anew. From [`MANY_ROWS`] rows on the length of
@@ -64,7 +69,15 @@ use crate::store::ByObject;
 
 /// The fewest rows a list is asked for: fewer are looked up before the store
 /// has said what the list would cost.
-const MIN_ROWS: usize = 8;
+pub(super) const MIN_ROWS: usize = 8;
+
+/// How many pairs of a list in memory may lie between a subject and the next
+/// one, on average, for going on to that one to be faster than looking it up.
+/// (Measured with ascending subjects: at 130 to 850 it was as fast or faster,
+/// at 2,000 a seventh slower. With subjects in no order it was faster all the
+/// way up to 500: by a quarter to a third at 100 and less, and by a fifth or, in
+/// Materialize mode, as little as 3 % near 500.)
+const IN_REACH: usize = 512;
 
 /// What looking up the subject after the last one costs, in the unit of
 /// [`TripleSource::pair_list_cost`], and what each further id between the two
@@ -234,13 +247,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return self.extend_by_object(rows, plan, cands, checks, walk);
         }
         let mut next = NewRows::new(self, checks);
+        let members = Members::default();
         for (i, row) in rows.iter().enumerate() {
             // Once per batch of rows, so one huge step (a cross product)
             // stops too (review robust#5).
             if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
                 return None;
             }
-            self.extend(row, plan, cands, &mut next.rows);
+            self.extend(row, plan, cands, &members, &mut next.rows);
             next.check();
         }
         Some(next.finish())
@@ -331,6 +345,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // The object the walk came to last, and its subjects: as many as the
         // new rows of the first row that has it.
         let (mut last, mut subjects) = (None, Vec::new());
+        let members = Members::default();
         let mut scanned = 0usize;
         for (i, row) in rows.iter().enumerate() {
             if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
@@ -339,7 +354,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let object = slot_known(&plan.o, row);
             let Some(o) = object.filter(|_| object >= last) else {
                 // Behind the walk.
-                self.extend(row, plan, cands, &mut next.rows);
+                self.extend(row, plan, cands, &members, &mut next.rows);
                 next.check();
                 continue;
             };
@@ -422,12 +437,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         let cost = match self.store.pair_list_cost(p) {
-            Some(0) => return self.store.by_object(p).map(|_| p),
+            Some(0) => {
+                let pairs = self.store.pred_card(p);
+                return self.in_reach(p, pairs, rows.len()).then_some(p);
+            }
             Some(cost) => cost,
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
         (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)
+    }
+
+    /// Whether `subjects` subjects are found faster by going from one to the
+    /// next in the list of `p`, with `pairs` entries and at hand, than by a
+    /// look-up each: in memory, where a look-up is a search, too, in an index
+    /// smaller than the list, only if they are not few for it ([`IN_REACH`]).
+    pub(super) fn in_reach(&self, p: PredId, pairs: usize, subjects: usize) -> bool {
+        pairs <= subjects.saturating_mul(IN_REACH) || self.store.by_object(p).is_some()
     }
 
     /// About what looking up the subjects of `rows`, in column `s`, costs in

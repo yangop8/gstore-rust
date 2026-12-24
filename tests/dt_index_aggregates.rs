@@ -415,6 +415,13 @@ fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
             lent.push(l.to_vec());
         });
         assert!(lent == [list.clone()], "{ctx}: with_so_by_p");
+        // At hand or not, it is the same list, and lent once.
+        let at_hand = st.with_pairs_at_hand(p, &mut |l| {
+            assert_eq!(st.count_so_by_p(p), l.len() as u64, "{ctx}: nested read");
+            lent.push(l.to_vec());
+        });
+        assert_eq!(at_hand, lent.len() == 2, "{ctx}: with_pairs_at_hand");
+        assert!(lent.iter().all(|l| *l == list), "{ctx}: with_pairs_at_hand");
         check_subject_runs(&ctx, st, p, &list);
         check_by_object(&ctx, st, p, &list);
         let mut want: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
@@ -526,6 +533,9 @@ impl TripleSource for Any<'_> {
     }
     fn with_so_by_p(&self, p: u32, f: &mut PairListVisitor<'_>) {
         self.0.with_so_by_p(p, f)
+    }
+    fn with_pairs_at_hand(&self, p: u32, f: &mut PairListVisitor<'_>) -> bool {
+        self.0.with_pairs_at_hand(p, f)
     }
     fn for_each_s_by_po(&self, p: u32, o: u32, f: &mut IdVisitor<'_>) -> ControlFlow<()> {
         self.0.for_each_s_by_po(p, o, f)
@@ -983,12 +993,13 @@ fn random_star_counts_answer_as_without_the_rule_on_every_store() {
 }
 
 /// Counts of the triples that predicates have in common are the ones of the
-/// evaluation, on the stores that walk them by object and on the others, with
-/// the prices the store names and with others.
+/// evaluation, on the stores that walk them by object, on those that have the
+/// lists at hand and on the others, with the prices the store names and with
+/// others.
 #[test]
 fn random_counts_of_shared_objects_answer_as_without_the_rule_on_every_store() {
     let seed = Cell::new(0x5A4ED);
-    let (walks, subjects) = (Cell::new(0), Cell::new(0));
+    let (walks, subjects, merges) = (Cell::new(0), Cell::new(0), Cell::new(0));
     on_every_store("shared", 0x5AA5, &|ctx, db, st| {
         seed.set(seed.get() + 1);
         let mut rng = Rng(seed.get());
@@ -1015,14 +1026,27 @@ fn random_counts_of_shared_objects_answer_as_without_the_rule_on_every_store() {
             if walked {
                 assert_eq!((stats.star_lists, stats.star_lookups), (0, 0), "{ctx}: {q}");
             }
-            let by = if walked { &walks } else { &subjects };
+            let merged = stats.star_merges > 0;
+            if merged {
+                assert_eq!((stats.star_lists, stats.star_lookups), (0, 0), "{ctx}: {q}");
+                assert!(!walked && !ctx.contains("shards"), "{ctx}: {q}");
+            }
+            let by = match (walked, merged) {
+                (true, _) => &walks,
+                (_, true) => &merges,
+                _ => &subjects,
+            };
             by.set(by.get() + stats.star_counts);
             let has = ["rocksdb", "disk/stream", "DiskSource", "overlay"];
             let has = has.iter().any(|name| ctx.starts_with(name));
             assert!(has || !walked, "{ctx}: {q}");
         }
     });
-    for (what, n) in [("by object", &walks), ("by subject", &subjects)] {
+    for (what, n) in [
+        ("by object", &walks),
+        ("by subject", &subjects),
+        ("in a merge", &merges),
+    ] {
         assert!(n.get() > 50, "counted {what}: {} times", n.get());
     }
 }
@@ -1281,5 +1305,53 @@ fn kept_group_sizes_answer_like_the_evaluation_between_writes() {
         ("in named graphs", &graphs),
     ] {
         assert!(n.get() > 10, "{what}: {} times", n.get());
+    }
+}
+
+/// Two predicates that share their subjects, but no object, have nothing in
+/// common, which a walk by object sees at once: a store that has one never
+/// reads a list for it, however often it is asked, and does not merge the ones
+/// it happens to hold.
+#[test]
+fn predicates_whose_objects_lie_apart_read_no_list() {
+    let tmp = TempDir::new("apart");
+    let nt = tmp.path().join("data.nt");
+    let mut triples = String::new();
+    for i in 0..2100 {
+        let s = iri(&format!("s{i}"));
+        triples += &format!("{s} {} \"w{}\" .\n", iri("literal"), i % 50);
+        for j in 0..10 {
+            let o = iri(&format!("s{}", i * j % 1000));
+            triples += &format!("{s} {} {o} .\n", iri("entity"));
+        }
+    }
+    fs::write(&nt, triples).unwrap();
+    let dir = tmp.path().join("disk");
+    let check = |ctx: &str, db: &Database| {
+        let q = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?c) AS ?m) (COUNT(DISTINCT ?a) AS ?k) \
+                 { ?c <http://ex/entity> ?a ; <http://ex/literal> ?a }";
+        let st = db.backend();
+        let (want, _) = answer(db, st, q, TopKOptions::NONE);
+        for request in 0..20 {
+            if request == 10 {
+                // From now on it may hold the lists.
+                (0..2).for_each(|p| st.with_so_by_p(p, &mut |_| ()));
+            }
+            let (got, stats) = answer(db, st, q, TopKOptions::ALL);
+            assert_eq!(got, want, "{ctx}, request {request}");
+            let ways = (stats.star_walks, stats.star_merges, stats.star_lists);
+            let in_memory = st.by_object(0).is_none();
+            let expected = if in_memory { (0, 1, 0) } else { (1, 0, 0) };
+            assert_eq!(ways, expected, "{ctx}, request {request}");
+        }
+    };
+    check("stream", &open_disk(&dir, &nt, DiskQueryMode::Stream));
+    let db = open_disk(&dir, &nt, DiskQueryMode::Materialize);
+    check("materialize", &db);
+    #[cfg(feature = "rocksdb")]
+    {
+        let dir = tmp.path().join("rocks");
+        drop(Database::build_rocksdb_from_files("apart", &dir, &[&nt]).unwrap());
+        check("rocksdb", &Database::open_rocksdb(&dir).unwrap());
     }
 }
