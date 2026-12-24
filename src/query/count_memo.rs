@@ -21,8 +21,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::signature::Signature;
 use crate::store::{
-    ByObject, DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor,
-    SubjectRuns, TripleSource, TripleVisitor,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, ObjectCounts,
+    PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
 };
 
 use super::candidates::ConstEdge;
@@ -264,6 +264,15 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         self.inner.object_counts(pred, first_subs)
     }
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        self.inner.group_counts(pred, side, firsts, make)
+    }
     fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
         self.memo_within((Count::SByPo, pred, obj), limit, || {
             self.inner.count_s_by_po_within(pred, obj, limit)
@@ -411,6 +420,19 @@ mod tests {
             }];
             Some(ObjectCounts { runs, first_subs })
         }
+        fn group_counts(
+            &self,
+            p: u32,
+            side: GroupSide,
+            firsts: bool,
+            make: &mut dyn FnMut() -> Option<GroupCounts>,
+        ) -> Option<Arc<GroupCounts>> {
+            // Kept for one side of a predicate only.
+            match (p, side, firsts) {
+                (3, GroupSide::Object, true) => Some(Arc::default()),
+                _ => make().map(Arc::new),
+            }
+        }
         fn count_s_by_po_within(&self, p: u32, o: u32, limit: u64) -> Option<u64> {
             (p != 4).then_some(u64::from(p * o) + limit)
         }
@@ -467,6 +489,15 @@ mod tests {
                 assert_eq!(counts, src.object_counts(3, first_subs));
                 assert!(counts.is_some());
             }
+            for (p, side, firsts, kept) in [
+                (3, GroupSide::Object, true, true),
+                (3, GroupSide::Object, false, false),
+                (3, GroupSide::Subject, true, false),
+                (4, GroupSide::Object, true, false),
+            ] {
+                let counts = wrapper.group_counts(p, side, firsts, &mut || None);
+                assert_eq!(counts.is_some(), kept, "{p}, {side:?}, {firsts}");
+            }
             assert_eq!(wrapper.count_s_by_po_within(3, 8, 70), Some(94));
             assert_eq!(wrapper.count_s_by_po_within(4, 8, 70), None);
             assert_eq!(wrapper.count_o_by_sp_within(6, 3, 70), Some(76));
@@ -501,6 +532,12 @@ mod tests {
         overlay.insert(&src, IdTriple::new(5, 3, 9));
         let view = OverlayView::new(&src, &overlay);
         assert_eq!(view.object_counts(3, false), None);
+        let mut asked = false;
+        let counts = view.group_counts(3, GroupSide::Object, true, &mut || {
+            asked = true;
+            Some(GroupCounts::default())
+        });
+        assert!(asked && counts.is_some(), "made of the changed triples");
         // (The base's list, which is empty but costs 43, and the change.)
         assert_eq!(view.pair_list_cost(3), Some(44));
         assert!(view.subject_runs(3).is_none());

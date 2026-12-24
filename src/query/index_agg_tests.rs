@@ -12,26 +12,41 @@ use crate::cluster::ShardedStore;
 use crate::dict::{Dictionary, DiskTermSource};
 use crate::model::IdTriple;
 use crate::parser::sparql::parse;
+use crate::store::group_counts::{KeptGroups, HEAD_GROUPS};
+use crate::store::read_scope::{note_read_error, ReadScope};
 use crate::store::TripleStore;
 
 const PREFIX: &str = "PREFIX : <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
 /// A store with an index by object that keeps no subjects: it gives them
 /// only when asked to, and records what it was asked.
+#[derive(Default)]
 struct Counters {
     store: TripleStore,
     /// The `first_subs` of each `object_counts`.
     asked: RefCell<Vec<bool>>,
     /// How many smallest subjects were looked up one by one.
     lookups: Cell<u32>,
+    /// The groups' sizes it keeps, if it keeps any.
+    kept: Option<KeptGroups>,
+    /// The next `object_counts` gives the first half only: a read failed, or
+    /// the query was cancelled meanwhile.
+    fails: Cell<bool>,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Counters {
     fn new(store: TripleStore) -> Counters {
         Counters {
             store,
-            asked: RefCell::default(),
-            lookups: Cell::new(0),
+            ..Counters::default()
+        }
+    }
+    /// That keeps the groups' sizes of every query.
+    fn keeping(store: TripleStore) -> Counters {
+        Counters {
+            kept: Some(KeptGroups::default()),
+            ..Counters::new(store)
         }
     }
 }
@@ -87,7 +102,26 @@ impl TripleSource for Counters {
                 first_sub: if first_subs { subs[0] } else { 0 },
             });
         }
+        if self.fails.take() {
+            runs.truncate(runs.len() / 2);
+            match &self.cancelled {
+                Some(cancel) => cancel.store(true, AtomicOrdering::SeqCst),
+                None => note_read_error("no such page"),
+            }
+        }
         Some(ObjectCounts { runs, first_subs })
+    }
+    fn group_counts(
+        &self,
+        p: u32,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        match &self.kept {
+            Some(kept) => kept.kept_or_made(0, u64::MAX, (p, side), firsts, make),
+            None => make().map(Arc::new),
+        }
     }
 }
 
@@ -453,6 +487,135 @@ fn smallest_subjects_are_read_when_groups_tie() {
     }
 }
 
+/// A store that keeps the groups' sizes counts the groups for the first query
+/// only, and once more for the first one that needs the smallest subjects; and
+/// again whenever a query shows groups the summary does not name, as that
+/// query needs them.
+#[test]
+fn kept_sizes_are_counted_again_only_for_what_they_do_not_know() {
+    // (ORDER BY, what the store is asked, groups counted, subjects looked up)
+    type Step = (&'static str, &'static [bool], u64, bool);
+    // Four sizes, all named; objects of equal value have different sizes.
+    let named: &[Step] = &[
+        ("?n ?o", &[false], 60, false),
+        ("DESC(?n) ?o LIMIT 7", &[], 0, false),
+        ("?n LIMIT 7", &[true], 60, false),
+        ("?n LIMIT 7", &[], 0, false),
+        ("(STR(?o))", &[], 0, false),
+        ("?n ?o", &[], 0, false),
+    ];
+    // One size of more groups than are named, in pairs of equal value.
+    let many = HEAD_GROUPS as u64 + 1;
+    let unnamed: &[Step] = &[
+        ("?n DESC(?o) LIMIT 3", &[false], many, true),
+        ("?n DESC(?o) LIMIT 3", &[false], many, true),
+        ("?n LIMIT 3", &[true], many, false),
+        ("?n LIMIT 3", &[true], many, false),
+        ("?n DESC(?o) LIMIT 3", &[false], many, true),
+    ];
+    let all_ones: fn(usize) -> usize = |_| 1;
+    for (objects, sizes, steps) in [
+        (60, (|i| 1 + i % 4) as fn(usize) -> usize, named),
+        (many as usize, all_ones, unnamed),
+    ] {
+        let (dict, store) = data(401, objects, sizes);
+        let store = Counters::keeping(store);
+        for &(order, asked, counted, looked_up) in steps {
+            let q = format!(
+                "SELECT ?o (COUNT(*) AS ?n) WHERE {{ ?s :p ?o }} GROUP BY ?o ORDER BY {order}"
+            );
+            let before = store.lookups.get();
+            let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+            assert_eq!(
+                (stats.index_groups, stats.counted_groups),
+                (1, counted),
+                "{q}"
+            );
+            assert_eq!(store.asked.take(), asked, "{q}");
+            assert_eq!(store.lookups.get() > before, looked_up, "{q}");
+            assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+        }
+    }
+}
+
+/// The summary names whole sizes, the largest first, as many as fit: a query
+/// that shows a group more than those has the groups counted again.
+#[test]
+fn the_largest_groups_are_named_up_to_a_bound() {
+    for (large, limit, named) in [
+        (HEAD_GROUPS, HEAD_GROUPS, true),
+        (HEAD_GROUPS, HEAD_GROUPS + 1, false),
+        (HEAD_GROUPS, 1, true),
+        (HEAD_GROUPS + 1, 1, false),
+    ] {
+        let (dict, store) = data(401, large + 9, |i| if i < large { 2 } else { 1 });
+        for order in ["DESC(?n)", "DESC(?n) ?o"] {
+            let q = format!(
+                "SELECT ?o (COUNT(?s) AS ?n) WHERE {{ ?s :p ?o }} GROUP BY ?o \
+                 ORDER BY {order} LIMIT {limit}"
+            );
+            let full = eval(&dict, &store, &q, TopKOptions::NONE).0;
+            for again in [order != "DESC(?n)", true] {
+                let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+                assert_eq!(got, full, "{large}: {q}");
+                assert_eq!(stats.counted_groups == 0, named && again, "{large}: {q}");
+            }
+        }
+    }
+}
+
+/// Groups that were counted while a read failed, or until a cancel, are not
+/// kept; and when the groups are counted again and the read ends early, the
+/// query notices that they are not the ones summed up: it ends without a
+/// panic, and the error is reported.
+#[test]
+fn a_read_that_ends_early_is_not_kept() {
+    let many = HEAD_GROUPS + 1;
+    let (dict, store) = data(401, many, |_| 1);
+    let q = "SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?n LIMIT 3";
+    let query = parse(&format!("{PREFIX}{q}")).unwrap();
+    let full = eval(&dict, &store, q, TopKOptions::NONE).0.unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Whether it is the first count that ends early, or the one after it.
+    for (cancelled, again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let store = Counters {
+            cancelled: cancelled.then(|| Arc::clone(&cancel)),
+            ..Counters::keeping(store.clone())
+        };
+        // The answer, the groups counted, and the read error.
+        let ask = || {
+            let scope = ReadScope::enter();
+            let ev = Evaluator::new(&dict, &store).with_cancel(Arc::clone(&cancel));
+            let answer = ev.evaluate(&query);
+            (answer, ev.stats().counted_groups, scope.take_error())
+        };
+        if again {
+            let (got, counted, error) = ask();
+            assert_eq!(
+                (got.unwrap(), counted, error),
+                (full.clone(), many as u64, None)
+            );
+        }
+        store.fails.set(true);
+        let (got, _, error) = ask();
+        assert!(!store.fails.get());
+        if cancelled {
+            assert!(matches!(got, Err(GStoreError::Cancelled)), "{got:?}");
+            cancel.store(false, AtomicOrdering::SeqCst);
+        } else {
+            assert_eq!(error.as_deref(), Some("no such page"));
+        }
+        assert_eq!(store.kept.as_ref().unwrap().held().0, usize::from(again));
+        for _ in 0..2 {
+            let (got, counted, error) = ask();
+            assert_eq!(
+                (got.unwrap(), counted, error),
+                (full.clone(), many as u64, None)
+            );
+        }
+    }
+}
+
 /// A dictionary backend over an in-memory one that requests a cancel at
 /// the `at`-th read, and counts the reads.
 struct Tripping {
@@ -558,7 +721,7 @@ fn the_passes_stop_when_cancelled() {
         GroupedBy::Predicate,
     ] {
         gq.grouped_by = grouped_by;
-        assert!(ev.index_groups(&gq).unwrap().0.is_empty());
+        assert!(ev.index_groups(&gq, true).unwrap().0.is_empty());
         assert!(ev.chosen_groups(&gq, usize::MAX).is_none());
     }
     assert!(ev.chosen_sizes(&gq, &counts, usize::MAX).is_none());

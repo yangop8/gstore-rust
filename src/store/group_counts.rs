@@ -5,11 +5,30 @@
 //! million groups, but few different sizes: `k` of them need `k(k + 1) / 2`
 //! triples. [`GroupCounts`] is the summary the query engine works with: the
 //! groups by size, and the largest groups themselves.
+//!
+//! It is small, it depends on the triples of the predicate alone, and every
+//! query that asks for counts per subject or object of the predicate begins
+//! with it, whatever it then shows of them. So the stores that know when
+//! their triples change keep it between queries: [`KeptGroups`], one type for
+//! the in-memory store, the on-disk one and RocksDB.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use crate::model::id::EntityLiteralId;
+use super::read_scope::{note_read_error, ReadScope};
+use crate::model::id::{EntityLiteralId, PredId};
 use crate::query::engine::FxBuildHasher;
+
+/// What the triples of a group have in common (see
+/// [`TripleSource::group_counts`](super::TripleSource::group_counts)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupSide {
+    /// The subject: `GROUP BY ?s`.
+    Subject,
+    /// The object: `GROUP BY ?o`.
+    Object,
+}
 
 /// One group of a predicate's triples, as it was counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,7 +64,8 @@ pub struct SizeClass {
     pub first: u64,
 }
 
-/// The sizes of the groups of a predicate, and its largest groups.
+/// The sizes of the groups of a predicate, and its largest groups (see
+/// [`TripleSource::group_counts`](super::TripleSource::group_counts)).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GroupCounts {
     /// By size, the largest first.
@@ -204,6 +224,194 @@ impl GroupCounts {
         let start = i.checked_sub(1).map_or(0, |before| self.ends[before]);
         Some(&self.head[start as usize..end as usize])
     }
+
+    /// What keeping this takes: its lists, and the entry around them.
+    fn bytes(&self) -> usize {
+        let classes = self.classes.capacity() * size_of::<SizeClass>();
+        let head = self.head.capacity() * size_of::<(u32, u32)>();
+        classes + head + self.ends.capacity() * size_of::<u32>() + 256
+    }
+}
+
+/// The most bytes the summaries of one [`KeptGroups`] may take together. The
+/// largest one there can be (65,536 sizes) takes a sixth of it, one of a
+/// million groups usually less than a fiftieth. It is a bound per copy of the
+/// indexes: the clones of an in-memory store share one copy, but a server that
+/// publishes a snapshot after each write has up to three (the published one,
+/// the writer's and its spare), which share their summaries until the
+/// predicates change. Each named graph is a store of its own; what a small one
+/// keeps is bounded by its groups (12 bytes for one that is named, 16 for a
+/// size), so it is less than its indexes.
+const KEPT_GROUPS_BYTES: usize = 8 << 20;
+
+/// The triples of the smallest predicate whose summary is kept: a smaller one
+/// is counted in microseconds, and a database may have thousands of small
+/// named graphs.
+const KEPT_GROUPS_TRIPLES: u64 = 2048;
+
+std::thread_local! {
+    /// See [`keep_group_counts_from`].
+    static KEPT_FROM: Cell<u64> = const { Cell::new(KEPT_GROUPS_TRIPLES) };
+}
+
+/// Keep the [`GroupCounts`] of predicates with `triples` triples or more, in
+/// the queries this thread evaluates, and return the bound before. A test
+/// hook: the stores of a randomized test are too small for the default.
+#[doc(hidden)]
+pub fn keep_group_counts_from(triples: u64) -> u64 {
+    KEPT_FROM.replace(triples)
+}
+
+/// The summaries a store made for its queries, each valid as long as the
+/// predicate's triples stay the same. A store that is told of every change
+/// drops the predicate's ([`forget`](Self::forget)); one that only knows
+/// *that* something changed names an epoch, which moves with every change, and
+/// all of an older one go.
+///
+/// Bounded by [`KEPT_GROUPS_BYTES`]; the ones asked for longest ago make room
+/// for a new one. The lock is held to look an entry up or to add one, never
+/// while it is made: two queries that miss it both count. After a panic under
+/// it nothing is kept any more.
+#[derive(Default)]
+pub(crate) struct KeptGroups(Mutex<Kept>);
+
+#[derive(Default, Clone)]
+struct Kept {
+    /// The store's epoch the entries are of.
+    epoch: u64,
+    /// Per summary, when it was last asked for.
+    entries: HashMap<(PredId, GroupSide), (Arc<GroupCounts>, u64)>,
+    /// The bytes they are charged ([`GroupCounts::bytes`]).
+    bytes: usize,
+    /// How often one was asked for or added.
+    clock: u64,
+}
+
+impl Kept {
+    /// Drop what is not of `epoch`; `false` when that is over already.
+    fn is_of(&mut self, epoch: u64) -> bool {
+        if epoch > self.epoch {
+            *self = Kept {
+                epoch,
+                ..Kept::default()
+            };
+        }
+        epoch == self.epoch
+    }
+
+    fn remove(&mut self, key: &(PredId, GroupSide)) {
+        if let Some((gone, _)) = self.entries.remove(key) {
+            self.bytes -= gone.bytes();
+        }
+    }
+}
+
+impl KeptGroups {
+    /// The summary of the groups `key` of a predicate with `triples` triples:
+    /// the one kept, or what `make` gives, which is then kept — unless the
+    /// predicate is small or a read failed. `epoch` is the store's now, before
+    /// `make` reads anything; 0 in a store that calls
+    /// [`forget`](Self::forget). With `firsts` the summary must know the
+    /// smallest subjects: one that does not is made again, and replaced.
+    pub(crate) fn kept_or_made(
+        &self,
+        epoch: u64,
+        triples: u64,
+        key: (PredId, GroupSide),
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        if triples < KEPT_FROM.get() {
+            return make().map(Arc::new);
+        }
+        if let Some(kept) = self.get(epoch, key, firsts) {
+            return Some(kept);
+        }
+        let scope = ReadScope::enter();
+        let made = make();
+        let failed = scope.take_error();
+        drop(scope);
+        // Reported even if there is no summary, which would hide it.
+        if let Some(e) = failed {
+            note_read_error(e);
+            return made.map(Arc::new);
+        }
+        let made = Arc::new(made?);
+        self.put(epoch, key, &made);
+        Some(made)
+    }
+
+    fn get(&self, epoch: u64, key: (PredId, GroupSide), firsts: bool) -> Option<Arc<GroupCounts>> {
+        let mut kept = self.0.lock().ok()?;
+        if !kept.is_of(epoch) {
+            return None;
+        }
+        kept.clock += 1;
+        let now = kept.clock;
+        let (counts, asked) = kept.entries.get_mut(&key)?;
+        *asked = now;
+        (counts.firsts || !firsts).then(|| Arc::clone(counts))
+    }
+
+    fn put(&self, epoch: u64, key: (PredId, GroupSide), counts: &Arc<GroupCounts>) {
+        let Ok(mut kept) = self.0.lock() else {
+            return;
+        };
+        if !kept.is_of(epoch) {
+            return;
+        }
+        // Another query may have made it at the same time, and knows more.
+        let better = |(old, _): &(Arc<GroupCounts>, u64)| old.firsts && !counts.firsts;
+        let bytes = counts.bytes();
+        if bytes > KEPT_GROUPS_BYTES || kept.entries.get(&key).is_some_and(better) {
+            return;
+        }
+        kept.remove(&key);
+        while kept.bytes + bytes > KEPT_GROUPS_BYTES {
+            let oldest = kept.entries.iter().min_by_key(|(_, (_, asked))| *asked);
+            let Some(oldest) = oldest.map(|(&key, _)| key) else {
+                break;
+            };
+            kept.remove(&oldest);
+        }
+        kept.bytes += bytes;
+        kept.clock += 1;
+        let now = kept.clock;
+        kept.entries.insert(key, (Arc::clone(counts), now));
+    }
+
+    /// The triples of `pred` change.
+    pub(crate) fn forget(&mut self, pred: PredId) {
+        if let Ok(kept) = self.0.get_mut() {
+            if !kept.entries.is_empty() {
+                kept.remove(&(pred, GroupSide::Subject));
+                kept.remove(&(pred, GroupSide::Object));
+            }
+        }
+    }
+
+    /// How many summaries there are, and the bytes they are charged.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize) {
+        self.0.lock().map_or((0, 0), |k| (k.entries.len(), k.bytes))
+    }
+}
+
+impl Clone for KeptGroups {
+    /// For a copy of the store: the same summaries, dropped by the changes of
+    /// each on its own.
+    fn clone(&self) -> KeptGroups {
+        KeptGroups(Mutex::new(
+            self.0.lock().map(|kept| kept.clone()).unwrap_or_default(),
+        ))
+    }
+}
+
+impl std::fmt::Debug for KeptGroups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kept = self.0.lock().map_or(0, |kept| kept.entries.len());
+        f.debug_struct("KeptGroups").field("kept", &kept).finish()
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +534,129 @@ mod tests {
                 assert_eq!(asked.get(), at);
             }
         }
+    }
+
+    /// A summary of `sizes` different sizes, without a head.
+    fn summary(sizes: u32, firsts: bool) -> Arc<GroupCounts> {
+        let class = |size| SizeClass {
+            size,
+            groups: 1,
+            first: 0,
+        };
+        Arc::new(GroupCounts {
+            classes: (0..sizes).rev().map(class).collect(),
+            firsts,
+            ..GroupCounts::default()
+        })
+    }
+
+    /// What is kept stays within its bound: the ones asked for longest ago go
+    /// first, so two that are used in turn both stay whatever else comes; and
+    /// after a panic under the lock nothing is kept, without another one.
+    #[test]
+    fn the_summaries_kept_are_bounded() {
+        let mut kept = KeptGroups::default();
+        let key = |p| (p, GroupSide::Object);
+        let one = summary(1000, true);
+        let room = (KEPT_GROUPS_BYTES / one.bytes()) as u32;
+        assert!(room > 400);
+        for p in 0..3 * room {
+            kept.put(0, key(p), &one);
+            let (held, bytes) = kept.held();
+            assert_eq!(
+                (held as u32, bytes),
+                ((p + 1).min(room), held * one.bytes())
+            );
+            for used in [0, 1] {
+                assert!(p < used || kept.get(0, key(used), true).is_some(), "{p}");
+            }
+            assert!(kept.get(0, key(p), true).is_some());
+        }
+        // The largest there can be drops some of them, not all.
+        let largest = summary(1 << 16, true);
+        kept.put(0, (7, GroupSide::Subject), &largest);
+        assert!(kept.held().1 <= KEPT_GROUPS_BYTES && kept.held().0 > 300);
+        assert!(kept.get(0, key(1), true).is_some());
+        kept.forget(1);
+        kept.forget(9_999_999);
+        assert!(kept.get(0, key(1), true).is_none() && kept.get(0, key(0), true).is_some());
+        kept.forget(7);
+        assert_eq!(kept.held().1, kept.held().0 * one.bytes());
+        // One too large for the bound is not kept, and drops nothing.
+        let held = kept.held();
+        kept.put(0, key(5), &summary(1 << 20, true));
+        assert_eq!(kept.held(), held);
+
+        let poisoned = Arc::new(kept);
+        let other = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _held = other.0.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(poisoned.get(0, key(0), false).is_none());
+        poisoned.put(0, key(0), &one);
+        assert!(poisoned.get(0, key(0), false).is_none());
+        assert_eq!(KeptGroups::clone(&poisoned).held(), (0, 0));
+    }
+
+    /// A summary is given for its own epoch only, and one that knows the
+    /// smallest subjects is not replaced by one that does not.
+    #[test]
+    fn a_summary_is_kept_for_its_epoch() {
+        let kept = KeptGroups::default();
+        let key = (3, GroupSide::Object);
+        let [with, without] = [true, false].map(|firsts| summary(4, firsts));
+        let get = |epoch, firsts| kept.get(epoch, key, firsts).map(|c| c.firsts());
+        kept.put(5, key, &without);
+        assert_eq!((get(5, false), get(5, true)), (Some(false), None));
+        kept.put(5, key, &with);
+        assert_eq!((get(5, false), get(5, true)), (Some(true), Some(true)));
+        kept.put(5, key, &without);
+        assert_eq!(get(5, true), Some(true));
+        // One of an epoch that is over comes too late.
+        kept.put(4, key, &with);
+        assert_eq!((get(4, false), get(5, false)), (None, Some(true)));
+        assert_eq!((get(6, false), get(5, false)), (None, None));
+        kept.put(5, key, &with);
+        assert_eq!(kept.held(), (0, 0));
+    }
+
+    /// Not every summary is kept: not a small predicate's, nor one that was
+    /// stopped or made while a read failed; and the error is passed on, also
+    /// when there is no summary.
+    #[test]
+    fn only_whole_summaries_of_long_predicates_are_kept() {
+        let kept = KeptGroups::default();
+        let scope = ReadScope::enter();
+        // Whether it was made, and given.
+        let ask = |triples, made: Option<u32>, error: Option<&str>| {
+            let mut asked = false;
+            let mut make = || {
+                asked = true;
+                if let Some(e) = error {
+                    note_read_error(e);
+                }
+                made.map(|n| Arc::into_inner(summary(n, true)).unwrap())
+            };
+            let got = kept.kept_or_made(1, triples, (3, GroupSide::Subject), false, &mut make);
+            (asked, got.map(|c| c.classes().len() as u32))
+        };
+        let long = KEPT_GROUPS_TRIPLES;
+        for _ in 0..2 {
+            assert_eq!(ask(long - 1, Some(3), None), (true, Some(3)));
+            assert_eq!(ask(long, None, None), (true, None));
+        }
+        assert_eq!(scope.take_error(), None);
+        for made in [Some(2), None] {
+            assert_eq!(ask(long, made, Some("no such page")), (true, made));
+            assert_eq!(scope.take_error().as_deref(), Some("no such page"));
+        }
+        assert_eq!(ask(long, Some(4), None), (true, Some(4)));
+        assert_eq!(ask(long, Some(5), None), (false, Some(4)));
+        let before = keep_group_counts_from(long + 1);
+        assert_eq!(ask(long, Some(5), None), (true, Some(5)));
+        assert_eq!(keep_group_counts_from(before), long + 1);
     }
 
     /// The table is as long as the sizes need, and no longer than its bound.

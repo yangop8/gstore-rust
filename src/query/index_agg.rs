@@ -114,7 +114,11 @@
 //! looked at from there on. When the first key is `n` itself, the sizes are in
 //! order as they are, and those after the ones shown are not computed either.
 //! The largest groups the summary names, up to about sixteen thousand; for
-//! others the counted groups are gone through again.
+//! others the counted groups are gone through again. The summary of a predicate
+//! is asked of the store ([`TripleSource::group_counts`]), which has it made
+//! from the counted groups and may keep it until the predicate changes: the
+//! next query over the same groups then counts nothing, unless it shows groups
+//! that are not named.
 //!
 //! **Order.** The general path numbers the groups by their first solutions,
 //! and the solutions of `?s <p> ?o` come as the pairs of `so_by_p`, ascending
@@ -136,7 +140,7 @@ use super::aggregate::{plain, CountItem};
 use super::key_order::{order_by_keys, order_runs_by_keys, order_ties, RowKeys};
 use super::*;
 use crate::store::group_counts::{BySize, Group, GroupCounts};
-use crate::store::{DistinctStat, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
+use crate::store::{DistinctStat, GroupSide, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
 
 /// The most keys a store may have to look at for a distinct-value statistic
 /// to be used ([`TripleSource::distinct_stat_probes`]): nothing polls the
@@ -755,10 +759,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// The groups of `gq`, in any order, and whether they know the smallest
-    /// subjects they are ordered by; `None` when a predicate has too many
+    /// subjects they are ordered by, which a store may leave out unless they
+    /// are asked for (`firsts`); `None` when a predicate has too many
     /// triples to be counted here, or the dictionary too many predicates
     /// ([`TRIPLES_PER_PREDICATE`]). A cancelled read gives some of them.
-    fn index_groups(&self, gq: &GroupQuery) -> Option<(Vec<Group>, bool)> {
+    fn index_groups(&self, gq: &GroupQuery, firsts: bool) -> Option<(Vec<Group>, bool)> {
+        let counted = self.count_groups(gq, firsts)?;
+        self.bump(|s| s.counted_groups += counted.0.len() as u64);
+        Some(counted)
+    }
+
+    /// See [`index_groups`](Self::index_groups).
+    fn count_groups(&self, gq: &GroupQuery, firsts: bool) -> Option<(Vec<Group>, bool)> {
         match gq.grouped_by {
             GroupedBy::Nothing => Some((Vec::new(), true)),
             GroupedBy::Predicate => {
@@ -815,8 +827,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 if pairs >= EXACT_COUNT_LIMIT {
                     return None;
                 }
-                let ask = !gq.keys.iter().any(|k| matches!(k, GroupKey::Term));
-                let Some(ObjectCounts { runs, first_subs }) = self.store.object_counts(p, ask)
+                let Some(ObjectCounts { runs, first_subs }) = self.store.object_counts(p, firsts)
                 else {
                     return Some((self.count_objects(p, pairs), true));
                 };
@@ -900,9 +911,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// each group's `n` refers. `None` when cancelled, or as
     /// [`index_groups`](Self::index_groups).
     fn chosen_groups(&self, gq: &GroupQuery, cut: usize) -> Option<(Vec<Group>, Vec<Binding>)> {
-        let (all, first_known) = self.index_groups(gq)?;
-        let stop = || self.cancelled();
-        let counts = GroupCounts::of(&all, first_known, &stop)?;
+        // Groups with the bare variable among their keys rarely tie.
+        let firsts = !gq.keys.iter().any(|k| matches!(k, GroupKey::Term));
+        let (counts, counted) = self.group_sizes(gq, firsts)?;
         let chosen = self.chosen_sizes(gq, &counts, cut)?;
         // The runs of groups that tie on the keys that depend on the size.
         let mut runs = Vec::with_capacity(chosen.runs.len());
@@ -914,12 +925,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             runs.push(start..len);
         }
-        let mut groups = match self.named_groups(&counts, &chosen, len) {
-            Some(groups) => groups,
-            None => self.groups_of(all, &counts, &chosen, &runs)?,
+        let (mut groups, first_known) = match self.named_groups(&counts, &chosen, len) {
+            Some(groups) => (groups, counts.firsts()),
+            None => {
+                // When only the sizes were kept, the groups are counted again:
+                // as this query needs them, whatever the summary knows.
+                let (all, known) = match counted {
+                    Some(all) => (all, counts.firsts()),
+                    None => self.index_groups(gq, firsts)?,
+                };
+                (self.groups_of(all, &counts, &chosen, &runs)?, known)
+            }
         };
         self.bump(|s| s.index_groups += 1);
         runs.retain(|run| run.len() > 1 && run.start < cut);
+        let stop = || self.cancelled();
         let done = gq.size_keys();
         let runs = order_runs_by_keys(
             &mut groups,
@@ -933,11 +953,42 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 GroupKey::OfTerm(e) => self.of_term_keys(gq, e, tied),
             },
         )?;
-        if let (GroupedBy::Object(p), false) = (gq.grouped_by, counts.firsts()) {
+        if let (GroupedBy::Object(p), false) = (gq.grouped_by, first_known) {
             self.find_first_subjects(p, &mut groups, &runs)?;
         }
         order_ties(&mut groups, cut, &runs, &stop, Group::position)?;
         Some((groups, chosen.rows))
+    }
+
+    /// The sizes of the groups of `gq`, from the store if it keeps them
+    /// ([`TripleSource::group_counts`]); else the groups are counted for that,
+    /// and given, too. With `firsts`, the sizes of objects' groups know the
+    /// smallest subjects. `None` when cancelled, or as
+    /// [`index_groups`](Self::index_groups).
+    fn group_sizes(
+        &self,
+        gq: &GroupQuery,
+        firsts: bool,
+    ) -> Option<(Arc<GroupCounts>, Option<Vec<Group>>)> {
+        let mut counted = None;
+        let mut make = || {
+            let (groups, known) = self.index_groups(gq, firsts)?;
+            let counts = GroupCounts::of(&groups, known, &|| self.cancelled())?;
+            counted = Some(groups);
+            Some(counts)
+        };
+        let counts = match gq.grouped_by {
+            GroupedBy::Object(p) => {
+                self.store
+                    .group_counts(p, GroupSide::Object, firsts, &mut make)
+            }
+            GroupedBy::Subject(p) => {
+                self.store
+                    .group_counts(p, GroupSide::Subject, false, &mut make)
+            }
+            GroupedBy::Predicate | GroupedBy::Nothing => make().map(Arc::new),
+        }?;
+        Some((counts, counted))
     }
 
     /// The sizes whose groups can be among the first `cut` rows of `gq`:

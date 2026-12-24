@@ -57,8 +57,9 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 use super::{
-    read_scope, ByObject, DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor,
-    PairVisitor, SubjectRuns, TripleSource, TripleStore, TripleVisitor,
+    read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
+    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
+    TripleVisitor,
 };
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
@@ -1168,6 +1169,21 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return None;
         }
         self.base.object_counts(pred, first_subs)
+    }
+
+    /// The base's for a predicate no change concerns; what the changes make of
+    /// another one is counted each time.
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return make().map(Arc::new);
+        }
+        self.base.group_counts(pred, side, firsts, make)
     }
 
     fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {

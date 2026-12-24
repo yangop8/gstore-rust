@@ -311,6 +311,10 @@ pub struct EvalStats {
     /// The group sizes for which those computed `HAVING` and the SELECT
     /// expressions: once per size, whatever the number of groups.
     pub group_sizes: u64,
+    /// The groups those counted, in an index or a pair list: none when the
+    /// store kept the sizes of an earlier query and with them the groups that
+    /// are shown.
+    pub counted_groups: u64,
     /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
     /// not change a count.
     pub skipped_optionals: u64,
