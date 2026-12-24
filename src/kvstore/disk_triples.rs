@@ -1753,6 +1753,22 @@ impl TripleSource for DiskTriples {
         let keep = |pairs| self.list_cache().has_place(self.epoch(), pred, pairs);
         self.lend_pairs(pred, keep, f)
     }
+    /// A list the `ListCache` holds, if no transaction may have changed it.
+    /// Neither its price nor its place is touched by asking for one that is
+    /// not there.
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return false;
+        }
+        let epoch = self.epoch();
+        // (The cache's guard is released at the end of this statement.)
+        let hit = self.list_cache().get(epoch, ListKey::SoByP(pred));
+        let Some(CachedList::Pairs(hit)) = hit else {
+            return false;
+        };
+        f(&hit);
+        true
+    }
     /// 0 for a list the `ListCache` holds, else what reading it takes, or
     /// less when it was asked for before and will be kept.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
@@ -2382,6 +2398,59 @@ mod tests {
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
+    }
+
+    /// A list the cache holds is lent, as it is; asking for one it does not
+    /// hold reads nothing, and leaves the list as dear as it was: also after
+    /// a hundred times nobody has asked for its price. One that a transaction
+    /// changed is not at hand, and none is after a write.
+    #[test]
+    fn asking_for_a_list_at_hand_has_no_effect() {
+        let p = tmp("at_hand");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let n = LIST_CACHE_MIN_LEN as u32;
+        for i in 0..n {
+            for pred in [1, 2] {
+                dt.insert_triple(IdTriple::new(i, pred, 2)).unwrap();
+            }
+        }
+        let lent = |dt: &DiskTriples, pred| {
+            let mut list = None;
+            let lent = dt.with_pairs_at_hand(pred, &mut |l| list = Some(l.to_vec()));
+            assert_eq!(lent, list.is_some());
+            list
+        };
+        for _ in 0..100 {
+            assert_eq!(lent(&dt, 1), None);
+        }
+        assert_eq!(dt.list_cache().len(), 0, "nothing was read");
+        let price = |dt: &DiskTriples| dt.pair_list_cost(1).unwrap() / u64::from(n);
+        assert_eq!(price(&dt), PAIR_READ_COST);
+        for _ in 0..100 {
+            assert_eq!(lent(&dt, 1), None);
+        }
+        assert!(!dt.list_cache().accounts().wanted_again(dt.epoch(), 1));
+        assert_eq!(price(&dt), PAIR_READ_AGAIN_COST);
+        dt.with_so_by_p(1, &mut |_| ());
+        assert_eq!(lent(&dt, 1), Some(dt.so_by_p(1)));
+        assert_eq!(lent(&dt, 2), None);
+        // It is in use: another one makes room for the next.
+        dt.with_so_by_p(2, &mut |_| ());
+        assert!(lent(&dt, 1).is_some());
+        let rest = (LIST_CACHE_BYTES - 2 * LIST_ENTRY_OVERHEAD) / 8 - n as usize;
+        let long = CachedList::Pairs(vec![(0, 0); rest].into());
+        dt.list_cache().put(dt.epoch(), ListKey::SoByP(9), long);
+        assert_eq!((lent(&dt, 1).is_some(), lent(&dt, 2)), (true, None));
+
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(2, 2, 1)).unwrap());
+        assert!(lent(&dt, 1).is_some(), "of a predicate it does not touch");
+        assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
+        assert_eq!(lent(&dt, 1), None);
+        dt.rollback();
+        assert!(dt.insert_triple(IdTriple::new(2, 2, 1)).unwrap());
+        assert_eq!(lent(&dt, 1), None);
     }
 
     /// A list read in place of lookups is kept where there is room, and else
