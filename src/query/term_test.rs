@@ -63,6 +63,11 @@ impl TermTests {
         let mut tests = self.tests.iter();
         tests.any(|(v, test)| key(*v).is_some_and(|key| test.holds(&key)))
     }
+
+    /// Whether a text function is among them.
+    pub(super) fn read_text(&self) -> bool {
+        self.tests.iter().any(|(_, test)| test.reads_text())
+    }
 }
 
 impl Drop for TermTests {
@@ -111,6 +116,14 @@ impl TermTest {
             TermTest::All(tests) => tests.iter().all(|t| t.holds(key)),
         }
     }
+
+    fn reads_text(&self) -> bool {
+        match self {
+            TermTest::Text(_) => true,
+            TermTest::Compare { .. } | TermTest::Members(_) => false,
+            TermTest::Any(tests) | TermTest::All(tests) => tests.iter().any(TermTest::reads_text),
+        }
+    }
 }
 
 /// A text function of a term with constants.
@@ -132,7 +145,7 @@ enum Case {
 
 /// What is looked for in a text.
 enum Look {
-    Contains(Finder<'static>),
+    Contains(Box<Finder<'static>>),
     Starts(String),
     Ends(String),
     Matches(Rc<Compiled>),
@@ -399,7 +412,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
         let text = |e: &Expr| simple_literal(self.constant(e, layout)?);
         let look = match (name, args) {
             ("CONTAINS", [needle]) => {
-                Look::Contains(Finder::new(text(needle)?.as_bytes()).into_owned())
+                Look::Contains(Box::new(Finder::new(text(needle)?.as_bytes()).into_owned()))
             }
             ("STRSTARTS", [needle]) => Look::Starts(text(needle)?),
             ("STRENDS", [needle]) => Look::Ends(text(needle)?),

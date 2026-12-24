@@ -369,6 +369,10 @@ pub struct EvalStats {
     /// value a variable may have: comparisons, `IN`, `CONTAINS`, `STRSTARTS`,
     /// `STRENDS` and `REGEX`. The others were evaluated as expressions.
     pub term_checks: u64,
+    /// The objects of predicates that were tested by a FILTER's text functions
+    /// in the order of the dictionary, before the BGP ran and in place of its
+    /// rows.
+    pub values_visited: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived

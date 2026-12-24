@@ -709,12 +709,12 @@ fn dataset(rng: &mut Rng) -> String {
     let mut t = String::from(
         "@prefix : <http://ex/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
     );
-    for i in 0..900 {
-        t.push_str(&item(rng, i, 900));
+    for i in 0..1500 {
+        t.push_str(&item(rng, i, 1500));
     }
     t.push_str("GRAPH :g {\n");
-    for i in 0..300 {
-        t.push_str(&item(rng, i, 300));
+    for i in 0..1200 {
+        t.push_str(&item(rng, i, 1200));
     }
     t.push_str("}\n");
     t
@@ -786,6 +786,17 @@ fn random_query(rng: &mut Rng) -> String {
     }
 }
 
+/// Queries that test the objects of a predicate before they read its rows (the
+/// last one per graph).
+const WHOLE: &[&str] = &[
+    "SELECT * WHERE { ?i :title ?t FILTER(CONTAINS(LCASE(?t), \"ri\")) }",
+    "SELECT * WHERE { ?i :note ?n FILTER(REGEX(STR(?n), \"1.*\\\\d$\")) }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?i :note ?n FILTER(STRSTARTS(?n, \"\")) }",
+    "SELECT * WHERE { ?i :title ?t FILTER(REGEX(?t, \"^.st\")) } ORDER BY ?t LIMIT 20",
+    "SELECT * WHERE { ?i :next ?j ; :title ?t FILTER(CONTAINS(?t, \"\\n\")) }",
+    "SELECT * WHERE { GRAPH ?g { ?i :title ?t FILTER(CONTAINS(LCASE(?t), \"ri\")) } }",
+];
+
 /// Restores the thread's streaming hook — also when a query panics.
 struct Unforce;
 
@@ -834,21 +845,30 @@ fn every_layout_gives_the_rows_of_the_evaluator() {
     let scratch = TempDir::new();
     let data = scratch.0.join("data.trig");
     fs::write(&data, dataset(&mut rng)).unwrap();
-    let queries: Vec<String> = (0..70).map(|_| random_query(&mut rng)).collect();
+    let whole = WHOLE.iter().map(|q| format!("{PREFIXES}{q}"));
+    let queries = whole.chain((0..70).map(|_| random_query(&mut rng)));
+    let queries: Vec<String> = queries.collect();
     let mut add = String::new();
     for i in 0..80 {
-        add += &item(&mut rng, 900 + i, 900);
+        add += &item(&mut rng, 1500 + i, 1500);
     }
     let updates = [
         format!(
             "{PREFIXES}INSERT DATA {{ {add} GRAPH :g {{ {} }} }}",
-            item(&mut rng, 301, 300)
+            item(&mut rng, 1201, 1200)
         ),
         format!("{PREFIXES}DELETE WHERE {{ ?i :year 1960 ; :title ?t }}"),
     ];
     for (layout, mut db) in layouts(&data, &scratch.0) {
         let found = check_all(&mut db, layout, &queries);
         assert!(found > 25, "{layout}: {found} have rows");
+        if layout == "memory" {
+            for q in &queries[..WHOLE.len() - 1] {
+                let ev = Evaluator::new(db.dict(), db.store());
+                ev.evaluate(&parse(q).unwrap()).unwrap();
+                assert!(ev.stats().values_visited > 0, "{q}");
+            }
+        }
         db.begin().unwrap();
         for u in &updates {
             db.query(u).unwrap();

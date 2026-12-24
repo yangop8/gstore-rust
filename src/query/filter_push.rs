@@ -343,6 +343,11 @@ impl BgpFilter<'_> {
         tests
     }
 
+    /// The variables of each pushed conjunct, by slot.
+    pub(super) fn pushed_vars(&self) -> impl Iterator<Item = &[usize]> {
+        self.pushed.iter().map(|(_, vars)| vars.as_slice())
+    }
+
     /// Where each pushed conjunct is checked under the plan `exec` of the
     /// compiled patterns `plans` (see the [module docs](self)). Where the
     /// values that pass all conjuncts of a variable are `known`, membership
@@ -520,17 +525,32 @@ enum IdSet {
     /// At most [`FEW_IDS`].
     Few(Vec<u32>),
     Many(HashSet<u32, FxBuildHasher>),
+    /// A bit for each id from the first one on, where that takes no more room
+    /// than a list of the ids: most values of a predicate.
+    Dense {
+        first: u32,
+        bits: Vec<u64>,
+    },
 }
 
 const FEW_IDS: usize = 8;
 
 impl IdSet {
+    /// The set of `ids`, ascending.
     fn new(ids: &[u32]) -> IdSet {
-        if ids.len() <= FEW_IDS {
-            IdSet::Few(ids.to_vec())
-        } else {
-            IdSet::Many(ids.iter().copied().collect())
+        let (&[first, .., last], true) = (ids, ids.len() > FEW_IDS) else {
+            return IdSet::Few(ids.to_vec());
+        };
+        let words = (last - first) as usize / 64 + 1;
+        if words > ids.len() / 2 {
+            return IdSet::Many(ids.iter().copied().collect());
         }
+        let mut bits = vec![0u64; words];
+        for id in ids {
+            let at = id - first;
+            bits[at as usize / 64] |= 1 << (at % 64);
+        }
+        IdSet::Dense { first, bits }
     }
 
     #[inline]
@@ -538,6 +558,10 @@ impl IdSet {
         match self {
             IdSet::Few(ids) => ids.contains(&id),
             IdSet::Many(ids) => ids.contains(&id),
+            IdSet::Dense { first, bits } => id.checked_sub(*first).is_some_and(|at| {
+                let word = bits.get(at as usize / 64);
+                word.is_some_and(|word| word >> (at % 64) & 1 != 0)
+            }),
         }
     }
 }
