@@ -63,7 +63,8 @@ none
 
 `gserver` release builds of base and branch by the same compiler (1.89,
 `rocksdb`), the IMDb kit's databases, query cache off, one session on a shared
-machine of 4 CPUs under load 7 to 9; warm medians in ms, base -> branch. These
+machine of 4 CPUs under load 7 to 9; warm medians in ms, base -> branch, one
+server after the other (differences below a factor of 1.3 say nothing). These
 queries are not part of the kit; they test all titles (about 1 M) or all names
 (about 3 M) or join them with one or two patterns.
 
@@ -92,11 +93,14 @@ queries are not part of the kit; they test all titles (about 1 M) or all names
   sorts by integers, for which the enumeration's estimate is the same.
 - The whole kit on the four layouts, two rounds of base and branch in turn, five
   warm runs each: all answers right, and no query slower beyond the noise of the
-  machine (checked by instruction counts for q07, q11, q14, q17 and x05: within
-  0.6 %).
+  machine (instruction counts: q07, q11, q14 on the snapshot and q14, q17 on
+  Stream within 0.4 %, x05 on Stream up to 0.9 % more). The branch's build for
+  these rounds and counts was the one before the last two guards of the third
+  point above; the final build answered the whole kit rightly on all four layouts.
 - Kit queries in turn with five text queries on Stream, one run each in a round:
-  no query slower; q14 81 -> 18 ms, q17 58 -> 26, q18 227 -> 110, because the text
-  queries no longer push the lists of the others out of the list cache.
+  no query slower; q14 81 -> 18 ms, q17 58 -> 26, q18 227 -> 110. A part of that
+  is the load of the machine; the likely rest is that the text queries push fewer
+  lists of the others out of the list cache (not checked by itself).
 - Shapes made to lose: a semi-join before the text that leaves no row (snapshot
   124 / 136 -> 103 / 93 ms, Stream 328 -> 286, Materialize 76 -> 80, RocksDB
   573 / 581 -> 594 / 552); a test of the subject beside the text test (snapshot
@@ -109,7 +113,7 @@ queries are not part of the kit; they test all titles (about 1 M) or all names
   be asked first.
 - A variable that is bound after more than one look-up, or that sees fewer rows
   than its predicate has objects, is tested row by row. On Stream a row costs
-  about 25 times as much as an object tested in order, so a set would pay from
+  roughly 25 times as much as an object tested in order (from the times above), so a set would pay from
   far fewer rows there; that needs a price per store and an estimate of the rows
   that get there.
 - `FILTER(!CONTAINS(...))` stays with the evaluator: its error is not false.
