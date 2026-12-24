@@ -1,8 +1,9 @@
 //! The work of substring FILTERs over a large dictionary
 //! (`src/query/substrings.rs`), by counters: the first three questions read
 //! the dictionary once each, the fourth builds an index, and a filter that
-//! can do without a list asks for none. What is kept across queries is
-//! bounded, and goes with the dictionary state it is for.
+//! can do without a list asks for none, for as long as that costs less. What
+//! is kept across queries is bounded, and goes with the dictionary state it is
+//! for.
 //!
 //! A test hook ([`substring_scans_on_this_thread`]) lets the small databases
 //! of these tests take the way of large ones; the scans are counted per
@@ -271,6 +272,42 @@ fn a_list_of_all_terms_answers_for_the_literals() {
     assert_eq!((rows(&r), scans, builds), (2000, 1, 0));
     let (r, scans, builds) = work(|| read(&db, &titled("title 1")));
     assert_eq!((rows(&r), scans, builds), (1000, 0, 0));
+}
+
+/// The values of a small predicate are tested on every run, but not for ever:
+/// when that has cost as much as a list, the next question gets one, which
+/// serves it from there on; and an index follows if the constants differ.
+#[test]
+fn small_questions_without_end_get_a_list() {
+    let _serial = serial();
+    let _large = as_if_large();
+    let mut t = data();
+    for n in 0..1000 {
+        writeln!(t, ":n{n} :motto \"motto {n:03}\" .").unwrap();
+    }
+    let db = open(&t);
+    let ask = |text: &str| {
+        let q = select(&format!("?n :motto ?t FILTER(CONTAINS(?t, \"{text}\"))"));
+        let (r, scans, builds) = work(|| read(&db, &q));
+        assert!(rows(&r) > 0, "{text}");
+        (scans, builds)
+    };
+    let tested = (db.dict().entity_num() + db.dict().literal_num()) / 3 / 1000;
+    assert!(tested >= 4);
+    for n in 0..tested {
+        assert_eq!(ask("motto 7"), (0, 0), "run {n}");
+    }
+    assert_eq!(ask("motto 7"), (1, 0));
+    for n in 0..3 * tested {
+        assert_eq!(ask("motto 7"), (0, 0), "run {n} with a list");
+    }
+    let mut work = (0, 0);
+    for n in 0..3 * (tested + 1) {
+        let (scans, builds) = ask(&format!("motto {n:03}"));
+        work = (work.0 + scans, work.1 + builds);
+    }
+    assert_eq!(work, (2, 1));
+    assert_eq!(db.string_index_builds(), (1, 0));
 }
 
 /// The constant of a filter below EXISTS comes from each outer row: the

@@ -33,8 +33,12 @@
 //!    which waits for it as every first query did before). A query that finds
 //!    another one building it scans.
 //!
-//! What 3 and 4 test is added up over the query: past a third of the
-//! dictionary's terms, a list costs less than going on, and they stop.
+//! What 3 and 4 test is added up over the query, and (but for what is no more
+//! than a handful) over all queries: past a third of the dictionary's terms, a
+//! list costs less than going on. The query asks for lists from there on; of
+//! all queries only the one that gets there does, and the count starts over. So
+//! a small question that is asked for ever gets its list some day, and many
+//! different ones an index.
 //! A change of the dictionary takes the lists, and of the scans counted only
 //! one: to extend an index takes about as long as a scan. So a writer that asks
 //! one question after each write never needs an index, and one that asks more
@@ -217,6 +221,9 @@ pub(crate) struct ScannedLists {
     /// questions were asked (and how often one whose list is too long to be
     /// kept). See [`counted`](Self::counted).
     scans: usize,
+    /// The terms that queries tested in place of a list since one was last due
+    /// for that ([`affords`](Self::affords)).
+    tested: u64,
 }
 
 impl ScannedLists {
@@ -242,11 +249,25 @@ impl ScannedLists {
         self.counted(generation) >= when().1
     }
 
+    /// Whether testing `terms` more terms is still cheaper than a list of
+    /// `dict`, for all queries together; if so they are counted. If not, a list
+    /// is due, and the count starts over: small questions that never end cost
+    /// at most twice what the lists for them do.
+    pub(crate) fn affords(&mut self, terms: usize, dict: &Dictionary) -> bool {
+        self.tested += terms as u64;
+        let affords = self.tested <= as_long_as_a_list(dict);
+        if !affords {
+            self.tested = 0;
+        }
+        affords
+    }
+
     /// The lists alone: what a snapshot of the dictionary starts with. It
-    /// counts its own scans (the index it would build is lost with it).
+    /// counts for itself (the index it would build is lost with it).
     pub(crate) fn for_a_snapshot(&self) -> ScannedLists {
         ScannedLists {
             scans: 0,
+            tested: 0,
             ..self.clone()
         }
     }
@@ -306,6 +327,10 @@ pub(crate) trait SubstringSource {
 
     /// Keep the `list` a scan of `dict` found for `key`.
     fn keep_list(&self, dict: &Dictionary, key: &ListKey, list: &IdList);
+
+    /// Whether a query may test `terms` terms in place of a list, given what
+    /// the ones before it tested ([`ScannedLists::affords`]).
+    fn affords(&self, terms: usize, dict: &Dictionary) -> bool;
 }
 
 impl SubstringSource for StringIndexCell {
@@ -338,6 +363,16 @@ impl SubstringSource for StringIndexCell {
             slot.scanned.add(generation, key, list);
         }
     }
+
+    fn affords(&self, terms: usize, dict: &Dictionary) -> bool {
+        self.lock().scanned.affords(terms, dict)
+    }
+}
+
+/// How many terms can be tested one by one, each looked up by its id, in the
+/// time of a list of `dict`.
+fn as_long_as_a_list(dict: &Dictionary) -> u64 {
+    (dict.entity_num() + dict.literal_num()) as u64 / 3
 }
 
 /// What one query remembers for its substring filters, shared with its `GRAPH`
@@ -353,11 +388,11 @@ pub(super) struct SubstringMemo {
 
 impl SubstringMemo {
     /// Whether testing `terms` more terms is still cheaper than a list of
-    /// `dict`; if so they are counted.
-    fn affords(&self, terms: usize, dict: &Dictionary) -> bool {
-        let live = (dict.entity_num() + dict.literal_num()) as u64;
+    /// `dict`, for this query and (a handful apart, which is as cheap as asking
+    /// for a list at hand) for all of `source`; if so they are counted.
+    fn affords(&self, terms: usize, dict: &Dictionary, source: &dyn SubstringSource) -> bool {
         let sum = self.tested.get().saturating_add(terms as u64);
-        if sum > live / 3 {
+        if sum > as_long_as_a_list(dict) || terms > HANDFUL && !source.affords(terms, dict) {
             return false;
         }
         self.tested.set(sum);
@@ -453,7 +488,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if let Some(set) = set.filter(|s| s.len() <= FEW_MEMBERS) {
             // (Where there is an index, only a handful comes here, and what it
             // saves is a look-up as long as the list.)
-            if memo.affords(set.len(), self.dict)
+            if memo.affords(set.len(), self.dict, source)
                 || set.len() <= HANDFUL && source.current_index(self.dict).is_some()
             {
                 return self.tested_members(set, key);
@@ -463,7 +498,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if cand.values().any(|set| set.is_empty())
                 || self
                     .few_values(var, cand, plans)
-                    .is_some_and(|cost| memo.affords(cost, self.dict))
+                    .is_some_and(|cost| memo.affords(cost, self.dict, source))
             {
                 return None;
             }

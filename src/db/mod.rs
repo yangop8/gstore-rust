@@ -565,6 +565,10 @@ impl SubstringSource for Database {
             slot.scanned.add(generation, key, list);
         }
     }
+
+    fn affords(&self, terms: usize, dict: &Dictionary) -> bool {
+        self.string_index.lock().scanned.affords(terms, dict)
+    }
 }
 
 impl std::fmt::Debug for StringIndexCache {
