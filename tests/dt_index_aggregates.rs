@@ -1146,10 +1146,11 @@ fn groups_are_counted_once_until_their_predicate_changes() {
             }
             if commit {
                 db.commit().unwrap();
-                // (What the store had already is still right.)
+                // What the store had already is still right, but RocksDB
+                // deletes its undo journal now: a write like any other.
                 assert_eq!(
                     ask(&db, db.backend(), first),
-                    !in_store,
+                    !in_store || name == "rocksdb",
                     "{name}: committed"
                 );
             } else {

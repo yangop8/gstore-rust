@@ -18,11 +18,11 @@
   RocksDB, whose counters do not know which group comes first, the first query
   that orders by the count alone counts once more.) Valid until the predicate
   changes in the in-memory store, until anything changes in the on-disk one
-  and in RocksDB. A Stream transaction that has changed
-  something counts for itself and keeps nothing; in memory and in RocksDB the
-  writes of an open transaction are in the store, so what its queries count is
-  kept, and its rollback is a change like any other. Stores over shards keep
-  nothing.
+  and in RocksDB. A Stream transaction that has changed something counts for
+  itself and keeps nothing; in memory and in RocksDB the writes of an open
+  transaction are in the store, so what its queries count is kept, and its
+  rollback is a change like any other (in RocksDB its commit, too). Stores
+  over shards keep nothing.
 - **Aggregates over such counts come from the sizes**: the average, the
   maximum, the number of groups, or a histogram,
   `SELECT ?n (COUNT(*) AS ?k) { SELECT ?o (COUNT(*) AS ?n) { ?s <p> ?o }
