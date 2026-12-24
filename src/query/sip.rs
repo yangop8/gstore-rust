@@ -552,7 +552,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         r: &Restriction,
     ) -> Vec<Binding> {
         let none = FilterEstimates::default();
@@ -574,7 +574,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         estimates: &FilterEstimates,
         r: &Restriction,
     ) -> PreparedBgp {

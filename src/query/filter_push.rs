@@ -1069,7 +1069,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         bf: &BgpFilter<'_>,
         wanted: Option<usize>,
     ) -> PreparedBgp {
@@ -1084,7 +1084,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         filters: &'f [Expr],
         tps: &[TriplePattern],
         layout: &VarLayout,
-    ) -> (BgpFilter<'f>, HashMap<usize, Vec<String>>) {
+    ) -> (BgpFilter<'f>, SubstringConstraints) {
         let bf = self.bgp_filter(Some(filters), groups_of(filters), tps, layout);
         let cons = self.filter_string_constraints(filters, layout);
         (bf, cons)
@@ -1102,7 +1102,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 // Mandatory-substring constraints (CONTAINS/STRSTARTS/…)
-                // prune candidates through the StringIndex before the join.
+                // prune candidates by the dictionary's texts before the join.
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
                 let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, None);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));

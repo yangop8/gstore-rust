@@ -149,7 +149,7 @@ fn integer_type_range(dt: &str) -> Option<(Option<i128>, Option<i128>)> {
 
 /// Whether `dt` is a datatype whose valid literals the engine reads as
 /// numbers or booleans (so a [`Value::Typed`] of it is ill-typed).
-fn is_numeric_or_boolean_datatype(dt: &str) -> bool {
+pub(crate) fn is_numeric_or_boolean_datatype(dt: &str) -> bool {
     integer_type_range(dt).is_some()
         || dt == xsd::DECIMAL
         || dt == xsd::DOUBLE
@@ -304,7 +304,8 @@ impl Value {
         }
     }
 
-    fn from_typed(value: &str, dt: &str) -> Value {
+    /// The value of the literal `value` of datatype `dt`.
+    pub(crate) fn from_typed(value: &str, dt: &str) -> Value {
         let t = value.trim();
         // The integer family: an `[+-]?[0-9]+` lexical whose value is within
         // the type's range. Held as i64, or exactly as i128 beyond it; an

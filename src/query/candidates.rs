@@ -14,7 +14,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::kvstore::StringIndex;
 use crate::model::id::PredId;
 use crate::store::TripleSource;
 
@@ -224,23 +223,37 @@ pub(crate) fn generate_noting(
     cand
 }
 
-/// Tighten (or seed) candidate sets using mandatory-substring FILTER constraints
-/// via the dictionary [`StringIndex`].
+/// The substrings (each of three bytes or more) that the text of a variable's
+/// value must contain for the conjuncts of a FILTER to hold: the constants of
+/// `CONTAINS`/`STRSTARTS`/`STRENDS`/plain `REGEX`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needles {
+    pub(crate) texts: Vec<String>,
+    /// One of the conjuncts reads the bare variable, not `STR(?v)`: it is an
+    /// error, so not true, for an IRI or a blank node.
+    pub(crate) literal: bool,
+}
+
+/// The [`Needles`] of the variables of a FILTER, by variable index.
+pub(crate) type SubstringConstraints = HashMap<usize, Needles>;
+
+/// Tighten (or seed) candidate sets using mandatory-substring FILTER
+/// constraints.
 ///
-/// `constraints` maps a variable index to the substrings its string value MUST
-/// contain (extracted from `CONTAINS`/`STRSTARTS`/`STRENDS`/plain-`REGEX`
-/// filters). For a variable bound only to entity/literal ids — one used only in
-/// subject/object positions — the ids whose dictionary string contains such a
-/// substring are a **sound superset** of its valid bindings (a lexical substring
-/// is also a substring of the serialized term), so intersecting them in (or
-/// seeding, when the variable had no candidates) only prunes. Predicate-position
-/// variables are skipped: they bind a separate id space the index doesn't cover.
-/// The exact FILTER still runs downstream, so results never change — only work.
+/// For a variable bound only to entity/literal ids — one used only in
+/// subject/object positions — the ids whose text (as the filter reads it)
+/// contains such a substring are all of its valid bindings, so a set `cut` to
+/// a superset of them (or seeded with it, when the variable had no candidates)
+/// only prunes. Predicate-position variables are skipped: they bind a separate
+/// id space. The exact FILTER still runs downstream, so results never change —
+/// only work. `cut` gets a variable, its needles and the sets so far, and
+/// gives the variable's new set, or `None` to leave things as they are; it is
+/// asked in the order of the variables.
 pub(crate) fn refine_with_substrings(
     cand: &mut Candidates,
-    constraints: &HashMap<usize, Vec<String>>,
-    idx: &StringIndex,
+    constraints: &SubstringConstraints,
     plans: &[PatPlan],
+    mut cut: impl FnMut(usize, &Needles, &Candidates) -> Option<Arc<Vec<u32>>>,
 ) {
     if constraints.is_empty() {
         return;
@@ -260,24 +273,15 @@ pub(crate) fn refine_with_substrings(
             pred_vars.insert(*v);
         }
     }
-    for (&v, needles) in constraints {
+    let mut vars: Vec<usize> = constraints.keys().copied().collect();
+    vars.sort_unstable();
+    for v in vars {
         if !so_vars.contains(&v) || pred_vars.contains(&v) {
             continue;
         }
-        // Intersect the per-needle candidate supersets (every needle is mandatory).
-        let mut set: Option<Vec<u32>> = None;
-        for n in needles {
-            let c = idx.contains_candidates(n);
-            set = Some(match set {
-                None => c,
-                Some(prev) => sorted_intersect(&prev, &c),
-            });
-            if set.as_deref().is_some_and(<[u32]>::is_empty) {
-                break;
-            }
-        }
-        if let Some(s) = set {
-            intersect_into(cand, v, s);
+        if let Some(set) = cut(v, &constraints[&v], cand) {
+            debug_assert!(set.windows(2).all(|w| w[0] < w[1]));
+            cand.insert(v, set);
         }
     }
 }
@@ -495,33 +499,37 @@ mod tests {
     }
 
     #[test]
-    fn substring_index_seeds_and_tightens_candidates() {
-        use crate::kvstore::StringIndex;
-        // Index over dictionary strings; ids 10 and 12 contain "MARK".
-        let idx = StringIndex::build([
-            (10u32, "\"alpha MARKER\""),
-            (11u32, "\"beta\""),
-            (12u32, "\"MARK gamma\""),
-            (13u32, "\"delta\""),
-        ]);
+    fn substring_constraints_seed_and_tighten_candidates() {
+        // The ids 10 and 12 contain "MARK".
+        let cut = |v, needles: &Needles, cand: &Candidates| {
+            assert_eq!(needles.texts, ["MARK"]);
+            Some(Arc::new(match cand.get(&v) {
+                Some(set) => sorted_intersect(set, &[10, 12]),
+                None => vec![10, 12],
+            }))
+        };
+        let mark = || Needles {
+            texts: vec!["MARK".to_string()],
+            literal: false,
+        };
         // BGP `?s ?p ?o`: ?s(0),?o(2) in subject/object slots, ?p(1) predicate.
         let plans = vec![pp(Slot::Var(0), Slot::Var(1), Slot::Var(2))];
 
         // Seeds ?o (had no candidates) with the "MARK" superset {10,12}.
-        let cons = HashMap::from([(2usize, vec!["MARK".to_string()])]);
+        let cons = HashMap::from([(2usize, mark())]);
         let mut cand = Candidates::default();
-        refine_with_substrings(&mut cand, &cons, &idx, &plans);
+        refine_with_substrings(&mut cand, &cons, &plans, cut);
         assert_eq!(*cand[&2], [10, 12]);
 
         // A predicate-position variable is skipped (separate id space).
-        let cons_p = HashMap::from([(1usize, vec!["MARK".to_string()])]);
+        let cons_p = HashMap::from([(1usize, mark())]);
         let mut cand_p = Candidates::default();
-        refine_with_substrings(&mut cand_p, &cons_p, &idx, &plans);
+        refine_with_substrings(&mut cand_p, &cons_p, &plans, cut);
         assert!(!cand_p.contains_key(&1));
 
         // Tightens an existing candidate set: {10,11} ∩ {10,12} = {10}.
         let mut cand_t: Candidates = [(2usize, vec![10, 11].into())].into_iter().collect();
-        refine_with_substrings(&mut cand_t, &cons, &idx, &plans);
+        refine_with_substrings(&mut cand_t, &cons, &plans, cut);
         assert_eq!(*cand_t[&2], [10]);
     }
 

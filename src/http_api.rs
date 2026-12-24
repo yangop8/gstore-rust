@@ -1109,8 +1109,9 @@ pub(crate) struct ReadSnapshot {
     /// server passes the user per read, see [`read_as`](Self::read_as)).
     settings: crate::query::engine::EvalSettings,
     /// The snapshot's dictionary substring index: the database's cached one
-    /// when there was one at `/begin`, else built on the first substring
-    /// query and kept for the next (review design#9: rebuilt per query).
+    /// when there was one at `/begin`, else built when the substring queries
+    /// ask for it and kept for the next (review design#9: rebuilt per query);
+    /// over a large dictionary, what they found without it.
     string_index: crate::query::engine::StringIndexCell,
 }
 
@@ -1340,12 +1341,7 @@ impl ReadSnapshot {
             settings: db.eval_settings(),
             // The database's index serves the snapshot's dictionary (a
             // clone at the same generation) while it is current.
-            string_index: db.cached_string_index().map_or_else(
-                crate::query::engine::StringIndexCell::new,
-                |index| {
-                    crate::query::engine::StringIndexCell::seeded(db.dict().generation(), index)
-                },
-            ),
+            string_index: db.snapshot_string_index(),
         })
     }
 
@@ -1485,7 +1481,9 @@ impl ReadSnapshot {
         providers: EvalProviders<'a>,
         pfn: Option<&crate::pfn::PfnCaller>,
     ) -> Evaluator<'a, S> {
-        let eval = eval.with_settings(self.settings.clone(), providers, pfn);
+        let eval = eval
+            .with_settings(self.settings.clone(), providers, pfn)
+            .with_substrings(&self.string_index);
         if self.named.is_empty() {
             eval
         } else {
