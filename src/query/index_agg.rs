@@ -114,7 +114,9 @@
 //! looked at from there on. When the first key is `n` itself, the sizes are in
 //! order as they are, and those after the ones shown are not computed either.
 //! The largest groups the summary names, up to about sixteen thousand; for
-//! others the counted groups are gone through again. The summary of a predicate
+//! others the counted groups are gone through again. (So they are when the
+//! query counted them itself and most of them are left in one run: they stay
+//! in the order an index gave them.) The summary of a predicate
 //! is asked of the store ([`TripleSource::group_counts`]), which has it made
 //! from the counted groups and may keep it until the predicate changes: the
 //! next query over the same groups then counts nothing, unless it shows groups
@@ -1246,7 +1248,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             runs.push(start..len);
         }
-        let (mut groups, first_known) = match self.named_groups(&counts, &chosen, len) {
+        // Most groups of one run, if they were counted just now, are better
+        // left where they are: an index gave them in an order that is close to
+        // the one they get, while the summary names them size by size.
+        let in_place = runs.len() == 1
+            && counted
+                .as_ref()
+                .is_some_and(|all| all.len().div_ceil(2) <= len);
+        let named = match in_place {
+            true => None,
+            false => self.named_groups(&counts, &chosen, len),
+        };
+        let (mut groups, first_known) = match named {
             Some(groups) => (groups, counts.firsts()),
             None => {
                 // When only the sizes were kept, the groups are counted again:
@@ -1511,7 +1524,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// (which differs from group to group).
     fn by_id(groups: &[Group]) -> Vec<u32> {
         let mut order: Vec<u32> = (0..groups.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| groups[i as usize].key);
+        // (Not the unstable sort: this one merges the ascending runs in which
+        // an index or a summary gives the groups.)
+        order.sort_by_key(|&i| groups[i as usize].key);
         order
     }
 

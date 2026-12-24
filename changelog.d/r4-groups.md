@@ -151,6 +151,11 @@ time per warm query in ms, medians, base → branch:
   warm median, base → branch: to another predicate 5.0 → 0.58 ms in memory,
   9.3 → 4.8 on Stream, 10.3 → 5.0 on RocksDB; to the same predicate 5.1 →
   3.4, 6.5 → 4.5 and 23 → 9.2.
+- Ten by the variable itself over 12,000 objects of a few sizes, on Stream:
+  with a write to the predicate before every query, so that the summary is
+  made and never used, 0.8 to 1.5 ms CPU on base and 3 to 15 % more on the
+  branch (five runs); without the writes 1.09 → 1.08 ms, in memory 1.03 →
+  0.72 ms.
 - The worst shape known: 20,000 named graphs of 6 triples each, every one
   below the size from which anything is kept. `GRAPH ?g { … GROUP BY ?o }`:
   50 → 55 ms CPU in memory (883 → 938 million instructions, 6 % more), 50 →
