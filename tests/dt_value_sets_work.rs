@@ -260,6 +260,7 @@ struct Went {
     visited: u64,
     checks: u64,
     passes: u64,
+    probes: u64,
     asked: Asked,
 }
 
@@ -277,7 +278,7 @@ impl std::fmt::Debug for Went {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {} passes, {:?}",
+            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {} passes, {} probes, {:?}",
             self.rows.len(),
             self.scanned,
             self.value_sets,
@@ -285,6 +286,7 @@ impl std::fmt::Debug for Went {
             self.visited,
             self.checks,
             self.passes,
+            self.probes,
             self.asked
         )
     }
@@ -320,6 +322,7 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, like: Like) -> Wen
         visited: stats.values_visited,
         checks: stats.term_checks,
         passes: stats.value_set_passes,
+        probes: stats.operand_probes,
         asked,
     }
 }
@@ -1074,6 +1077,72 @@ fn strings_far_apart_are_read_through_the_cache() {
         assert_eq!(cached >= objects, kept, "{p}: {cached}");
         assert!(kept || cached < objects / 10, "{p}: {cached}");
     }
+}
+
+/// A bushy plan is over when an operand of it has no solution: left operands
+/// that are a small part of it are asked for one before sets are made for the
+/// scans of the others.
+#[test]
+fn an_empty_operand_is_seen_before_sets_are_made() {
+    const FILMS: usize = 3000;
+    const PERSONS: usize = 2000;
+    let mut triples = Vec::new();
+    for f in 0..FILMS {
+        let film = iri(&format!("f{f}"));
+        for k in 0..3 {
+            let person = iri(&format!("p{}", (f * 7 + k * 31) % PERSONS));
+            triples.push((film.clone(), "actor", person));
+        }
+        triples.push((iri(&format!("p{}", f % PERSONS)), "wrote", film.clone()));
+        if f % 2 == 1 {
+            triples.push((film.clone(), "part", iri(&format!("t{}", f % 14))));
+        }
+        triples.push((film, "label", lit(&format!("A{}", f % 500))));
+    }
+    for p in 0..PERSONS {
+        let person = iri(&format!("p{p}"));
+        triples.push((person.clone(), "born", int(1900 + p % 100)));
+        triples.push((person.clone(), "name", lit(&format!("N{p}"))));
+        if p % 3 == 0 {
+            triples.push((person, "alias", lit(&format!("A{}", p % 500))));
+        }
+    }
+    let data = Data::new(triples);
+    let q = |year: usize| {
+        format!(
+            "SELECT * WHERE {{ ?f :actor ?p . ?p :name ?n . ?w :wrote ?f . \
+             ?w :born {year} . ?f :part :t5 FILTER(CONTAINS(?n, \"1\")) }}"
+        )
+    };
+    let bushy = gstore::query::optimizer::bushy_plans_on_this_thread;
+    let whole = (3 * FILMS) as u64;
+    // Films of an odd number have a part, and a writer born in an odd year.
+    let before = bushy();
+    compare(&data, &q(1912), |off, on| {
+        assert!(on.rows.is_empty());
+        assert!(off.scanned > whole, "the actors are joined first: {off:?}");
+        assert_eq!((on.probes, on.work, on.checks), (1, 0, 0), "{on:?}");
+        assert!(on.scanned < whole / 50, "{on:?}");
+    });
+    assert!(bushy() > before, "a bushy plan");
+    // Every scan of a plan with solutions is run as before, and the first
+    // operand twice at most.
+    compare(&data, &q(1903), |off, on| {
+        assert!(!on.rows.is_empty() && on.work > 0, "{on:?}");
+        assert_eq!(on.probes, 1, "{on:?}");
+        assert!(on.scanned <= off.scanned + off.scanned / 4, "{on:?}");
+    });
+    // The first operand has a solution, and the second one is a join whose left
+    // operand has none.
+    let before = bushy();
+    let q = "SELECT * WHERE { ?w :wrote ?f . ?w :born 1903 . ?f :part :t5 . ?w :alias ?n . \
+             ?g :label ?n . ?g :actor ?p FILTER(CONTAINS(?n, \"z\")) }";
+    compare(&data, q, |off, on| {
+        assert!(on.rows.is_empty());
+        assert_eq!((on.probes, on.work), (2, 0), "{on:?}");
+        assert!(on.scanned <= off.scanned, "{on:?} {off:?}");
+    });
+    assert!(bushy() > before, "a bushy plan");
 }
 
 /// Sets spare the lookups of the rows that the conjuncts of the first scan's

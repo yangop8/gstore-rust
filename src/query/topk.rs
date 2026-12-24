@@ -401,6 +401,9 @@ pub struct EvalStats {
     /// Passes over a pair list at hand that found the subjects of such values,
     /// in place of a list for each value.
     pub value_set_passes: u64,
+    /// Left operands in bushy plans that were asked for their first solution
+    /// before such sets were made: without one the plan has no solution.
+    pub operand_probes: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -1356,7 +1359,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// rows before they go on (`filter_push`), as `eval_join_tree` does;
     /// `bound` is checked at the leaf or the join of the streamed path that
     /// brings its variable.
-    fn stream_join_tree(
+    pub(super) fn stream_join_tree(
         &self,
         tree: &JoinTree,
         p: &BgpPlan,

@@ -68,6 +68,12 @@
 //! that most of them have a row there, and the reader must not be a top-k heap
 //! that drops the scan's rows by their key once it is full.
 //!
+//! A bushy plan runs the right operand of a join only when the left one has a
+//! solution, and is over when either has none. So left operands whose scans are
+//! a small part of the plan ([`OPERANDS_PART`]) are asked for their first solution
+//! before any set is made: without one the scans that the sets would have cut
+//! are never run.
+//!
 //! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
 //! of the start only: what sets cost for all such readers of a query together
 //! is bounded ([`EARLY_WORK`], and a start row for every solution wanted), so
@@ -81,9 +87,9 @@ use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
-use super::filter_push::BgpFilter;
+use super::filter_push::{BgpFilter, Schedule};
 use super::term_test::TermTests;
-use super::topk::PreparedBgp;
+use super::topk::{BgpPlan, PreparedBgp, Sink};
 use super::*;
 use crate::kvstore::ivarray::SLOTS_PER_DIR;
 use crate::store::DistinctStat;
@@ -178,6 +184,9 @@ const REACH_DEPTH: usize = 64;
 const DENSE: usize = 4;
 /// About how many strings that cache holds at least (64 MiB as a default).
 const CACHED_STRINGS: usize = 1 << 18;
+/// Left operands in a bushy plan are asked for their first solution as long as
+/// their scans together cost at most one in so many of what all of the plan do.
+const OPERANDS_PART: u64 = 4;
 /// "No limit" ([`ValueSets::Always`]), with room for sums.
 const NO_LIMIT: u64 = u64::MAX / 16;
 /// The most FILTERs remembered as not worth another try; past them nothing
@@ -274,6 +283,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return PreparedBgp::Plan(plan);
         }
 
+        if let (Some(tree), false) = (&plan.exec.tree, always) {
+            let sched = bf.schedule(&plan.plans, &plan.exec, &plan.known, layout);
+            let mut left = cost / OPERANDS_PART;
+            if self.has_empty_operand(tree, &plan, &starts, &mut left, &sched, layout) {
+                return PreparedBgp::Empty;
+            }
+        }
         starts.estimate(&bf.estimates, |p| {
             let stat = DistinctStat::ObjectsOf(p);
             let cheap = self.stats_are_cheap(&[stat]);
@@ -322,6 +338,40 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             None => {}
         }
         PreparedBgp::Plan(plan)
+    }
+
+    /// Whether the bushy plan `tree`, or an operand in one, is known to have no
+    /// solution that passes the conjuncts pushed (`sched`), as a left operand in
+    /// it has none. In the order the plan runs them, each one whose own scans
+    /// cost no more than what is `left` to spend is asked for its first
+    /// solution, or else the left operands in it are. A join runs its right
+    /// operand after its left one has a solution, and as a whole.
+    fn has_empty_operand(
+        &self,
+        tree: &JoinTree,
+        plan: &BgpPlan,
+        starts: &Starts<'_>,
+        left: &mut u64,
+        sched: &Schedule<'_>,
+        layout: &VarLayout,
+    ) -> bool {
+        let JoinTree::Join(first, second) = tree else {
+            return false;
+        };
+        let mut leaves = Vec::new();
+        filter_push::tree_leaf_list(first, &mut leaves);
+        let scans = starts.cost_of(|s| leaves.contains(&s.at), false, &plan.cands);
+        let empty = if let Some(rest) = left.checked_sub(scans) {
+            *left = rest;
+            self.bump(|s| s.operand_probes += 1);
+            let _first = self.wanting(Some(1));
+            let sink: &mut Sink<'_> = &mut |_| ControlFlow::Break(());
+            let found = self.stream_join_tree(first, plan, Some(sched), None, layout, sink);
+            found.is_continue() && !self.cancelled()
+        } else {
+            self.has_empty_operand(first, plan, starts, left, sched, layout)
+        };
+        empty || self.has_empty_operand(second, plan, starts, left, sched, layout)
     }
 
     /// The members of `ids` on which all of `tests`, conjuncts of the one
