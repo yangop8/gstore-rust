@@ -66,13 +66,14 @@
 //! A pushed conjunct of one variable remembers its verdict per value of
 //! the variable, for up to 4096 values (`Verdicts`): over millions of
 //! partial solutions with a few hundred distinct years, `?y >= 1975` is
-//! evaluated once per year. And one that compares its variable with a
-//! constant is *compiled* (`Check`) once it has been evaluated a few times:
-//! its operands are not looked up and parsed again for each solution, the
-//! variable's value is read from the dictionary's string without building a
-//! term, and an equality only terms known beforehand can satisfy (`= "x"`,
-//! `= <iri>`, `sameTerm`, `IN` over such) compares ids and reads no string
-//! at all. The verdict is that of the expression in every case.
+//! evaluated once per year. And one that tests variables against constants
+//! is *compiled* (`Check`) once it has been evaluated a few times: its
+//! operands are not looked up and parsed again for each solution. An equality
+//! only terms known beforehand can satisfy (`= "x"`, `= <iri>`, `sameTerm`,
+//! `IN` over such) compares ids and reads no string at all; a comparison and
+//! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX`, alone or under `||`, are
+//! decided on the dictionary's string, without building a term (module
+//! `term_test`). The verdict is that of the expression in every case.
 //!
 //! # Before the joins
 //!
@@ -116,6 +117,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 
 use super::key_bound::{Bound, Derived};
+use super::term_test::{term_slot, TermTests};
 use super::topk::{Flow, Sink};
 use super::*;
 
@@ -506,13 +508,8 @@ enum Check {
     General,
     /// The variable of this slot has one of these ids.
     Is(usize, IdSet),
-    /// `?v op value` for the variable of this slot, or `value op ?v`.
-    Compare {
-        var: usize,
-        op: CompareOp,
-        value: Value,
-        value_first: bool,
-    },
+    /// One of the terms its variables are bound to passes its test.
+    Terms(TermTests),
 }
 
 /// Ids to look for once per solution. (A binary search takes a jump that the
@@ -801,22 +798,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match check {
             Check::General => self.eval_ebv(conjunct, b, layout) == Some(true),
             Check::Is(v, ids) => b[*v].is_some_and(|id| ids.contains(id)),
-            Check::Compare {
-                var,
-                op,
-                value,
-                value_first,
-            } => b[*var]
-                .and_then(|id| self.lookup_key(id, false))
-                .and_then(|key| Value::from_dict_key(&key))
-                .is_some_and(|x| {
-                    let (l, r) = if *value_first {
-                        (value, &x)
-                    } else {
-                        (&x, value)
-                    };
-                    compare_values(*op, l, r) == Some(true)
-                }),
+            Check::Terms(tests) => tests.hold(|v| b[v].and_then(|id| self.lookup_key(id, false))),
         }
     }
 
@@ -850,19 +832,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if let Some((v, ids)) = self.equal_ids(conjunct, layout) {
             return Check::Is(v, IdSet::new(&ids));
         }
-        if let Expr::Compare(op, a, b) = conjunct {
-            for (var, value, value_first) in [(a, b, false), (b, a, true)] {
-                if let (Some(var), Expr::Const(t)) = (term_slot(var, layout), value.as_ref()) {
-                    return Check::Compare {
-                        var,
-                        op: *op,
-                        value: Value::from_term(t),
-                        value_first,
-                    };
-                }
-            }
+        match self.term_tests(conjunct, layout) {
+            Some(tests) => Check::Terms(tests),
+            None => Check::General,
         }
-        Check::General
     }
 
     /// The slot of the one variable of `e` and the ids of the terms that make
@@ -1355,15 +1328,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.retain_rest(&mut rows, &bf, layout);
         rows
     }
-}
-
-/// The slot of the variable `e` is, if it holds entity and literal ids.
-fn term_slot(e: &Expr, layout: &VarLayout) -> Option<usize> {
-    match e {
-        Expr::Var(name) => layout.index.get(name).copied(),
-        _ => None,
-    }
-    .filter(|&v| !layout.is_pred[v])
 }
 
 /// `bound` for the BGP `bf` is over: what `bf` leaves for the complete

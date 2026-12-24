@@ -1,0 +1,322 @@
+//! Tests of one variable that are decided on the dictionary's string of the
+//! term it is bound to: comparisons with a constant, and the text functions
+//! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX` with constants.
+//!
+//! The evaluator reads a term as a [`Value`] with a text of its own, looks
+//! functions up by name, and reads the constants again for each solution. A
+//! FILTER over a whole predicate spends nearly all its time there and little
+//! on what was asked. Here the constants are read once, and the text is the
+//! slice of the dictionary key that holds it.
+//!
+//! # Same answers
+//!
+//! A test holds exactly when the evaluator finds the expression true: false
+//! and an error are the same here, so it stands for a FILTER conjunct, or an
+//! operand of the `&&` and `||` a conjunct is made of, and never for the
+//! operand of a `!`.
+//!
+//! What a text function sees of a term is
+//!
+//! * for `?v` a string literal's text, with or without a language tag or
+//!   `xsd:string`: an IRI, a blank node, a number or another typed literal is
+//!   an error (`string_literal`);
+//! * for `STR(?v)` the term's own lexical form, of any term;
+//! * under `LCASE` and `UCASE` that text in the other case: of ASCII text
+//!   folded in a buffer that is kept, of other text as the evaluator does it
+//!   (a letter may have another length then).
+//!
+//! A key whose text is written with an escape does not hold it as a slice: the
+//! term is parsed. The needle, the pattern and its flags are simple literals
+//! (or `xsd:string`, the same); a pattern or flags that are invalid, and a
+//! needle with a language tag, are left to the evaluator. A constant is any
+//! expression without variables that is no error.
+
+use std::cell::{Cell, RefCell};
+use std::ops::Deref;
+use std::rc::Rc;
+
+use memchr::memmem::Finder;
+
+use super::*;
+use crate::model::term::KeyParts;
+use crate::query::xpath_regex::Compiled;
+
+/// Tests of the terms that variables are bound to, each of another variable:
+/// what a FILTER conjunct is, being true exactly when one of them holds.
+pub(super) struct TermTests {
+    /// By the slot of the variable.
+    tests: Vec<(usize, TermTest)>,
+    /// How often they were asked; added to [`EvalStats::term_checks`] at the
+    /// end.
+    asked: Cell<u64>,
+    stats: Rc<Cell<EvalStats>>,
+}
+
+impl TermTests {
+    /// Whether one of them holds on a solution, `key` giving the dictionary key
+    /// of the term it binds a slot to.
+    #[inline]
+    pub(super) fn hold<K: Deref<Target = str>>(&self, key: impl Fn(usize) -> Option<K>) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        let mut tests = self.tests.iter();
+        tests.any(|(v, test)| key(*v).is_some_and(|key| test.holds(&key)))
+    }
+}
+
+impl Drop for TermTests {
+    fn drop(&mut self) {
+        let mut stats = self.stats.get();
+        stats.term_checks += self.asked.get();
+        self.stats.set(stats);
+    }
+}
+
+/// A test of a term by its dictionary key (see the [module docs](self)).
+enum TermTest {
+    /// `term op value`, or `value op term`.
+    Compare {
+        op: CompareOp,
+        value: Value,
+        value_first: bool,
+    },
+    Text(TextTest),
+    /// One of them holds (`||`).
+    Any(Vec<TermTest>),
+    /// All of them hold (`&&`).
+    All(Vec<TermTest>),
+}
+
+impl TermTest {
+    /// Whether the test holds for the term of the dictionary key `key`.
+    fn holds(&self, key: &str) -> bool {
+        match self {
+            TermTest::Compare {
+                op,
+                value,
+                value_first,
+            } => Value::from_dict_key(key).is_some_and(|x| {
+                let (l, r) = if *value_first {
+                    (value, &x)
+                } else {
+                    (&x, value)
+                };
+                compare_values(*op, l, r) == Some(true)
+            }),
+            TermTest::Text(test) => test.holds(key),
+            TermTest::Any(tests) => tests.iter().any(|t| t.holds(key)),
+            TermTest::All(tests) => tests.iter().all(|t| t.holds(key)),
+        }
+    }
+}
+
+/// A text function of a term with constants.
+struct TextTest {
+    /// The text is `STR`'s: the lexical form of any term.
+    lexical: bool,
+    fold: Option<Case>,
+    look: Look,
+    /// ASCII text in the case of `fold`.
+    folded: RefCell<String>,
+}
+
+/// The case `LCASE` or `UCASE` gives a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Lower,
+    Upper,
+}
+
+/// What is looked for in a text.
+enum Look {
+    Contains(Finder<'static>),
+    Starts(String),
+    Ends(String),
+    Matches(Rc<Compiled>),
+}
+
+impl Look {
+    fn found_in(&self, text: &str) -> bool {
+        match self {
+            Look::Contains(needle) => needle.find(text.as_bytes()).is_some(),
+            Look::Starts(needle) => text.starts_with(needle),
+            Look::Ends(needle) => text.ends_with(needle),
+            Look::Matches(pattern) => pattern.re.is_match(text),
+        }
+    }
+}
+
+impl TextTest {
+    fn holds(&self, key: &str) -> bool {
+        match KeyParts::of(key) {
+            Some(KeyParts::Literal {
+                value, datatype, ..
+            }) => {
+                let string = datatype.is_none_or(|dt| dt == xsd::STRING);
+                (string || self.lexical) && self.text_holds(value)
+            }
+            Some(KeyParts::Iri(text) | KeyParts::Blank(text)) => {
+                self.lexical && self.text_holds(text)
+            }
+            None if self.lexical => key_term(key).is_some_and(|t| match t {
+                Term::Literal { value, .. } => self.text_holds(&value),
+                Term::Iri(text) | Term::Blank(text) => self.text_holds(&text),
+            }),
+            None => matches!(
+                Value::from_dict_key(key),
+                Some(Value::Str { value, .. }) if self.text_holds(&value)
+            ),
+        }
+    }
+
+    fn text_holds(&self, text: &str) -> bool {
+        let Some(case) = self.fold else {
+            return self.look.found_in(text);
+        };
+        if !text.is_ascii() {
+            return self.look.found_in(&match case {
+                Case::Lower => text.to_lowercase(),
+                Case::Upper => text.to_uppercase(),
+            });
+        }
+        let mut folded = self.folded.borrow_mut();
+        folded.clear();
+        folded.push_str(text);
+        match case {
+            Case::Lower => folded.make_ascii_lowercase(),
+            Case::Upper => folded.make_ascii_uppercase(),
+        }
+        self.look.found_in(&folded)
+    }
+}
+
+impl<S: TripleSource> Evaluator<'_, S> {
+    /// The tests that `e`, a pushed FILTER conjunct over solutions of
+    /// `layout`, is; `None` when a part of it is none of this module's.
+    pub(super) fn term_tests(&self, e: &Expr, layout: &VarLayout) -> Option<TermTests> {
+        Some(TermTests {
+            tests: self.tests_of(e, layout)?,
+            asked: Cell::new(0),
+            stats: Rc::clone(&self.stats),
+        })
+    }
+
+    /// The tests, each of another variable, one of which holds when `e` does.
+    fn tests_of(&self, e: &Expr, layout: &VarLayout) -> Option<Vec<(usize, TermTest)>> {
+        let Expr::Or(a, b) = e else {
+            return Some(vec![self.term_test(e, layout)?]);
+        };
+        let mut tests = self.tests_of(a, layout)?;
+        for (v, test) in self.tests_of(b, layout)? {
+            match tests.iter_mut().find(|(w, _)| *w == v) {
+                Some((_, TermTest::Any(more))) => more.push(test),
+                Some((_, one)) => {
+                    let first = std::mem::replace(one, TermTest::Any(Vec::new()));
+                    *one = TermTest::Any(vec![first, test]);
+                }
+                None => tests.push((v, test)),
+            }
+        }
+        Some(tests)
+    }
+
+    /// The one variable that `e` tests, and the test.
+    fn term_test(&self, e: &Expr, layout: &VarLayout) -> Option<(usize, TermTest)> {
+        match e {
+            Expr::Compare(op, a, b) => {
+                let value_first = term_slot(a, layout).is_none();
+                let (var, value) = if value_first { (b, a) } else { (a, b) };
+                let var = term_slot(var, layout)?;
+                let test = TermTest::Compare {
+                    op: *op,
+                    value: self.constant(value, layout)?,
+                    value_first,
+                };
+                Some((var, test))
+            }
+            Expr::Builtin(name, args) => self.text_test(name, args, layout),
+            Expr::And(a, b) => {
+                let (v, a) = self.term_test(a, layout)?;
+                let (w, b) = self.term_test(b, layout)?;
+                (v == w).then(|| (v, TermTest::All(vec![a, b])))
+            }
+            Expr::Or(..) => {
+                let mut tests = self.tests_of(e, layout)?;
+                tests.pop().filter(|_| tests.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// [`term_test`](Self::term_test) of the built-in `name`.
+    fn text_test(
+        &self,
+        name: &str,
+        args: &[Expr],
+        layout: &VarLayout,
+    ) -> Option<(usize, TermTest)> {
+        let (x, args) = args.split_first()?;
+        let (x, fold) = match x {
+            Expr::Builtin(f, x) if f == "LCASE" => (single(x)?, Some(Case::Lower)),
+            Expr::Builtin(f, x) if f == "UCASE" => (single(x)?, Some(Case::Upper)),
+            _ => (x, None),
+        };
+        let (x, lexical) = match x {
+            Expr::Builtin(f, x) if f == "STR" => (single(x)?, true),
+            _ => (x, false),
+        };
+        let var = term_slot(x, layout)?;
+        let text = |e: &Expr| simple_literal(self.constant(e, layout)?);
+        let look = match (name, args) {
+            ("CONTAINS", [needle]) => {
+                Look::Contains(Finder::new(text(needle)?.as_bytes()).into_owned())
+            }
+            ("STRSTARTS", [needle]) => Look::Starts(text(needle)?),
+            ("STRENDS", [needle]) => Look::Ends(text(needle)?),
+            ("REGEX", [pattern]) => Look::Matches(self.ctx.regex(&text(pattern)?, "")?),
+            ("REGEX", [pattern, flags]) => {
+                Look::Matches(self.ctx.regex(&text(pattern)?, &text(flags)?)?)
+            }
+            _ => return None,
+        };
+        let test = TextTest {
+            lexical,
+            fold,
+            look,
+            folded: RefCell::default(),
+        };
+        Some((var, TermTest::Text(test)))
+    }
+
+    /// The value `e`, part of a pushed conjunct, has whatever the solution: a
+    /// constant's, or that of an expression without variables, as `-5` or
+    /// `LCASE("Text")` (a pushed conjunct has no effects and no state). `None`
+    /// for any other, and for an error.
+    fn constant(&self, e: &Expr, layout: &VarLayout) -> Option<Value> {
+        if let Expr::Const(t) = e {
+            return Some(Value::from_term(t));
+        }
+        let mut constant = true;
+        each_expr_var(e, &mut |_| constant = false);
+        if !constant {
+            return None;
+        }
+        self.eval_value(e, &Binding::unbound(layout.len()), layout)
+    }
+}
+
+/// The one argument of a call.
+fn single(args: &[Expr]) -> Option<&Expr> {
+    match args {
+        [x] => Some(x),
+        _ => None,
+    }
+}
+
+/// The slot of the variable `e` is, if it holds entity and literal ids.
+pub(super) fn term_slot(e: &Expr, layout: &VarLayout) -> Option<usize> {
+    match e {
+        Expr::Var(name) => layout.index.get(name).copied(),
+        _ => None,
+    }
+    .filter(|&v| !layout.is_pred[v])
+}

@@ -287,6 +287,11 @@ mod filter_push;
 pub use filter_push::{filter_pushdown_on_this_thread, FilterPushdown, FilterPushdownGuard};
 use filter_push::{BgpFilter, Schedule};
 
+// Tests of a variable against constants, decided on the dictionary's string of
+// the term it is bound to. A child module for the same reason.
+#[path = "term_test.rs"]
+mod term_test;
+
 // Value sets: the values a pushed FILTER admits for a variable, found before
 // the BGP runs, cut the candidate sets its plan starts from. A child module so
 // it can drive the private BGP machinery.

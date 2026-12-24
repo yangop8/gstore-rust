@@ -364,6 +364,11 @@ pub struct EvalStats {
     /// What finding such values cost, whether or not they were used, in
     /// entries of a posting list (a lookup counts as 64).
     pub value_set_work: u64,
+    /// Checks of a FILTER conjunct (or an `||` of several) against constants
+    /// decided on the dictionary's string of a term, for a solution or for a
+    /// value a variable may have: comparisons, `CONTAINS`, `STRSTARTS`,
+    /// `STRENDS` and `REGEX`. The others were evaluated as expressions.
+    pub term_checks: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
