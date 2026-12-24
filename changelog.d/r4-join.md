@@ -22,16 +22,20 @@
   predicates.
 - **Scans of one predicate read its pair list as a slice** where the list is in
   memory, in place of one call to the store for each candidate subject or for
-  each pair. This is for scans that are read to their end: one that may stop
-  early (`LIMIT`, `ASK`, `EXISTS`) reads as before.
+  each pair. It also takes the place of the lists of candidate objects, if there
+  are more than one for 128 pairs and a bitmap tells them (not where they are
+  entities and literals, whose ids lie far apart). This is for scans that are
+  read to their end: one that may stop early (`LIMIT`, `ASK`, `EXISTS`) reads as
+  before.
 - **Join steps of the in-memory store take their rows' objects from the pair
   list** when there are 8 rows or more and the predicate has at most 512 pairs
   for each of them. Before, only the stores out of core did so. The rules of the
   on-disk store, of RocksDB and of shards are the same as before.
 - **The subjects of many FILTER values are found in one pass over the pair
   list**, in place of a count and a list for each value, where the list is in
-  memory and the pass costs less. A pass that comes past half of the predicate's
-  triples ends, and nothing is counted or read in its place.
+  memory and the pass costs less, with a bitmap for the values here, too. A pass
+  that comes past half of the predicate's triples, or past the limit that the
+  counted way has, ends, and nothing is counted or read in its place.
 - **Tests of ids against a candidate set use a bitmap** once enough of them were
   made (new private module `query::members`); a scan that is repeated for each
   row of the steps before it builds one, not one for each row. A bitmap takes
@@ -107,8 +111,13 @@ Synthetic data, 6 million triples, snapshot, ms:
   an `EXISTS` for each outer row 1 % more, a join step of random subjects, one of
   few rows and a short scan with `LIMIT` 2 to 3 % more, a count that Stream walks
   3 % more; on RocksDB a join step of few rows 5 % more.
+- Joins on a few thousand values that are entities and literals, and FILTERs that
+  keep such values or more than half of the triples, over a list of 600,000 pairs
+  in memory: as long as before (0.95 to 1.05 times).
 - 1,000 random queries on snapshot, Stream and Materialize, 600 of them also in a
   transaction: the same rows in the same order as the base in all 4,800 runs.
+  Another 7,700 in memory, on Stream and in Materialize mode, before, in and after
+  a transaction, some with value sets and step lists forced: the same in 49,000.
 
 ## Requests/Not yet
 
