@@ -4441,14 +4441,6 @@ mod tests {
         std::fs::remove_file(Pager::wal_path(path)).ok();
     }
 
-    /// Removes a test's store when dropped, also when the test fails.
-    struct Files(std::path::PathBuf);
-    impl Drop for Files {
-        fn drop(&mut self) {
-            cleanup(&self.0);
-        }
-    }
-
     /// xorshift64*: deterministic data for the equivalence tests.
     struct Rng(u64);
     impl Rng {
