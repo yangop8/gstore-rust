@@ -18,7 +18,10 @@
 - **`IN` and `NOT IN` over constants look the term up** instead of comparing it
   with each member of the list. Lists of strings and IRIs alone did so already
   for `IN`; lists of numbers, mixed lists and `NOT IN` went through the list for
-  every value and read each constant again.
+  every value and read each constant again. A long list is sorted for that once
+  some values have been compared with it (four times the root of its length), so
+  a pattern matched in many small named graphs does not sort it for each. Out of
+  core two to four numbers are compared as before.
 - **A text FILTER over a whole predicate reads the texts in the order of the
   dictionary.** Where the plan is about to test at least as many rows as a
   predicate has distinct objects, the objects are tested before, each once,
@@ -27,12 +30,16 @@
   one pass over the pages of the dictionary and a page for nearly each row. It is
   not done for a reader that may stop early (`LIMIT` without `ORDER BY`, `ASK`,
   `EXISTS`), for a variable the substring index has candidates for, where another
-  conjunct may drop rows before the text is tested, nor for a variable the plan
-  binds later than by its first look-up. For one bound by that look-up, 32 of the
-  objects are looked at first: most of them must have a row there. Stores over
-  shards list no objects, so nothing changes there. The set takes 4 bytes per
-  passing text, plus a bitmap or a hash set, while the query runs; at most 16 M
-  objects are listed.
+  conjunct may drop rows before the text is tested, where the list of the objects
+  costs more to make than the rows, nor for a variable the plan binds later than
+  by its first look-up. For one bound by that look-up, 32 of the objects are
+  looked at first: most of them must have a row there; and `ORDER BY` with `LIMIT`
+  by a variable of the first pattern tests the rows, because it soon drops most
+  of them. Out of core at most 262,144 texts that lie apart, fewer than four to
+  a page, go through the dictionary's cache, more or denser ones past it. Stores
+  over shards list no objects, so nothing changes there. The set takes 4 bytes
+  per passing text, plus a bitmap or a hash set, while the query runs; at most
+  16 M objects are listed.
 - **`ORDER BY` a text with `LIMIT` over a join no longer lists and sorts a whole
   predicate in vain.** The ranked enumeration for such queries can rank integers
   only, which it found out after it had listed the values of its first variable.
@@ -45,8 +52,9 @@
   evaluator, over IRIs, blank nodes, numbers, booleans, dates, language tags,
   escapes, empty texts and letters whose other case has another length; random
   conjunctions on every layout, both executors, inside a transaction and after
-  it, in named graphs), three tests in `tests/dt_value_sets_work.rs` and one in
-  `tests/dt_topk.rs` (work counters), and unit tests of the kinds of literals.
+  it, in named graphs; when a list is sorted, by a work counter), six tests in
+  `tests/dt_value_sets_work.rs` and one in `tests/dt_topk.rs` (work counters),
+  and unit tests of the kinds of literals.
 
 ## GAP_PLAN status line
 
@@ -95,12 +103,30 @@ queries are not part of the kit; they test all titles (about 1 M) or all names
   warm runs each: all answers right, and no query slower beyond the noise of the
   machine (instruction counts: q07, q11, q14 on the snapshot and q14, q17 on
   Stream within 0.4 %, x05 on Stream up to 0.9 % more). The branch's build for
-  these rounds and counts was the one before the last two guards of the third
-  point above; the final build answered the whole kit rightly on all four layouts.
+  these rounds and counts had not all guards of the third point above; the final
+  one answered the whole kit rightly on all four layouts (instruction counts:
+  q13, q17 and x09 on Stream within 0.4 %).
 - Kit queries in turn with five text queries on Stream, one run each in a round:
   no query slower; q14 81 -> 18 ms, q17 58 -> 26, q18 227 -> 110. A part of that
   is the load of the machine; the likely rest is that the text queries push fewer
   lists of the others out of the list cache (not checked by itself).
+- With the guards the review added (the cost of the object list, a top-k heap,
+  texts that lie apart, long lists, few numbers), two rounds of base and branch
+  in turn, five warm runs each, the better median of both; snapshot, Stream,
+  Materialize, RocksDB in ms: `REGEX` over titles 363 -> 80, 1020 -> 124,
+  356 -> 79, 449 -> 207; `CONTAINS(LCASE(..))` with `ORDER BY` title `LIMIT 10`
+  329 -> 100, 982 -> 223, 329 -> 102, 452 -> 267; ten years and `CONTAINS` of
+  the title 49 -> 40, 198 -> 112, 46 -> 39, 129 -> 117; `IN` with 3 numbers
+  79 -> 31, 61 -> 55, 72 -> 30, 109 -> 73; `ORDER BY` votes `LIMIT 10` with
+  `CONTAINS` of the title 33 -> 34, 69 -> 55, 33 -> 34, 72 -> 73. q02, q14 and
+  q18 answered rightly on all four and were no slower.
+- What these guards are for, on synthetic data (0.3 M subjects), warm, as a
+  multiple of the base's time without them and with them: a small predicate
+  and a text of one with 1.2 M triples, Stream 3.2 and 0.7; years sorted with
+  `LIMIT 10` and a test of the title, snapshot 3.1 and 1.0, Stream 3.3 and 0.9;
+  a predicate with one text in 45, Stream 1.2 to 1.5 and 0.3; `IN` over 2,000
+  numbers in 2,000 graphs of 20 triples 6.1 and 1.1; `||` of three numbers,
+  Stream 1.3 and 1.0.
 - Shapes made to lose: a semi-join before the text that leaves no row (snapshot
   124 / 136 -> 103 / 93 ms, Stream 328 -> 286, Materialize 76 -> 80, RocksDB
   573 / 581 -> 594 / 552); a test of the subject beside the text test (snapshot
@@ -113,7 +139,7 @@ queries are not part of the kit; they test all titles (about 1 M) or all names
   be asked first.
 - A variable that is bound after more than one look-up, or that sees fewer rows
   than its predicate has objects, is tested row by row. On Stream a row costs
-  roughly 25 times as much as an object tested in order (from the times above), so a set would pay from
-  far fewer rows there; that needs a price per store and an estimate of the rows
-  that get there.
+  roughly 25 times as much as an object tested in order (from the times above),
+  so a set would pay from far fewer rows there; that needs a price per store and
+  an estimate of the rows that get there.
 - `FILTER(!CONTAINS(...))` stays with the evaluator: its error is not false.
