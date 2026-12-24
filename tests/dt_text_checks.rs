@@ -1,6 +1,6 @@
 //! Data test: FILTER conjuncts over constants that are decided on the
 //! dictionary's string of a term (`src/query/term_test.rs`) — comparisons,
-//! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX`, also of `LCASE` and
+//! `IN`, `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX`, also of `LCASE` and
 //! `UCASE`, alone and under `||` and `&&` — hold exactly when the evaluator
 //! finds them true.
 //!
@@ -391,6 +391,71 @@ fn constants() -> Vec<String> {
     constants
 }
 
+/// The rows of `?o IN (list)` and of its negation. Lists of integers, strings
+/// and IRIs alone are looked up by id, not compiled into tests of a term.
+#[test]
+fn a_list_of_constants_is_a_look_up() {
+    let table = Table::new();
+    let constants = constants();
+    let mut rng = Rng(0x11_5701);
+    let check = |list: &[&str]| -> [usize; 2] {
+        let list = list.join(", ");
+        ["", "NOT "].map(|not| {
+            let test = format!("?o {not}IN ({list})");
+            let (rows, _) = table.check("?s :p ?o", &test);
+            table.check("?s :p ?o", &format!("({test} || ?o = 42)"));
+            table.check(
+                "?s :p ?o . ?s :q ?r",
+                &format!("({test} && ?o != 42 || ?r = 1)"),
+            );
+            rows
+        })
+    };
+    let mut found = [0; 2];
+    let mut note = |rows: [usize; 2]| {
+        for (n, rows) in found.iter_mut().zip(rows) {
+            *n += usize::from(rows > 0);
+        }
+    };
+    note(check(&[]));
+    for c in &constants {
+        note(check(&[c]));
+    }
+    for round in 0..120 {
+        let n = [2, 3, 9, 60][round % 4];
+        // Of one kind every other time: with another kind of literal in the
+        // list NOT IN is an error for each literal.
+        let kinds = ["xsd:integer", "xsd:d", "xsd:float", "alpha", ""];
+        let kind = rng.pick(&kinds);
+        let of_kind: Vec<&str> = constants
+            .iter()
+            .map(String::as_str)
+            .filter(|c| c.contains(kind))
+            .collect();
+        let list: Vec<&str> = (0..n).map(|_| rng.pick(&of_kind)).collect();
+        note(check(&list));
+    }
+    assert!(found[0] > 100 && found[1] > 100, "{found:?}");
+
+    // Compiled: also a list that is long, and one of integers next to each
+    // other (a float is as near to all of them).
+    let near: Vec<String> = (0..400).map(|i| (1_000_000_000 + i).to_string()).collect();
+    let near = near.join(", ");
+    for (test, compiled) in [
+        (format!("?o IN ({near})"), true),
+        (format!("?o NOT IN ({near})"), true),
+        ("?o IN (1, \"alpha\", :alpha)".to_owned(), true),
+        ("?o IN (1, ?s)".to_owned(), false),
+        ("?o IN (1, -1, 40 + 2)".to_owned(), true),
+        ("?o IN (1, 1 / 0)".to_owned(), false),
+        ("STR(?o) IN (\"1\", \"2\")".to_owned(), false),
+    ] {
+        let (rows, checks) = table.check("?s :p ?o", &test);
+        assert!(rows > 0, "{test}");
+        assert_eq!(checks > 0, compiled, "{test}");
+    }
+}
+
 /// A test of `v` that is compiled, or (sometimes) one that is not.
 fn random_test(rng: &mut Rng, v: &str, constants: &[String], compiled: &mut bool) -> String {
     let constant = |rng: &mut Rng| constants[rng.below(constants.len())].clone();
@@ -418,7 +483,6 @@ fn random_test(rng: &mut Rng, v: &str, constants: &[String], compiled: &mut bool
             }
         }
         9..=10 => {
-            *compiled = false;
             let not = rng.pick(&["", "NOT "]);
             format!("{v} {not}IN ({}, {})", constant(rng), constant(rng))
         }

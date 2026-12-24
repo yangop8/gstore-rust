@@ -1,6 +1,7 @@
 //! Tests of one variable that are decided on the dictionary's string of the
-//! term it is bound to: comparisons with a constant, and the text functions
-//! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX` with constants.
+//! term it is bound to: comparisons with a constant, `IN` over constants, and
+//! the text functions `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX` with
+//! constants.
 //!
 //! The evaluator reads a term as a [`Value`] with a text of its own, looks
 //! functions up by name, and reads the constants again for each solution. A
@@ -13,7 +14,7 @@
 //! A test holds exactly when the evaluator finds the expression true: false
 //! and an error are the same here, so it stands for a FILTER conjunct, or an
 //! operand of the `&&` and `||` a conjunct is made of, and never for the
-//! operand of a `!`.
+//! operand of a `!`. (`NOT IN` is a test of its own.)
 //!
 //! What a text function sees of a term is
 //!
@@ -39,6 +40,7 @@ use memchr::memmem::Finder;
 
 use super::*;
 use crate::model::term::KeyParts;
+use crate::query::value::{datetime_instant, LiteralKind};
 use crate::query::xpath_regex::Compiled;
 
 /// Tests of the terms that variables are bound to, each of another variable:
@@ -80,6 +82,7 @@ enum TermTest {
         value_first: bool,
     },
     Text(TextTest),
+    Members(Members),
     /// One of them holds (`||`).
     Any(Vec<TermTest>),
     /// All of them hold (`&&`).
@@ -103,6 +106,7 @@ impl TermTest {
                 compare_values(*op, l, r) == Some(true)
             }),
             TermTest::Text(test) => test.holds(key),
+            TermTest::Members(list) => list.holds(key),
             TermTest::Any(tests) => tests.iter().any(|t| t.holds(key)),
             TermTest::All(tests) => tests.iter().all(|t| t.holds(key)),
         }
@@ -189,6 +193,123 @@ impl TextTest {
     }
 }
 
+/// `term IN (…)`, or `term NOT IN (…)`, of constants: a look-up in place of a
+/// pass over the list, which may hold thousands of them.
+///
+/// `IN` holds when `=` ([`Value::sparql_eq`]) does for one of the constants.
+/// `NOT IN` holds when it is false for all of them, none a type error.
+struct Members {
+    negated: bool,
+    /// The dictionary keys of the terms the other constants are equal to: all
+    /// but numbers, booleans and instants are equal to a term or two.
+    terms: HashSet<String>,
+    /// The integers, ascending, and the other numbers, ascending by how they
+    /// [appear](apparent). Each with that.
+    integers: Vec<(f64, Value)>,
+    numbers: Vec<(f64, Value)>,
+    /// The instants of the `xsd:dateTime`s and `xsd:date`s, ascending.
+    instants: Vec<f64>,
+    /// Whether `false`, and `true`, is a constant.
+    booleans: [bool; 2],
+    /// The kinds of literals among the constants, each once.
+    kinds: Vec<LiteralKind>,
+}
+
+impl Members {
+    fn new(constants: Vec<Value>, negated: bool) -> Members {
+        let mut list = Members {
+            negated,
+            terms: HashSet::new(),
+            integers: Vec::new(),
+            numbers: Vec::new(),
+            instants: Vec::new(),
+            booleans: [false; 2],
+            kinds: Vec::new(),
+        };
+        for c in constants {
+            if let Some(kind) = c.literal_kind() {
+                if !list.kinds.contains(&kind) {
+                    list.kinds.push(kind);
+                }
+            }
+            if let Some(terms) = c.equal_terms() {
+                list.terms.extend(terms.iter().map(Term::dict_key));
+            } else if let Value::Bool(b) = c {
+                list.booleans[usize::from(b)] = true;
+            } else if let Some(at) = datetime_instant(&c) {
+                list.instants.push(at);
+            } else if let Some(x) = c.as_f64().filter(|x| !x.is_nan()) {
+                match c.as_i128() {
+                    Some(_) => list.integers.push((apparent(x), c)),
+                    None => list.numbers.push((apparent(x), c)),
+                }
+            }
+        }
+        list.integers.sort_by_key(|(_, c)| c.as_i128());
+        list.numbers.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        list.instants.sort_by(f64::total_cmp);
+        list
+    }
+
+    /// Whether the expression is true for the term of the dictionary key `key`.
+    fn holds(&self, key: &str) -> bool {
+        if !self.terms.is_empty() && self.terms.contains(key) {
+            return !self.negated;
+        }
+        let Some(x) = Value::from_dict_key(key) else {
+            return false;
+        };
+        if self.has_value(&x) {
+            return !self.negated;
+        }
+        self.negated
+            && x.literal_kind().is_none_or(|kind| {
+                let mut kinds = self.kinds.iter();
+                kinds.all(|&k| k == kind && k != LiteralKind::Other)
+            })
+    }
+
+    /// Whether `x` is equal to a number, a boolean or an instant of the list.
+    fn has_value(&self, x: &Value) -> bool {
+        if let Value::Bool(b) = x {
+            return self.booleans[usize::from(*b)];
+        }
+        let Some(near) = x.as_f64().map(apparent) else {
+            return datetime_instant(x).is_some_and(|at| {
+                let i = self.instants.partition_point(|&t| t < at);
+                self.instants.get(i) == Some(&at)
+            });
+        };
+        let among = |list: &[(f64, Value)]| {
+            let off = near.abs() * NEAR + f64::from(f32::MIN_POSITIVE);
+            let from = list.partition_point(|&(c, _)| c < near - off);
+            let mut close = list[from..].iter().take_while(|&&(c, _)| c <= near + off);
+            close.any(|(_, c)| x.sparql_eq(c) == Some(true))
+        };
+        let exact = x.as_i128();
+        let equal = if exact.is_some() {
+            let at = self.integers.partition_point(|(_, c)| c.as_i128() < exact);
+            let next = self.integers.get(at);
+            next.is_some_and(|(_, c)| c.as_i128() == exact)
+        } else {
+            among(&self.integers)
+        };
+        equal || among(&self.numbers)
+    }
+}
+
+/// How far apart two equal numbers may [appear](apparent), relative to them:
+/// `=` compares a float with a number of another type at single precision,
+/// which is some 1.2e-7 of it.
+const NEAR: f64 = 1e-6;
+
+/// Where a number is sought in a list. Numbers `=` finds equal appear within
+/// [`NEAR`] of each other, or next to zero: none beyond the largest float,
+/// because it may be equal to an infinite one.
+fn apparent(x: f64) -> f64 {
+    x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX))
+}
+
 impl<S: TripleSource> Evaluator<'_, S> {
     /// The tests that `e`, a pushed FILTER conjunct over solutions of
     /// `layout`, is; `None` when a part of it is none of this module's.
@@ -234,6 +355,16 @@ impl<S: TripleSource> Evaluator<'_, S> {
                 Some((var, test))
             }
             Expr::Builtin(name, args) => self.text_test(name, args, layout),
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } => {
+                let var = term_slot(expr, layout)?;
+                let list = list.iter().map(|e| self.constant(e, layout));
+                let list = Members::new(list.collect::<Option<Vec<Value>>>()?, *negated);
+                Some((var, TermTest::Members(list)))
+            }
             Expr::And(a, b) => {
                 let (v, a) = self.term_test(a, layout)?;
                 let (w, b) = self.term_test(b, layout)?;

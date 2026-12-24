@@ -70,7 +70,8 @@
 //! is *compiled* (`Check`) once it has been evaluated a few times: its
 //! operands are not looked up and parsed again for each solution. An equality
 //! only terms known beforehand can satisfy (`= "x"`, `= <iri>`, `sameTerm`,
-//! `IN` over such) compares ids and reads no string at all; a comparison and
+//! `IN` over such) compares ids and reads no string at all; a comparison, `IN`
+//! and `NOT IN` over any constants (looked up, however many they are), and
 //! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX`, alone or under `||`, are
 //! decided on the dictionary's string, without building a term (module
 //! `term_test`). The verdict is that of the expression in every case.

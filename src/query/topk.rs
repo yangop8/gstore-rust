@@ -366,7 +366,7 @@ pub struct EvalStats {
     pub value_set_work: u64,
     /// Checks of a FILTER conjunct (or an `||` of several) against constants
     /// decided on the dictionary's string of a term, for a solution or for a
-    /// value a variable may have: comparisons, `CONTAINS`, `STRSTARTS`,
+    /// value a variable may have: comparisons, `IN`, `CONTAINS`, `STRSTARTS`,
     /// `STRENDS` and `REGEX`. The others were evaluated as expressions.
     pub term_checks: u64,
 }
