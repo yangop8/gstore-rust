@@ -7,10 +7,10 @@
 //! * **Reported reads.** Every [`TripleSource`] read goes through the
 //!   fallible `DiskStore::try_*` methods; a read error is reported with
 //!   [`note_read_error`] (contract C2) — the statement running in the
-//!   current [`ReadScope`] fails — and the read answers empty. The counts,
-//!   `distinct_*` and `has_*` methods use the store's exact prefix counts;
-//!   `has_*` answer `true` on an error. The same reporting reader is available
-//!   on its own as [`DiskSource`].
+//!   current [`ReadScope`](crate::store::read_scope::ReadScope) fails — and
+//!   the read answers empty. The counts, `distinct_*` and `has_*` methods use
+//!   the store's exact prefix counts; `has_*` answer `true` on an error. The
+//!   same reporting reader is available on its own as [`DiskSource`].
 //! * **A transaction overlay.** Between [`begin`](DiskTriples::begin) and
 //!   [`commit`](DiskTriples::commit) every triple write lands in an exact
 //!   [`Overlay`] and **no triple reaches the pager**: reads see the
