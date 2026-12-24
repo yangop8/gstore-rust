@@ -17,11 +17,11 @@
 //! is never more than what the queries cost without them.
 //!
 //! A write that changes the predicate's values takes the order away. If it had
-//! not saved its price by then, the next one has to be paid for twice over,
-//! the one after that four times, and so on ([`Account::raised`]): where a
-//! write comes before every query, nearly nothing is spent on orders. The
-//! accounts themselves outlive the writes; they decide what is worth making,
-//! never what is true.
+//! not saved its price by then, the next one has to be paid for four times
+//! over, the one after that sixteen times, and so on ([`Account::raised`]):
+//! where a write comes before every query, little is spent on orders, and ever
+//! less. The accounts themselves outlive the writes; they decide what is worth
+//! making, never what is true.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -75,8 +75,8 @@ const KEPT_ORDERS_BYTES: usize = 16 << 20;
 /// The most predicates with an account.
 const MOST_ACCOUNTS: usize = 1024;
 
-/// How often the price may double ([`Account::raised`]).
-const MOST_RAISED: u32 = 16;
+/// How often the price may be raised ([`Account::raised`]).
+const MOST_RAISED: u32 = 8;
 
 /// The orders a store keeps for its queries, and the accounts of its
 /// predicates (see the [module docs](self)). A store that is told of every
@@ -109,7 +109,7 @@ struct Kept {
 struct Account {
     /// What they paid since an order was last made, or tried.
     rent: u64,
-    /// How often the price is doubled: once more for each order that was gone
+    /// How often the price is multiplied by four: once more for each order that was gone
     /// before it had saved its price, or that could not be made.
     raised: u32,
     order: Option<Arc<ValueOrder>>,
@@ -294,7 +294,7 @@ impl<'s> KeptOrder<'s> {
             return false;
         }
         let account = kept.account(self.pred);
-        let due = price.saturating_mul(1 << account.raised);
+        let due = price.saturating_mul(1 << (2 * account.raised));
         if account.order.is_some() || account.rent < due.max(1) {
             return false;
         }
@@ -419,7 +419,7 @@ mod tests {
 
     /// Where the values change before each query, or each few of them, the
     /// orders cost less and less: each that was gone before it had saved its
-    /// price doubles that of the next. One that has saved its price does not.
+    /// price makes the next four times as dear. One that has saved it does not.
     #[test]
     fn an_order_that_does_not_last_gets_dearer() {
         let mut orders = ValueOrders::default();
@@ -430,8 +430,8 @@ mod tests {
             }
             orders.forget(1);
         }
-        // (After 2, 4, 8, … queries that paid.)
-        assert_eq!(made, [2, 7, 16, 33, 66, 131, 260]);
+        // (After 2, 8, 32, … queries that paid.)
+        assert_eq!(made, [2, 11, 44, 173]);
         // The same store told of an epoch, which moves with every write.
         let orders = ValueOrders::default();
         let makes = |epoch: &u64| ask(&orders, *epoch, 1, (10, 20)) == 'm';
@@ -461,7 +461,7 @@ mod tests {
                 kept.pay(10);
             }
         }
-        assert_eq!(tried, [2, 7, 16, 33, 66]);
+        assert_eq!(tried, [2, 11, 44]);
     }
 
     /// The orders stay within their bound. One takes the place only of those

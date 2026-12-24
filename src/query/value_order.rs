@@ -20,8 +20,9 @@
 //! # What it takes
 //!
 //! Twelve bytes a value and [`BATCH_BYTES`], at most [`MOST_BYTES`] together:
-//! more values are not ordered. (The list of the ids is taken apart while the
-//! records are made, and these while the finished list is.) Every value is
+//! more values are not ordered. (The list of the ids, four bytes a value, is
+//! taken apart while the records are made, and these while the finished list
+//! is: address space is reserved for both, but not in use.) Every value is
 //! read once, most of those that tie in their first bytes once or twice more;
 //! where that is not enough — texts that differ late, over and over — it is
 //! given up after [`MOST_READS`] times the values. The query's cancel flag is
