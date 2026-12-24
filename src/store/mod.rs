@@ -28,6 +28,7 @@ use crate::signature::Signature;
 mod backend;
 pub(crate) mod group_counts;
 pub(crate) mod list_account;
+pub(crate) mod list_cache;
 pub mod overlay;
 pub mod read_scope;
 
@@ -35,6 +36,8 @@ pub use backend::Backend;
 #[doc(hidden)]
 pub use group_counts::keep_group_counts_from;
 pub use group_counts::{GroupCounts, GroupSide, SizeClass};
+#[doc(hidden)]
+pub use list_cache::KeptListCounts;
 pub use overlay::{Overlay, OverlayChanges, OverlayView};
 
 use group_counts::KeptGroups;

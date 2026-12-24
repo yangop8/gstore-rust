@@ -65,7 +65,6 @@ pub mod disk_triples;
 pub mod format;
 pub mod isarray;
 pub mod ivarray;
-mod list_cache;
 pub mod overflow;
 pub mod pager;
 mod pos_order;

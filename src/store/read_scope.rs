@@ -177,17 +177,23 @@ pub fn in_scope() -> bool {
 /// error, answer `true` — never "absent" when in doubt — and report the error
 /// again to the enclosing scope, so the statement still fails.
 pub(crate) fn true_on_read_error(f: impl FnOnce() -> bool) -> bool {
+    let (answer, failed) = noting_failure(f);
+    answer || failed
+}
+
+/// Run `f` in a scope of its own, and say whether a read error was recorded in
+/// it: what it made of the store is not to be kept then. The error is reported
+/// again to the enclosing scope, so the statement still fails.
+pub(crate) fn noting_failure<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let scope = ReadScope::enter();
-    let answer = f();
+    let made = f();
     let error = scope.take_error();
     drop(scope);
-    match error {
-        Some(e) => {
-            note_read_error(e);
-            true
-        }
-        None => answer,
+    let failed = error.is_some();
+    if let Some(e) = error {
+        note_read_error(e);
     }
+    (made, failed)
 }
 
 #[cfg(test)]
@@ -227,5 +233,8 @@ mod tests {
             false
         }));
         assert_eq!(scope.take_error().as_deref(), Some("disk"));
+        assert_eq!(noting_failure(|| 1), (1, false));
+        assert_eq!(noting_failure(|| note_read_error("again")), ((), true));
+        assert_eq!(scope.take_error().as_deref(), Some("again"));
     }
 }
