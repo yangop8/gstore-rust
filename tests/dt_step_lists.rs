@@ -378,8 +378,8 @@ fn pair_lists_give_the_rows_of_the_look_ups_on_every_layout() {
 }
 
 /// Named graphs are held in memory whatever the layout of the database, also
-/// where its dictionary is on disk: their steps read a list only for rows that
-/// ascend by subject.
+/// where its dictionary is on disk: their steps read a list for as many rows as
+/// those of a store in memory do, in whatever order these are.
 #[test]
 fn steps_in_a_named_graph_are_those_of_a_store_in_memory() {
     let mut rng = Rng(0x6e61_6d65);
@@ -396,13 +396,7 @@ fn steps_in_a_named_graph_are_those_of_a_store_in_memory() {
     let [own_next, named_next] = of("?i :note ?n ; :next ?j . ?j :title ?t");
     for &layout in LAYOUTS {
         let db = open_layout(layout, &data, scratch.path());
-        let on_disk = matches!(layout, "stream" | "rocksdb");
-        for (q, listed) in [
-            (&own, 1),
-            (&named, 1),
-            (&own_next, 1 + u64::from(on_disk)),
-            (&named_next, 1),
-        ] {
+        for (q, listed) in [(&own, 1), (&named, 1), (&own_next, 2), (&named_next, 2)] {
             let (want, _) = run(&db, db.backend(), q, StepLists::Off, false);
             match &want {
                 Ok(QueryResult::Select(rs)) => assert!(rs.rows.len() > 8, "{layout}: {q}"),

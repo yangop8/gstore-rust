@@ -27,10 +27,11 @@
 //!   comparisons.
 //! * It is 0 otherwise: the store is in memory, as every named graph is. A
 //!   look-up is a search there, too, in an index smaller than the list, so the
-//!   list is used from [`MIN_ROWS`] rows on where the next one's subject is
-//!   close by: the rows ascend by subject, and the list has no more than
-//!   [`IN_REACH`] pairs for each of them. (Rows in any other order take a
-//!   search of the whole list each, which is no faster than a look-up.)
+//!   list is used from [`MIN_ROWS`] rows on that are not few for it: it has no
+//!   more than [`IN_REACH`] pairs for each of them. (Rows that ascend by
+//!   subject find the next one close by. Rows in any other order take a search
+//!   of the whole list each, which starts with the same pairs every time and
+//!   makes no call to the store.)
 //! * There is none: the triples lie on shards, and a list is gathered from all
 //!   of them. So is the answer to each look-up, over the network a request to
 //!   every shard for each row anew. From [`MANY_ROWS`] rows on the length of
@@ -72,8 +73,9 @@ pub(super) const MIN_ROWS: usize = 8;
 
 /// How many pairs of a list in memory may lie between a subject and the next
 /// one, on average, for going on to that one to be faster than looking it up.
-/// (Measured: at 130 to 850 it was as fast or faster, at 2,000 a seventh
-/// slower.)
+/// (Measured with ascending subjects: at 130 to 850 it was as fast or faster,
+/// at 2,000 a seventh slower. In no order it was faster by a quarter to a third
+/// up to about 100, and on one of two stores no faster at more than 2,000.)
 pub(super) const IN_REACH: usize = 512;
 
 /// What looking up the subject after the last one costs, in the unit of
@@ -437,23 +439,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             Some(0) if self.store.by_object(p).is_some() => return Some(p),
             Some(0) => {
                 let in_reach = self.store.pred_card(p) <= rows.len().saturating_mul(IN_REACH);
-                return (in_reach && self.ascend(rows, *s)).then_some(p);
+                return in_reach.then_some(p);
             }
             Some(cost) => cost,
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
         (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)
-    }
-
-    /// Whether column `s` of `rows` ascends. (Once the query is cancelled the
-    /// answer does not matter: either way of making the step sees it.)
-    fn ascend(&self, rows: &[Binding], s: usize) -> bool {
-        let mut last = None;
-        rows.iter().enumerate().all(|(i, row)| {
-            let before = std::mem::replace(&mut last, row[s]);
-            before <= row[s] && !(i % POLL == POLL - 1 && self.cancelled())
-        })
     }
 
     /// About what looking up the subjects of `rows`, in column `s`, costs in
