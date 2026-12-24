@@ -433,6 +433,38 @@ fn the_best_values_are_enough_once_they_are_in_order() {
     assert_eq!(data.both(named).0.best_first_runs, 1);
 }
 
+/// An order lasts until its values change. One that has saved its price by
+/// then, the values looked at included, is made again after as few queries as
+/// the first; one that has not is not. So there are few where the values
+/// change before each query, and the same one all along where others do.
+#[test]
+fn orders_are_made_as_often_as_they_pay() {
+    let top = "SELECT * WHERE { ?x :val ?v ; :name ?n } ORDER BY DESC(?v) LIMIT 10";
+    // 60 queries, and before every so many of them a new best value of `:val`
+    // or of another predicate.
+    let made = |every: usize, pred: &str| {
+        let mut data = items(20_000);
+        let mut made = 0;
+        for asked in 0..60 {
+            if asked % every == 0 {
+                let pred = data.dict.intern_predicate(&iri(pred).dict_key());
+                let value = data.dict.intern_term(&int(30_000 + asked as i64));
+                let item = data.dict.intern_term(&iri(&format!("x{asked}")));
+                data.store.insert(IdTriple::new(item, pred, value));
+            }
+            let (rows, work) = data.run(top, BestFirst::Auto);
+            if asked % 7 == 0 {
+                assert_eq!(rows, data.full(top), "{asked}");
+            }
+            made += work.value_orders_made;
+        }
+        made
+    };
+    assert_eq!(made(10, "val"), 6);
+    assert_eq!(made(1, "other"), 1);
+    assert_eq!(made(1, "val"), 3);
+}
+
 /// Pages by key begin at the key, however far down it is: no subject is
 /// fetched for a value that does not pass, and only a few values are looked
 /// at that do not.
