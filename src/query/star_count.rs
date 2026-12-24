@@ -800,7 +800,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             agree = if next == from { agree + 1 } else { 1 };
             from = next;
-            at = (at + 1) % walks.len();
+            // (Not a remainder, which takes as long as the rest of the step.)
+            at = if at + 1 < walks.len() { at + 1 } else { 0 };
             if agree < walks.len() {
                 continue;
             }

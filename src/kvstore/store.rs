@@ -413,7 +413,7 @@ fn malformed(what: &str) -> GStoreError {
 
 /// The big-endian `u32` at byte `i` of a key whose length was checked.
 #[inline]
-pub(super) fn id_at(k: &[u8], i: usize) -> u32 {
+fn id_at(k: &[u8], i: usize) -> u32 {
     u32::from_be_bytes([k[i], k[i + 1], k[i + 2], k[i + 3]])
 }
 

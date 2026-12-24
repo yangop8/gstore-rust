@@ -716,28 +716,31 @@ impl LeafCursor {
 
     /// Hand the next keys of the current leaf, or of the next one when none is
     /// left in it, to `f`: at most `most` of them. How many it was; 0 at the
-    /// end of the tree. (For a reader of many keys: a leaf is checked once,
-    /// not at each of its keys.)
-    pub(super) fn keys_of_leaf(
+    /// end of the tree. (For a reader of many keys of one length, `K`, without
+    /// values: a leaf is checked once, not at each of its keys, and what the
+    /// entries of the usual leaf take is known to the compiler.)
+    pub(super) fn keys_of_leaf<const K: usize>(
         &mut self,
         pager: &Pager,
         most: usize,
-        mut f: impl FnMut(&[u8]) -> Result<()>,
+        mut f: impl FnMut(&[u8; K]),
     ) -> Result<usize> {
+        let sized =
+            |key: &[u8]| <[u8; K]>::try_from(key).map_err(|_| corrupt("a key of the wrong length"));
         let Some((key, _)) = self.next_entry(pager)? else {
             return Ok(0);
         };
-        f(key)?;
+        f(&sized(key)?);
         let more = self.left.min(most.saturating_sub(1));
-        if let (Some(page), Layout::Uniform { stride, klen, vlen }) =
-            (self.page.as_deref(), self.layout)
-        {
+        let stride = 2 + K + 2;
+        let usual = |layout| matches!(layout, Layout::Uniform { klen, vlen: 0, .. } if klen == K);
+        if let Some(page) = self.page.as_deref().filter(|_| usual(self.layout)) {
             let entries = &page[self.off..self.off + more * stride];
             for entry in entries.chunks_exact(stride) {
-                if u16_in(entry, 0) != klen || u16_in(entry, 2 + klen) != vlen {
+                if u16_in(entry, 0) != K || u16_in(entry, 2 + K) != 0 {
                     return Err(corrupt("entry size differs from its node's layout"));
                 }
-                f(&entry[2..2 + klen])?;
+                f(&sized(&entry[2..2 + K])?);
             }
             self.off += more * stride;
             self.left -= more;
@@ -746,7 +749,7 @@ impl LeafCursor {
                 let (key, _) = self
                     .next_entry(pager)?
                     .ok_or_else(|| corrupt("entry count"))?;
-                f(key)?;
+                f(&sized(key)?);
             }
         }
         Ok(1 + more)
@@ -2476,19 +2479,57 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Removes a tree's files, also when an assertion fails.
+    struct Rm(std::path::PathBuf);
+    impl Drop for Rm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let mut wal = self.0.clone().into_os_string();
+            wal.push(".wal");
+            let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
+        }
+    }
+
+    /// The keys a leaf at a time are those of the scan, whatever else the leaves
+    /// hold; a key of another length is an error.
+    #[test]
+    fn keys_of_leaf_hands_out_every_key_of_the_length() {
+        let path = tmp(&format!("keys_of_leaf_{}", std::process::id()));
+        let _rm = Rm(path.clone());
+        let mut pg = Pager::open(&path, 64).unwrap();
+        // Without values, with values of one length, and of several.
+        for (root, value) in [|_: usize| 0, |_| 3, |i| i % 5].into_iter().enumerate() {
+            let t = BTree::new(root);
+            let keys: Vec<[u8; 12]> = (0..2000u32)
+                .map(|i| {
+                    let mut k = [0; 12];
+                    k[8..].copy_from_slice(&be32(i));
+                    k
+                })
+                .collect();
+            for (i, k) in keys.iter().enumerate() {
+                t.insert(&mut pg, k, &[7; 8][..value(i)]).unwrap();
+            }
+            let mut cursor = t.cursor_ge(&pg, &keys[5]).unwrap();
+            let mut got = Vec::new();
+            for most in [1, 2, 1024].into_iter().cycle() {
+                let before = got.len();
+                let n = cursor.keys_of_leaf(&pg, most, |k: &[u8; 12]| got.push(*k));
+                assert_eq!(n.unwrap(), got.len() - before);
+                assert!(got.len() - before <= most);
+                if got.len() == before {
+                    break;
+                }
+            }
+            assert_eq!(got, keys[5..]);
+            let mut cursor = t.cursor_ge(&pg, &keys[5]).unwrap();
+            assert!(cursor.keys_of_leaf(&pg, 9, |_: &[u8; 8]| ()).is_err());
+        }
+    }
+
     #[test]
     fn seek_in_leaf_lands_where_a_fresh_cursor_would() {
         let path = tmp(&format!("seek_in_leaf_{}", std::process::id()));
-        // Removed also when an assertion fails.
-        struct Rm(std::path::PathBuf);
-        impl Drop for Rm {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-                let mut wal = self.0.clone().into_os_string();
-                wal.push(".wal");
-                let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
-            }
-        }
         let _rm = Rm(path.clone());
         let mut pg = Pager::open(&path, 64).unwrap();
         let t = BTree::with_fixed_shape(0, 12, 0);
