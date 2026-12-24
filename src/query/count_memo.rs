@@ -242,6 +242,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.inner.with_so_by_p(pred, f)
     }
+    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        self.inner.with_so_by_p_for_lookups(pred, f)
+    }
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         self.inner.pair_list_cost(pred)
     }
@@ -385,6 +388,9 @@ mod tests {
         fn with_so_by_p(&self, _: u32, f: &mut PairListVisitor<'_>) {
             f(&[(7, 7)])
         }
+        fn with_so_by_p_for_lookups(&self, _: u32, f: &mut PairListVisitor<'_>) {
+            f(&[(7, 8)])
+        }
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
@@ -449,7 +455,8 @@ mod tests {
             assert_eq!(wrapper.distinct_stat_probes(DistinctStat::Subjects), 71);
             let mut lent = Vec::new();
             wrapper.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
-            assert_eq!(lent, [[(7, 7)]]);
+            wrapper.with_so_by_p_for_lookups(3, &mut |l| lent.push(l.to_vec()));
+            assert_eq!(lent, [[(7, 7)], [(7, 8)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
             let list = &mut || vec![1];
             assert_eq!(*wrapper.listed_entities(&Signature::new(), list), [99]);
@@ -500,7 +507,8 @@ mod tests {
         assert!(view.by_object(3).is_none());
         let mut lent = Vec::new();
         view.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
-        assert_eq!(lent, [[(5, 9)]]);
+        view.with_so_by_p_for_lookups(3, &mut |l| lent.push(l.to_vec()));
+        assert_eq!(lent, [[(5, 9)], [(5, 9)]]);
     }
 
     #[test]

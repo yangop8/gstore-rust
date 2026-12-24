@@ -2,14 +2,14 @@
 //! objects ([`TripleSource::by_object`](crate::store::TripleSource::by_object)):
 //! a cursor over its keys `(p, o, s)` in the POS tree.
 
-use crate::error::{GStoreError, Result};
+use crate::error::Result;
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::query::candidates::gallop;
 use crate::store::read_scope::note_read_error;
 use crate::store::ByObject;
 
 use super::bptree::LeafCursor;
-use super::store::{id_at, key3, DiskStore};
+use super::store::{key3, DiskStore};
 
 /// How many triples are decoded at once: after a search of the tree the
 /// least, then twice as many each time up to the most (more than a leaf has).
@@ -31,8 +31,9 @@ pub(super) struct PosOrder<'a> {
     pred: PredId,
     /// Behind the last triple of `batch` (`None`: not started).
     cursor: Option<LeafCursor>,
-    /// Triples `(object, subject)` read, and the position in them.
-    batch: Vec<(EntityLiteralId, EntityLiteralId)>,
+    /// Triples read, each as the number its object and subject are in the key
+    /// (one comparison, in the order of the tree), and the position in them.
+    batch: Vec<u64>,
     at: usize,
     /// How many to read next.
     size: usize,
@@ -94,19 +95,17 @@ impl<'a> PosOrder<'a> {
         self.batch.clear();
         self.at = 0;
         let (batch, ended) = (&mut self.batch, &mut self.ended);
-        let n = cursor.keys_of_leaf(&pager, self.size, |k| {
-            if k.len() != 12 {
-                return Err(GStoreError::Database(
-                    "corrupt kvstore: an index key has the wrong length".into(),
-                ));
-            }
-            if id_at(k, 0) == pred {
-                batch.push((id_at(k, 4), id_at(k, 8)));
-            } else {
-                *ended = true;
-            }
-            Ok(())
-        })?;
+        let n = cursor.keys_of_leaf(
+            &pager,
+            self.size,
+            |&[a, b, c, d, triple @ ..]: &[u8; 12]| {
+                if u32::from_be_bytes([a, b, c, d]) == pred {
+                    batch.push(u64::from_be_bytes(triple));
+                } else {
+                    *ended = true;
+                }
+            },
+        )?;
         self.ended |= n == 0;
         self.size = (2 * self.size).min(MOST);
         self.cursor = Some(cursor);
@@ -130,10 +129,14 @@ impl ByObject for PosOrder<'_> {
         // The next leaf is tried once: where the triples sought are far apart,
         // the leaves between them are not read.
         let mut follow = true;
+        let first = u64::from(from.0) << 32 | u64::from(from.1);
         loop {
-            if self.batch.last().is_some_and(|&last| last >= from) {
-                self.at = gallop(&self.batch, self.at, |&t| t < from);
-                return self.batch.get(self.at).copied();
+            if self.batch.last().is_some_and(|&last| last >= first) {
+                self.at = gallop(&self.batch, self.at, |&t| t < first);
+                return self
+                    .batch
+                    .get(self.at)
+                    .map(|&t| ((t >> 32) as u32, t as u32));
             }
             if self.ended {
                 return None;

@@ -869,17 +869,18 @@ fn one_shared_object_is_walked_in_its_order() {
     let both = "?c :all ?a ; :more ?a";
     let read = Some(20);
     // What a pair of a list costs, the pattern, whether the triples are walked
-    // by object, and in how many moves at most.
+    // by object, and in how many moves at most. (One of them, and one lookup in
+    // each other predicate, shows that a subject has them all.)
     let cases: &[(Option<u64>, &str, bool, u64)] = &[
-        (read, both, true, 2 * all + 1),
-        (Some(8), both, true, 2 * all + 1),
+        (read, both, true, 2 * all + 2),
+        (Some(8), both, true, 2 * all + 2),
         (Some(7), both, false, 0),
         (Some(0), both, false, 0),
         (None, both, false, 0),
         (read, "?c :few ?a ; :all ?a", true, 2 * few + 1),
         (read, "?c :all ?a ; :few ?a ; :more ?a", true, 3 * few + 1),
         // Nothing in common: over after the first look at each.
-        (read, "?c :all ?a ; :none ?a", true, 3),
+        (read, "?c :all ?a ; :none ?a", true, 4),
         // Not one object that all the patterns share, or something besides.
         (read, "?c :all ?a ; :more ?b", false, 0),
         (read, "?c :all ?a ; :more ?a ; :few ?b", false, 0),
@@ -913,7 +914,7 @@ fn one_shared_object_is_walked_in_its_order() {
         );
         if walked {
             let (lists, lookups) = (priced.lists.take(), priced.lookups.take());
-            assert!(lists.is_empty() && lookups == 0, "{pattern}: {lists:?}");
+            assert!(lists.is_empty() && lookups <= 2, "{pattern}: {lists:?}");
         }
         priced.lists.take();
         priced.lookups.take();
@@ -929,14 +930,56 @@ fn one_shared_object_is_walked_in_its_order() {
     assert!(priced.moves.get() < more / 100, "{}", priced.moves.get());
 }
 
+/// Predicates whose subjects are not the same are not walked by object, however
+/// many objects they share: a few lookups show it, and the star is counted by
+/// subject, from lists a store may keep. Short ones are not looked into, and
+/// neither is a store where one in ten subjects has both kept from the walk.
+#[test]
+fn predicates_without_a_common_subject_are_not_walked_by_object() {
+    const SUBJECTS: usize = 20_000;
+    let names = ["even", "odd", "tenth", "one", "other"];
+    let (dict, store) = data(SUBJECTS, &names, |p, i| match p {
+        0 => 0..usize::from(i % 2 == 0) * 2,
+        1 => 0..usize::from(i % 2 == 1) * 2,
+        // Shared with `even` by one subject in ten.
+        2 => 0..usize::from(i % 2 == 1 || i % 20 == 0) * 2,
+        // Short, and without a common subject.
+        3 => i % 90..i % 90 + usize::from(i % 100 == 0),
+        _ => i % 90..i % 90 + usize::from(i % 100 == 1),
+    });
+    let mut priced = Priced::new(TripleStore::new(), |_| None);
+    priced.store.bulk_load(store.iter_all());
+    priced.objects = true;
+    for (pattern, pair, walks, lookups) in [
+        ("?c :even ?a ; :odd ?a", 20, 0, SAMPLES),
+        ("?c :even ?a ; :tenth ?a", 20, 1, SAMPLES),
+        ("?c :one ?a ; :other ?a", 20, 1, 0),
+        // The lists are at hand: nothing is looked into.
+        ("?c :even ?a ; :odd ?a", 0, 0, 0),
+    ] {
+        let of = &store;
+        priced.cost = Box::new(move |p| Some(pair * of.count_so_by_p(p)));
+        for counted in ["*", "?a", "DISTINCT ?a", "DISTINCT ?c"] {
+            let q = format!("SELECT (COUNT({counted}) AS ?n) WHERE {{ {pattern} }}");
+            let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+            assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+            assert_eq!((stats.star_counts, stats.star_walks), (1, walks), "{q}");
+            assert_eq!(priced.lists.take().len(), 2 - 2 * walks as usize, "{q}");
+            let asked = priced.lookups.take();
+            assert!(asked <= lookups, "{q}, a pair at {pair}: {asked} lookups");
+        }
+    }
+}
+
 /// The walk by object stops soon after a cancel, whether the predicates have
 /// triples in common or not.
 #[test]
 fn the_walk_by_object_stops_when_cancelled() {
     const SUBJECTS: usize = 20_000;
-    let (dict, store) = data(SUBJECTS, &["p", "q", "r"], |p, i| match p {
-        2 => 0..1,
-        p => 0..usize::from(i % 2 == p),
+    // The same subjects and objects, in other pairs, and in the same ones.
+    let (dict, store) = data(SUBJECTS, &["p", "q", "r"], |p, i| {
+        let object = if p == 1 { i ^ 1 } else { i };
+        object..object + 1
     });
     let mut store = Some(store);
     for star in ["?c :p ?a ; :q ?a", "?c :p ?a ; :r ?a"] {
@@ -967,6 +1010,7 @@ fn a_walk_by_object_is_weighed_against_the_subjects() {
         let preds: Vec<Walked> = preds
             .iter()
             .map(|&(triples, list)| Walked {
+                pred: 0,
                 triples,
                 list,
                 step,

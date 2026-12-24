@@ -222,6 +222,26 @@ impl ListCache {
         }
     }
 
+    /// Whether the list of `key` is here, at the epoch last asked for.
+    pub(super) fn holds(&self, key: &ListKey) -> bool {
+        self.lists.lists.contains_key(key) || self.sets.lists.contains_key(key)
+    }
+
+    /// Whether to [`put`](Self::put) the pair list of `pred`, `pairs` long,
+    /// which a reader took in place of lookups: where there is room for it, or
+    /// others have to make some once, when it is
+    /// [wanted again](ListAccounts::wanted_again). After that the ones that
+    /// are here stay. (Lists that do not fit in together and are wanted in
+    /// turns would push each other out each time, and none would ever be
+    /// here.)
+    pub(super) fn has_place(&mut self, epoch: u64, pred: PredId, pairs: usize) -> bool {
+        if self.epoch != epoch {
+            self.clear(epoch);
+        }
+        self.lists.bytes + LIST_ENTRY_OVERHEAD + pairs * 8 <= self.lists.budget
+            || self.accounts.wanted_again(epoch, pred)
+    }
+
     /// What the pair list of `pred`, `pairs` long, costs a reader at `epoch`
     /// that could do without it
     /// ([`TripleSource::pair_list_cost`](crate::store::TripleSource::pair_list_cost)):
@@ -230,7 +250,7 @@ impl ListCache {
         if self.epoch != epoch {
             self.clear(epoch);
         }
-        if self.lists.lists.contains_key(&ListKey::SoByP(pred)) {
+        if self.holds(&ListKey::SoByP(pred)) {
             return 0;
         }
         self.accounts.price(epoch, &pair_list(pred, pairs))

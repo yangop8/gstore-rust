@@ -4,7 +4,7 @@
 //! A step looks each row up: the objects of the row's subject under the
 //! pattern's predicate, one store call per row. Where the subjects are known
 //! and many, the predicate's pair list
-//! ([`TripleSource::with_so_by_p`], ascending by subject, then object) says
+//! ([`TripleSource::so_by_p`], ascending by subject, then object) says
 //! the same for all of them: the run of a subject in it is that subject's
 //! list ([`TripleSource::o_by_sp`]), entry by entry. The rows are taken in
 //! the same order either way, so the step gives the same rows in the same
@@ -34,7 +34,9 @@
 //!
 //! The list is held for the time of the step, in place of any pairs of its
 //! own: nothing is collected from it, so what a step holds besides its rows is
-//! known before it reads.
+//! known before it reads. A store that caches lists is told that this one
+//! only saves look-ups ([`TripleSource::with_so_by_p_for_lookups`]): it is
+//! not to push out the lists of others again and again.
 //!
 //! What a look-up costs depends on the one before it. A subject next to the
 //! last one is found a few keys further on in the same page, while one far
@@ -220,7 +222,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if let Some(p) = self.list_to_read(rows, plan) {
             self.bump(|s| s.step_lists += 1);
             let mut done = None;
-            self.store.with_so_by_p(p, &mut |pairs| {
+            self.store.with_so_by_p_for_lookups(p, &mut |pairs| {
                 done = Some(self.extend_from_list(rows, plan, cands, checks, pairs));
             });
             if let Some(next) = done {
