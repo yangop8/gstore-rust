@@ -8,14 +8,19 @@
 //! others show with the evaluator's counters ([`EvalStats`]) when there is an
 //! attempt, what it reads, and what it may cost.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use gstore::dict::Dictionary;
 use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
 use gstore::query::engine::{best_first_on_this_thread, BestFirst, EvalStats, TopKOptions};
 use gstore::query::{Evaluator, QueryResult};
-use gstore::store::TripleStore;
+use gstore::store::{IdVisitor, KeptOrder, TripleSource, TripleStore};
+use gstore::GStoreError;
 
 const EX: &str = "http://ex/";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -627,6 +632,129 @@ fn ties_across_the_cut_are_those_of_the_full_sort() {
                 assert_eq!(work.best_first_runs, 1, "{q}");
                 assert_eq!(rows, data.full(&q), "{q}");
             }
+        }
+    }
+}
+
+// ---- cancellation ----------------------------------------------------------
+
+/// A store that counts the subjects it hands out for a value, and raises a
+/// cancel flag at one of them.
+struct Watched<'a> {
+    inner: &'a TripleStore,
+    handed: Cell<u64>,
+    raise_at: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl TripleSource for Watched<'_> {
+    fn for_each_s_by_po(&self, p: u32, o: u32, f: &mut IdVisitor<'_>) -> ControlFlow<()> {
+        self.inner.for_each_s_by_po(p, o, &mut |s| {
+            self.handed.set(self.handed.get() + 1);
+            if self.handed.get() == self.raise_at {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+            f(s)
+        })
+    }
+    fn value_order(&self, p: u32) -> Option<KeptOrder<'_>> {
+        self.inner.value_order(p)
+    }
+    fn exists(&self, s: u32, p: u32, o: u32) -> bool {
+        TripleSource::exists(self.inner, s, p, o)
+    }
+    fn po_by_s(&self, s: u32) -> Vec<(u32, u32)> {
+        TripleSource::po_by_s(self.inner, s)
+    }
+    fn o_by_sp(&self, s: u32, p: u32) -> Vec<u32> {
+        TripleSource::o_by_sp(self.inner, s, p)
+    }
+    fn p_by_so(&self, s: u32, o: u32) -> Vec<u32> {
+        TripleSource::p_by_so(self.inner, s, o)
+    }
+    fn ps_by_o(&self, o: u32) -> Vec<(u32, u32)> {
+        TripleSource::ps_by_o(self.inner, o)
+    }
+    fn s_by_po(&self, p: u32, o: u32) -> Vec<u32> {
+        TripleSource::s_by_po(self.inner, p, o)
+    }
+    fn so_by_p(&self, p: u32) -> Vec<(u32, u32)> {
+        TripleSource::so_by_p(self.inner, p)
+    }
+    fn subs_by_p(&self, p: u32) -> Vec<u32> {
+        TripleSource::subs_by_p(self.inner, p)
+    }
+    fn objs_by_p(&self, p: u32) -> Vec<u32> {
+        TripleSource::objs_by_p(self.inner, p)
+    }
+    fn subject_keys(&self) -> Vec<u32> {
+        TripleSource::subject_keys(self.inner)
+    }
+    fn object_keys(&self) -> Vec<u32> {
+        TripleSource::object_keys(self.inner)
+    }
+    fn triple_count(&self) -> u64 {
+        TripleSource::triple_count(self.inner)
+    }
+    fn distinct_subjects(&self) -> usize {
+        TripleSource::distinct_subjects(self.inner)
+    }
+    fn distinct_objects(&self) -> usize {
+        TripleSource::distinct_objects(self.inner)
+    }
+    fn num_predicates(&self) -> usize {
+        TripleSource::num_predicates(self.inner)
+    }
+    fn pred_card(&self, p: u32) -> usize {
+        TripleSource::pred_card(self.inner, p)
+    }
+    fn pred_distinct_subj(&self, p: u32) -> usize {
+        TripleSource::pred_distinct_subj(self.inner, p)
+    }
+    fn pred_distinct_obj(&self, p: u32) -> usize {
+        TripleSource::pred_distinct_obj(self.inner, p)
+    }
+    fn iter_all(&self) -> Vec<IdTriple> {
+        TripleSource::iter_all(self.inner)
+    }
+}
+
+/// A cancel that lands in the middle of an attempt is reported, and seen soon,
+/// also among the thousands of subjects of one value.
+#[test]
+fn a_cancelled_attempt_is_reported() {
+    let data = items(20_000);
+    let run = |q: &str, raise_at: u64| {
+        let _mode = best_first_on_this_thread(BestFirst::Always);
+        let store = Watched {
+            inner: &data.store,
+            handed: Cell::new(0),
+            raise_at,
+            flag: Arc::default(),
+        };
+        let result = Evaluator::new(&data.dict, &store)
+            .with_cancel(Arc::clone(&store.flag))
+            .evaluate(&parse(&format!("{PREFIX}{q}")).unwrap());
+        (result, store.handed.get())
+    };
+    for (q, all) in [
+        (
+            "SELECT * WHERE { ?x :val ?v FILTER(STRENDS(STR(?v), \"77\")) } ORDER BY ?v LIMIT 100",
+            100,
+        ),
+        ("SELECT * WHERE { ?x :few ?v } ORDER BY ?v LIMIT 10", 10_000),
+        (
+            "SELECT * WHERE { ?x :few ?v } ORDER BY ?v ?x LIMIT 10",
+            10_000,
+        ),
+    ] {
+        let (rows, handed) = run(q, u64::MAX);
+        assert_eq!(rows.unwrap(), data.full(q), "{q}");
+        assert!(handed >= all, "{q}: {handed}");
+        for at in [1, 7, all / 2, all - 1] {
+            let (result, handed) = run(q, at);
+            assert!(matches!(result, Err(GStoreError::Cancelled)), "{q}, {at}");
+            assert!(handed <= at + 1024, "{q}: {handed} after {at}");
         }
     }
 }

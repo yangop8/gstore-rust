@@ -88,6 +88,10 @@
 //! of the pattern is evaluated for it (module `key_bound`, which says when
 //! and why no row and no tie changes).
 //!
+//! Where the store has the values of the first key in order, the pattern is
+//! evaluated for the best of them only, if they are enough (module
+//! `best_first`).
+//!
 //! # DP-B
 //!
 //! For `ORDER BY [ASC|DESC](linear expression)` + `LIMIT k` over a
