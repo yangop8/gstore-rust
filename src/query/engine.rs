@@ -5564,20 +5564,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         f: &mut dyn FnMut(u32, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
-        let mut looked_at = 0usize;
-        // Before `n` more pairs or subjects.
-        let mut step = |n: usize| {
-            let polled = looked_at / SCAN_POLL;
-            looked_at += n;
-            if looked_at / SCAN_POLL > polled && self.cancelled() {
-                return ControlFlow::Break(());
-            }
-            DONE
-        };
-        // The pairs of `run`, those of any subject that is a candidate.
-        let mut hand_out = |run: &[(u32, u32)], step: &mut dyn FnMut(usize) -> ControlFlow<()>| {
+        // The pairs of `run` with a candidate for their object.
+        let hand_out = |run: &[(u32, u32)], polls: &mut ScanPolls<'_, 'a, S>, f: &mut _| {
+            let f: &mut dyn FnMut(u32, u32) -> ControlFlow<()> = f;
             for part in run.chunks(SCAN_POLL) {
-                step(part.len())?;
+                polls.before(part.len())?;
                 let Some(set) = sets.objects else {
                     part.iter().try_for_each(|&(s, o)| f(s, o))?;
                     continue;
@@ -5596,34 +5587,44 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             DONE
         };
+        let mut polls = ScanPolls::new(self);
         let flow = match sets.subjects {
-            None => hand_out(pairs, &mut step),
+            None => hand_out(pairs, &mut polls, f),
             Some(subjects) => {
                 let (mut next, mut at) = (0, 0);
+                // (Most often the next subject is the next one of the list, and
+                // has one pair: that is looked at before anything is searched.)
                 loop {
-                    let Some(&s) = subjects.get(next) else {
+                    let (Some(&s), Some(&(mut found, _))) = (subjects.get(next), pairs.get(at))
+                    else {
                         break DONE;
                     };
-                    if step(1).is_break() {
+                    if polls.before(1).is_break() {
                         break ControlFlow::Break(());
                     }
-                    at = candidates::gallop(pairs, at, |q| q.0 < s);
-                    let Some(&(found, _)) = pairs.get(at) else {
-                        break DONE;
-                    };
+                    if found < s {
+                        at = candidates::gallop(pairs, at + 1, |q| q.0 < s);
+                        match pairs.get(at) {
+                            Some(q) => found = q.0,
+                            None => break DONE,
+                        }
+                    }
                     if found > s {
                         next = candidates::gallop(subjects, next + 1, |&s| s < found);
                         continue;
                     }
-                    let end = candidates::gallop(pairs, at + 1, |q| q.0 == s);
-                    if hand_out(&pairs[at..end], &mut step).is_break() {
+                    let mut end = at + 1;
+                    if pairs.get(end).is_some_and(|q| q.0 == s) {
+                        end = candidates::gallop(pairs, end + 1, |q| q.0 == s);
+                    }
+                    if hand_out(&pairs[at..end], &mut polls, f).is_break() {
                         break ControlFlow::Break(());
                     }
                     (next, at) = (next + 1, end);
                 }
             }
         };
-        self.note_scanned(looked_at);
+        self.note_scanned(polls.looked_at);
         flow
     }
 
@@ -9632,6 +9633,39 @@ fn constant_star(plans: &[PatPlan]) -> bool {
 /// store says ([`TripleSource::scan_per_lookup`]; see
 /// [`Evaluator::scan_candidates`]).
 const CANDIDATE_LOOKUP_FACTOR: usize = 8;
+
+/// What a scan of a slice has looked at, and when it polls the cancel flag next.
+struct ScanPolls<'e, 'a, S: TripleSource> {
+    of: &'e Evaluator<'a, S>,
+    looked_at: usize,
+    next: usize,
+}
+
+impl<'e, 'a, S: TripleSource> ScanPolls<'e, 'a, S> {
+    fn new(of: &'e Evaluator<'a, S>) -> Self {
+        ScanPolls {
+            of,
+            looked_at: 0,
+            next: SCAN_POLL,
+        }
+    }
+
+    /// Before `n` more pairs or subjects are looked at, [`SCAN_POLL`] at most:
+    /// `Break` once the query is cancelled. (Fewer than that many are looked at
+    /// from one poll to the next.)
+    #[inline(always)]
+    fn before(&mut self, n: usize) -> ControlFlow<()> {
+        let before = self.looked_at;
+        self.looked_at += n;
+        if self.looked_at >= self.next {
+            self.next = before + SCAN_POLL;
+            if self.of.cancelled() {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
 
 /// How many pairs of a list at hand are passed over, with a test of each
 /// object, in the time it takes to find the subjects of one object and to begin
