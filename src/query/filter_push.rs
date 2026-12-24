@@ -569,11 +569,27 @@ impl IdSet {
 /// After how many evaluations a pushed conjunct is compiled: a schedule that
 /// sees a few solutions only (a BGP run once per solution of an `EXISTS`)
 /// must not pay for it — [`Check::Is`] looks its constants up in the
-/// dictionary.
+/// dictionary. (And see [`terms_after`].)
 const COMPILE_AFTER: u32 = 8;
 
+/// After how many evaluations [`Check::Terms`] of `conjunct` pays: more than
+/// [`COMPILE_AFTER`] for a long `IN` list, which is read and sorted for it. An
+/// evaluation compares with a constant in a tenth of the time that takes, and
+/// `n` values found in the list are at `n` different places of it, `n / 2`
+/// from its start on average.
+fn terms_after(conjunct: &Expr) -> u32 {
+    fn listed(e: &Expr) -> usize {
+        match e {
+            Expr::In { list, .. } => list.len(),
+            Expr::And(a, b) | Expr::Or(a, b) => listed(a) + listed(b),
+            _ => 0,
+        }
+    }
+    COMPILE_AFTER.max(4 * listed(conjunct).isqrt() as u32)
+}
+
 /// The [`Check`] of a pushed conjunct, made at its [`COMPILE_AFTER`]th
-/// evaluation.
+/// evaluation or [later](terms_after).
 #[derive(Default)]
 struct LazyCheck {
     evaluated: Cell<u32>,
@@ -807,14 +823,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn check_holds(&self, sched: &Schedule<'_>, c: usize, b: &Binding) -> bool {
         let conjunct = sched.filter.pushed[c].0;
         let lazy = &sched.checks[c];
-        let evaluated = lazy.evaluated.get();
-        let check = if evaluated < COMPILE_AFTER {
+        if lazy.check.get().is_none() {
+            let evaluated = lazy.evaluated.get();
             lazy.evaluated.set(evaluated + 1);
-            &Check::General
-        } else {
-            lazy.check
-                .get_or_init(|| self.compile_check(conjunct, sched.layout))
-        };
+            if let Some(check) = self.compile_check(conjunct, evaluated, sched.layout) {
+                let _ = lazy.check.set(check);
+            }
+        }
+        let check = lazy.check.get().unwrap_or(&Check::General);
         self.holds_by(check, conjunct, b, sched.layout)
     }
 
@@ -828,7 +844,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Whether all of `conjuncts`, pushed ones, hold on a solution of
-    /// `layout`, for a caller with about `n` solutions to test.
+    /// `layout`, for a caller with about `n` solutions to test, each with a
+    /// value of its own.
     pub(super) fn test_of_values<'t>(
         &'t self,
         conjuncts: &'t [&'t Expr],
@@ -836,12 +853,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &'t VarLayout,
     ) -> impl Fn(&Binding) -> bool + 't {
         let compiled = |&c: &&'t Expr| {
-            let check = if n > COMPILE_AFTER as usize {
-                self.compile_check(c, layout)
-            } else {
-                Check::General
-            };
-            (c, check)
+            let is = (n > COMPILE_AFTER as usize).then(|| self.is_check(c, layout));
+            let check = is.flatten().or_else(|| {
+                let tests = (n > terms_after(c) as usize).then(|| self.term_tests(c, layout));
+                tests.flatten().map(Check::Terms)
+            });
+            (c, check.unwrap_or(Check::General))
         };
         let checks: Vec<(&Expr, Check)> = conjuncts.iter().map(compiled).collect();
         move |b| {
@@ -850,17 +867,30 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// The compiled form of a pushed conjunct over solutions of `layout`. The
-    /// variables of a pushed conjunct are bound by a scan before it is
+    /// The compiled form of a pushed conjunct over solutions of `layout` once it
+    /// was evaluated on `evaluated` of them; `None` where that does not pay yet.
+    fn compile_check(&self, conjunct: &Expr, evaluated: u32, layout: &VarLayout) -> Option<Check> {
+        if evaluated == COMPILE_AFTER {
+            if let Some(check) = self.is_check(conjunct, layout) {
+                return Some(check);
+            }
+        }
+        if evaluated < terms_after(conjunct) {
+            return None;
+        }
+        // (The query keeps the values it reads of an out-of-core dictionary for
+        // the next time they are compared.)
+        let kept = |tests: &TermTests| self.dict.is_disk_backed() && tests.few_numbers();
+        let tests = self.term_tests(conjunct, layout).filter(|t| !kept(t));
+        Some(tests.map_or(Check::General, Check::Terms))
+    }
+
+    /// [`Check::Is`] of a pushed conjunct over solutions of `layout`, if it is
+    /// one. The variables of a pushed conjunct are bound by a scan before it is
     /// checked: their ids are the dictionary's, never a computed term's.
-    fn compile_check(&self, conjunct: &Expr, layout: &VarLayout) -> Check {
-        if let Some((v, ids)) = self.equal_ids(conjunct, layout) {
-            return Check::Is(v, IdSet::new(&ids));
-        }
-        match self.term_tests(conjunct, layout) {
-            Some(tests) => Check::Terms(tests),
-            None => Check::General,
-        }
+    fn is_check(&self, conjunct: &Expr, layout: &VarLayout) -> Option<Check> {
+        let (v, ids) = self.equal_ids(conjunct, layout)?;
+        Some(Check::Is(v, IdSet::new(&ids)))
     }
 
     /// The slot of the one variable of `e` and the ids of the terms that make

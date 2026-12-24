@@ -32,7 +32,7 @@
 //! needle with a language tag, are left to the evaluator. A constant is any
 //! expression without variables that is no error.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -61,12 +61,44 @@ impl TermTests {
     pub(super) fn hold<K: Deref<Target = str>>(&self, key: impl Fn(usize) -> Option<K>) -> bool {
         self.asked.set(self.asked.get() + 1);
         let mut tests = self.tests.iter();
-        tests.any(|(v, test)| key(*v).is_some_and(|key| test.holds(&key)))
+        tests.any(|(v, test)| key(*v).is_some_and(|key| test.holds(&Read::of(&key))))
     }
 
     /// Whether a text function is among them.
     pub(super) fn read_text(&self) -> bool {
         self.tests.iter().any(|(_, test)| test.reads_text())
+    }
+
+    /// Whether they are comparisons with a few numbers, more than one and no
+    /// other test: where the value of a term was read before, and kept, it is
+    /// compared with so few in the time the key takes to be read again.
+    pub(super) fn few_numbers(&self) -> bool {
+        let one = matches!(self.tests.as_slice(), [(_, TermTest::Compare { .. })]);
+        let mut numbers = self.tests.iter().map(|(_, test)| test.numbers());
+        let sum = numbers.try_fold(0, |sum: usize, n| Some(sum + n?));
+        !one && sum.is_some_and(|n| n <= FEW_NUMBERS)
+    }
+}
+
+/// See [`TermTests::few_numbers`].
+const FEW_NUMBERS: usize = 4;
+
+/// The dictionary key of a term, and the value it stands for once a test asks
+/// for it.
+struct Read<'k> {
+    key: &'k str,
+    value: OnceCell<Option<Value>>,
+}
+
+impl<'k> Read<'k> {
+    fn of(key: &'k str) -> Read<'k> {
+        let value = OnceCell::new();
+        Read { key, value }
+    }
+
+    fn value(&self) -> Option<&Value> {
+        let read = || Value::from_dict_key(self.key);
+        self.value.get_or_init(read).as_ref()
     }
 }
 
@@ -95,25 +127,21 @@ enum TermTest {
 }
 
 impl TermTest {
-    /// Whether the test holds for the term of the dictionary key `key`.
-    fn holds(&self, key: &str) -> bool {
+    /// Whether the test holds for `term`.
+    fn holds(&self, term: &Read<'_>) -> bool {
         match self {
             TermTest::Compare {
                 op,
                 value,
                 value_first,
-            } => Value::from_dict_key(key).is_some_and(|x| {
-                let (l, r) = if *value_first {
-                    (value, &x)
-                } else {
-                    (&x, value)
-                };
+            } => term.value().is_some_and(|x| {
+                let (l, r) = if *value_first { (value, x) } else { (x, value) };
                 compare_values(*op, l, r) == Some(true)
             }),
-            TermTest::Text(test) => test.holds(key),
-            TermTest::Members(list) => list.holds(key),
-            TermTest::Any(tests) => tests.iter().any(|t| t.holds(key)),
-            TermTest::All(tests) => tests.iter().all(|t| t.holds(key)),
+            TermTest::Text(test) => test.holds(term.key),
+            TermTest::Members(list) => list.holds(term),
+            TermTest::Any(tests) => tests.iter().any(|t| t.holds(term)),
+            TermTest::All(tests) => tests.iter().all(|t| t.holds(term)),
         }
     }
 
@@ -122,6 +150,20 @@ impl TermTest {
             TermTest::Text(_) => true,
             TermTest::Compare { .. } | TermTest::Members(_) => false,
             TermTest::Any(tests) | TermTest::All(tests) => tests.iter().any(TermTest::reads_text),
+        }
+    }
+
+    /// How many constants the term is compared with, if they are all numbers,
+    /// booleans or instants.
+    fn numbers(&self) -> Option<usize> {
+        match self {
+            TermTest::Text(_) => None,
+            TermTest::Compare { value, .. } => value.equal_terms().is_none().then_some(1),
+            TermTest::Members(list) => list.numbers(),
+            TermTest::Any(tests) | TermTest::All(tests) => {
+                let mut numbers = tests.iter().map(TermTest::numbers);
+                numbers.try_fold(0, |sum, n| Some(sum + n?))
+            }
         }
     }
 }
@@ -264,15 +306,22 @@ impl Members {
         list
     }
 
-    /// Whether the expression is true for the term of the dictionary key `key`.
-    fn holds(&self, key: &str) -> bool {
-        if !self.terms.is_empty() && self.terms.contains(key) {
+    /// How many constants there are, if none is equal to certain terms only.
+    fn numbers(&self) -> Option<usize> {
+        let sorted = self.integers.len() + self.numbers.len() + self.instants.len();
+        let booleans = self.booleans.iter().filter(|&&b| b).count();
+        self.terms.is_empty().then_some(sorted + booleans)
+    }
+
+    /// Whether the expression is true for `term`.
+    fn holds(&self, term: &Read<'_>) -> bool {
+        if !self.terms.is_empty() && self.terms.contains(term.key) {
             return !self.negated;
         }
-        let Some(x) = Value::from_dict_key(key) else {
+        let Some(x) = term.value() else {
             return false;
         };
-        if self.has_value(&x) {
+        if self.has_value(x) {
             return !self.negated;
         }
         self.negated

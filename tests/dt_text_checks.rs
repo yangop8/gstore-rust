@@ -15,8 +15,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use gstore::dict::Dictionary;
+use gstore::kvstore::{DiskDict, DiskStore};
 use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
 use gstore::query::engine::{
@@ -453,6 +455,83 @@ fn a_list_of_constants_is_a_look_up() {
         let (rows, checks) = table.check("?s :p ?o", &test);
         assert!(rows > 0, "{test}");
         assert_eq!(checks > 0, compiled, "{test}");
+    }
+}
+
+/// A long list is sorted for a look-up only once as many values were compared
+/// with it as pay for that: a pattern may be matched many times, each time with
+/// a few of them (once for each named graph).
+#[test]
+fn a_long_list_is_not_sorted_for_few_values() {
+    let mut dict = Dictionary::new();
+    let mut triples = Vec::new();
+    for (p, n) in [("few", 60), ("many", 2000)] {
+        let p = dict.intern_predicate(&Term::iri(format!("http://ex/{p}")).dict_key());
+        for i in 0..n {
+            let s = dict.intern_term(&Term::iri(format!("http://ex/s{i}")));
+            let o = Term::typed_literal(i.to_string(), format!("{XSD}integer"));
+            triples.push(IdTriple::new(s, p, dict.intern_term(&o)));
+        }
+    }
+    let mut store = TripleStore::new();
+    store.bulk_load(triples);
+    let list = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    for (p, listed, checks) in [
+        ("few", 3, 52..=52),
+        ("few", 64, 28..=28),
+        ("few", 1000, 0..=0),
+        ("many", 1000, 1800..=1900),
+    ] {
+        for (not, rows) in [("", listed.min(60)), ("NOT ", 60 - listed.min(60))] {
+            let list = list(listed);
+            let q =
+                format!("{PREFIXES}SELECT * WHERE {{ ?s :{p} ?o FILTER(?o {not}IN ({list})) }}");
+            let ev = Evaluator::new(&dict, &store);
+            let QueryResult::Select(got) = ev.evaluate(&parse(&q).unwrap()).unwrap() else {
+                panic!("a SELECT");
+            };
+            let checked = ev.stats().term_checks;
+            assert!(checks.contains(&checked), "{p}, {listed}: {checked}");
+            if p == "few" {
+                assert_eq!(got.rows.len(), rows, "{p}, {not}{listed}");
+            }
+        }
+    }
+}
+
+/// Out of core the query keeps the values it reads of the dictionary: with a few
+/// numbers these are compared, not the keys read again.
+#[test]
+fn a_few_numbers_are_compared_with_the_values_kept() {
+    let dir = TempDir::new();
+    let line = |i: usize| format!("<http://ex/s{i}> <http://ex/p> \"{i}\"^^<{XSD}integer> .\n");
+    let text: String = (0..6000).map(line).collect();
+    let store = DiskStore::build_str(dir.0.join("few.kv"), 256, &text).unwrap();
+    let lazy = DiskDict::open_shared(store.shared_pager()).unwrap();
+    let lazy = Dictionary::from_backing(Arc::new(lazy));
+    let eager = store.dictionary().unwrap();
+    for (test, rows, on_keys) in [
+        ("?o IN (1, 2, 3)", 3, false),
+        ("?o NOT IN (1, 2.0)", 5998, false),
+        ("?o = 1 || ?o = 2.0 || ?o > 5997", 4, false),
+        ("?o = 1 || ?o IN (2, 3, 4)", 4, false),
+        ("?o = 1 || ?o IN (2, 3, 4, 5)", 5, true),
+        ("?o > 5990", 9, true),
+        ("?o = 1 || CONTAINS(STR(?o), \"599\")", 17, true),
+        ("?o IN (1, 2, \"a\")", 2, true),
+    ] {
+        let q = parse(&format!(
+            "{PREFIXES}SELECT * WHERE {{ ?s :p ?o FILTER({test}) }}"
+        ))
+        .unwrap();
+        for (dict, compiled) in [(&lazy, on_keys), (&eager, true)] {
+            let ev = Evaluator::new(dict, &store);
+            let QueryResult::Select(got) = ev.evaluate(&q).unwrap() else {
+                panic!("a SELECT");
+            };
+            assert_eq!(got.rows.len(), rows, "{test}");
+            assert_eq!(ev.stats().term_checks > 0, compiled, "{test}");
+        }
     }
 }
 
