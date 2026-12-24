@@ -192,6 +192,9 @@ const NO_LIMIT: u64 = u64::MAX / 16;
 /// The most FILTERs remembered as not worth another try; past them nothing
 /// new is tried.
 const GIVEN_UP: usize = 1024;
+/// The most members of a list that are part of the key such a FILTER is
+/// remembered by ([`attempt`]).
+const KEY_MEMBERS: usize = 8;
 
 /// The ids of the values a variable can have in the solutions a FILTER keeps,
 /// ascending, by the variable's slot: a solution with any other value fails
@@ -1335,7 +1338,9 @@ fn constants(e: &Expr) -> u64 {
 /// A key for trying the FILTER conjuncts `tested` over the patterns `plans`.
 /// For a reader that may stop `early` the constants do not count: an `EXISTS`
 /// asked for each solution has that solution's values in its patterns and
-/// conjuncts.
+/// conjuncts. A `GRAPH ?g` makes the key for each graph, so a long list is told
+/// by its length and its first [`KEY_MEMBERS`]: FILTERs that differ only
+/// further on share what was learned of one of them.
 fn attempt(plans: &[PatPlan], tested: &[(usize, Vec<&Expr>)], early: bool) -> u64 {
     let mut h = FxHasher::default();
     early.hash(&mut h);
@@ -1390,7 +1395,7 @@ fn hash_expr(e: &Expr, constants: bool, h: &mut FxHasher) {
             negated.hash(h);
             hash_expr(expr, constants, h);
             list.len().hash(h);
-            for e in list {
+            for e in list.iter().take(KEY_MEMBERS) {
                 hash_expr(e, constants, h);
             }
         }
@@ -1407,5 +1412,30 @@ fn hash_expr(e: &Expr, constants: bool, h: &mut FxHasher) {
         | Expr::Aggregate { .. }
         | Expr::GraphFn { .. }
         | Expr::Pfn { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key of a FILTER takes no longer for a longer list: it is made once
+    /// for each named graph.
+    #[test]
+    fn a_long_list_is_told_by_its_first_members() {
+        let key = |n: usize, changed: usize| {
+            let member = |i| Term::plain_literal(format!("m{}", if i == changed { n } else { i }));
+            let list = Expr::In {
+                expr: Box::new(Expr::Var("v".into())),
+                list: (0..n).map(|i| Expr::Const(member(i))).collect(),
+                negated: false,
+            };
+            attempt(&[], &[(0, vec![&list])], false)
+        };
+        let same = |n: usize, at: usize| key(n, at) == key(n, usize::MAX);
+        assert!(!same(5, 0) && !same(5, 4), "every member of a short one");
+        assert!(!same(900, 0) && !same(900, KEY_MEMBERS - 1));
+        assert!(same(900, KEY_MEMBERS) && same(900, 899));
+        assert_ne!(key(900, usize::MAX), key(901, usize::MAX), "the length");
     }
 }
