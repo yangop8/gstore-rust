@@ -64,7 +64,13 @@ use crate::store::ByObject;
 
 /// The fewest rows a list is asked for: fewer are looked up before the store
 /// has said what the list would cost.
-const MIN_ROWS: usize = 8;
+pub(super) const MIN_ROWS: usize = 8;
+
+/// How many pairs of a list in memory may lie between a subject and the next
+/// one, on average, for going on to that one to be faster than looking it up.
+/// (Measured: at 130 to 850 it was as fast or faster, at 2,000 a seventh
+/// slower.)
+pub(super) const IN_REACH: usize = 512;
 
 /// What looking up the subject after the last one costs, in the unit of
 /// [`TripleSource::pair_list_cost`], and what each further id between the two
@@ -234,13 +240,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return self.extend_by_object(rows, plan, cands, checks, walk);
         }
         let mut next = NewRows::new(self, checks);
+        let members = Members::default();
         for (i, row) in rows.iter().enumerate() {
             // Once per batch of rows, so one huge step (a cross product)
             // stops too (review robust#5).
             if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
                 return None;
             }
-            self.extend(row, plan, cands, &mut next.rows);
+            self.extend(row, plan, cands, &members, &mut next.rows);
             next.check();
         }
         Some(next.finish())
@@ -331,6 +338,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // The object the walk came to last, and its subjects: as many as the
         // new rows of the first row that has it.
         let (mut last, mut subjects) = (None, Vec::new());
+        let members = Members::default();
         let mut scanned = 0usize;
         for (i, row) in rows.iter().enumerate() {
             if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
@@ -339,7 +347,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let object = slot_known(&plan.o, row);
             let Some(o) = object.filter(|_| object >= last) else {
                 // Behind the walk.
-                self.extend(row, plan, cands, &mut next.rows);
+                self.extend(row, plan, cands, &members, &mut next.rows);
                 next.check();
                 continue;
             };

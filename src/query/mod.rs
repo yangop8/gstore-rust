@@ -9,6 +9,7 @@ mod count_memo;
 pub mod engine;
 pub mod functions;
 pub mod hash;
+mod members;
 pub mod optimizer;
 mod pair_merge;
 pub mod planner;
