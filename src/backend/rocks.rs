@@ -269,8 +269,8 @@ use crate::model::IdTriple;
 use crate::store::list_account::{ListAccounts, PairList};
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_pairs, EarlyReader, IdVisitor, MutableStore, ObjectCounts, ObjectRun, PairVisitor,
-    SubjectRuns, TripleSource, TripleVisitor,
+    visit_pairs, ByObject, EarlyReader, IdVisitor, MutableStore, ObjectCounts, ObjectRun,
+    PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
 };
 
 pub(crate) const CF_SPO: &str = "spo";
@@ -860,6 +860,82 @@ impl SubjectRuns for CounterRuns<'_> {
     }
 }
 
+/// The triples of a predicate in the order of their objects: its POS keys,
+/// walked by an iterator bounded to them. (Not one of the pool, as
+/// [`CounterRuns`].)
+struct PosOrder<'a> {
+    it: DBRawIterator<'a>,
+    pred: PredId,
+    /// The triple `(object, subject)` the iterator is at, once it was moved to
+    /// one.
+    at: Option<(EntityLiteralId, EntityLiteralId)>,
+    ended: bool,
+    /// How many steps are tried before a seek.
+    tries: u64,
+}
+
+impl PosOrder<'_> {
+    /// The triple at the iterator's position; at its end, or after a read
+    /// error, which is reported, nothing any more.
+    fn read(&mut self) -> Option<(EntityLiteralId, EntityLiteralId)> {
+        let read = match self.it.key() {
+            Some(k) => check_len(CF_POS, k, 12).map(|()| Some((de(&k[4..8]), de(&k[8..12])))),
+            None => match self.it.status() {
+                Ok(()) => Ok(None),
+                Err(e) => Err(e.into_string()),
+            },
+        };
+        self.at = read.unwrap_or_else(|e| {
+            note_read_error(format!("rocksdb read ({CF_POS}): {e}"));
+            None
+        });
+        self.ended = self.at.is_none();
+        self.at
+    }
+}
+
+impl ByObject for PosOrder<'_> {
+    fn step_cost(&self) -> u64 {
+        OBJECT_STEP_COST
+    }
+
+    fn seek_cost(&self) -> u64 {
+        OBJECT_SEEK_COST
+    }
+
+    /// Steps to a triple that should be near and seeks one that should be
+    /// far. Each time steps get there more of them are tried, and only one
+    /// after they did not, so what is stepped over in vain is not more than
+    /// what was not. (Coming to the very next triple says nothing.)
+    fn seek(
+        &mut self,
+        from: (EntityLiteralId, EntityLiteralId),
+    ) -> Option<(EntityLiteralId, EntityLiteralId)> {
+        if self.ended {
+            return None;
+        }
+        if let Some(at) = self.at {
+            if at >= from {
+                return Some(at);
+            }
+            let next = at.0 == from.0 && at.1.checked_add(1) == Some(from.1);
+            for _ in 0..self.tries {
+                self.it.next();
+                let reached = self.read()?;
+                if reached >= from {
+                    if !next {
+                        self.tries = (2 * self.tries).min(2 * STEPS_PER_SEEK);
+                    }
+                    return Some(reached);
+                }
+            }
+            self.tries = 1;
+        }
+        self.it.seek(key3(self.pred, from.0, from.1));
+        self.read()
+    }
+}
+
 /// The smallest key greater than every key starting with `prefix` (the
 /// exclusive upper bound of a prefix scan); `None` when there is none (an
 /// empty or all-`0xFF` prefix).
@@ -919,6 +995,13 @@ const WALK_BLOCK_SEEKS: u64 = 300 * PAIR_READ_COST / WALK_SEEK_COST;
 
 /// After how many subjects a lazy walk looks at its reader's cancel flag.
 const WALK_POLL: u64 = 1024;
+
+/// What the next triple of a predicate by object costs in that unit, and one
+/// far from the last ([`ByObject`]). Measured, a step took between a third and
+/// three quarters of the time of a pair, and a seek more than twice that of the
+/// look-ups of the subjects of a short predicate in a long one.
+const OBJECT_STEP_COST: u64 = 12;
+const OBJECT_SEEK_COST: u64 = 256;
 
 /// `so_by_p` walks a predicate's subjects with SPO seeks when it has at
 /// least this many triples per distinct subject (see the module docs).
@@ -1399,6 +1482,22 @@ impl RocksStore {
             ended: failed.is_some(),
             steps: 0,
             passed: 0,
+        }
+    }
+
+    /// The triples of `pred` in the order of their objects, read as they are
+    /// asked for.
+    fn pos_order(&self, pred: PredId) -> PosOrder<'_> {
+        let failed = self.injected_read_failure();
+        if let Some(e) = &failed {
+            note_read_error(format!("rocksdb read ({CF_POS}): {e}"));
+        }
+        PosOrder {
+            it: self.raw_iter(CF_POS, prefix_end(&pred.to_be_bytes())),
+            pred,
+            at: None,
+            ended: failed.is_some(),
+            tries: 2 * STEPS_PER_SEEK,
         }
     }
 
@@ -2760,6 +2859,11 @@ impl TripleSource for RocksStore {
     /// The predicate's `x|p|s` counters.
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         Some(Box::new(self.counter_runs(pred)))
+    }
+
+    /// The predicate's POS keys.
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        Some(Box::new(self.pos_order(pred)))
     }
 
     /// Without the subjects from the `y|p|o` counters, one key per object;
@@ -4530,6 +4634,79 @@ mod tests {
         assert_eq!(store.subject_runs(P).unwrap().seek(0), None);
         assert!(scope.take_error().is_some());
         drop(scope);
+    }
+
+    /// The triples of a predicate by object: the ones next to it are not taken
+    /// for its own, also not past its last one and past the last id; a damaged
+    /// key and a failing read are reported, not taken for the end.
+    #[test]
+    fn a_walk_by_object_keeps_to_its_predicate() {
+        let dir = Dir::new("by_object");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        const P: PredId = PredId::MAX;
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        for o in (0..500).chain([u32::MAX]) {
+            for s in (0..1 + o % 70).chain([u32::MAX]) {
+                assert!(store.insert(IdTriple::new(s, P, o)));
+                want.push((o, s));
+            }
+            assert!(store.insert(IdTriple::new(7, P - 1, o)));
+        }
+        let scope = crate::store::read_scope::ReadScope::enter();
+        for step in [1, 3, 50, 1000] {
+            let mut walk = store.by_object(P).unwrap();
+            for &t in want.iter().step_by(step) {
+                assert_eq!(walk.seek(t), Some(t));
+            }
+        }
+        let mut walk = store.by_object(P - 1).unwrap();
+        assert_eq!(walk.seek((499, 8)), Some((u32::MAX, 7)));
+        assert_eq!(walk.seek((u32::MAX, 8)), None);
+        assert_eq!(walk.seek((u32::MAX, u32::MAX)), None);
+        assert_eq!(store.by_object(5).unwrap().seek((0, 0)), None);
+        assert_eq!(scope.take_error(), None);
+
+        let mut long = key3(P, 100, 1).to_vec();
+        long.push(0);
+        store.put_raw(CF_POS, &long);
+        let mut walk = store.by_object(P).unwrap();
+        assert_eq!(walk.seek((100, 1)), Some((100, 1)));
+        assert_eq!(walk.seek((100, 2)), None);
+        assert_eq!(walk.seek((200, 0)), None, "nothing after an error");
+        let err = scope.take_error().expect("the damage is reported");
+        assert!(err.contains("corrupt rocksdb key"), "{err}");
+        store.debug_fail_reads(true);
+        assert_eq!(store.by_object(P).unwrap().seek((0, 0)), None);
+        assert!(scope.take_error().is_some());
+        drop(scope);
+    }
+
+    /// How many keys a walk by object steps over before it seeks: more the
+    /// more often it came to a triple that way, one after it did not; reading
+    /// the triples of one object, one by one, changes nothing.
+    #[test]
+    fn a_walk_by_object_learns_how_far_to_step() {
+        let dir = Dir::new("by_object_learns");
+        let mut store = RocksStore::open_with(&dir.0, &RocksTuning::rocksdb_defaults()).unwrap();
+        for o in 0..2000 {
+            for s in 0..3 {
+                assert!(store.insert(IdTriple::new(s, 3, o)));
+            }
+        }
+        let mut walk = store.pos_order(3);
+        let mut go = |o: u32, s: u32| {
+            assert_eq!(walk.seek((o, s)), Some((o, s)));
+            walk.tries
+        };
+        go(0, 0);
+        assert_eq!(go(500, 0), 1, "far");
+        // The object, and far again.
+        assert_eq!([go(500, 1), go(500, 2), go(600, 0), go(600, 1)], [1; 4]);
+        // Within a step, again and again, then not.
+        assert_eq!(go(601, 0), 1, "two steps");
+        let near = [(601, 1), (601, 2), (602, 0), (602, 2), (603, 1), (604, 0)];
+        assert_eq!(near.map(|(o, s)| go(o, s)), [1, 1, 2, 4, 8, 16]);
+        assert_eq!([go(700, 0), go(700, 1)], [1, 1], "far");
     }
 
     /// Where the subjects begin to lie further apart, the next one is stepped

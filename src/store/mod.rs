@@ -232,7 +232,8 @@ pub enum DistinctStat {
 /// takes — the engine asks for the list of a predicate it could also look up
 /// subject by subject only where that says it may — and for
 /// [`subject_runs`](Self::subject_runs), the subjects with their counts
-/// where an index has them.
+/// where an index has them, and [`by_object`](Self::by_object), the triples
+/// in the order of their objects.
 pub trait TripleSource {
     /// `s p o` — does this exact triple exist?
     fn exists(&self, sub: EntityLiteralId, pred: PredId, obj: EntityLiteralId) -> bool;
@@ -390,12 +391,13 @@ pub trait TripleSource {
     /// now, before it can lend the list: 0 when it holds the list. The unit
     /// is one list entry copied in memory; one lookup of a subject
     /// (`count_o_by_sp`, `exists`) is taken to cost 64, so an entry that is
-    /// read and sorted costs several. `None` (the default) when a
-    /// reader that has the choice should look subjects up rather than ask
-    /// for the list, whatever its length: a store over shards gathers it
-    /// from all of them. A store that keeps lists may name less for one it
-    /// is asked about again: the reader may want it once more. A hint,
-    /// itself cheap to give: it never changes an answer.
+    /// read and sorted costs several. `None` (the default) when the store
+    /// has no list of its own to price: one over shards gathers it from all
+    /// of them. A reader that has the choice should look subjects up then,
+    /// unless they are so many that their lookups, each of which asks the
+    /// shards too, come dearer still. A store that keeps lists may name less
+    /// for one it is asked about again: the reader may want it once more. A
+    /// hint, itself cheap to give: it never changes an answer.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         let _ = pred;
         None
@@ -419,6 +421,16 @@ pub trait TripleSource {
     /// and no objects skips through the subjects with it where the pair list
     /// would have to be read whole.
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        let _ = pred;
+        None
+    }
+    /// The triples of `pred` in the order of their objects, from an index
+    /// that has them so and can be entered at any triple; `None` (the
+    /// default) on a store without one, or where another way to read the
+    /// predicate is better. A reader that looks for the triples two
+    /// predicates have in common walks through both with it, and holds
+    /// neither's list.
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
         let _ = pred;
         None
     }
@@ -528,6 +540,24 @@ pub trait SubjectRuns {
     /// other reads report theirs. `from` must not be smaller than in the
     /// call before.
     fn seek(&mut self, from: EntityLiteralId) -> Option<(EntityLiteralId, u64)>;
+}
+
+/// The triples of one predicate in ascending order of their object, then
+/// their subject ([`TripleSource::by_object`]).
+pub trait ByObject {
+    /// What coming to the next triple costs, in the unit of
+    /// [`TripleSource::pair_list_cost`].
+    fn step_cost(&self) -> u64;
+    /// What coming to a triple far from the last one costs in that unit.
+    fn seek_cost(&self) -> u64;
+    /// The first triple from `from` on, as `(object, subject)`; `None` when
+    /// there is none — or after a read error, which is reported as the
+    /// store's other reads report theirs. `from` must not be smaller than in
+    /// the call before.
+    fn seek(
+        &mut self,
+        from: (EntityLiteralId, EntityLiteralId),
+    ) -> Option<(EntityLiteralId, EntityLiteralId)>;
 }
 
 /// The visitor of a lazy scan of ids ([`TripleSource::for_each_o_by_sp`],

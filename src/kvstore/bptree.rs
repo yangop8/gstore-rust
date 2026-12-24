@@ -720,6 +720,49 @@ impl LeafCursor {
         Ok(true)
     }
 
+    /// Whether every entry of the current leaf was handed out.
+    pub(super) fn at_leaf_end(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Hand the next keys of the current leaf, or of the next one when none is
+    /// left in it, to `f`: at most `most` of them. How many it was; 0 at the
+    /// end of the tree. (For a reader of many keys: a leaf is checked once,
+    /// not at each of its keys.)
+    pub(super) fn keys_of_leaf(
+        &mut self,
+        pager: &Pager,
+        most: usize,
+        mut f: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let Some((key, _)) = self.next_entry(pager)? else {
+            return Ok(0);
+        };
+        f(key)?;
+        let more = self.left.min(most.saturating_sub(1));
+        if let (Some(page), Layout::Uniform { stride, klen, vlen }) =
+            (self.page.as_deref(), self.layout)
+        {
+            let entries = &page[self.off..self.off + more * stride];
+            for entry in entries.chunks_exact(stride) {
+                if u16_in(entry, 0) != klen || u16_in(entry, 2 + klen) != vlen {
+                    return Err(corrupt("entry size differs from its node's layout"));
+                }
+                f(&entry[2..2 + klen])?;
+            }
+            self.off += more * stride;
+            self.left -= more;
+        } else {
+            for _ in 0..more {
+                let (key, _) = self
+                    .next_entry(pager)?
+                    .ok_or_else(|| corrupt("entry count"))?;
+                f(key)?;
+            }
+        }
+        Ok(1 + more)
+    }
+
     /// The next `(key, value)` in key order, or `None` at the end of the tree.
     pub fn next_entry<'s>(&'s mut self, pager: &Pager) -> Result<Option<(&'s [u8], &'s [u8])>> {
         while self.left == 0 {

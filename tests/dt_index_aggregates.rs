@@ -11,8 +11,9 @@
 //! * Random aggregate queries return the same rows in the same order with
 //!   the rules that read indexes and statistics and without them.
 //! * The whole-predicate reads agree with the lists: `with_so_by_p` lends
-//!   `so_by_p`, and `object_counts` and `subject_runs`, on the stores that
-//!   answer them, are the predicate's pairs counted by object and by subject.
+//!   `so_by_p`, `object_counts` and `subject_runs`, on the stores that answer
+//!   them, are the predicate's pairs counted by object and by subject, and
+//!   `by_object` hands them out in the order of their objects.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,8 +28,8 @@ use gstore::parser::sparql;
 use gstore::query::engine::{EvalStats, Evaluator, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
-    Backend, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor, SubjectRuns,
-    TripleSource,
+    Backend, ByObject, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor,
+    SubjectRuns, TripleSource,
 };
 use gstore::{Database, DiskQueryMode, IdTriple, OpenOptions};
 
@@ -344,6 +345,39 @@ fn check_subject_runs(ctx: &str, st: &dyn TripleSource, p: u32, pairs: &[(u32, u
     }
 }
 
+/// `by_object`, where the store has it, hands out `pairs`, the list of `p`, by
+/// object and then subject, from any triple on: the next one, one of an object
+/// near by or far off, or past the last.
+fn check_by_object(ctx: &str, st: &dyn TripleSource, p: u32, pairs: &[(u32, u32)]) {
+    let mut rng = Rng(u64::from(p) + 9);
+    let mut want: Vec<(u32, u32)> = pairs.iter().map(|&(s, o)| (o, s)).collect();
+    want.sort_unstable();
+    let last = want.last().map_or(0, |l| l.0);
+    for far in [0, 1, 4, last / 8 + 2, last + 2] {
+        let Some(mut walk) = st.by_object(p) else {
+            let has = ["rocksdb", "disk/stream", "DiskSource"];
+            let has = has.iter().any(|name| ctx.starts_with(name));
+            assert!(!has || ctx.contains("in a transaction"), "{ctx}: by_object");
+            return;
+        };
+        let mut from = (0, 0);
+        loop {
+            let next = want[want.partition_point(|&t| t < from)..].first();
+            // Asked again it gives the same.
+            for _ in 0..2 {
+                assert_eq!(walk.seek(from), next.copied(), "{ctx}: from {from:?}");
+            }
+            let Some(&(o, s)) = next else {
+                break;
+            };
+            from = match rng.below(far + 1) {
+                0 => (o, s + 1),
+                by => (o + by, rng.below(last + 2)),
+            };
+        }
+    }
+}
+
 /// `with_so_by_p` lends the list of `so_by_p`, once, and `object_counts`
 /// counts it by object; returns whether the store answered every predicate.
 fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
@@ -362,6 +396,7 @@ fn check_predicate_reads(ctx: &str, st: &dyn TripleSource) -> bool {
         });
         assert!(lent == [list.clone()], "{ctx}: with_so_by_p");
         check_subject_runs(&ctx, st, p, &list);
+        check_by_object(&ctx, st, p, &list);
         let mut want: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
         for &(s, o) in &list {
             let run = want.entry(o).or_insert((0, s));
@@ -468,6 +503,9 @@ impl TripleSource for Any<'_> {
     }
     fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
         self.0.subject_runs(p)
+    }
+    fn by_object(&self, p: u32) -> Option<Box<dyn ByObject + '_>> {
+        self.0.by_object(p)
     }
 }
 
@@ -629,6 +667,45 @@ fn random_star(rng: &mut Rng) -> [String; 2] {
     ]
 }
 
+/// A random query that counts the triples several predicates have in common:
+/// patterns with one subject and one object variable, sometimes with an
+/// `OPTIONAL`, a further pattern or a constant beside them.
+fn random_shared(rng: &mut Rng) -> String {
+    const PREDICATES: &[&str] = &[
+        "p0", "p1", "p2", "p3", "p0", "p1", "p2", "wide", "one", "fresh", "nope",
+    ];
+    let mut pick = |from: &[&'static str]| from[rng.below(from.len() as u32) as usize];
+    let mut wanted = String::new();
+    for i in 0..pick(&["1", "1", "2", "3"]).parse().unwrap() {
+        let of = pick(&[
+            "*",
+            "?a",
+            "?c",
+            "DISTINCT ?a",
+            "DISTINCT ?a",
+            "DISTINCT ?c",
+            "?unbound",
+        ]);
+        wanted += &format!(" (COUNT({of}) AS ?n{i})");
+    }
+    let mut body = String::new();
+    for _ in 0..pick(&["2", "2", "3"]).parse().unwrap() {
+        body += &format!("?c <http://ex/{}> ?a . ", pick(PREDICATES));
+    }
+    body += pick(&[
+        "",
+        "",
+        "",
+        "",
+        "OPTIONAL { ?c <http://ex/p1> ?x }",
+        "OPTIONAL { ?a <http://ex/one> ?x }",
+        "?c <http://ex/p3> ?b",
+        "?c <http://ex/p2> \"w3\"",
+        "FILTER(isIRI(?a))",
+    ]);
+    format!("SELECT{wanted} WHERE {{ {body} }}")
+}
+
 /// The answer of `q` over `st` (an error as its text) and the work done.
 fn answer(
     db: &Database,
@@ -724,5 +801,50 @@ fn random_star_counts_answer_as_without_the_rule_on_every_store() {
         ("streamed ones", &streamed),
     ] {
         assert!(n.get() > 200, "{what}: {} times", n.get());
+    }
+}
+
+/// Counts of the triples that predicates have in common are the ones of the
+/// evaluation, on the stores that walk them by object and on the others, with
+/// the prices the store names and with others.
+#[test]
+fn random_counts_of_shared_objects_answer_as_without_the_rule_on_every_store() {
+    let seed = Cell::new(0x5A4ED);
+    let (walks, subjects) = (Cell::new(0), Cell::new(0));
+    on_every_store("shared", 0x5AA5, &|ctx, db, st| {
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        for _ in 0..80 {
+            let q = random_shared(&mut rng);
+            let mut price = || 64 * [1, 16, 1 << 40][rng.below(3) as usize];
+            let prices = [price(), price(), price()];
+            let store = Any(st, (rng.below(2) > 0).then_some(prices));
+            let query = sparql::parse(&q).unwrap_or_else(|e| panic!("{e}: {q}"));
+            let [full, got] = [TopKOptions::NONE, TopKOptions::ALL].map(|options| {
+                let ev = Evaluator::new(db.dict(), &store).with_topk_options(options);
+                let rows = ev.evaluate(&query).map_err(|e| e.to_string());
+                (format!("{rows:?}"), ev.stats())
+            });
+            assert!(
+                got.0 == full.0,
+                "{ctx}: {q}\n got {:?}\nwant {:?}",
+                got.0,
+                full.0
+            );
+            assert_eq!(full.1.star_counts, 0, "{ctx}: {q}");
+            let stats = got.1;
+            let walked = stats.star_walks > 0;
+            if walked {
+                assert_eq!((stats.star_lists, stats.star_lookups), (0, 0), "{ctx}: {q}");
+            }
+            let by = if walked { &walks } else { &subjects };
+            by.set(by.get() + stats.star_counts);
+            let has = ["rocksdb", "disk/stream", "DiskSource", "overlay"];
+            let has = has.iter().any(|name| ctx.starts_with(name));
+            assert!(has || !walked, "{ctx}: {q}");
+        }
+    });
+    for (what, n) in [("by object", &walks), ("by subject", &subjects)] {
+        assert!(n.get() > 50, "counted {what}: {} times", n.get());
     }
 }
