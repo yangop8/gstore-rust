@@ -33,6 +33,8 @@ struct Counters {
     /// the query was cancelled meanwhile.
     fails: Cell<bool>,
     cancelled: Option<Arc<AtomicBool>>,
+    /// It gives no subjects even when asked to.
+    withholds: bool,
 }
 
 impl Counters {
@@ -93,6 +95,7 @@ impl TripleSource for Counters {
     }
     fn object_counts(&self, p: u32, first_subs: bool) -> Option<ObjectCounts> {
         self.asked.borrow_mut().push(first_subs);
+        let first_subs = first_subs && !self.withholds;
         let mut runs: Vec<ObjectRun> = Vec::new();
         for o in TripleSource::objs_by_p(&self.store, p) {
             let subs = TripleSource::s_by_po(&self.store, p, o);
@@ -381,7 +384,8 @@ fn sums_over_the_sizes_are_exact() {
     ] {
         for tail in ["", "GROUP BY ?n", "GROUP BY (?n > 3)"] {
             let q = format!(
-                "PREFIX : <http://ex/> SELECT (SUM({of}) AS ?t) (AVG({of}) AS ?a)                  (COUNT({of}) AS ?k) WHERE {{ {{ {COUNTED} }} }} {tail}"
+                "{PREFIX}SELECT (SUM({of}) AS ?t) (AVG({of}) AS ?a) (COUNT({of}) AS ?k) \
+                 WHERE {{ {{ {COUNTED} }} }} {tail}"
             );
             let query = parse(&q).unwrap();
             for integer_division in [IntegerDivision::Decimal, IntegerDivision::Truncate] {
@@ -707,6 +711,40 @@ fn smallest_subjects_are_read_when_groups_tie() {
         assert_eq!(*store.asked.borrow(), asked, "{order}");
         assert_eq!(store.lookups.get() > 0, looked_up, "{order}");
         assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{order}");
+    }
+}
+
+/// A store that does not say which subject comes first, although it is asked,
+/// does not change the order of the rows: groups that tie have theirs looked
+/// up, and aggregates that depend on it are not taken from the sizes.
+#[test]
+fn smallest_subjects_may_be_withheld() {
+    let _keep = KeepAll::new();
+    let (dict, store) = data(401, 60, |i| 1 + (i * 5) % 7);
+    for (q, sums) in [
+        (
+            "SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o ORDER BY ?n",
+            false,
+        ),
+        (
+            "SELECT ?n (COUNT(*) AS ?k) WHERE { { SELECT ?o (COUNT(*) AS ?n) \
+             WHERE { ?s :p ?o } GROUP BY ?o } } GROUP BY ?n",
+            true,
+        ),
+    ] {
+        let full = eval(&dict, &store, q, TopKOptions::NONE).0;
+        for withholds in [false, true] {
+            let store = Counters {
+                withholds,
+                ..Counters::keeping(store.clone())
+            };
+            for _ in 0..2 {
+                let (got, stats) = eval(&dict, &store, q, TopKOptions::ALL);
+                assert_eq!(got, full, "{withholds}: {q}");
+                let sums = u64::from(sums && !withholds);
+                assert_eq!(stats.size_aggregates, sums, "{withholds}: {q}");
+            }
+        }
     }
 }
 
