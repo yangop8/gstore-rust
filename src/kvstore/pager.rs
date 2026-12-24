@@ -624,35 +624,32 @@ impl Pager {
         Ok(())
     }
 
-    /// Read page `id` from the file (a cache miss).
-    fn read_from_file(&self, id: PageId) -> Result<Page> {
+    /// Read page `id` from the file (a cache miss) into `buf`: that is where
+    /// it stays, as copying a page takes as long as a fair part of reading it.
+    fn read_from_file(&self, id: PageId, buf: &mut Page) -> Result<()> {
         #[cfg(unix)]
         {
-            self.read_at_pread(id)
+            self.read_at_pread(id, buf)
         }
         #[cfg(not(unix))]
         {
-            self.read_at_seek(id)
+            self.read_at_seek(id, buf)
         }
     }
 
     #[cfg(unix)]
-    fn read_at_pread(&self, id: PageId) -> Result<Page> {
+    fn read_at_pread(&self, id: PageId, buf: &mut Page) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        let mut buf = [0u8; PAGE_SIZE];
-        self.file
-            .read_exact_at(&mut buf, id as u64 * PAGE_SIZE as u64)?;
-        Ok(buf)
+        let at = id as u64 * PAGE_SIZE as u64;
+        Ok(self.file.read_exact_at(buf, at)?)
     }
 
     #[cfg(any(test, not(unix)))]
-    fn read_at_seek(&self, id: PageId) -> Result<Page> {
+    fn read_at_seek(&self, id: PageId, buf: &mut Page) -> Result<()> {
         let _cursor = self.seek_lock.lock().unwrap();
-        let mut buf = [0u8; PAGE_SIZE];
         let mut f = &self.file;
         f.seek(SeekFrom::Start(id as u64 * PAGE_SIZE as u64))?;
-        f.read_exact(&mut buf)?;
-        Ok(buf)
+        Ok(f.read_exact(buf)?)
     }
 
     /// Read a page as a shared, immutable handle (from the cache, else from
@@ -671,7 +668,9 @@ impl Pager {
         }
         // Miss: read from the file without holding the cache lock.
         FILE_READS.with(|n| n.set(n.get().wrapping_add(1)));
-        let data = Arc::new(self.read_from_file(id)?);
+        let mut data = Arc::new([0u8; PAGE_SIZE]);
+        // (Nothing is cloned: nobody else has it yet.)
+        self.read_from_file(id, Arc::make_mut(&mut data))?;
         let mut cache = self.cache();
         if let Some(&i) = cache.map.get(&id) {
             // A concurrent reader inserted it meanwhile (same bytes).
@@ -2156,18 +2155,26 @@ mod tests {
             ids.push(id);
         }
         pg.flush().unwrap();
+        // (What the buffer held before does not show.)
+        let pread = |id| {
+            let mut page = [0xAA; PAGE_SIZE];
+            pg.read_at_pread(id, &mut page).map(|()| page)
+        };
+        let seek = |id| {
+            let mut page = [0x55; PAGE_SIZE];
+            pg.read_at_seek(id, &mut page).map(|()| page)
+        };
         for &id in ids.iter().chain(&[0]) {
-            let a = pg.read_at_pread(id).unwrap();
-            let b = pg.read_at_seek(id).unwrap();
+            let (a, b) = (pread(id).unwrap(), seek(id).unwrap());
             assert!(a == b, "page {id} differs between pread and seek+read");
         }
         // Interleaving the two never disturbs either (pread has no cursor).
         for &id in ids.iter().rev() {
-            assert!(pg.read_at_seek(id).unwrap() == pg.read_at_pread(id).unwrap());
+            assert!(seek(id).unwrap() == pread(id).unwrap());
         }
         // Past the end of the file both fail rather than invent bytes.
-        assert!(pg.read_at_pread(pg.page_count() + 5).is_err());
-        assert!(pg.read_at_seek(pg.page_count() + 5).is_err());
+        assert!(pread(pg.page_count() + 5).is_err());
+        assert!(seek(pg.page_count() + 5).is_err());
         cleanup(&path);
     }
 
