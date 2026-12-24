@@ -32,6 +32,8 @@ struct Priced<'c> {
     lookups: Cell<u64>,
     /// Costs and counts it was asked for.
     asked: Cell<u64>,
+    /// What it heard the look-ups in place of a list cost.
+    heard: Cell<u64>,
     /// Raised when a list is lent.
     flag: Option<Arc<AtomicBool>>,
 }
@@ -86,6 +88,9 @@ impl TripleSource for Priced<'_> {
     fn pair_list_cost(&self, _: u32) -> Option<u64> {
         add_one(&self.asked);
         self.kind.cost
+    }
+    fn note_lookups(&self, _: u32, cost: u64) {
+        self.heard.set(self.heard.get() + cost);
     }
     fn count_so_by_p(&self, p: u32) -> u64 {
         add_one(&self.asked);
@@ -215,6 +220,7 @@ struct Went {
     lists: u64,
     lookups: u64,
     asked: u64,
+    heard: u64,
 }
 
 fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel: bool) -> Went {
@@ -226,6 +232,7 @@ fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel
         lists: Cell::new(0),
         lookups: Cell::new(0),
         asked: Cell::new(0),
+        heard: Cell::new(0),
         flag: cancel.then(|| Arc::clone(&flag)),
     };
     let ev = Evaluator::new(&dict, &priced).with_cancel(flag);
@@ -237,16 +244,19 @@ fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel
     let _mode = step_lists_on_this_thread(mode);
     let rows = ev.extend_rows(rows, &plan, &Candidates::default(), None);
     assert_eq!(ev.stats().step_lists, priced.lists.get());
+    assert_eq!(ev.stats().list_rent, priced.heard.get());
     Went {
         rows,
         lists: priced.lists.get(),
         lookups: priced.lookups.get(),
         asked: priced.asked.get(),
+        heard: priced.heard.get(),
     }
 }
 
 /// How each kind of store answers steps of so many rows, one row fewer than
-/// it takes and just as many: subjects far apart, and next to each other.
+/// it takes and just as many: subjects far apart, and next to each other. What
+/// the look-ups cost in place of a list that has to be read, it is told.
 #[test]
 fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     const PAIRS: u32 = 20_000;
@@ -266,7 +276,7 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     let scattered = |cost: u64| cost.div_ceil(FAR) as usize;
     // (The first row counts as far from the one before it.)
     let next = |cost: u64| (cost - FAR).div_ceil(NEAR) as usize + 1;
-    let again = cost / 5 * 2;
+    let paid = cost / 5 * 2;
     let gathered = u64::from(PAIRS) * GATHERED_PAIR;
     for (what, kind, apart, neighbours) in [
         ("in memory", MEMORY, in_reach, in_reach),
@@ -278,10 +288,10 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
             next(cost),
         ),
         (
-            "on disk, asked again",
-            disk(again),
-            scattered(again),
-            next(again),
+            "on disk, partly paid for",
+            disk(paid),
+            scattered(paid),
+            next(paid),
         ),
         ("a list too long", disk(LIST_LIMIT + 1), never, never),
         ("shards", shards, scattered(gathered), next(gathered)),
@@ -303,13 +313,20 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
                     "{what}, {n} rows, far apart {spread}: lists and look-ups"
                 );
                 assert!(auto.asked <= 2, "{what}: asked {} times", auto.asked);
+                let each = if spread { FAR } else { NEAR };
+                let heard = match kind.cost {
+                    Some(0) => 0,
+                    _ if n >= least => 0,
+                    _ => FAR + (n as u64 - 1) * each,
+                };
+                assert_eq!((off.heard, auto.heard), (0, heard), "{what}, {n} rows");
                 assert!(auto.rows == off.rows, "{what}, {n} rows");
             }
         }
         // Few rows: the store is not even asked.
         let few = rows(0..MIN_ROWS as u32 - 1);
         let auto = go(&store, kind, &few, StepLists::Auto, false);
-        assert_eq!((auto.asked, auto.lists), (0, 0), "{what}");
+        assert_eq!((auto.asked, auto.lists, auto.heard), (0, 0, 0), "{what}");
     }
 }
 

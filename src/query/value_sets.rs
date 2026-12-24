@@ -49,7 +49,9 @@
 //! subjects and reading them. (Not where each test would be a search, as for
 //! objects that are entities and literals: `members::are_quick`.) They come
 //! ascending then. How many there are shows on the way: past half of the triples
-//! the pass ends, and the set is not used.
+//! the pass ends, and the set is not used. A store that keeps lists but has not
+//! got this one is told what the look-ups cost ([`TripleSource::note_lookups`]);
+//! once they have paid for the list, it is read for the pass.
 //!
 //! One set is made at any size. A text test (`CONTAINS`, `REGEX`, …) of a
 //! whole predicate reads the string of every object, row by row in the order of
@@ -987,12 +989,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// duplicates: counted no further than reading them is worth, and `None`
     /// past that.
     fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Option<Weight>> {
-        let store = self.ev.store;
         let members = (ids.len() as u64).saturating_mul(MEMBER);
         let worth = self.worth(at, link);
-        let passes = |&all: &u64| {
-            all / PASSED < members && members::are_quick(ids, usize::try_from(all).unwrap_or(0))
-        };
+        let passes = |&all: &u64| pass_is_quicker(ids, all);
         if let Some(all) = self.pairs_at_hand(link).filter(passes) {
             return Ok((all / PASSED <= worth).then_some(Weight {
                 found: (ids.len() as u64).min(all / 2),
@@ -1003,6 +1002,21 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if members > worth {
             return Ok(None);
         }
+        let (weight, counted) = self.count(ids, at, link, worth - members)?;
+        self.note_lookups(ids, link, counted);
+        Ok(weight)
+    }
+
+    /// [`weigh`](Self::weigh) by counting the neighbours of each of `ids`, which
+    /// leaves `worth` for what is done with them. With how many it has counted.
+    fn count(
+        &mut self,
+        ids: &[u32],
+        at: usize,
+        link: Link,
+        worth: u64,
+    ) -> Made<(Option<Weight>, usize)> {
+        let store = self.ev.store;
         let start = self.starts.scans.iter().find(|s| s.at == at);
         let all = start.and_then(|s| s.card);
         let all = all.unwrap_or_else(|| store.pred_card(link.pred) as u64);
@@ -1012,8 +1026,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             // As far as reading what is counted can pay ([`Self::follow`]), and
             // no further than half of the predicate: that is no selection.
             let all = all.max(1);
-            let each = self.per_neighbour(ids.len(), all, at) + worth / all;
-            ((worth - members) / each).min(all / 2).min(MOST_NEIGHBOURS)
+            let members = (ids.len() as u64).saturating_mul(MEMBER);
+            let each = self.per_neighbour(ids.len(), all, at) + (worth + members) / all;
+            (worth / each).min(all / 2).min(MOST_NEIGHBOURS)
         };
         let mut total = 0u64;
         for (i, &id) in ids.iter().enumerate() {
@@ -1033,19 +1048,44 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 if let (true, true, &[_]) = (link.from_object, self.starts_at(at), ids) {
                     self.cut(link.from, ids)?;
                 }
-                return Ok(None);
+                return Ok((None, i + 1));
             };
             self.charge(n);
             if n > limit {
-                return Ok(None);
+                return Ok((None, i + 1));
             }
             total += n;
         }
-        Ok(Some(Weight {
+        let weight = Weight {
             found: total,
             all,
             by_pass: false,
-        }))
+        };
+        Ok((Some(weight), ids.len()))
+    }
+
+    /// The subjects of `looked_up` of `ids`, objects, along `link` were counted:
+    /// the store hears of it if it could have spared that by having the pair
+    /// list at hand.
+    fn note_lookups(&self, ids: &[u32], link: Link, looked_up: usize) {
+        let all = self.ev.store.pred_card(link.pred) as u64;
+        if link.from_object && pass_is_quicker(ids, all) {
+            let cost = (looked_up as u64).saturating_mul(list_step::FAR);
+            self.ev.pay_rent(link.pred, cost);
+        }
+    }
+
+    /// Whether to read the pair list of the predicate of `link` for a pass over
+    /// it, rather than to look up the subjects of `ids`, objects, for `cost`:
+    /// because it costs no more, or the look-ups of the sets before have paid
+    /// for it ([`TripleSource::note_lookups`]).
+    fn buys_list(&self, ids: &[u32], link: Link, cost: u64) -> bool {
+        let store = self.ev.store;
+        link.from_object
+            && pass_is_quicker(ids, store.pred_card(link.pred) as u64)
+            && store
+                .pair_list_cost(link.pred)
+                .is_some_and(|list| self.ev.reads_list(link.pred, list, cost))
     }
 
     /// The length of the pair list of the predicate of `link`, from an object to
@@ -1063,12 +1103,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// how many triples they have: from one pass over the predicate's pair list.
     /// `None` once these are more than half of the list, which is no selection,
     /// or more than [`MOST_NEIGHBOURS`].
-    fn pass(&self, ids: &[u32], link: Link) -> Made<Option<(Vec<u32>, u64)>> {
+    /// The list is one the store has at hand, or `bought`: read for this.
+    fn pass(&self, ids: &[u32], link: Link, bought: bool) -> Made<Option<(Vec<u32>, u64)>> {
         let members = Members::default();
         let (mut found, mut triples) = (Vec::new(), 0u64);
         // (`None` for a list that is not at hand any more.)
         let mut end = Ok(None);
-        self.ev.store.with_pairs_at_hand(link.pred, &mut |pairs| {
+        let mut over = |pairs: &[(u32, u32)]| {
             members.note(pairs.len());
             let tests = members.tests(ids);
             let half = if self.always {
@@ -1096,7 +1137,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                     return;
                 }
             }
-        });
+        };
+        if bought {
+            self.ev.store.with_so_by_p(link.pred, &mut over);
+        } else {
+            self.ev.store.with_pairs_at_hand(link.pred, &mut over);
+        }
         Ok(end?.map(|()| (found, triples)))
     }
 
@@ -1126,9 +1172,15 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             return Ok(None);
         }
         self.charge(cost);
-        let (mut found, n) = if weight.by_pass {
+        let bought = !weight.by_pass && {
+            // (As the steps of a plan count look-ups, which is what they take
+            // out of core.)
+            let lookups = (ids.len() as u64).saturating_mul(list_step::FAR);
+            self.buys_list(ids, link, cost.max(lookups))
+        };
+        let (mut found, n) = if weight.by_pass || bought {
             self.ev.bump(|s| s.value_set_passes += 1);
-            let Some(neighbours) = self.pass(ids, link)? else {
+            let Some(neighbours) = self.pass(ids, link, bought)? else {
                 return Ok(None);
             };
             neighbours
@@ -1205,6 +1257,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         }
         Ok(found)
     }
+}
+
+/// Whether the subjects of `ids`, objects, are found sooner in one pass over
+/// the `pairs` of their predicate, at hand, than by a look-up for each.
+fn pass_is_quicker(ids: &[u32], pairs: u64) -> bool {
+    pairs / PASSED < (ids.len() as u64).saturating_mul(MEMBER)
+        && members::are_quick(ids, usize::try_from(pairs).unwrap_or(0))
 }
 
 /// How many constants `e` holds where [`Evaluator::equal_ids`] looks them up.

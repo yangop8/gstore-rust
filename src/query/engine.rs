@@ -5803,6 +5803,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             read = Some(self.scan_pairs(p, pairs, sets, f));
                         }
                     });
+                    if read.is_none() && self.buys_list(p, few_subjects, few_objects) {
+                        self.store.with_so_by_p(p, &mut |pairs| {
+                            read = Some(self.scan_pairs(p, pairs, sets, f));
+                        });
+                    }
                     if let Some(flow) = read {
                         return flow;
                     }
@@ -5917,6 +5922,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 DONE
             }),
         }
+    }
+
+    /// Whether a scan of `p`, whose pair list is not at hand, reads it in place
+    /// of the look-ups of `subjects` or the lists of `objects`, the few that it
+    /// would read else: because these cost as much, or the scans before have
+    /// paid for it ([`reads_list`](Self::reads_list)).
+    fn buys_list(&self, p: PredId, subjects: Option<&[u32]>, objects: Option<&[u32]>) -> bool {
+        let Some(cost) = self.store.pair_list_cost(p).filter(|&cost| cost > 0) else {
+            return false;
+        };
+        let lookups = match (subjects, objects) {
+            (Some(subjects), _) => self.seeks_cost(subjects.iter().map(|&s| Some(s)), cost),
+            (None, Some(objects)) => (objects.len() as u64).saturating_mul(list_step::FAR),
+            // (It is read anyway, as the store thinks best.)
+            (None, None) => return false,
+        };
+        self.reads_list(p, cost, lookups)
     }
 
     /// The `(s, p, o)` triples that may extend `binding` by `plan`, in the

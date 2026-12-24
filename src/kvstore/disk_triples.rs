@@ -72,7 +72,7 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::signature::Signature;
 use crate::store::group_counts::KeptGroups;
-use crate::store::list_account::{ListAccounts, Walk};
+use crate::store::list_account::{ListAccounts, PairList, Walk};
 use crate::store::list_cache::{
     Entry, KeptListCounts, KeptLists, ListKey, Listed, LIST_CACHE_MIN_LEN,
 };
@@ -284,8 +284,12 @@ impl TripleSource for DiskSource<'_> {
         reader: &EarlyReader<'_>,
         f: &mut PairVisitor<'_>,
     ) -> ControlFlow<()> {
-        let pairs = self.count_so_by_p(pred);
-        let list = KeptLists::new(PAIR_READ_COST).pair_list(0, pred, pairs);
+        let list = PairList {
+            pred,
+            pairs: self.count_so_by_p(pred),
+            per_pair: PAIR_READ_COST,
+            due: None,
+        };
         let mut walk = ListAccounts::default().walk(0, &list, reader.after);
         match walk_pairs(self.store, pred, &mut walk, reader, f) {
             WalkEnd::Stopped => ControlFlow::Break(()),
@@ -1448,12 +1452,7 @@ impl DiskTriples {
             }
         };
         self.lists.cut(epoch, &list, &walk);
-        let pairs = self.listed_so_by_p(pred);
-        let pairs = pairs.as_slice();
-        if let (false, Some(first)) = (list.kept, pairs.first()) {
-            self.lists.starts_with(epoch, &list, first.0);
-        }
-        visit_after(pairs, last, f)
+        visit_after(self.listed_so_by_p(pred).as_slice(), last, f)
     }
 
     /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
@@ -1711,7 +1710,8 @@ impl TripleSource for DiskTriples {
         f(&hit);
         true
     }
-    /// 0 for a list that is kept, else what reading it takes, or less when it was asked for before and will be kept.
+    /// 0 for a list that is kept; else what reading it takes, less what its
+    /// readers have spent on doing without it if it will be kept.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         if !self.readable() {
             return Some(0);
@@ -1722,6 +1722,14 @@ impl TripleSource for DiskTriples {
         }
         let (epoch, pairs) = (self.epoch(), base.count_so_by_p(pred));
         Some(self.lists.price(epoch, pred, pairs))
+    }
+    /// Counted for the committed list, unless a transaction may have changed
+    /// the predicate.
+    fn note_lookups(&self, pred: PredId, cost: u64) {
+        if self.readable() && self.overlay_of(pred).is_none() {
+            let pairs = self.store.pred_num(pred) as u64;
+            self.lists.pay(self.epoch(), pred, pairs, cost);
+        }
     }
     /// Kept, unless a transaction holds changes, or a read failed.
     fn listed_entities(
@@ -1909,8 +1917,9 @@ fn disk_triples_are_send_and_sync() {
 mod tests {
     use super::*;
     use crate::store::group_counts::Group;
-    use crate::store::list_account::PAIR_READ_AGAIN_COST;
-    use crate::store::list_cache::{LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD};
+    use crate::store::list_cache::{
+        LEAST_PART, LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD, LOOKUP_WEIGHT,
+    };
     use crate::store::read_scope::ReadScope;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
@@ -2127,13 +2136,11 @@ mod tests {
                     false => ControlFlow::Continue(()),
                 }
             });
-            (
-                dt.lists.counts().held,
-                list.cost() - dt.lists.walk(dt.epoch(), &list, 1).budget,
-            )
+            let due = dt.lists.pair_list(dt.epoch(), 1, 4000).due;
+            (dt.lists.counts().held, list.cost() - due.unwrap())
         };
         // One pair each: many scans walk.
-        for _ in 0..100 {
+        for _ in 0..40 {
             assert_eq!(scan(1).0, 0);
         }
         let (_, spent) = scan(1);
@@ -2328,12 +2335,12 @@ mod tests {
         assert_eq!(twice(&dt, 1), ((3000, true), (3000, false)));
     }
 
-    /// A list costs what reading it takes the first time it is asked for, and
-    /// less when it is asked for again and would be kept; nothing while it is
-    /// held; and all of it again when it had to make room for another, or is
-    /// too long, or too short, to be kept. After a write it starts afresh.
+    /// A list costs what reading it takes, less what its readers have spent
+    /// without it if it would be kept; nothing while it is held; and all of it
+    /// again when it had to make room for another, or is too long, or too
+    /// short, to be kept. After a write it starts afresh.
     #[test]
-    fn a_list_asked_for_again_costs_less() {
+    fn a_list_costs_less_the_more_was_spent_without_it() {
         let p = tmp("price");
         let _files = Files(p.clone());
         let mut dt = seeded(&p, 4);
@@ -2342,9 +2349,15 @@ mod tests {
             let e = dt.store.intern_entity(&format!("<m{i}>")).unwrap();
             dt.insert_triple(IdTriple::new(e, 1, 2)).unwrap();
         }
-        let (first, again) = (Some(n * PAIR_READ_COST), Some(n * PAIR_READ_AGAIN_COST));
+        let first = Some(n * PAIR_READ_COST);
         let cost = |dt: &DiskTriples| dt.pair_list_cost(1);
-        assert_eq!((cost(&dt), cost(&dt), cost(&dt)), (first, again, again));
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
+        dt.note_lookups(1, 1000);
+        dt.note_lookups(1, 100);
+        let paid = 1100 * LOOKUP_WEIGHT;
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST - paid));
+        dt.note_lookups(1, u64::MAX);
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST / LEAST_PART));
         dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
         assert_eq!(cost(&dt), Some(0));
         // A longer one drops it: that it is asked for again says little now.
@@ -2360,10 +2373,11 @@ mod tests {
         assert_eq!(cost(&dt), Some(0));
         // After a write nobody has asked for anything.
         assert!(dt.insert_triple(IdTriple::new(3, 0, 1)).unwrap());
-        assert_eq!((cost(&dt), cost(&dt)), (first, again));
+        assert_eq!(cost(&dt), first);
         // Lists that are never kept.
         for pairs in [n - 1, longest as u64 + 1] {
             for _ in 0..2 {
+                dt.lists.pay(dt.epoch(), 7, pairs, 5000);
                 let cost = dt.lists.price(dt.epoch(), 7, pairs);
                 assert_eq!(cost, pairs * PAIR_READ_COST, "{pairs} pairs");
             }
@@ -2375,13 +2389,15 @@ mod tests {
         assert_eq!(cost(&dt), Some(0));
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
+        // (The list of this view is made anew each time: it is not paid for.)
+        dt.note_lookups(1, u64::MAX);
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
     }
 
     /// A list the cache holds is lent, as it is; asking for one it does not
-    /// hold reads nothing, and leaves the list as dear as it was: also after
-    /// a hundred times nobody has asked for its price. One that a transaction
-    /// changed is not at hand, and none is after a write.
+    /// hold reads nothing, and leaves the list as dear as it was. One that a
+    /// transaction changed is not at hand, and none is after a write.
     #[test]
     fn asking_for_a_list_at_hand_has_no_effect() {
         let p = tmp("at_hand");
@@ -2405,10 +2421,6 @@ mod tests {
         assert_eq!(dt.lists.counts().held, 0, "nothing was read");
         let price = |dt: &DiskTriples| dt.pair_list_cost(1).unwrap() / u64::from(n);
         assert_eq!(price(&dt), PAIR_READ_COST);
-        for _ in 0..100 {
-            assert_eq!(lent(&dt, 1), None);
-        }
-        assert_eq!(price(&dt), PAIR_READ_AGAIN_COST);
         dt.with_so_by_p(1, &mut |_| ());
         assert_eq!(lent(&dt, 1), Some(dt.so_by_p(1)));
         assert_eq!(lent(&dt, 2), None);
@@ -2476,9 +2488,10 @@ mod tests {
         }
         read(1);
         assert_eq!((held(1), held(9)), (false, true));
-        assert_eq!(step(1), PAIR_READ_COST);
-        assert_eq!((step(1), held(9)), (0, false));
-        assert_eq!((step(2), step(2)), (PAIR_READ_AGAIN_COST, 0), "room again");
+        let part = dt.count_so_by_p(1) * PAIR_READ_COST / LEAST_PART;
+        assert_eq!(dt.pair_list_cost(1), Some(part), "the last read has paid");
+        assert_eq!((step(1), held(1), held(9)), (0, true, false));
+        assert_eq!((step(2), held(2)), (0, true), "room again");
     }
 
     /// The triples by object: the tree is searched for the first one and for

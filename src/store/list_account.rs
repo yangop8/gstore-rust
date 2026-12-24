@@ -4,10 +4,12 @@
 //!
 //! Two kinds of reader can do without the list:
 //!
-//! * A count of a subject star looks single subjects up instead
-//!   ([`TripleSource::pair_list_cost`](super::TripleSource::pair_list_cost)).
-//!   It is told the [`price`](ListAccounts::price), and reads the list where
-//!   its lookups would cost more.
+//! * One that knows the subjects it needs, or can walk the predicate by
+//!   object. It is told the price
+//!   ([`TripleSource::pair_list_cost`](super::TripleSource::pair_list_cost)),
+//!   and reads the list where doing without it would cost more. Else it says
+//!   what that has cost
+//!   ([`TripleSource::note_lookups`](super::TripleSource::note_lookups)).
 //! * A scan whose reader may stop early
 //!   ([`TripleSource::for_each_so_by_p_early`](super::TripleSource::for_each_so_by_p_early))
 //!   *walks* the predicate's subjects one by one. It is told how far it may
@@ -19,11 +21,16 @@
 //! of queries, and no `EXISTS` that is evaluated for every outer row, pays
 //! much more than twice what reading the list each time would cost:
 //!
-//! * A list that a cache *keeps* costs its readers once, and any walk is a
-//!   price they would not have paid again. So what the walks cost is added
-//!   up, whoever made them, and when it comes to the price of the list, the
-//!   list is read: twice its price, once. A change of the store takes the
-//!   list from the cache, and starts the sum again.
+//! * A list that the store would *keep* costs its readers once, and what they
+//!   pay to do without it is *rent*: a price they would not have paid again.
+//!   So the rent is added up, whoever paid it, and when it comes to the price
+//!   of the list, the next reader that would pay more than a small part of that
+//!   reads the list: twice its price, once. (The sums are with the lists, see
+//!   [`list_cache`](super::list_cache), where it is decided what is kept.)
+//!   A change of the store takes the list from memory, and starts the sum
+//!   again. Where that happens each time before a second scan, and each scan
+//!   ends in the list, only the first two walk: a walk that was cut is a loss,
+//!   as below, and none starts while these stand above the price of the list.
 //! * A list that is *not kept* costs every reader its price. A walk its
 //!   reader ended cost less than that; only a walk that was cut is a loss.
 //!   The losses are added up, less what the ended walks saved: a walk may
@@ -40,13 +47,6 @@ use std::collections::HashMap;
 
 use crate::model::id::{EntityLiteralId, PredId};
 
-/// What a pair of a list costs when a query has asked for the list before and
-/// the store's cache would keep it: a list wanted twice is probably wanted
-/// again, and then costs nothing. Only until it has been kept once: a list
-/// that was dropped since, for others in use, would be read again and again
-/// at this price.
-pub(crate) const PAIR_READ_AGAIN_COST: u64 = 8;
-
 /// A list of fewer pairs is read at once: that takes less than a millisecond.
 pub(crate) const WALKED_MIN: u64 = 2048;
 
@@ -58,8 +58,9 @@ pub(crate) struct PairList {
     pub(crate) pairs: u64,
     /// What reading and sorting one of them costs.
     pub(crate) per_pair: u64,
-    /// Whether the store's cache would keep it.
-    pub(crate) kept: bool,
+    /// What its readers still have to pay for doing without it before it is
+    /// read, and kept: a part of its cost, or all. `None`: it would not be kept.
+    pub(crate) due: Option<u64>,
 }
 
 impl PairList {
@@ -99,19 +100,13 @@ impl Walk {
     }
 }
 
-/// What the readers of one predicate have done since the store changed, but
-/// for `lost`: since it was opened.
+/// What the walks over one predicate have found out.
 #[derive(Debug, Default, Clone, Copy)]
 struct Account {
-    /// A reader that could look its subjects up asked for the price.
-    asked: bool,
-    /// The cache has held the list.
-    was_kept: bool,
-    /// What walks have cost, while the cache would keep the list.
-    walked: u64,
-    /// What walks have cost in vain, while it would not.
+    /// What walks have cost in vain, less what others have saved: since the
+    /// store was opened.
     lost: u64,
-    /// See [`Walk::first`].
+    /// See [`Walk::first`]: since the store changed.
     first: EntityLiteralId,
 }
 
@@ -128,35 +123,11 @@ impl ListAccounts {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.accounts.retain(|_, a| {
-                *a = Account {
-                    lost: a.lost,
-                    ..Account::default()
-                };
+                a.first = 0;
                 a.lost > 0
             });
         }
         self.accounts.entry(pred).or_default()
-    }
-
-    /// What `list` costs a reader now, its account being `a`.
-    fn now(a: &Account, list: &PairList) -> u64 {
-        if list.kept && a.asked && !a.was_kept {
-            list.pairs
-                .saturating_mul(PAIR_READ_AGAIN_COST.min(list.per_pair))
-        } else {
-            list.cost()
-        }
-    }
-
-    /// What `list`, which the cache does not hold, costs a star count that
-    /// may look its subjects up instead: what reading it takes the first time
-    /// it is asked for; less from then on if it would be kept; and the full
-    /// price again if it was kept, and dropped.
-    pub(crate) fn price(&mut self, epoch: u64, list: &PairList) -> u64 {
-        let a = self.account(epoch, list.pred);
-        let price = ListAccounts::now(a, list);
-        a.asked = true;
-        price
     }
 
     /// The walk that a reader of `list`, which the cache does not hold, may
@@ -166,11 +137,13 @@ impl ListAccounts {
     /// does.
     pub(crate) fn walk(&mut self, epoch: u64, list: &PairList, after: usize) -> Walk {
         let a = *self.account(epoch, list.pred);
-        let price = ListAccounts::now(&a, list);
-        let left = price.saturating_sub(if list.kept { a.walked } else { a.lost });
-        let worth_it = list.pairs >= WALKED_MIN
-            && (list.kept || left >= price / 2)
-            && (after as u64).saturating_mul(64) < left;
+        let price = list.cost();
+        let (left, promising) = match list.due {
+            Some(due) => (due, a.lost <= price),
+            None => (price.saturating_sub(a.lost), a.lost <= price - price / 2),
+        };
+        let worth_it =
+            list.pairs >= WALKED_MIN && promising && (after as u64).saturating_mul(64) < left;
         Walk {
             first: a.first,
             ..Walk::within(if worth_it { left } else { 0 })
@@ -181,12 +154,8 @@ impl ListAccounts {
     pub(crate) fn ended(&mut self, epoch: u64, list: &PairList, walk: &Walk) {
         let a = self.account(epoch, list.pred);
         a.first = walk.first;
-        if list.kept {
-            a.walked = a.walked.saturating_add(walk.spent);
-        } else {
-            let saved = list.cost().saturating_sub(walk.spent);
-            a.lost = a.lost.min(list.cost()).saturating_sub(saved);
-        }
+        let saved = list.cost().saturating_sub(walk.spent);
+        a.lost = a.lost.min(most_lost(list)).saturating_sub(saved);
     }
 
     /// `list` is read for the reader of `walk`, which was cut, or never made
@@ -194,25 +163,23 @@ impl ListAccounts {
     pub(crate) fn cut(&mut self, epoch: u64, list: &PairList, walk: &Walk) {
         let a = self.account(epoch, list.pred);
         a.first = walk.first;
-        if list.kept {
-            a.walked = 0;
-        } else {
-            // (The list may have got shorter since the losses were made.)
-            let lost = a.lost.min(list.cost()).saturating_sub(list.cost() / 8);
-            a.lost = lost.saturating_add(walk.spent);
-        }
+        // (The list may have got shorter since the losses were made.)
+        let lost = a.lost.min(most_lost(list));
+        let lost = lost.saturating_sub(list.cost() / 8);
+        a.lost = lost.saturating_add(walk.spent);
     }
 
-    /// The list of `pred` was read: it starts with `first`. The cache has
-    /// `kept` it now, or never will.
-    pub(crate) fn read(&mut self, epoch: u64, pred: PredId, first: EntityLiteralId, kept: bool) {
-        let a = self.account(epoch, pred);
-        a.first = first;
-        if kept {
-            a.was_kept = true;
-            a.walked = 0;
-        }
+    /// The list of `pred` was read: it starts with `first`.
+    pub(crate) fn read(&mut self, epoch: u64, pred: PredId, first: EntityLiteralId) {
+        self.account(epoch, pred).first = first;
     }
+}
+
+/// The most that walks over `list` can have lost: with that none starts, and
+/// one more would not have.
+fn most_lost(list: &PairList) -> u64 {
+    let times = if list.due.is_some() { 2 } else { 1 };
+    list.cost().saturating_mul(times)
 }
 
 #[cfg(test)]
@@ -223,7 +190,7 @@ mod tests {
         pred: 7,
         pairs: 5000,
         per_pair: 20,
-        kept: true,
+        due: Some(PRICE),
     };
     const PRICE: u64 = 100_000;
 
@@ -234,20 +201,20 @@ mod tests {
         }
     }
 
+    /// A walk over a list that would be kept may cost what is still due for it,
+    /// and loses nothing.
     #[test]
-    fn a_kept_list_is_read_when_the_walks_have_cost_its_price() {
+    fn a_kept_list_is_walked_for_what_is_due() {
         let mut a = ListAccounts::default();
-        assert_eq!(a.walk(1, &LIST, 1).budget, PRICE);
-        a.ended(1, &LIST, &spent(75_000));
-        // Whoever walked: the next reader has the rest.
-        assert_eq!(a.walk(1, &LIST, 1).budget, 25_000);
-        a.ended(1, &LIST, &spent(25_001));
-        assert_eq!(a.walk(1, &LIST, 1).budget, 0);
-        // Another predicate has an account of its own.
-        assert_eq!(a.walk(1, &PairList { pred: 8, ..LIST }, 1).budget, PRICE);
-        // Kept, then dropped by the cache: another price's worth of walks.
-        a.read(1, LIST.pred, 0, true);
-        assert_eq!(a.walk(1, &LIST, 1).budget, PRICE);
+        for due in [PRICE, 25_000, 100, 0] {
+            let list = PairList {
+                due: Some(due),
+                ..LIST
+            };
+            let most = if due > 64 { due } else { 0 };
+            assert_eq!(a.walk(1, &list, 1), Walk::within(most));
+            a.ended(1, &list, &spent(due / 2));
+        }
         // Where the subjects start is remembered, whoever found out.
         a.ended(
             1,
@@ -258,44 +225,37 @@ mod tests {
             },
         );
         assert_eq!(a.walk(1, &LIST, 1).first, 40);
-        a.read(1, LIST.pred, 41, false);
+        a.read(1, LIST.pred, 41);
         assert_eq!(a.walk(1, &LIST, 1).first, 41);
+        // Another predicate has an account of its own.
+        let other = PairList { pred: 8, ..LIST };
+        assert_eq!(a.walk(1, &other, 1), Walk::within(PRICE));
         // The store changed.
-        a.ended(1, &LIST, &spent(PRICE));
-        assert_eq!(a.walk(1, &LIST, 1).budget, 0);
         assert_eq!(a.walk(2, &LIST, 1), Walk::within(PRICE));
     }
 
-    /// A star count and a walk go by one price: a count that has asked for
-    /// the list makes it cheaper for both, and what walks have cost does not
-    /// make it dearer.
+    /// The store changes before each scan, and each scan goes on to the end of
+    /// the list: the walks before it cost an eighth of what the lists do, once
+    /// two have. As long as it is only some of them, the others walk.
     #[test]
-    fn star_counts_and_walks_agree_on_the_price() {
+    fn walks_over_a_list_that_never_stays_are_given_up() {
         let mut a = ListAccounts::default();
-        a.ended(1, &LIST, &spent(45_000));
-        assert_eq!(a.price(1, &LIST), PRICE);
-        // Asked for once: 8 a pair, for both. The walks have cost more.
-        assert_eq!(a.walk(1, &LIST, 1).budget, 0);
-        assert_eq!(a.price(1, &LIST), 40_000);
-        // Dropped after it was kept: the full price again, for both.
-        a.read(1, LIST.pred, 0, true);
-        assert_eq!(a.price(1, &LIST), PRICE);
-        assert_eq!(a.price(1, &LIST), PRICE);
-        assert_eq!(a.walk(1, &LIST, 1).budget, PRICE);
-        // A list that is not kept never gets cheaper; nor does one that
-        // costs less than the lower price.
-        let not_kept = PairList {
-            kept: false,
-            ..LIST
-        };
-        assert_eq!(a.price(2, &not_kept), PRICE);
-        assert_eq!(a.price(2, &not_kept), PRICE);
-        let cheap = PairList {
-            per_pair: 3,
-            ..LIST
-        };
-        assert_eq!(a.price(3, &cheap), 15_000);
-        assert_eq!(a.price(3, &cheap), 15_000);
+        let mut walked = 0;
+        for epoch in 1..=100 {
+            let walk = a.walk(epoch, &LIST, 1);
+            walked += walk.budget;
+            assert!(walked <= 2 * PRICE + epoch * PRICE / 8, "{walked}, {epoch}");
+            a.cut(epoch, &LIST, &spent(walk.budget));
+        }
+        assert!(walked > 5 * PRICE, "it is still tried now and then");
+        let mut a = ListAccounts::default();
+        for epoch in 1..100 {
+            assert_eq!(a.walk(epoch, &LIST, 1).budget, PRICE);
+            match epoch % 2 {
+                0 => a.cut(epoch, &LIST, &spent(PRICE)),
+                _ => a.ended(epoch, &LIST, &spent(PRICE / 100)),
+            }
+        }
     }
 
     #[test]
@@ -306,8 +266,8 @@ mod tests {
             ..LIST
         };
         assert_eq!(a.walk(1, &short, 1).budget, 0);
-        for kept in [true, false] {
-            let list = PairList { kept, ..LIST };
+        for due in [Some(PRICE), None] {
+            let list = PairList { due, ..LIST };
             assert_eq!(a.walk(1, &list, 1562).budget, PRICE);
             assert_eq!(a.walk(1, &list, 1563).budget, 0);
             assert_eq!(a.walk(1, &list, usize::MAX).budget, 0);
@@ -316,10 +276,7 @@ mod tests {
 
     #[test]
     fn walks_in_vain_cost_little_more_than_the_lists_they_ended_in() {
-        let list = PairList {
-            kept: false,
-            ..LIST
-        };
+        let list = PairList { due: None, ..LIST };
         let mut a = ListAccounts::default();
         // Every walk is cut, however far it may go.
         let (mut walked, mut most) = (0, 0f64);

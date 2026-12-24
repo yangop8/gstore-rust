@@ -1139,6 +1139,14 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         )
     }
 
+    /// The base hears of a predicate no change concerns: the list of another
+    /// one would not serve this view again.
+    fn note_lookups(&self, pred: PredId, cost: u64) {
+        if !self.overlay.may_touch_predicate(pred) {
+            self.base.note_lookups(pred, cost);
+        }
+    }
+
     /// The base's while there are no changes.
     fn listed_entities(
         &self,

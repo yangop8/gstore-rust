@@ -248,3 +248,135 @@ fn stores_that_keep_lists_answer_like_ones_that_do_not() {
         }
     }
 }
+
+/// Twelve thousand things, more than enough for a list to be kept, with ids far
+/// apart: a label each, something they are made of and something they are seen
+/// with (the same for one in four), and a note, which is a literal. One in a
+/// hundred is picked.
+fn things() -> String {
+    let mut t = String::from("@prefix : <http://ex/> .\n");
+    for x in 0..3000 {
+        writeln!(t, ":x{x} :name \"N{x:04}\" .").unwrap();
+    }
+    for i in 0..12_000 {
+        let made = i * 7 % 3000;
+        let seen = if i % 4 == 0 {
+            made
+        } else {
+            (made + 1 + i) % 3000
+        };
+        write!(t, ":i{i} :label \"L{i}\" ; :note \"n{}\" ; ", i % 50).unwrap();
+        writeln!(t, ":made :x{made} ; :seen :x{seen} .").unwrap();
+        if i % 100 == 0 {
+            writeln!(t, ":i{i} :pick :yes .").unwrap();
+        }
+    }
+    t
+}
+
+/// The labels, and the notes, of the picked: a quarter of what the list of all
+/// of them costs is spent on looking them up.
+const LABELS: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :label ?l }";
+const NOTES: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :note ?l }";
+/// Counted in a walk through the two predicates in the order of their objects:
+/// that is sooner done than reading both lists, but not than going through them.
+const SHARED: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?i :made ?x ; :seen ?x }";
+/// Such a walk is over at once: no thing is made of a literal.
+const APART: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?i :made ?x ; :note ?x }";
+
+/// How many long lists each of `queries` reads.
+fn reads<const N: usize>(db: &mut Database, queries: [&str; N]) -> [u64; N] {
+    queries.map(|q| {
+        let before = counts(db).read;
+        assert!(!rows(db, q).is_empty());
+        counts(db).read - before
+    })
+}
+
+/// The database of `layout` over [`things`].
+fn with_things(layout: &str, dir: &Path) -> Database {
+    let data = dir.join("data.trig");
+    std::fs::write(&data, things()).unwrap();
+    open(layout, &data, dir)
+}
+
+/// A query that does without a list pays for it: asked again and again it reads
+/// each list once, before long, and none from then on. One that costs little
+/// without them never reads any.
+#[test]
+fn queries_that_come_again_buy_their_lists_once() {
+    for layout in LAYOUTS {
+        let dir = TempDir::new("kept_lists_rent");
+        let mut db = with_things(layout, dir.path());
+        for (q, lists) in [(LABELS, 1), (NOTES, 1), (SHARED, 2), (APART, 0)] {
+            room(&db, 64 << 20);
+            // (The first one reads what its seeds are made of.)
+            reads(&mut db, [q]);
+            let read = reads(&mut db, [q; 12]);
+            let bought: Vec<usize> = (0..12).filter(|&i| read[i] > 0).collect();
+            let want = usize::from(lists > 0);
+            assert_eq!(bought.len(), want, "{layout}, {q}: {read:?}");
+            assert_eq!(read.iter().sum::<u64>(), lists, "{layout}, {q}: {read:?}");
+            assert!(bought.iter().all(|&i| i < 5), "{layout}, {q}: {read:?}");
+        }
+    }
+}
+
+/// Queries that take turns come to rest, whether their lists have room together
+/// or not: they do not push out each other's again and again. (With one of its
+/// two lists at hand, [`SHARED`] is counted sooner by reading the other one each
+/// time than in the walk, where that is as dear as on RocksDB: that is no loss.)
+#[test]
+fn queries_in_turn_come_to_rest() {
+    for layout in LAYOUTS {
+        let dir = TempDir::new("kept_lists_turns");
+        let mut db = with_things(layout, dir.path());
+        for lists in [4, 3, 2, 1] {
+            // (A list has 12,000 pairs.)
+            room(&db, lists * (96 << 10) + (4 << 10));
+            let mut read = Vec::new();
+            for _ in 0..60 {
+                read.push(reads(&mut db, [LABELS, SHARED, NOTES, APART]));
+            }
+            for &[labels, shared, notes, apart] in &read[6..] {
+                let what = format!("{layout}, room for {lists}: {read:?}");
+                assert_eq!([labels, notes, apart], [0; 3], "{what}");
+                let most = u64::from(*layout == "rocksdb" && lists == 1);
+                assert!(shared <= most, "{what}");
+            }
+        }
+    }
+}
+
+/// Where the store changes before each query, none buys a list that is gone
+/// before it is of use; where it changes after every few, which would each time
+/// just have paid for one, they soon stop to.
+#[test]
+fn no_list_is_bought_for_the_next_write() {
+    for layout in LAYOUTS {
+        let dir = TempDir::new("kept_lists_writes");
+        let mut db = with_things(layout, dir.path());
+        // (The walk of the count, dearer on RocksDB, has paid for its two lists
+        // there when it is made a second time, and else a fifth time.)
+        let walks = if *layout == "rocksdb" { 3 } else { 6 };
+        for (q, every, most) in [(LABELS, 1, 0), (LABELS, 3, 4), (SHARED, walks, 6)] {
+            room(&db, 64 << 20);
+            let mut bought = 0;
+            for write in 0..40 {
+                let new = format!("{PREFIX}INSERT DATA {{ :new{every} :is {write} }}");
+                db.query(&new).unwrap();
+                // (What the first one reads are the lists of its seeds.)
+                let first = reads(&mut db, [q])[0];
+                if every == 1 {
+                    let seeds = first;
+                    db.query(&new.replace(":is", ":was")).unwrap();
+                    assert_eq!(reads(&mut db, [q]), [seeds], "{layout}, {write}");
+                }
+                for _ in 1..every {
+                    bought += reads(&mut db, [q])[0];
+                }
+            }
+            assert!(bought <= most, "{layout}, {q}, every {every}: {bought}");
+        }
+    }
+}

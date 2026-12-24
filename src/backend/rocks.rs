@@ -182,6 +182,20 @@
 //! predicates average 1–3 objects per subject — the scan and sort is
 //! faster; measured at univ 8).
 //!
+//! ## Kept lists
+//!
+//! Reading and sorting a whole predicate takes a second for a few million
+//! triples, so the lists of 2048 entries or more that `so_by_p`,
+//! `with_so_by_p`, `subs_by_p`, `objs_by_p` and `listed_entities` give, and the
+//! ones the lazy scans below end in, are kept in memory (`store::list_cache`:
+//! 64 MiB of lists and 16 MiB of sets of entities per open store, those in use
+//! before those that are not). They are of one *epoch*, the pool's generation
+//! (below), which every write moves once it is applied — also one inside a
+//! transaction, one that undoes it, and one that failed: a list read before
+//! it is never lent after it. `pair_list_cost` says what the pair list of a
+//! predicate costs now: nothing while it is kept, less than reading it where
+//! readers have spent something on doing without it (`note_lookups`).
+//!
 //! ## Pooled scan iterators
 //!
 //! Creating a RocksDB iterator takes a consistent view of the store (the
@@ -227,8 +241,10 @@
 //! predicate of at most 2048 triples is read sorted at once);
 //! `for_each_so_by_p_early`, for a reader that will probably stop, goes on
 //! seeking until that has cost what the list does, the blocks counted that
-//! it had to read — unless walks of the predicate have lately ended in the
-//! list more often than not (`store::list_account`);
+//! it had to read — or what is still due for a list that will be kept, and
+//! hardly at all where walks have lately ended in one that will not more often
+//! than not (`store::list_account`). A list that is kept is visited in place
+//! of both walks;
 //! `for_each_triple` walks every predicate's subjects that way, through the
 //! `x|p|s` counter keys in `(p, s)` order, for at most one subject per 256
 //! triples and 64 in all before it reads the rest as `iter_all` does, past
@@ -2889,11 +2905,17 @@ impl TripleSource for RocksStore {
         })
     }
 
-    /// 0 for a list that is kept, else what reading and mostly sorting it
-    /// takes, or less when it was asked for before and will be kept.
+    /// 0 for a list that is kept; else what reading and mostly sorting it
+    /// takes, less what its readers have spent on doing without it if it will
+    /// be kept.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         let pairs = self.pred_counts(pred).card;
         Some(self.lists.price(self.epoch(), pred, pairs))
+    }
+
+    fn note_lookups(&self, pred: PredId, cost: u64) {
+        let pairs = self.pred_counts(pred).card;
+        self.lists.pay(self.epoch(), pred, pairs, cost);
     }
 
     /// Kept, unless a read failed.
@@ -3292,7 +3314,7 @@ impl RocksStore {
             true => Seeks::or_blocks(budget),
             false => Seeks::of(least),
         });
-        let free = if list.kept { 0 } else { least };
+        let free = if list.due.is_some() { 0 } else { least };
         walk.spent = seeks.saturating_sub(free) * WALK_SEEK_COST;
         if listed {
             self.lists.cut(epoch, &list, &walk);
@@ -5238,7 +5260,7 @@ mod tests {
         assert_eq!(list.len(), N as usize);
         let price = u64::from(N) * PAIR_READ_COST;
         let pairs = store.lists.pair_list(store.epoch(), P, u64::from(N));
-        assert!(!pairs.kept);
+        assert_eq!(pairs.due, None);
         let budget = |store: &RocksStore| store.lists.walk(store.epoch(), &pairs, 1).budget;
         // The pairs of an early scan stopped at the `stop`-th.
         let early = |store: &RocksStore, stop: usize| {
