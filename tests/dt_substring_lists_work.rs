@@ -257,6 +257,22 @@ fn a_filter_asked_once_per_row_turns_to_one_scan() {
     assert!(read(&db, &q) == r);
 }
 
+/// The list found for a variable the plan reads holds every term. It serves
+/// where the literals would do: for the same patterns once their plan is known,
+/// and for another query with the variable in one pattern.
+#[test]
+fn a_list_of_all_terms_answers_for_the_literals() {
+    let _serial = serial();
+    let _large = as_if_large();
+    let db = open(&data());
+    let twice = "?i :title ?t . ?j :title ?t FILTER(CONTAINS(?t, \"title 1\"))";
+    let q = select(&format!("{{ {twice} }} UNION {{ {twice} }}"));
+    let (r, scans, builds) = work(|| read(&db, &q));
+    assert_eq!((rows(&r), scans, builds), (2000, 1, 0));
+    let (r, scans, builds) = work(|| read(&db, &titled("title 1")));
+    assert_eq!((rows(&r), scans, builds), (1000, 0, 0));
+}
+
 /// The constant of a filter below EXISTS comes from each outer row: the
 /// index is built after three of them, once — also where nothing is kept
 /// beyond the query.

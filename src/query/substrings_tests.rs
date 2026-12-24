@@ -321,6 +321,19 @@ fn what_is_kept_is_bounded_as_a_sum() {
     assert_eq!(lists.kept.len(), before);
 }
 
+/// The list of all terms answers for the literals too, not the other way
+/// around.
+#[test]
+fn a_list_of_all_terms_serves_where_literals_would_do() {
+    let key = |literals| ListKey::new(&needles(&["needle".to_string()]), literals);
+    let mut lists = Lists::default();
+    lists.put(&key(true), &list(3));
+    assert!(lists.get(&key(true)).is_some() && lists.get(&key(false)).is_none());
+    let mut lists = Lists::default();
+    lists.put(&key(false), &list(3));
+    assert!(lists.get(&key(true)).is_some() && lists.get(&key(false)).is_some());
+}
+
 /// Different questions are counted, not scans; a list too long to keep is
 /// asked for again. Another dictionary state has none of the lists, and one
 /// scan of it for free; a snapshot starts the count over.

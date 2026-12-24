@@ -182,8 +182,12 @@ struct Lists {
 }
 
 impl Lists {
+    /// The list of `key`. Where the literals alone would do, the list of all
+    /// terms does as well: a BGP whose plan reads the variable's set asks for
+    /// that one, and for the literals when it is prepared again, its plan known.
     fn get(&self, key: &ListKey) -> Option<IdList> {
-        let (_, list) = self.kept.iter().find(|(k, _)| k == key)?;
+        let serves = |k: &ListKey| k.grams == key.grams && (key.literals || !k.literals);
+        let (_, list) = self.kept.iter().find(|(k, _)| serves(k))?;
         Some(Arc::clone(list))
     }
 
