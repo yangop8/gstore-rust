@@ -267,7 +267,8 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     let again = cost / 5 * 2;
     let gathered = u64::from(PAIRS) * GATHERED_PAIR;
     for (what, kind, apart, neighbours) in [
-        ("in memory", MEMORY, never, never),
+        // (Neighbours: 39 rows reach 19,968 pairs.)
+        ("in memory", MEMORY, never, PAIRS.div_ceil(512) as usize),
         ("a cached list", disk(0), MIN_ROWS, MIN_ROWS),
         (
             "on disk, or RocksDB",

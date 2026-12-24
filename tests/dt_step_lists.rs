@@ -351,14 +351,14 @@ fn pair_lists_give_the_rows_of_the_look_ups_on_every_layout() {
         };
         let [[listed, walked], by_default] = see(&db, "committed", &queries);
         assert!(listed > queries.len() / 3, "{listed} queries read a list");
-        // (In memory each row is looked up.)
+        let [lists, walks] = by_default;
+        assert!(lists > queries.len() / 10, "{lists} lists by default");
+        // (Nothing is walked in memory.)
         if matches!(layout, "stream" | "rocksdb") {
             assert!(walked > queries.len() / 10, "{walked} queries walked");
-            let [lists, walks] = by_default;
-            assert!(lists > queries.len() / 10, "{lists} lists by default");
             assert!(walks > queries.len() / 20, "{walks} walks by default");
         } else {
-            assert_eq!((walked, by_default), (0, [0, 0]), "{layout}: in memory");
+            assert_eq!((walked, walks), (0, 0), "{layout}: in memory");
         }
         db.begin().unwrap();
         for u in &updates {
@@ -378,32 +378,41 @@ fn pair_lists_give_the_rows_of_the_look_ups_on_every_layout() {
 }
 
 /// Named graphs are held in memory whatever the layout of the database, also
-/// where its dictionary is on disk: their rows are looked up.
+/// where its dictionary is on disk: their steps read a list only for rows that
+/// ascend by subject.
 #[test]
-fn steps_in_a_named_graph_are_looked_up_on_every_layout() {
+fn steps_in_a_named_graph_are_those_of_a_store_in_memory() {
     let mut rng = Rng(0x6e61_6d65);
     let scratch = TempDir::new("named");
     let data = scratch.path().join("data.trig");
     fs::write(&data, dataset(&mut rng)).unwrap();
-    let step = "?i :maker ?a ; :title ?t";
-    let [own, named] = [step.to_string(), format!("GRAPH :g {{ {step} }}")]
-        .map(|body| format!("{PREFIXES}SELECT * WHERE {{ {body} }}"));
+    let of = |step: &str| {
+        [step.to_string(), format!("GRAPH :g {{ {step} }}")]
+            .map(|body| format!("{PREFIXES}SELECT * WHERE {{ {body} }}"))
+    };
+    // From the items to their titles; and to the ones they lead to, which are
+    // in no order, and from there to titles.
+    let [own, named] = of("?i :maker ?a ; :title ?t");
+    let [own_next, named_next] = of("?i :note ?n ; :next ?j . ?j :title ?t");
     for &layout in LAYOUTS {
         let db = open_layout(layout, &data, scratch.path());
+        let on_disk = matches!(layout, "stream" | "rocksdb");
         for (q, listed) in [
-            (&own, matches!(layout, "stream" | "rocksdb")),
-            (&named, false),
+            (&own, 1),
+            (&named, 1),
+            (&own_next, 1 + u64::from(on_disk)),
+            (&named_next, 1),
         ] {
             let (want, _) = run(&db, db.backend(), q, StepLists::Off, false);
             match &want {
-                Ok(QueryResult::Select(rs)) => assert!(rs.rows.len() > 300, "{layout}: {q}"),
+                Ok(QueryResult::Select(rs)) => assert!(rs.rows.len() > 8, "{layout}: {q}"),
                 other => panic!("{layout}: {other:?}: {q}"),
             }
             // (Asked twice: a store may have a list in its cache by then.)
             for _ in 0..2 {
                 let (got, [lists, walks]) = run(&db, db.backend(), q, StepLists::Auto, false);
                 assert!(got == want, "{layout}: {q}");
-                assert_eq!((lists, walks), (u64::from(listed), 0), "{layout}: {q}");
+                assert_eq!((lists, walks), (listed, 0), "{layout}: {q}");
             }
         }
     }

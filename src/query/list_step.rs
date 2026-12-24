@@ -14,8 +14,8 @@
 //!
 //! The pattern is `?s <p> ?o` with `?s` bound by the steps before (in every
 //! row or in none, as each step binds its pattern's variables) and `?o` free
-//! or bound: a bound one is searched for in the subject's run. A list pays on
-//! stores that are out of core or remote; which one this is, the store tells:
+//! or bound: a bound one is searched for in the subject's run. A list pays most
+//! on stores that are out of core or remote; which one this is, the store tells:
 //!
 //! * [`TripleSource::pair_list_cost`] is above 0: the list has to be read (an
 //!   on-disk store, RocksDB, a transaction that changed the predicate). It is
@@ -25,8 +25,12 @@
 //!   ([`TripleSource::by_object`]): an on-disk store has the list in its cache.
 //!   It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
 //!   comparisons.
-//! * It is 0 otherwise: the store is in memory, as every named graph is, and
-//!   rows are looked up.
+//! * It is 0 otherwise: the store is in memory, as every named graph is. A
+//!   look-up is a search there, too, in an index smaller than the list, so the
+//!   list is used from [`MIN_ROWS`] rows on where the next one's subject is
+//!   close by: the rows ascend by subject, and the list has no more than
+//!   [`IN_REACH`] pairs for each of them. (Rows in any other order take a
+//!   search of the whole list each, which is no faster than a look-up.)
 //! * There is none: the triples lie on shards, and a list is gathered from all
 //!   of them. So is the answer to each look-up, over the network a request to
 //!   every shard for each row anew. From [`MANY_ROWS`] rows on the length of
@@ -430,12 +434,26 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         let cost = match self.store.pair_list_cost(p) {
-            Some(0) => return self.store.by_object(p).map(|_| p),
+            Some(0) if self.store.by_object(p).is_some() => return Some(p),
+            Some(0) => {
+                let in_reach = self.store.pred_card(p) <= rows.len().saturating_mul(IN_REACH);
+                return (in_reach && self.ascend(rows, *s)).then_some(p);
+            }
             Some(cost) => cost,
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
         (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)
+    }
+
+    /// Whether column `s` of `rows` ascends. (Once the query is cancelled the
+    /// answer does not matter: either way of making the step sees it.)
+    fn ascend(&self, rows: &[Binding], s: usize) -> bool {
+        let mut last = None;
+        rows.iter().enumerate().all(|(i, row)| {
+            let before = std::mem::replace(&mut last, row[s]);
+            before <= row[s] && !(i % POLL == POLL - 1 && self.cancelled())
+        })
     }
 
     /// About what looking up the subjects of `rows`, in column `s`, costs in
