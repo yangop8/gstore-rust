@@ -1945,6 +1945,9 @@ impl TripleStore {
                 // No clone reads the spare any more: bring it up to date.
                 mine.replay(&journal);
                 journal.clear();
+                // It has the triples of the shared indexes now: the orders
+                // that were made of those, and paid for there, are its own.
+                mine.value_orders = self.data.value_orders.clone();
                 let shared = std::mem::replace(&mut self.data, old);
                 slot.spare = Some(Spare {
                     old: shared,
@@ -2703,6 +2706,84 @@ mod tests {
         // Neither written nor read.
         let read: TripleStore = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
         assert_eq!(both(&read, 1), [true; 2]);
+    }
+
+    /// An order of values goes with the first change of the distinct objects of
+    /// its predicate, whichever way they change, in this store alone: the ids
+    /// of new values are not in it, and one that is may stand for another value
+    /// later. Other changes leave it.
+    #[test]
+    fn kept_value_orders_follow_every_change() {
+        let put = |s: &TripleStore, p: PredId| {
+            let kept = s.value_order(p).unwrap();
+            let ids = kept.objects();
+            let tied = vec![0; ids.len().div_ceil(64)];
+            kept.put(&Arc::new(ValueOrder::new(ids, tied)), 1);
+        };
+        // Whether there is one, which must have the objects of `p`.
+        let kept = |s: &TripleStore, p: PredId| {
+            let order = s.value_order(p).unwrap().get();
+            if let Some(order) = &order {
+                assert_eq!(order.ids(), s.objs_by_p(p));
+            }
+            order.is_some()
+        };
+        let mut s = TripleStore::new();
+        s.bulk_load((0..90).map(|i| IdTriple::new(i, 1 + i % 2, i % 10)));
+        for p in [1, 2] {
+            assert!(!kept(&s, p));
+            put(&s, p);
+            assert!(kept(&s, p));
+        }
+        let before = s.clone();
+        type Change<'a> = &'a dyn Fn(&mut TripleStore);
+        let t = |sub: u32, obj: u32| IdTriple::new(sub, 1, obj);
+        let changes: [(&str, bool, Change<'_>); 9] = [
+            ("insert, old value", true, &|s| assert!(s.insert(t(500, 2)))),
+            ("remove, value left", true, &|s| {
+                assert!(s.remove(t(500, 2)));
+            }),
+            ("insert, new value", false, &|s| {
+                assert!(s.insert(t(500, 77)));
+            }),
+            ("remove, last one", false, &|s| {
+                assert!(s.remove(t(500, 77)));
+            }),
+            ("insert many, old values", true, &|s| {
+                assert_eq!(s.insert_many(&[t(501, 2), t(501, 4)]), [true; 2]);
+            }),
+            ("remove many, values left", true, &|s| {
+                assert_eq!(s.remove_many(&[t(501, 2), t(501, 4)]), [true; 2]);
+            }),
+            ("insert many, a new value", false, &|s| {
+                assert_eq!(s.insert_many(&[t(502, 2), t(502, 78)]), [true; 2]);
+            }),
+            ("remove many, a last one", false, &|s| {
+                assert_eq!(s.remove_many(&[t(502, 2), t(502, 78)]), [true; 2]);
+            }),
+            ("bulk load", false, &|s| s.bulk_load([t(503, 2)])),
+        ];
+        // The first eight in the store itself; then in a copy, as another one is
+        // published before each, and in a spare one they are replayed in.
+        for (n, i) in (0..8).chain(0..9).enumerate() {
+            if n == 8 {
+                s.keep_spare_copies();
+            }
+            let published = (n >= 8).then(|| s.clone());
+            let (what, stays, change) = changes[i];
+            change(&mut s);
+            assert_eq!(kept(&s, 1), stays, "{what}");
+            assert_eq!(kept(&s, 2), what != "bulk load", "{what}: the other's");
+            put(&s, 1);
+            assert!(kept(&s, 1));
+            if let Some(published) = published {
+                assert!(kept(&published, 1), "{what}: the copy's");
+            }
+        }
+        assert!(kept(&before, 1) && kept(&before, 2));
+        // Neither written nor read.
+        let read: TripleStore = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+        assert!(!kept(&read, 1));
     }
 
     #[test]
