@@ -77,7 +77,7 @@ pub(super) const MIN_ROWS: usize = 8;
 /// at 2,000 a seventh slower. With subjects in no order it was faster all the
 /// way up to 500: by a quarter to a third at 100 and less, and by a fifth or, in
 /// Materialize mode, as little as 3 % near 500.)
-pub(super) const IN_REACH: usize = 512;
+const IN_REACH: usize = 512;
 
 /// What looking up the subject after the last one costs, in the unit of
 /// [`TripleSource::pair_list_cost`], and what each further id between the two
@@ -437,16 +437,23 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         let cost = match self.store.pair_list_cost(p) {
-            Some(0) if self.store.by_object(p).is_some() => return Some(p),
             Some(0) => {
-                let in_reach = self.store.pred_card(p) <= rows.len().saturating_mul(IN_REACH);
-                return in_reach.then_some(p);
+                let pairs = self.store.pred_card(p);
+                return self.in_reach(p, pairs, rows.len()).then_some(p);
             }
             Some(cost) => cost,
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
         (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)
+    }
+
+    /// Whether `subjects` subjects are found faster by going from one to the
+    /// next in the list of `p`, with `pairs` entries and at hand, than by a
+    /// look-up each: in memory, where a look-up is a search, too, in an index
+    /// smaller than the list, only if they are not few for it ([`IN_REACH`]).
+    pub(super) fn in_reach(&self, p: PredId, pairs: usize, subjects: usize) -> bool {
+        pairs <= subjects.saturating_mul(IN_REACH) || self.store.by_object(p).is_some()
     }
 
     /// About what looking up the subjects of `rows`, in column `s`, costs in

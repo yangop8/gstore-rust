@@ -404,6 +404,8 @@ struct Watched {
     /// Whether it has its lists at hand, and an index by object.
     lends: bool,
     on_disk: bool,
+    /// How often the index by object was asked for.
+    asked: Cell<usize>,
     /// The lists lent, the passes over a predicate, and the subjects looked up.
     lent: Cell<usize>,
     passes: Cell<usize>,
@@ -471,6 +473,7 @@ impl TripleSource for Watched {
         self.lends && TripleSource::with_pairs_at_hand(&self.store, p, f)
     }
     fn by_object(&self, _: u32) -> Option<Box<dyn ByObject + '_>> {
+        count(&self.asked);
         self.on_disk.then(|| Box::new(NoOrder) as _)
     }
 }
@@ -505,7 +508,13 @@ fn a_list_at_hand_is_read_where_it_pays() {
         };
         let want = all.filter(in_set).map(|t| (t.sub, 0, t.obj));
         assert_eq!(got, want.collect::<Triples>());
-        (st.lent.get(), st.passes.get(), st.lookups.get())
+        // (RocksDB, which has no list at hand, opens an iterator for that.)
+        assert!(lends || st.asked.get() == 0);
+        let (passes, lookups) = (st.passes.get(), st.lookups.get());
+        let read = usize::from(passes + lookups == 0);
+        // (A list lent for nothing stays in the cache of an on-disk store.)
+        assert!(!on_disk || !lends || st.lent.get() == read);
+        (read, passes, lookups)
     };
     let every = |n: u32, apart: u32| -> Vec<u32> { (0..n).map(|i| i * apart).collect() };
     const IN_MEMORY: (bool, bool) = (true, false);
@@ -532,7 +541,8 @@ fn a_list_at_hand_is_read_where_it_pays() {
 }
 
 /// So many objects that finding their lists takes longer than passing over the
-/// predicate's list are found in the latter; the lists of fewer are read.
+/// predicate's list are found in the latter; the lists of fewer are read, and
+/// those of entities and literals, which every pair's object is searched for in.
 #[test]
 fn a_list_at_hand_replaces_the_lists_of_many_objects() {
     let dict = Dictionary::new();
@@ -549,8 +559,9 @@ fn a_list_at_hand_replaces_the_lists_of_many_objects() {
         o: Slot::Var(1),
     };
     let ev = Evaluator::new(&dict, &st);
-    for (objects, lent) in [(99, 0), (100, 1)] {
-        let set: Vec<u32> = (0..objects).collect();
+    let literal = Some(crate::model::LITERAL_FIRST_ID);
+    for (objects, other, lent) in [(99, None, 0), (100, None, 1), (1000, literal, 0)] {
+        let set: Vec<u32> = (0..objects).chain(other).collect();
         let free = Binding::unbound(2);
         let before = st.lent.get();
         let (got, _) = scan(&ev, &free, &plan, None, Some(&set), None, None);

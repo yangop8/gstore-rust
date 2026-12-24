@@ -215,7 +215,7 @@ use super::candidates::{self, Candidates, MergeCursor};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
-use super::members::{Members, Tests};
+use super::members::{self, Members, Tests};
 use super::optimizer::{self, ExecPlan, FilterEstimates, JoinMethod, JoinTree};
 use super::results::{QueryResult, ResultSet};
 use super::value::{
@@ -5473,11 +5473,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// * A caller that reads a predicate scan to its end gets it from the
     ///   predicate's pair list where the store has that at hand
     ///   ([`TripleSource::with_pairs_at_hand`]): the runs of the candidate
-    ///   subjects, each found by galloping on from the one before, in place of
-    ///   look-ups ([`reaches`](Self::reaches)) and of a pass over the
-    ///   predicate, or else all of it, also in place of the lists of so many
-    ///   candidate objects that finding these takes longer
-    ///   ([`PAIRS_PER_LIST`]; [`scan_pairs`](Self::scan_pairs)).
+    ///   subjects, each found by galloping on from the one before, or else all
+    ///   of it ([`scan_pairs`](Self::scan_pairs)). That is so in place of a
+    ///   scan of the predicate through the store, and in place of the look-ups
+    ///   of few subjects ([`in_reach`](Self::in_reach)), or the lists of few
+    ///   objects ([`PAIRS_PER_LIST`]), where these take longer.
     /// * A list ascending in a variable with a set is merged with the set,
     ///   and left at the set's last member.
     /// * Any other triple is tested against the sets.
@@ -5540,91 +5540,26 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         ControlFlow::Continue(true)
     }
 
-    /// Whether `subjects` ascending subjects are found faster by going forward
-    /// in the pair list of `p`, which has `pairs` entries and is at hand, than
-    /// by a look-up each: not for a few, and in memory, where a look-up is a
-    /// search of a smaller index, only where the next subject is close by (as
-    /// for the steps after the first one, module `list_step`).
-    fn reaches(&self, p: PredId, subjects: usize, pairs: usize) -> bool {
-        subjects >= list_step::MIN_ROWS
-            && (pairs <= subjects.saturating_mul(list_step::IN_REACH)
-                || self.store.by_object(p).is_some())
-    }
-
-    /// The pairs of a predicate's list whose subject and object are in their
-    /// `sets`, of which there is at least one, handed to `f` until it breaks.
+    /// The triples `(s, p, o)` of `pairs`, the list of `p`, whose subject and
+    /// object are in their `sets`, handed to `f` until it breaks.
     ///
     /// (On its own, so the compiler makes one loop of it, and still inlines
     /// the closures of [`scan_candidates_with`](Self::scan_candidates_with).)
     #[inline(never)]
     fn scan_pairs(
         &self,
+        p: PredId,
         pairs: &[(u32, u32)],
         sets: &EndSets<'_>,
-        f: &mut dyn FnMut(u32, u32) -> ControlFlow<()>,
+        f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        const DONE: ControlFlow<()> = ControlFlow::Continue(());
-        // The pairs of `run` with a candidate for their object.
-        let hand_out = |run: &[(u32, u32)], polls: &mut ScanPolls<'_, 'a, S>, f: &mut _| {
-            let f: &mut dyn FnMut(u32, u32) -> ControlFlow<()> = f;
-            for part in run.chunks(SCAN_POLL) {
-                polls.before(part.len())?;
-                let Some((set, members)) = sets.objects else {
-                    part.iter().try_for_each(|&(s, o)| f(s, o))?;
-                    continue;
-                };
-                members.note(part.len());
-                match members.tests(set) {
-                    Tests::Bitmap(bits) => {
-                        let mut found = part.iter().filter(|q| bits.has(q.1));
-                        found.try_for_each(|&(s, o)| f(s, o))?;
-                    }
-                    Tests::Search(_) => {
-                        let mut found = part.iter().filter(|q| in_candidates(Some(set), q.1));
-                        found.try_for_each(|&(s, o)| f(s, o))?;
-                    }
-                }
-            }
-            DONE
-        };
-        let mut polls = ScanPolls::new(self);
+        let mut scan = SliceScan::new(self, sets.objects);
         let flow = match sets.subjects {
-            None => hand_out(pairs, &mut polls, f),
-            Some(subjects) => {
-                let (mut next, mut at) = (0, 0);
-                // (Most often the next subject is the next one of the list, and
-                // has one pair: that is looked at before anything is searched.)
-                loop {
-                    let (Some(&s), Some(&(mut found, _))) = (subjects.get(next), pairs.get(at))
-                    else {
-                        break DONE;
-                    };
-                    if polls.before(1).is_break() {
-                        break ControlFlow::Break(());
-                    }
-                    if found < s {
-                        at = candidates::gallop(pairs, at + 1, |q| q.0 < s);
-                        match pairs.get(at) {
-                            Some(q) => found = q.0,
-                            None => break DONE,
-                        }
-                    }
-                    if found > s {
-                        next = candidates::gallop(subjects, next + 1, |&s| s < found);
-                        continue;
-                    }
-                    let mut end = at + 1;
-                    if pairs.get(end).is_some_and(|q| q.0 == s) {
-                        end = candidates::gallop(pairs, end + 1, |q| q.0 == s);
-                    }
-                    if hand_out(&pairs[at..end], &mut polls, f).is_break() {
-                        break ControlFlow::Break(());
-                    }
-                    (next, at) = (next + 1, end);
-                }
-            }
+            Some(subjects) => scan.runs(pairs, subjects, &mut |s, o| f(s, p, o)),
+            None => scan.pass(pairs, &mut |s, o| f(s, p, o)),
         };
-        self.note_scanned(polls.looked_at);
+        scan.note_tests();
+        self.note_scanned(scan.looked_at);
         flow
     }
 
@@ -5763,17 +5698,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         few_subjects = None;
                     }
                 }
-                let from_list = reads_all
-                    && match few_subjects {
-                        Some(subjects) => self.reaches(p, subjects.len(), card),
-                        None => few_objects
-                            .is_none_or(|c| card <= c.len().saturating_mul(PAIRS_PER_LIST)),
+                // Whether the pair list is read if it is at hand: also in place of
+                // the look-ups of some subjects, if they are more than a handful
+                // and in its reach, and of the lists of some objects, if finding
+                // those takes longer than testing every pair's object, which must
+                // take no search then.
+                let asks = reads_all
+                    && match (few_subjects, few_objects) {
+                        (Some(subjects), _) => subjects.len() >= list_step::MIN_ROWS,
+                        (None, Some(objects)) => {
+                            card <= objects.len().saturating_mul(PAIRS_PER_LIST)
+                                && members::are_quick(objects, card)
+                        }
+                        (None, None) => true,
                     };
-                if from_list {
-                    let mut flow = DONE;
-                    if self.store.with_pairs_at_hand(p, &mut |pairs| {
-                        flow = self.scan_pairs(pairs, sets, &mut |s, o| f(s, p, o));
-                    }) {
+                if asks {
+                    let mut read = None;
+                    self.store.with_pairs_at_hand(p, &mut |pairs| {
+                        if few_subjects.is_none_or(|c| self.in_reach(p, pairs.len(), c.len())) {
+                            read = Some(self.scan_pairs(p, pairs, sets, f));
+                        }
+                    });
+                    if let Some(flow) = read {
                         return flow;
                     }
                 }
@@ -9639,33 +9585,120 @@ fn constant_star(plans: &[PatPlan]) -> bool {
 /// [`Evaluator::scan_candidates`]).
 const CANDIDATE_LOOKUP_FACTOR: usize = 8;
 
-/// What a scan of a slice has looked at, and when it polls the cancel flag next.
-struct ScanPolls<'e, 'a, S: TripleSource> {
+/// A scan of a slice of pairs: what it has looked at, and how it tests their
+/// objects.
+struct SliceScan<'e, 'a, 'c, S: TripleSource> {
     of: &'e Evaluator<'a, S>,
+    objects: Option<(&'c [u32], &'c Members)>,
+    /// The tests in the set of `objects`, until the next poll.
+    tests: Option<Tests<'c>>,
+    /// The subjects and pairs looked at: until now, until the last poll of the
+    /// cancel flag, and when the next one is due.
     looked_at: usize,
-    next: usize,
+    polled: usize,
+    due: usize,
 }
 
-impl<'e, 'a, S: TripleSource> ScanPolls<'e, 'a, S> {
-    fn new(of: &'e Evaluator<'a, S>) -> Self {
-        ScanPolls {
+impl<'e, 'a, 'c, S: TripleSource> SliceScan<'e, 'a, 'c, S> {
+    fn new(of: &'e Evaluator<'a, S>, objects: Option<(&'c [u32], &'c Members)>) -> Self {
+        SliceScan {
             of,
+            objects,
+            tests: objects.map(|(set, members)| members.tests(set)),
             looked_at: 0,
-            next: SCAN_POLL,
+            polled: 0,
+            due: SCAN_POLL,
         }
     }
 
-    /// Before `n` more pairs or subjects are looked at, [`SCAN_POLL`] at most:
-    /// `Break` once the query is cancelled. (Fewer than that many are looked at
-    /// from one poll to the next.)
+    /// Before `n` more are looked at, [`SCAN_POLL`] at most: `Break` once the
+    /// query is cancelled. (Fewer than that many are looked at from one poll to
+    /// the next.)
     #[inline(always)]
     fn before(&mut self, n: usize) -> ControlFlow<()> {
-        let before = self.looked_at;
         self.looked_at += n;
-        if self.looked_at >= self.next {
-            self.next = before + SCAN_POLL;
-            if self.of.cancelled() {
-                return ControlFlow::Break(());
+        if self.looked_at < self.due {
+            return ControlFlow::Continue(());
+        }
+        self.poll(n)
+    }
+
+    #[cold]
+    fn poll(&mut self, n: usize) -> ControlFlow<()> {
+        self.due = self.looked_at - n + SCAN_POLL;
+        if self.of.cancelled() {
+            return ControlFlow::Break(());
+        }
+        // (The tests made since the last time may be worth a bitmap now.)
+        self.note_tests();
+        self.tests = self.objects.map(|(set, members)| members.tests(set));
+        ControlFlow::Continue(())
+    }
+
+    /// Count the tests since the last poll: one for each looked at, at most.
+    fn note_tests(&mut self) {
+        if let Some((_, members)) = self.objects {
+            members.note(self.looked_at - self.polled);
+        }
+        self.polled = self.looked_at;
+    }
+
+    /// All `pairs`, those with a candidate for their object handed to `f`.
+    #[inline(always)]
+    fn pass(
+        &mut self,
+        pairs: &[(u32, u32)],
+        f: &mut impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for part in pairs.chunks(SCAN_POLL) {
+            self.before(part.len())?;
+            match self.tests {
+                None => part.iter().try_for_each(|&(s, o)| f(s, o))?,
+                Some(Tests::Bitmap(bits)) => {
+                    let mut found = part.iter().filter(|q| bits.has(q.1));
+                    found.try_for_each(|&(s, o)| f(s, o))?;
+                }
+                Some(tests) => {
+                    let mut found = part.iter().filter(|q| tests.has(q.1));
+                    found.try_for_each(|&(s, o)| f(s, o))?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The same for the `pairs` of `subjects`, both ascending: from each of the
+    /// two on to the first one that is not before the other's, by galloping.
+    /// (Most often that is the next one, and a subject has one pair: so what
+    /// comes next is looked at before anything is searched.)
+    #[inline(always)]
+    fn runs(
+        &mut self,
+        pairs: &[(u32, u32)],
+        subjects: &[u32],
+        f: &mut impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let (mut next, mut at) = (0, 0);
+        while let (Some(&s), Some(&(mut found, _))) = (subjects.get(next), pairs.get(at)) {
+            self.before(1)?;
+            if found < s {
+                at = candidates::gallop(pairs, at + 1, |q| q.0 < s);
+                match pairs.get(at) {
+                    Some(q) => found = q.0,
+                    None => break,
+                }
+            }
+            next += 1;
+            if found > s {
+                next = candidates::gallop(subjects, next, |&s| s < found);
+                continue;
+            }
+            while let Some(&(_, o)) = pairs.get(at).filter(|q| q.0 == s) {
+                self.before(1)?;
+                if self.tests.is_none_or(|tests| tests.has(o)) {
+                    f(s, o)?;
+                }
+                at += 1;
             }
         }
         ControlFlow::Continue(())

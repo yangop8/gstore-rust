@@ -29,7 +29,7 @@ pub(crate) enum Tests<'m> {
 }
 
 /// The longest bitmap, in words (8 MiB): a set whose ids lie further apart is
-/// searched.
+/// searched. (So is one of entities and literals, whose ids start at 2 billion.)
 const MOST_WORDS: usize = 1 << 20;
 
 /// How many words are cleared, or members set, in the time a bitmap saves over
@@ -37,6 +37,21 @@ const MOST_WORDS: usize = 1 << 20;
 /// depending on whether its outcome can be foreseen, and either of the others
 /// about 1.)
 const PER_SEARCH: usize = 8;
+
+/// How many words the bitmap of `set` takes, if that many `tests` in it are
+/// worth one.
+fn words_of_bitmap(set: &[u32], tests: usize) -> Option<usize> {
+    let words = (set.last()? - set.first()?) as usize / 64 + 1;
+    let worth = tests.saturating_mul(PER_SEARCH);
+    (words <= MOST_WORDS && worth >= set.len() + words).then_some(words)
+}
+
+/// Whether `tests` tests in `set` are a memory access each, as most of so many
+/// are for which [`Members`] makes a bitmap: a pass over a list that is priced
+/// by its length needs that.
+pub(crate) fn are_quick(set: &[u32], tests: usize) -> bool {
+    words_of_bitmap(set, tests).is_some()
+}
 
 impl Members {
     /// Count `n` more tests.
@@ -51,25 +66,18 @@ impl Members {
         if let Some(bitmap) = self.bitmap.get() {
             return Tests::Bitmap(bitmap);
         }
-        // (Before the range is looked at: this is asked for each subject.)
-        let worth = self.asked.get().saturating_mul(PER_SEARCH);
-        if worth <= set.len() {
-            return Tests::Search(set);
+        match words_of_bitmap(set, self.asked.get()) {
+            Some(words) => self.bitmap_of(set, words),
+            None => Tests::Search(set),
         }
-        self.bitmap_of(set, worth)
     }
 
-    fn bitmap_of<'m>(&'m self, set: &'m [u32], worth: usize) -> Tests<'m> {
-        let (Some(&first), Some(&last)) = (set.first(), set.last()) else {
-            return Tests::Search(set);
-        };
-        let words = (last - first) as usize / 64 + 1;
-        if words > MOST_WORDS || worth < set.len() + words {
-            return Tests::Search(set);
-        }
+    #[cold]
+    fn bitmap_of<'m>(&'m self, set: &'m [u32], words: usize) -> Tests<'m> {
         Tests::Bitmap(self.bitmap.get_or_init(|| {
             #[cfg(test)]
             BUILT.with(|n| n.set(n.get() + 1));
+            let first = set.first().map_or(0, |&id| id);
             let mut bits = Bitmap {
                 first,
                 words: vec![0; words],
