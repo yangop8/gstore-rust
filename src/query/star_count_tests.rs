@@ -367,6 +367,44 @@ fn lookups_are_weighed_at_the_stores_price() {
     }
 }
 
+/// Patterns that share their object are asked first unless they are much longer
+/// than the shortest one: the others hear of the few subjects they leave.
+#[test]
+fn a_shared_object_is_asked_for_first() {
+    const SUBJECTS: usize = 6300;
+    // `:kind` and `:other` once each, `:a` and `:b` an object of nine and one of
+    // seven: the same one for 7 subjects of 63.
+    for (kinds, lists, lookups) in [
+        (SUBJECTS, &["a", "b"][..], 700 + 700),
+        (SUBJECTS * 4 / 5, &["a", "b"], 700 + 560),
+        // Far fewer kinds: they are walked, and `:a` and `:b`, which may hear of any
+        // part of them, are looked up for a quarter of their triples each before
+        // they are read.
+        (4158, &["a", "b", "kind", "other"], SUBJECTS / 2),
+    ] {
+        let (dict, store) = data(SUBJECTS, &["kind", "other", "a", "b"], |p, i| match p {
+            0 if i >= kinds => 0..0,
+            2 => i % 9..i % 9 + 1,
+            3 => i % 7..i % 7 + 1,
+            _ => 0..1,
+        });
+        let id = |p: &str| dict.predicate_id(&format!("<http://ex/{p}>")).unwrap();
+        let q = "SELECT (COUNT(DISTINCT ?k) AS ?n) (COUNT(*) AS ?m) \
+                 { ?c :kind ?k ; :other ?x ; :a ?o ; :b ?o }";
+        let mut copy = TripleStore::new();
+        copy.bulk_load(store.iter_all());
+        let priced = Priced::new(copy, |p| Some(16 * store.so_by_p(p).len() as u64));
+        let got = counted(&Evaluator::new(&dict, &priced), q).unwrap();
+        assert_eq!(got, [1, kinds as u64 / 9], "{kinds} kinds");
+        let mut read: Vec<PredId> = priced.lists.take();
+        read.sort_unstable();
+        let mut want: Vec<PredId> = lists.iter().map(|p| id(p)).collect();
+        want.sort_unstable();
+        assert_eq!(read, want, "{kinds} kinds: the lists read");
+        assert_eq!(priced.lookups.get() as usize, lookups, "{kinds} kinds");
+    }
+}
+
 /// A list the store has to read is read only when the lookups would cost, or
 /// have cost, as much; the shortest one, which the walk follows, always is.
 #[test]

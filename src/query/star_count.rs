@@ -64,6 +64,12 @@
 //!   much again: at most about twice the cheaper way whatever the data, and
 //!   over evenly spread subjects no more than its lookups would cost.
 //!
+//! The patterns are asked from the shortest one on, with one exception: those
+//! that share their object's variable come first where the shortest of them has
+//! not many more triples than the shortest of all ([`NOT_MANY_MORE`]). Few
+//! subjects may have an object in common under all of them, and the others hear
+//! of these only.
+//!
 //! A list at hand when the star is looked at may be gone when its turn comes:
 //! a cache drops lists for the ones read since. It is priced once more then.
 //!
@@ -149,6 +155,11 @@ const LIST_LIMIT: u64 = 1 << 27;
 /// The most patterns of a star this counts: a list is lent inside a call of
 /// the store, so each one is a level of the stack.
 const MAX_PATTERNS: usize = 64;
+
+/// Patterns that share their object's variable are asked first when the shortest
+/// of them has at most one in so many triples more than the shortest of all: so
+/// little more is walked if they thin nothing out.
+const NOT_MANY_MORE: u64 = 4;
 
 /// How many subjects of the shortest predicate are looked up in the others
 /// before a walk by object, at most, and one for how many of its triples: where
@@ -609,7 +620,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// a predicate, or there are too many solutions.
     fn count_star(&self, star: &Star<'_>, layout: &VarLayout) -> Option<Vec<u64>> {
         // Per factor its predicates, the shortest first; the required factors
-        // before the OPTIONALs, the one with the shortest predicate first.
+        // before the OPTIONALs, the one with the shortest predicate first, or
+        // one of a shared object that is hardly longer.
         let mut factors: Vec<(usize, Vec<Offer<'_>>)> = Vec::new();
         for (f, factor) in star.factors.iter().enumerate() {
             let only_counted = factor.preds.len() == 1 && !factor.distinct;
@@ -634,6 +646,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let optional = star.factors[*f].optional;
             (optional, shortest.triples, shortest.cost, shortest.pred)
         });
+        let least = factors.first().map_or(0, |(_, offers)| offers[0].triples);
+        let near = least.saturating_add(least / NOT_MANY_MORE);
+        let shared_first = factors.iter().position(|(f, offers)| {
+            offers.len() > 1 && !star.factors[*f].optional && offers[0].triples <= near
+        });
+        if let Some(at) = shared_first {
+            factors[..=at].rotate_right(1);
+        }
 
         // The number of subjects of a predicate, if the store can tell; at
         // most the number of its triples.
