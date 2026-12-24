@@ -164,6 +164,9 @@ const PASSED: u64 = 2;
 const MOST_NEIGHBOURS: u64 = 1 << 24;
 /// The cost of testing one of many values in the order of the dictionary.
 const VISIT: u64 = 16;
+/// The most constants of a conjunct that is compiled before the values it is to
+/// test are listed.
+const SHORT_LIST: u64 = 16;
 /// How many objects are looked at to see whether the rows of the first scan
 /// lead to most of them, and how many objects or subjects of each at most.
 const REACH_SAMPLE: usize = 32;
@@ -821,11 +824,14 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if few_wanted || (self.others_test(v, &bound) && !always) {
             return Ok(None);
         }
-        // (The other conjuncts are left for the values that pass these.)
+        // (The other conjuncts are left for the values that pass these, and so
+        // is a long list: whether there will be any is not known yet.)
         let mut compiled = Vec::new();
         let mut untested = Vec::new();
         for &test in tests {
-            match ev.term_tests(test, self.layout) {
+            let short = constants(test) <= SHORT_LIST || always;
+            let compile = short.then(|| ev.term_tests(test, self.layout));
+            match compile.flatten() {
                 Some(test) => compiled.push(test),
                 None => untested.push(test),
             }
