@@ -303,6 +303,11 @@ pub struct EvalStats {
     /// Those counted from the triples their predicates share, walked in the
     /// order of the objects.
     pub star_walks: u64,
+    /// Those counted from the triples two predicates share, found by merging
+    /// their pair lists, which were at hand.
+    pub star_merges: u64,
+    /// The steps and leaps of those merges.
+    pub star_merge_steps: u64,
     /// `GROUP BY` evaluations over one triple pattern that read their groups
     /// from an index, without producing a solution. (They cut their order at
     /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does

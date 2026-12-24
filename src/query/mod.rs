@@ -10,6 +10,7 @@ pub mod engine;
 pub mod functions;
 pub mod hash;
 pub mod optimizer;
+mod pair_merge;
 pub mod planner;
 pub mod results;
 pub mod value;
