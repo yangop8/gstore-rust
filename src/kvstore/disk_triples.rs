@@ -71,12 +71,13 @@ use crate::error::{GStoreError, Result};
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::signature::Signature;
+use crate::store::group_counts::KeptGroups;
 use crate::store::list_account::{ListAccounts, Walk};
 use crate::store::read_scope::{note_read_error, ReadScope};
 use crate::store::{
-    visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, IdVisitor, MutableStore,
-    ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor, PairVisitor, TripleSource,
-    TripleVisitor,
+    visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
+    MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor, PairVisitor,
+    TripleSource, TripleVisitor,
 };
 
 use super::list_cache::{pair_list, CachedList, ListCache, ListKey, Listed, LIST_CACHE_MIN_LEN};
@@ -736,6 +737,9 @@ pub struct DiskTriples {
     fail_after: AtomicU64,
     /// Long posting lists of the committed store (see [`ListCache`]).
     lists: Mutex<ListCache>,
+    /// The groups by size of the committed store's predicates, as counted for
+    /// queries.
+    groups: KeptGroups,
     /// Triple and quad changes applied since the last successful commit
     /// point (see [`unsynced_writes`](Self::unsynced_writes)).
     unsynced: AtomicU64,
@@ -779,6 +783,7 @@ impl DiskTriples {
             error: Mutex::new(None),
             fail_after: AtomicU64::new(NO_INJECTION),
             lists: Mutex::new(ListCache::default()),
+            groups: KeptGroups::default(),
             unsynced: AtomicU64::new(0),
         })
     }
@@ -1803,6 +1808,22 @@ impl TripleSource for DiskTriples {
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         read!(self, None, |s| s.object_counts(pred, first_subs))
     }
+    /// Kept until the store changes; counted each time for a predicate that a
+    /// transaction may have changed.
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return make().map(Arc::new);
+        }
+        let (epoch, triples) = (self.epoch(), self.store.pred_num(pred) as u64);
+        self.groups
+            .kept_or_made(epoch, triples, (pred, side), firsts, make)
+    }
     /// Read from the POS leaves; none for a predicate that a transaction
     /// may have changed.
     fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
@@ -1967,6 +1988,7 @@ mod tests {
     use super::super::list_cache::{LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD};
     use super::super::store::PAIR_READ_COST;
     use super::*;
+    use crate::store::group_counts::Group;
     use crate::store::list_account::PAIR_READ_AGAIN_COST;
     use crate::store::read_scope::ReadScope;
 
@@ -2336,6 +2358,56 @@ mod tests {
         assert_eq!(set.as_slice(), [1]);
         assert_eq!(scope.take_error().as_deref(), Some("no such page"));
         assert_eq!(ask(&dt, 3, &[1, 2]), (Arc::new(vec![1, 2]), 1));
+    }
+
+    /// The groups' sizes of a long predicate are counted once until the store
+    /// changes; for a predicate that a transaction changed, each time.
+    #[test]
+    fn group_sizes_are_counted_once_until_the_store_changes() {
+        let p = tmp("groups");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        for pred in [1, 2] {
+            let all = (0..3000u32).map(|i| IdTriple::new(i, pred, i % 9));
+            dt.insert_many(all).unwrap();
+        }
+        // The number of triples by the summary, and whether it was made.
+        let ask = |dt: &DiskTriples, pred: u32| {
+            let mut made = false;
+            let counts = dt.group_counts(pred, GroupSide::Object, true, &mut || {
+                made = true;
+                let mut sizes = [0; 101];
+                dt.with_so_by_p(pred, &mut |pairs| {
+                    pairs.iter().for_each(|x| sizes[x.1 as usize] += 1)
+                });
+                let there = (0..).zip(sizes).filter(|x| x.1 > 0);
+                let groups: Vec<Group> = there.map(|(key, n)| Group { first: 0, key, n }).collect();
+                GroupCounts::of(&groups, true, &|| false)
+            });
+            let counts = counts.unwrap();
+            let triples = counts.classes().iter().map(|c| c.size * c.groups);
+            (triples.sum::<u32>(), made)
+        };
+        let twice = |dt: &DiskTriples, pred: u32| (ask(dt, pred), ask(dt, pred));
+        assert_eq!(twice(&dt, 1), ((3000, true), (3000, false)));
+        assert_eq!(twice(&dt, 2), ((3000, true), (3000, false)));
+        // Any change of the store drops them.
+        dt.insert_triple(IdTriple::new(0, 1, 100)).unwrap();
+        assert_eq!(twice(&dt, 1), ((3001, true), (3001, false)));
+        assert_eq!(twice(&dt, 2), ((3000, true), (3000, false)));
+        // A transaction's are seen through it, and keep nothing.
+        dt.begin().unwrap();
+        assert_eq!(ask(&dt, 1), (3001, false));
+        dt.remove_triple(IdTriple::new(0, 1, 100)).unwrap();
+        assert_eq!(twice(&dt, 1), ((3000, true), (3000, true)));
+        assert_eq!(ask(&dt, 2), (3000, false));
+        dt.rollback();
+        assert_eq!(ask(&dt, 1), (3001, false));
+        dt.begin().unwrap();
+        dt.remove_triple(IdTriple::new(0, 1, 100)).unwrap();
+        assert_eq!(ask(&dt, 1), (3000, true));
+        dt.commit().unwrap();
+        assert_eq!(twice(&dt, 1), ((3000, true), (3000, false)));
     }
 
     /// A list costs what reading it takes the first time it is asked for, and

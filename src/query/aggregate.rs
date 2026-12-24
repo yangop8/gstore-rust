@@ -480,7 +480,7 @@ pub(super) enum GroupRows<'q> {
 
 /// Add the variables `e` reads to `used`; `false` when it may read others,
 /// too: a pattern inside it, or `COUNT(DISTINCT *)`.
-fn reads_only<'e>(e: &'e Expr, used: &mut HashSet<&'e str>) -> bool {
+pub(super) fn reads_only<'e>(e: &'e Expr, used: &mut HashSet<&'e str>) -> bool {
     match e {
         Expr::Var(v) => {
             used.insert(v);
@@ -507,7 +507,7 @@ fn reads_only<'e>(e: &'e Expr, used: &mut HashSet<&'e str>) -> bool {
 
 /// The variables of its solutions `q` reads; `None` when that may be all of
 /// them (see [`reads_only`]).
-fn variables_read(q: &SelectQuery) -> Option<HashSet<&str>> {
+pub(super) fn variables_read(q: &SelectQuery) -> Option<HashSet<&str>> {
     let Projection::Items(items) = &q.projection else {
         return None;
     };

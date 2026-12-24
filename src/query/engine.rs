@@ -2215,6 +2215,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `COUNT(DISTINCT ?v)`) takes them from the store's statistics or
         // from the streamed solutions, without storing one (see `aggregate`).
         if gfns.is_empty() && has_agg {
+            // Aggregates over the counts of a sub-SELECT need how many groups
+            // there are of each size, not the groups (see `index_agg`).
+            if let Some(rows) = self.size_aggregate_rows(q, pattern, &layout)? {
+                return Ok((result_vars, is_pred, apply_row_modifiers(q, rows)));
+            }
             if let Some(row) = self.count_only_row(q, pattern, &layout)? {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, vec![row])));
             }
@@ -2289,7 +2294,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             } else if has_agg {
                 // Grouped, filtered by HAVING, joined with a trailing VALUES and
                 // ordered by ORDER BY there.
-                self.eval_aggregation(&solutions, &layout, &bind_only, q)?
+                self.eval_aggregation(&solutions, None, &layout, &bind_only, q)?
             } else {
                 // Graph functions next to other projections: one row per
                 // solution, each function's value on the *last* solution only
@@ -2792,9 +2797,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// aggregate, is a query error (§11.4, review sparqlconf#15; HAVING and
     /// ORDER BY still see the first solution's value). `bind_only` is
     /// [`bind_only_vars`] of the pattern, for the projected graph functions.
+    /// With `weights`, each solution stands for as many equal ones as its
+    /// weight says; the aggregates must be ones
+    /// [`size_aggregate_rows`](Self::size_aggregate_rows) takes.
     fn eval_aggregation(
         &self,
         solutions: &[Binding],
+        weights: Option<&[u64]>,
         layout: &VarLayout,
         bind_only: &HashSet<String>,
         q: &SelectQuery,
@@ -2952,7 +2961,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for g in 0..groups.len() {
             sols.clear();
             sols.extend(groups.members(g).iter().map(|&i| &solutions[i]));
-            let gb = self.group_row(&sols, layout, &glayout, &aggs);
+            let weights: Option<Vec<u64>> =
+                weights.map(|w| groups.members(g).iter().map(|&i| w[i]).collect());
+            let gb = self.group_row(&sols, weights.as_deref(), layout, &glayout, &aggs);
             // HAVING: drop groups failing any constraint.
             if !having
                 .iter()
@@ -3059,6 +3070,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn group_row(
         &self,
         sols: &[&Binding],
+        weights: Option<&[u64]>,
         layout: &VarLayout,
         glayout: &VarLayout,
         aggs: &[Expr],
@@ -3076,6 +3088,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 sep,
             } = a
             {
+                // (How often a solution is there matters to these three only.)
+                let weights = weights.filter(|_| {
+                    !distinct && matches!(func, AggFunc::Count | AggFunc::Sum | AggFunc::Avg)
+                });
+                if let Some(weights) = weights {
+                    gb[layout.len() + i] =
+                        self.weighed_aggregate(*func, arg.as_deref(), sols, weights, layout);
+                    continue;
+                }
                 gb[layout.len() + i] = self.eval_aggregate(
                     *func,
                     *distinct,
@@ -3102,7 +3123,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .map(|h| lift_aggregates(h, &mut aggs))
             .collect();
         let glayout = group_layout(layout, aggs.len());
-        let gb = self.group_row(sols, layout, &glayout, &aggs);
+        let gb = self.group_row(sols, None, layout, &glayout, &aggs);
         having
             .iter()
             .all(|h| self.eval_ebv(h, &gb, &glayout) == Some(true))

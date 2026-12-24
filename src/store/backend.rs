@@ -12,8 +12,9 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 use super::{
-    ByObject, DistinctStat, EarlyReader, IdVisitor, MutableStore, ObjectCounts, PairListVisitor,
-    PairVisitor, SubjectRuns, TripleSource, TripleStore, TripleVisitor,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, MutableStore,
+    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
+    TripleVisitor,
 };
 
 /// The runtime-selectable storage backend the [`Database`](crate::Database)
@@ -257,6 +258,19 @@ impl TripleSource for Backend {
     }
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         backend_dispatch!(self, s, TripleSource::object_counts(s, pred, first_subs))
+    }
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::group_counts(s, pred, side, firsts, make)
+        )
     }
 
     // ---- bounded reads: dispatched, so a variant's own is used -------------

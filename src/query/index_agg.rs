@@ -105,6 +105,23 @@
 //! counts, in a store with [`TRIPLES_PER_PREDICATE`] triples or more for each
 //! predicate of the dictionary; a smaller one is scanned (general path).
 //!
+//! **Sizes.** The groups are summed up by size first ([`GroupCounts`]): there
+//! are few different sizes, however many groups. What depends on `n` alone —
+//! `HAVING`, the projected values, the `ORDER BY` keys that are functions of
+//! it — is computed once per size, and the first keys, as far as they are such
+//! functions, put the sizes in order: only the groups of the first sizes that
+//! have `OFFSET + LIMIT` groups together can be shown, and only they are
+//! looked at from there on. When the first key is `n` itself, the sizes are in
+//! order as they are, and those after the ones shown are not computed either.
+//! The largest groups the summary names, up to about sixteen thousand; for
+//! others the counted groups are gone through again. (So they are when the
+//! query counted them itself and most of them are left in one run: they stay
+//! in the order an index gave them.) The summary of a predicate
+//! is asked of the store ([`TripleSource::group_counts`]), which has it made
+//! from the counted groups and may keep it until the predicate changes: the
+//! next query over the same groups then counts nothing, unless it shows groups
+//! that are not named.
+//!
 //! **Order.** The general path numbers the groups by their first solutions,
 //! and the solutions of `?s <p> ?o` come as the pairs of `so_by_p`, ascending
 //! by `(s, o)`. The first one of object `o` is `(its smallest subject, o)`,
@@ -112,19 +129,58 @@
 //! numbers do; subjects' groups come ascending, and so do predicates' (a full
 //! scan is ascending by predicate). `ORDER BY` sorts by the keys and then by
 //! that position, only as far as `OFFSET + LIMIT` asks (`key_order`; without
-//! `DISTINCT`, and with [`TopKOptions::bounded_heap`] on). What depends on
-//! `n` alone — `HAVING`, the projected values, those keys — is computed once
-//! per different `n`, a key over the grouping variable once per group whose
-//! earlier keys tie, in id order and past the term caches. Groups with a bare
+//! `DISTINCT`, and with [`TopKOptions::bounded_heap`] on). Groups of sizes that
+//! tie on the first keys are one run, which the keys after those put in order:
+//! a key over the grouping variable is computed once per group whose earlier
+//! keys tie, in id order and past the term caches. Groups with a bare
 //! `?o` among their keys rarely tie on all of them, so a store that counts
 //! objects without their subjects (RocksDB, from its counters) is not asked
 //! for the smallest subjects then: they are read for the groups that do tie,
 //! if there are any.
+//!
+//! # Aggregates over the groups
+//!
+//! `SELECT (AVG(?n) AS ?mean) { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s <p> ?o }
+//! GROUP BY ?o }` — an aggregate query over a sub-`SELECT` of the kind above of
+//! which it reads only columns that depend on the group's size — has as many
+//! different solutions as there are sizes. It is computed from the summary: one
+//! solution per size, with the number of its groups that `OFFSET` and `LIMIT`
+//! of the sub-`SELECT` leave as its *weight*. `COUNT`, `SUM` and `AVG` count a
+//! solution as often as its weight says, everything else is the general path's
+//! aggregation: grouping, `HAVING`, aliases, order, cut.
+//!
+//! **When.** The WHERE clause is that sub-`SELECT` (without `DISTINCT`), or it
+//! and pure `FILTER`s, in a store of 2048 triples or more (in a small named
+//! graph the groups are few). The query has no trailing `VALUES`; what it names
+//! of the sub-`SELECT` is not the grouping variable; its `GROUP BY` keys and
+//! the arguments of its aggregates are pure. The aggregates are `COUNT`,
+//! `SUM`, `AVG`, `MIN` and `MAX`; `SUM` and `AVG` without `DISTINCT`, the
+//! others also with it, as repeated solutions do not change what they give
+//! then. The arguments of `SUM` and `AVG` are integers by their form — counts,
+//! integer constants, `+`, `-`, `*` and aliases of those —, as adding a double
+//! `k` times is not multiplying it by `k`. Whether one of them leaves the
+//! integers of 64 bits is seen only once the groups are counted: such a query
+//! takes the general path then, which asks for the groups again (a store that
+//! does not keep their sizes counts them twice).
+//!
+//! **Order.** Which solution comes first matters to a query with `GROUP BY`,
+//! whose groups are numbered by their first solutions, and to one with
+//! `HAVING`, which sees the first solution's value of a column outside an
+//! aggregate, also when the solutions are one group. The solutions of
+//! different sizes come in the order of the sub-`SELECT` when its first key is
+//! the size itself. Otherwise sizes can tie, and then one size's solutions
+//! stand between another's: such a sub-`SELECT` is taken only without `OFFSET`
+//! and `LIMIT`, and if the order matters only when all its keys depend on the
+//! size; the sizes that tie then come in the order of their first groups
+//! ([`SizeClass::first`](crate::store::SizeClass::first)). A query that reads
+//! no column at all (`COUNT(*)`) only asks how many groups there are, in
+//! whatever order.
 
-use super::aggregate::{plain, CountItem};
-use super::key_order::{order_by_keys, order_ties, RowKeys};
+use super::aggregate::{plain, reads_only, variables_read, CountItem};
+use super::key_order::{order_by_keys, order_runs_by_keys, order_ties, RowKeys};
 use super::*;
-use crate::store::{DistinctStat, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
+use crate::store::group_counts::{worth_keeping, BySize, Group, GroupCounts};
+use crate::store::{DistinctStat, GroupSide, ObjectCounts, ObjectRun, EXACT_COUNT_LIMIT};
 
 /// The most keys a store may have to look at for a distinct-value statistic
 /// to be used ([`TripleSource::distinct_stat_probes`]): nothing polls the
@@ -147,26 +203,6 @@ const PAIRS_PER_LOOKUP: u64 = 64;
 
 /// How many items a loop here handles between two polls of the cancel flag.
 const POLL: usize = 1024;
-
-/// One group of a `GROUP BY` over one triple pattern (see the module docs).
-#[derive(Clone, Copy)]
-struct Group {
-    /// The smallest subject of an object's group (0: not known, or not
-    /// needed — a group of another kind).
-    first: u32,
-    /// The grouping variable's id.
-    key: u32,
-    /// The number of solutions; once `Evaluator::size_rows` ran, the
-    /// position of that number's row in its answer.
-    n: u32,
-}
-
-impl Group {
-    /// Orders the groups as their first solutions.
-    fn position(&self) -> u64 {
-        u64::from(self.first) << 32 | u64::from(self.key)
-    }
-}
 
 /// What the groups are, for the predicate given if it is a constant.
 #[derive(Clone, Copy)]
@@ -206,6 +242,83 @@ struct GroupQuery {
     items: Vec<usize>,
     keys: Vec<GroupKey>,
     descending: Vec<bool>,
+}
+
+impl GroupQuery {
+    /// How many of the first `ORDER BY` keys depend on the group's size only.
+    fn size_keys(&self) -> usize {
+        let of_size = |k: &&GroupKey| matches!(k, GroupKey::Size(_));
+        self.keys.iter().take_while(of_size).count()
+    }
+
+    /// Whether the first `ORDER BY` key is the group's size itself, so that
+    /// groups of different sizes never tie.
+    fn is_by_size(&self) -> bool {
+        matches!(self.keys.first(), Some(GroupKey::Size(e)) if self.is_size(e))
+    }
+
+    /// Whether `e`, over the columns of the group rows, is an integer whenever
+    /// it has a value — of any length: it may overflow.
+    fn is_integer(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => self.glayout.index.get(v).is_some_and(|&col| {
+                let alias = self.aliases.iter().find(|(at, _)| *at == col);
+                self.aggs.iter().any(|&(at, _)| at == col)
+                    || alias.is_some_and(|(_, e)| self.is_integer(e))
+            }),
+            Expr::Const(t) => matches!(Value::from_term(t), Value::Int(_)),
+            Expr::Unary(_, a) => self.is_integer(a),
+            Expr::Arith(ArithOp::Add | ArithOp::Sub | ArithOp::Mul, a, b) => {
+                self.is_integer(a) && self.is_integer(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e`, over the group rows, is the group's size: an aggregate, or
+    /// an alias of one.
+    fn is_size(&self, e: &Expr) -> bool {
+        let Expr::Var(v) = e else {
+            return false;
+        };
+        let Some(&col) = self.glayout.index.get(v) else {
+            return false;
+        };
+        let alias = self.aliases.iter().find(|(at, _)| *at == col);
+        // (An expression names aliases before it only.)
+        self.aggs.contains(&(col, true)) || alias.is_some_and(|(_, e)| self.is_size(e))
+    }
+}
+
+/// An aggregate query over the rows of a [`GroupQuery`] that reads nothing of
+/// them but what depends on the groups' sizes (see the module docs).
+struct SizeAggregate<'q> {
+    /// Without `ORDER BY` keys when the order of its rows does not matter.
+    groups: GroupQuery,
+    /// Which of its rows there are: from its `OFFSET`, up to its `LIMIT`.
+    shown: std::ops::Range<usize>,
+    /// Whether it matters which row comes first.
+    ordered: bool,
+    /// The columns that are read, in the query's solutions and in the rows.
+    columns: Vec<(usize, usize)>,
+    /// The `FILTER`s over the rows.
+    filters: &'q [Expr],
+    /// The arguments of `SUM` and `AVG`.
+    sums: Vec<Expr>,
+}
+
+/// The sizes whose groups a [`GroupQuery`] may show (see
+/// `Evaluator::chosen_sizes`).
+#[derive(Default)]
+struct ChosenSizes {
+    /// Their positions among [`GroupCounts::classes`], in the order of the
+    /// query's first keys, the ones that depend on the size.
+    classes: Vec<usize>,
+    /// The group row of each: all of it but the grouping variable.
+    rows: Vec<Binding>,
+    /// The runs of sizes that tie on those keys, one after the other; also of
+    /// one size.
+    runs: Vec<std::ops::Range<usize>>,
 }
 
 /// A counter per object id.
@@ -547,14 +660,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let Some(gq) = self.group_query(q, pattern, plan, layout) else {
             return Ok(None);
         };
-        let groups = self.index_groups(&gq);
-        self.check_cancel()?;
-        let Some((mut groups, first_known)) = groups else {
-            return Ok(None);
-        };
-        self.bump(|s| s.index_groups += 1);
-        let sizes = self.size_rows(&gq, &mut groups);
-        self.check_cancel()?;
         let limit = match q.limit {
             Some(limit) if !q.distinct => q.offset.unwrap_or(0).saturating_add(limit),
             _ => usize::MAX,
@@ -564,13 +669,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         } else {
             usize::MAX
         };
-        if self
-            .order_groups(&gq, &mut groups, first_known, &sizes, cut)
-            .is_none()
-        {
-            self.check_cancel()?;
-            return Err(GStoreError::Cancelled);
-        }
+        let chosen = self.chosen_groups(&gq, cut);
+        self.check_cancel()?;
+        let Some((mut groups, sizes)) = chosen else {
+            return Ok(None);
+        };
         groups.truncate(limit);
         let mut rows = Vec::with_capacity(groups.len());
         for chunk in groups.chunks(POLL) {
@@ -730,11 +833,267 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         })
     }
 
+    // ---- aggregates over the sizes of groups ------------------------------
+
+    /// The rows of the aggregate query `q` when its WHERE clause `pattern` is
+    /// a sub-`SELECT` of group counts of which it reads only what depends on
+    /// the groups' sizes (see the module docs): ordered, with `DISTINCT`,
+    /// `OFFSET` and `LIMIT` still to be applied. `None` when it is not, or
+    /// early termination is off.
+    pub(super) fn size_aggregate_rows(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Result<Option<Vec<Binding>>> {
+        if !self.topk.early_termination || plain() {
+            return Ok(None);
+        }
+        let (filters, inner) = match pattern {
+            GraphPattern::Filter(filters, inner) => (filters.as_slice(), &**inner),
+            inner => (&[][..], inner),
+        };
+        let GraphPattern::SubSelect(sub) = inner else {
+            return Ok(None);
+        };
+        // A small store, as a named graph may be, has few groups: a solution
+        // for each costs less than a look at the queries.
+        if self.store.triple_count() < worth_keeping() {
+            return Ok(None);
+        }
+        let Some(of) = self.size_aggregate(q, filters, sub, layout) else {
+            return Ok(None);
+        };
+        let weighed = self.weighed_solutions(&of, layout);
+        self.check_cancel()?;
+        let Some((solutions, weights)) = weighed else {
+            return Ok(None);
+        };
+        self.bump(|s| s.size_aggregates += 1);
+        let rows = self.eval_aggregation(&solutions, Some(&weights), layout, &HashSet::new(), q)?;
+        self.check_cancel()?;
+        Ok(Some(rows))
+    }
+
+    /// `q` over the rows of `sub`, as far as `filters` let them pass, if its
+    /// answer is a matter of the sizes of the groups of `sub`. Looks at the
+    /// queries only.
+    fn size_aggregate<'q>(
+        &self,
+        q: &SelectQuery,
+        filters: &'q [Expr],
+        sub: &SelectQuery,
+        layout: &VarLayout,
+    ) -> Option<SizeAggregate<'q>> {
+        if sub.distinct || q.values.is_some() {
+            return None;
+        }
+        let mut read = variables_read(q)?;
+        for f in filters {
+            if !reads_only(f, &mut read) || !self.order_key_is_pure(f) {
+                return None;
+            }
+        }
+        let Projection::Items(items) = &q.projection else {
+            return None;
+        };
+        let mut lifted = Vec::new();
+        let selected = items.iter().filter_map(|it| match it {
+            SelectItem::Var(_) => None,
+            SelectItem::Expr(e, _) => Some(e),
+        });
+        let sorted = q.order_by.iter().map(|o| &o.expr);
+        for e in selected.chain(&q.having).chain(sorted) {
+            lift_aggregates(e, &mut lifted);
+        }
+        let mut sums = Vec::new();
+        for aggregate in lifted {
+            let Expr::Aggregate {
+                func,
+                distinct,
+                arg,
+                ..
+            } = aggregate
+            else {
+                return None;
+            };
+            if arg.as_ref().is_some_and(|e| !self.order_key_is_pure(e)) {
+                return None;
+            }
+            match func {
+                AggFunc::Count | AggFunc::Min | AggFunc::Max => {}
+                AggFunc::Sum | AggFunc::Avg if !distinct => sums.push(*arg?),
+                AggFunc::Sum | AggFunc::Avg | AggFunc::Sample | AggFunc::GroupConcat => {
+                    return None
+                }
+            }
+        }
+        if !q.group_by.iter().all(|e| self.order_key_is_pure(e)) {
+            return None;
+        }
+
+        let inner = VarLayout::build(&sub.pattern);
+        let plan = self.lone_pattern(&sub.pattern, &inner)?;
+        let mut groups = self.group_query(sub, &sub.pattern, plan, &inner)?;
+        let mut columns = Vec::new();
+        for (name, &col) in sub.result_vars().iter().zip(&groups.items) {
+            if read.contains(name.as_str()) {
+                if col == groups.col {
+                    return None;
+                }
+                columns.push((*layout.index.get(name)?, col));
+            }
+        }
+        // (The query names the rows' columns as they name themselves.)
+        if !sums.iter().all(|e| groups.is_integer(e)) {
+            return None;
+        }
+        // Rows of which nothing is read are all the same: it matters neither
+        // which of them are cut off nor how they are ordered.
+        let read = !columns.is_empty();
+        let ordered = read && (!q.group_by.is_empty() || !q.having.is_empty());
+        let offset = sub.offset.unwrap_or(0);
+        let cut = read && (offset > 0 || sub.limit.is_some());
+        if !cut && !ordered {
+            groups.keys.clear();
+            groups.descending.clear();
+        }
+        let sizes_tell = groups.is_by_size() || !cut && groups.size_keys() == groups.keys.len();
+        if !sizes_tell {
+            return None;
+        }
+        let end = sub.limit.map_or(usize::MAX, |n| offset.saturating_add(n));
+        Some(SizeAggregate {
+            groups,
+            shown: offset..end,
+            ordered,
+            columns,
+            filters,
+            sums,
+        })
+    }
+
+    /// The solutions of a [`SizeAggregate`], over `layout`: one per size of
+    /// the groups that are shown and pass the filters, and how many of them it
+    /// stands for. `None` when cancelled, as
+    /// [`index_groups`](Self::index_groups), or when the value of a sum's
+    /// argument is not an integer of 64 bits.
+    fn weighed_solutions(
+        &self,
+        of: &SizeAggregate<'_>,
+        layout: &VarLayout,
+    ) -> Option<(Vec<Binding>, Vec<u64>)> {
+        let gq = &of.groups;
+        let firsts = of.ordered && !gq.is_by_size();
+        let (counts, _) = self.group_sizes(gq, firsts)?;
+        if firsts && !counts.firsts() {
+            return None;
+        }
+        let chosen = self.chosen_sizes(gq, &counts, of.shown.end)?;
+        let class = |row: usize| counts.classes()[chosen.classes[row]];
+        let mut solutions = Vec::with_capacity(chosen.rows.len());
+        let mut weights = Vec::with_capacity(chosen.rows.len());
+        let mut before = 0usize;
+        let mut seen = 0usize;
+        for run in &chosen.runs {
+            let mut run: Vec<usize> = run.clone().collect();
+            if of.ordered {
+                run.sort_unstable_by_key(|&row| class(row).first);
+            }
+            for row in run {
+                if seen.is_multiple_of(POLL) && self.cancelled() {
+                    return None;
+                }
+                seen += 1;
+                // Which groups of a size are cut off makes no difference.
+                let start = before;
+                before += class(row).groups as usize;
+                let shown = start.max(of.shown.start)..before.min(of.shown.end);
+                if shown.is_empty() {
+                    continue;
+                }
+                let mut b = Binding::unbound(layout.len());
+                for &(to, from) in &of.columns {
+                    b[to] = chosen.rows[row][from];
+                }
+                let passes = |f: &Expr| self.eval_ebv(f, &b, layout) == Some(true);
+                if !of.filters.iter().all(passes) {
+                    continue;
+                }
+                for e in &of.sums {
+                    let value = self.eval_value(e, &b, layout);
+                    if value.is_some_and(|v| v.is_numeric() && !matches!(v, Value::Int(_))) {
+                        return None;
+                    }
+                }
+                solutions.push(b);
+                weights.push(shown.len() as u64);
+            }
+        }
+        Some((solutions, weights))
+    }
+
+    /// `COUNT`, `SUM` or `AVG` of `arg` over `sols`, each as many times as
+    /// `weights` says: what `eval_aggregate` gives for them repeated, as long
+    /// as the numbers among the values are `Value::Int`s. (No value when
+    /// cancelled.)
+    pub(super) fn weighed_aggregate(
+        &self,
+        func: AggFunc,
+        arg: Option<&Expr>,
+        sols: &[&Binding],
+        weights: &[u64],
+        layout: &VarLayout,
+    ) -> Option<u32> {
+        // How many solutions have a value, and how many of those a number.
+        let (mut count, mut numbers) = (0u64, 0u64);
+        // (2¹⁶ sizes of less than 2³¹ groups, times an integer of 64 bits.)
+        let mut sum = 0i128;
+        for (i, (b, &weight)) in sols.iter().zip(weights).enumerate() {
+            if i.is_multiple_of(POLL) && self.cancelled() {
+                return None;
+            }
+            let value = match arg {
+                None => Some(None),
+                Some(e) => self.eval_value(e, b, layout).map(Some),
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            count += weight;
+            if let Some(Value::Int(n)) = value {
+                numbers += weight;
+                sum += i128::from(n) * i128::from(weight);
+            }
+        }
+        // (Adding brings a sum of 64 bits back to one.)
+        let sum = Value::BigInt(sum).arith(ArithOp::Add, &Value::Int(0))?;
+        let value = match func {
+            AggFunc::Count => return Some(self.int_id(count as i64)),
+            AggFunc::Avg if numbers == 0 => Value::Int(0),
+            AggFunc::Avg => {
+                let by = Value::Int(numbers as i64);
+                sum.arith_with(ArithOp::Div, &by, self.integer_division)?
+            }
+            AggFunc::Sum => sum,
+            AggFunc::Min | AggFunc::Max | AggFunc::Sample | AggFunc::GroupConcat => return None,
+        };
+        Some(self.value_to_id(&value))
+    }
+
     /// The groups of `gq`, in any order, and whether they know the smallest
-    /// subjects they are ordered by; `None` when a predicate has too many
+    /// subjects they are ordered by, which a store may leave out unless they
+    /// are asked for (`firsts`); `None` when a predicate has too many
     /// triples to be counted here, or the dictionary too many predicates
     /// ([`TRIPLES_PER_PREDICATE`]). A cancelled read gives some of them.
-    fn index_groups(&self, gq: &GroupQuery) -> Option<(Vec<Group>, bool)> {
+    fn index_groups(&self, gq: &GroupQuery, firsts: bool) -> Option<(Vec<Group>, bool)> {
+        let counted = self.count_groups(gq, firsts)?;
+        self.bump(|s| s.counted_groups += counted.0.len() as u64);
+        Some(counted)
+    }
+
+    /// See [`index_groups`](Self::index_groups).
+    fn count_groups(&self, gq: &GroupQuery, firsts: bool) -> Option<(Vec<Group>, bool)> {
         match gq.grouped_by {
             GroupedBy::Nothing => Some((Vec::new(), true)),
             GroupedBy::Predicate => {
@@ -791,8 +1150,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 if pairs >= EXACT_COUNT_LIMIT {
                     return None;
                 }
-                let ask = !gq.keys.iter().any(|k| matches!(k, GroupKey::Term));
-                let Some(ObjectCounts { runs, first_subs }) = self.store.object_counts(p, ask)
+                let Some(ObjectCounts { runs, first_subs }) = self.store.object_counts(p, firsts)
                 else {
                     return Some((self.count_objects(p, pairs), true));
                 };
@@ -849,40 +1207,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         groups
     }
 
-    /// Evaluate what the groups' sizes decide, once per size: `HAVING`,
-    /// which takes its groups out of `groups`, and the SELECT expressions.
-    /// The answer are the sizes' rows, and the groups left refer to theirs.
-    fn size_rows(&self, gq: &GroupQuery, groups: &mut Vec<Group>) -> Vec<Binding> {
-        let mut rows: Vec<Binding> = Vec::new();
-        // Size → position in `rows`; `None` when `HAVING` drops it.
-        let mut of_size: HashMap<u32, Option<u32>, FxBuildHasher> = HashMap::default();
-        let mut seen = 0usize;
-        let mut cancelled = false;
-        groups.retain_mut(|g| {
-            if seen.is_multiple_of(POLL) {
-                cancelled = cancelled || self.cancelled();
-            }
-            seen += 1;
-            if cancelled {
-                return false;
-            }
-            let at = *of_size.entry(g.n).or_insert_with(|| {
-                let row = self.size_row(gq, g.n)?;
-                rows.push(row);
-                Some(rows.len() as u32 - 1)
-            });
-            if let Some(at) = at {
-                g.n = at;
-            }
-            at.is_some()
-        });
-        rows
-    }
-
     /// The group row of a group of `n` solutions, but for the grouping
     /// variable: as `eval_aggregation` computes it. `None` when `HAVING`
     /// drops it.
     fn size_row(&self, gq: &GroupQuery, n: u32) -> Option<Binding> {
+        self.bump(|s| s.group_sizes += 1);
         let mut row = Binding::unbound(gq.glayout.len());
         for &(col, is_size) in &gq.aggs {
             row[col] = Some(self.int_id(if is_size { i64::from(n) } else { 1 }));
@@ -900,32 +1229,266 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         Some(row)
     }
 
-    /// Order `groups` by the keys of `gq` and then as their first solutions,
-    /// as far as the first `cut` need it; `None` when cancelled.
-    fn order_groups(
-        &self,
-        gq: &GroupQuery,
-        groups: &mut [Group],
-        first_known: bool,
-        sizes: &[Binding],
-        cut: usize,
-    ) -> Option<()> {
+    /// The groups of `gq` that can be among its first `cut` rows, the first
+    /// `cut` of them in order, and the group rows of their sizes, to which
+    /// each group's `n` refers. `None` when cancelled, or as
+    /// [`index_groups`](Self::index_groups).
+    fn chosen_groups(&self, gq: &GroupQuery, cut: usize) -> Option<(Vec<Group>, Vec<Binding>)> {
+        // Groups with the bare variable among their keys rarely tie.
+        let firsts = !gq.keys.iter().any(|k| matches!(k, GroupKey::Term));
+        let (counts, counted) = self.group_sizes(gq, firsts)?;
+        let chosen = self.chosen_sizes(gq, &counts, cut)?;
+        // The runs of groups that tie on the keys that depend on the size.
+        let mut runs = Vec::with_capacity(chosen.runs.len());
+        let mut len = 0;
+        for run in &chosen.runs {
+            let start = len;
+            for &class in &chosen.classes[run.clone()] {
+                len += counts.classes()[class].groups as usize;
+            }
+            runs.push(start..len);
+        }
+        // Most groups of one run, if they were counted just now, are better
+        // left where they are: an index gave them in an order that is close to
+        // the one they get, while the summary names them size by size.
+        let in_place = runs.len() == 1
+            && counted
+                .as_ref()
+                .is_some_and(|all| all.len().div_ceil(2) <= len);
+        let named = match in_place {
+            true => None,
+            false => self.named_groups(&counts, &chosen, len),
+        };
+        let (mut groups, first_known) = match named {
+            Some(groups) => (groups, counts.firsts()),
+            None => {
+                // When only the sizes were kept, the groups are counted again:
+                // as this query needs them, whatever the summary knows.
+                let (all, known) = match counted {
+                    Some(all) => (all, counts.firsts()),
+                    None => self.index_groups(gq, firsts)?,
+                };
+                (self.groups_of(all, &counts, &chosen, &runs)?, known)
+            }
+        };
+        self.bump(|s| s.index_groups += 1);
+        runs.retain(|run| run.len() > 1 && run.start < cut);
         let stop = || self.cancelled();
-        let runs = order_by_keys(
-            groups,
+        let done = gq.size_keys();
+        let runs = order_runs_by_keys(
+            &mut groups,
             cut,
-            &gq.descending,
+            runs,
+            &gq.descending[done..],
             &stop,
-            |level, tied| match &gq.keys[level] {
-                GroupKey::Size(e) => self.size_keys(gq, e, tied, sizes),
+            |level, tied| match &gq.keys[done + level] {
+                GroupKey::Size(e) => self.size_keys(gq, e, tied, &chosen.rows),
                 GroupKey::Term => self.term_keys(gq, tied),
                 GroupKey::OfTerm(e) => self.of_term_keys(gq, e, tied),
             },
         )?;
         if let (GroupedBy::Object(p), false) = (gq.grouped_by, first_known) {
-            self.find_first_subjects(p, groups, &runs)?;
+            self.find_first_subjects(p, &mut groups, &runs)?;
         }
-        order_ties(groups, cut, &runs, &stop, Group::position)
+        order_ties(&mut groups, cut, &runs, &stop, Group::position)?;
+        Some((groups, chosen.rows))
+    }
+
+    /// The sizes of the groups of `gq`, from the store if it keeps them
+    /// ([`TripleSource::group_counts`]); else the groups are counted for that,
+    /// and given, too. With `firsts`, the sizes of objects' groups know the
+    /// smallest subjects. `None` when cancelled, or as
+    /// [`index_groups`](Self::index_groups).
+    fn group_sizes(
+        &self,
+        gq: &GroupQuery,
+        firsts: bool,
+    ) -> Option<(Arc<GroupCounts>, Option<Vec<Group>>)> {
+        let mut counted = None;
+        let mut make = || {
+            let (groups, known) = self.index_groups(gq, firsts)?;
+            let counts = GroupCounts::of(&groups, known, &|| self.cancelled())?;
+            counted = Some(groups);
+            Some(counts)
+        };
+        let counts = match gq.grouped_by {
+            GroupedBy::Object(p) => {
+                self.store
+                    .group_counts(p, GroupSide::Object, firsts, &mut make)
+            }
+            GroupedBy::Subject(p) => {
+                self.store
+                    .group_counts(p, GroupSide::Subject, false, &mut make)
+            }
+            GroupedBy::Predicate | GroupedBy::Nothing => make().map(Arc::new),
+        }?;
+        Some((counts, counted))
+    }
+
+    /// The sizes whose groups can be among the first `cut` rows of `gq`:
+    /// those that `HAVING` leaves, in the order of the keys that depend on
+    /// the size, up to the run of tied ones that reaches `cut` groups. `None`
+    /// when cancelled.
+    fn chosen_sizes(
+        &self,
+        gq: &GroupQuery,
+        counts: &GroupCounts,
+        cut: usize,
+    ) -> Option<ChosenSizes> {
+        let classes = counts.classes();
+        let by_size = gq.is_by_size();
+        let ascending = by_size && !gq.descending[0];
+        let mut chosen = ChosenSizes::default();
+        let mut groups = 0usize;
+        for i in 0..classes.len() {
+            // The sizes come in their final order: the others are not looked
+            // at.
+            if by_size && groups >= cut {
+                break;
+            }
+            if i.is_multiple_of(POLL) && self.cancelled() {
+                return None;
+            }
+            let class = if ascending { classes.len() - 1 - i } else { i };
+            let Some(row) = self.size_row(gq, classes[class].size) else {
+                continue;
+            };
+            groups += classes[class].groups as usize;
+            chosen.classes.push(class);
+            chosen.rows.push(row);
+        }
+        if by_size {
+            chosen.runs = (0..chosen.classes.len()).map(|at| at..at + 1).collect();
+            return Some(chosen);
+        }
+        if gq.size_keys() == 0 && groups > 0 && cut > 0 {
+            // They all tie.
+            chosen.runs.push(0..chosen.classes.len());
+            return Some(chosen);
+        }
+        // Each size has a group at least, so its first `cut` are enough.
+        let mut order: Vec<u32> = (0..chosen.classes.len() as u32).collect();
+        let descending = &gq.descending[..gq.size_keys()];
+        let stop = || self.cancelled();
+        let ties = order_by_keys(&mut order, cut, descending, &stop, |level, tied| {
+            let GroupKey::Size(e) = &gq.keys[level] else {
+                return None;
+            };
+            let mut keys = RowKeys::default();
+            for chunk in tied.chunks(POLL) {
+                if self.cancelled() {
+                    return None;
+                }
+                for &at in chunk {
+                    keys.of_row.push(keys.of_row.len() as u32);
+                    let row = &chosen.rows[at as usize];
+                    keys.column.push(&self.eval_value(e, row, &gq.glayout));
+                }
+            }
+            Some(keys)
+        })?;
+        let mut ties = ties.into_iter().peekable();
+        let (mut at, mut groups) = (0, 0usize);
+        let mut runs = Vec::new();
+        while at < order.len() && groups < cut {
+            let run = ties.next_if(|run| run.start == at).unwrap_or(at..at + 1);
+            for &i in &order[run.clone()] {
+                groups += classes[chosen.classes[i as usize]].groups as usize;
+            }
+            at = run.end;
+            runs.push(run);
+        }
+        order.truncate(at);
+        let place = |i: &u32| *i as usize;
+        Some(ChosenSizes {
+            classes: order.iter().map(|i| chosen.classes[place(i)]).collect(),
+            rows: order
+                .iter()
+                .map(|i| std::mem::take(&mut chosen.rows[place(i)]))
+                .collect(),
+            runs,
+        })
+    }
+
+    /// The `len` groups of the `chosen` sizes, in the order of those, if
+    /// `counts` names them all.
+    fn named_groups(
+        &self,
+        counts: &GroupCounts,
+        chosen: &ChosenSizes,
+        len: usize,
+    ) -> Option<Vec<Group>> {
+        let named = |&class: &usize| counts.groups(class);
+        // (They are not many then.)
+        if !chosen.classes.iter().all(|class| named(class).is_some()) {
+            return None;
+        }
+        let mut groups = Vec::with_capacity(len);
+        for (row, class) in chosen.classes.iter().enumerate() {
+            let n = row as u32;
+            groups.extend(
+                named(class)?
+                    .iter()
+                    .map(|&(key, first)| Group { first, key, n }),
+            );
+        }
+        Some(groups)
+    }
+
+    /// Those of `all` the groups that have one of the `chosen` sizes, run by
+    /// run (`runs`: where each run of sizes has its groups, by `counts`).
+    /// `None` when cancelled, or when `all` are not the groups that were
+    /// summed up.
+    fn groups_of(
+        &self,
+        mut all: Vec<Group>,
+        counts: &GroupCounts,
+        chosen: &ChosenSizes,
+        runs: &[std::ops::Range<usize>],
+    ) -> Option<Vec<Group>> {
+        // The row of a size and its run.
+        const NOT_CHOSEN: (u32, u32) = (u32::MAX, 0);
+        let mut of_size = BySize::new(NOT_CHOSEN);
+        for (number, run) in chosen.runs.iter().enumerate() {
+            for row in run.clone() {
+                let size = counts.classes()[chosen.classes[row]].size;
+                *of_size.slot(size) = (row as u32, number as u32);
+            }
+        }
+        if let [run] = runs {
+            // They can stay where they are.
+            let (mut seen, mut cancelled) = (0usize, false);
+            all.retain_mut(|g| {
+                if seen.is_multiple_of(POLL) {
+                    cancelled = cancelled || self.cancelled();
+                }
+                seen += 1;
+                g.n = of_size.get(g.n).0;
+                !cancelled && g.n != NOT_CHOSEN.0
+            });
+            return (!cancelled && all.len() == run.len()).then_some(all);
+        }
+        let mut groups = vec![Group::default(); runs.last().map_or(0, |run| run.end)];
+        let mut next: Vec<usize> = runs.iter().map(|run| run.start).collect();
+        for chunk in all.chunks(POLL) {
+            if self.cancelled() {
+                return None;
+            }
+            for g in chunk {
+                let (row, run) = of_size.get(g.n);
+                if row == NOT_CHOSEN.0 {
+                    continue;
+                }
+                let at = &mut next[run as usize];
+                if *at == runs[run as usize].end {
+                    return None;
+                }
+                groups[*at] = Group { n: row, ..*g };
+                *at += 1;
+            }
+        }
+        let full = next.iter().zip(runs).all(|(at, run)| *at == run.end);
+        full.then_some(groups)
     }
 
     /// The key `e`, a function of the group's size, of each of `groups`.
@@ -961,7 +1524,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// (which differs from group to group).
     fn by_id(groups: &[Group]) -> Vec<u32> {
         let mut order: Vec<u32> = (0..groups.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| groups[i as usize].key);
+        // (Not the unstable sort: this one merges the ascending runs in which
+        // an index or a summary gives the groups.)
+        order.sort_by_key(|&i| groups[i as usize].key);
         order
     }
 

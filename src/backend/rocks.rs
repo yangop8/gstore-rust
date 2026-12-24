@@ -266,11 +266,12 @@ use rocksdb::{
 use crate::error::{GStoreError, Result};
 use crate::model::id::{is_literal_id, EntityLiteralId, PredId, INVALID_PRED_ID};
 use crate::model::IdTriple;
+use crate::store::group_counts::KeptGroups;
 use crate::store::list_account::{ListAccounts, PairList};
 use crate::store::read_scope::note_read_error;
 use crate::store::{
-    visit_pairs, ByObject, EarlyReader, IdVisitor, MutableStore, ObjectCounts, ObjectRun,
-    PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
+    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdVisitor, MutableStore,
+    ObjectCounts, ObjectRun, PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
 };
 
 pub(crate) const CF_SPO: &str = "spo";
@@ -711,6 +712,9 @@ pub struct RocksStore {
     /// What early scans of the predicates have cost; its epoch is the
     /// generation of the pool (which moves after every change).
     walks: Mutex<ListAccounts>,
+    /// The predicates' groups by size, as counted for queries; its epoch is
+    /// the same.
+    groups: KeptGroups,
     // In-memory caches of the four global counters (reloaded from the `stats` CF
     // on open) so the hot read path never touches disk for them.
     triple_count: u64,
@@ -1307,6 +1311,7 @@ impl RocksStore {
         let mut store = RocksStore {
             pool: IterPool::default(),
             walks: Mutex::default(),
+            groups: KeptGroups::default(),
             db,
             triple_count: 0,
             num_predicates: 0,
@@ -2905,6 +2910,21 @@ impl TripleSource for RocksStore {
             }
         }
         Some(ObjectCounts { runs, first_subs })
+    }
+
+    /// Kept until the store changes — by a transaction, too, whose writes are
+    /// in the store: its rollback is a change like any other.
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        let epoch = self.pool.generation.load(Ordering::SeqCst);
+        let triples = self.pred_counts(pred).card;
+        self.groups
+            .kept_or_made(epoch, triples, (pred, side), firsts, make)
     }
 
     /// The runs of predicates in the subject's SPO keys, seeking past a

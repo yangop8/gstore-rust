@@ -1295,7 +1295,7 @@ fn only_the_group_rows_that_can_reach_the_result_are_projected() {
             let layout = VarLayout::build(&q.pattern);
             let solutions = ev.eval_pattern(&q.pattern, &layout);
             let rows = ev
-                .eval_aggregation(&solutions, &layout, &HashSet::new(), &q)
+                .eval_aggregation(&solutions, None, &layout, &HashSet::new(), &q)
                 .unwrap();
             assert_eq!(rows.len(), projected, "{opts:?}: {text}");
         }

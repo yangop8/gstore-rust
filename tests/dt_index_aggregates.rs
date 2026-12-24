@@ -10,6 +10,9 @@
 //!   its commit, and in the reopened store.
 //! * Random aggregate queries return the same rows in the same order with
 //!   the rules that read indexes and statistics and without them.
+//! * So they do with the group sizes that a store keeps between queries, while
+//!   triples are written, committed and rolled back in between, in the default
+//!   graph and in named ones; and equal queries count the groups only once.
 //! * The whole-predicate reads agree with the lists: `with_so_by_p` lends
 //!   `so_by_p`, `object_counts` and `subject_runs`, on the stores that answer
 //!   them, are the predicate's pairs counted by object and by subject, and
@@ -21,6 +24,7 @@ use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use gstore::cluster::ShardedStore;
 use gstore::kvstore::{DiskSource, DiskStore};
@@ -28,8 +32,8 @@ use gstore::parser::sparql;
 use gstore::query::engine::{EvalStats, Evaluator, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
-    Backend, ByObject, DistinctStat, IdVisitor, ObjectCounts, Overlay, PairListVisitor,
-    SubjectRuns, TripleSource,
+    keep_group_counts_from, Backend, ByObject, DistinctStat, GroupCounts, GroupSide, IdVisitor,
+    ObjectCounts, Overlay, PairListVisitor, SubjectRuns, TripleSource,
 };
 use gstore::{Database, DiskQueryMode, IdTriple, OpenOptions};
 
@@ -74,6 +78,22 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The stores keep the group sizes of every predicate, however small, for the
+/// queries of this thread, until this is dropped.
+struct KeepAll(u64);
+
+impl KeepAll {
+    fn new() -> KeepAll {
+        KeepAll(keep_group_counts_from(0))
+    }
+}
+
+impl Drop for KeepAll {
+    fn drop(&mut self) {
+        keep_group_counts_from(self.0);
     }
 }
 
@@ -491,6 +511,15 @@ impl TripleSource for Any<'_> {
         distinct_stat_probes(stat: DistinctStat) -> u64;
         object_counts(p: u32, first_subs: bool) -> Option<ObjectCounts>;
     }
+    fn group_counts(
+        &self,
+        p: u32,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        self.0.group_counts(p, side, firsts, make)
+    }
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         let cost = self.0.pair_list_cost(p)?;
         Some(self.1.map_or(cost, |prices| prices[p as usize % 3]))
@@ -509,11 +538,14 @@ impl TripleSource for Any<'_> {
     }
 }
 
+/// The predicates of the test data (see [`data`] and [`UPDATES`]), and one
+/// there is not.
+const PREDICATES: &[&str] = &[
+    "p0", "p1", "p2", "p3", "one", "key", "wide", "wide", "solo", "fresh", "nope",
+];
+
 /// A random query of the kinds the rules are for, and of kinds just outside.
 fn random_query(rng: &mut Rng) -> String {
-    const PREDICATES: &[&str] = &[
-        "p0", "p1", "p2", "p3", "one", "key", "wide", "wide", "solo", "fresh", "nope",
-    ];
     let mut pick = |from: &[&str]| from[rng.below(from.len() as u32) as usize].to_string();
     let p = format!("<http://ex/{}>", pick(PREDICATES));
     let q = format!("<http://ex/{}>", pick(PREDICATES));
@@ -611,6 +643,109 @@ fn random_query(rng: &mut Rng) -> String {
         "groups" => format!("SELECT ?n (COUNT(*) AS ?k) WHERE {{ {{ {q} }} }} GROUP BY ?n"),
         _ => q,
     }
+}
+
+/// An aggregate over the counts of a random grouping.
+fn random_size_query(rng: &mut Rng) -> String {
+    let mut pick = |from: &[&str]| from[rng.below(from.len() as u32) as usize].to_string();
+    let p = pick(PREDICATES);
+    let g = pick(&["?o", "?o", "?s"]);
+    let having = pick(&["", "", "HAVING (COUNT(*) > 1)", "HAVING (COUNT(*) < 4)"]);
+    let n = pick(&[
+        "COUNT(*)",
+        "COUNT(*)",
+        "COUNT(*)",
+        "COUNT(*)",
+        "COUNT(?s) * -1",
+        "IF(COUNT(*) > 3, 3, COUNT(*))",
+        "COUNT(*) / 2",
+        "STR(COUNT(*))",
+        "IF(COUNT(*) > 2, 1/0, COUNT(*))",
+        "9223372036854775807",
+    ]);
+    let order = pick(&[
+        "",
+        "ORDER BY ?n",
+        "ORDER BY DESC(?n)",
+        "ORDER BY DESC(?n) ?g",
+        "ORDER BY (COUNT(*) > 2) ?g",
+        "ORDER BY (COUNT(*) > 2)",
+        "ORDER BY ?g",
+        // (The sizes that tie on the first key are not neighbours.)
+        "ORDER BY (COUNT(*) = 3)",
+        "ORDER BY (COUNT(*) / 3 > 1) (COUNT(*) < 9)",
+    ]);
+    let cut = pick(&[
+        "",
+        "",
+        "LIMIT 1",
+        "LIMIT 7",
+        "LIMIT 5 OFFSET 3",
+        "LIMIT 40",
+        "OFFSET 2",
+        "LIMIT 0",
+    ]);
+    let inner = format!(
+        "SELECT ?g ({n} AS ?n) (COUNT(?o) AS ?m) WHERE {{ ?s <http://ex/{p}> ?o }} GROUP BY ?g {having} {order} {cut}"
+    )
+    .replace("?g", &g);
+    let outer = pick(&[
+        "(COUNT(*) AS ?k) (SUM(?n) AS ?t)",
+        "(COUNT(*) AS ?k) (SUM(?m * 2 - 1) AS ?t)",
+        "(COUNT(*) AS ?k) (MAX(?n) AS ?t)",
+        "(AVG(?n) AS ?t) (AVG(?m) AS ?u)",
+        "(MIN(?n) AS ?t) (MAX(?m) AS ?u)",
+        "(SAMPLE(?n) AS ?t) (SAMPLE(?m) AS ?u)",
+        "(COUNT(DISTINCT ?n) AS ?t) (SUM(DISTINCT ?m) AS ?u)",
+        "(GROUP_CONCAT(DISTINCT ?n; SEPARATOR=\",\") AS ?t)",
+        "(GROUP_CONCAT(?n; SEPARATOR=\",\") AS ?t)",
+        "(SUM(?n * ?m) AS ?t) (SUM(?n) / COUNT(?m) AS ?u)",
+        "(SUM(IF(?m > 1, ?m, 0)) AS ?t)",
+        "(COUNT(?o) AS ?t)",
+        "(COUNT(?zz) AS ?t) (SUM(?zz) AS ?u) (AVG(?zz) AS ?v)",
+    ]);
+    let (key, by) = match pick(&["", "", "?n", "?m", "is", "expr"]).as_str() {
+        "" => ("", ""),
+        "?n" => ("?n", "GROUP BY ?n"),
+        "?m" => ("?m", "GROUP BY ?m"),
+        "is" => ("", "GROUP BY (?m > 2)"),
+        _ => ("?x", "GROUP BY (?m > 2 AS ?x)"),
+    };
+    // (Outside an aggregate, `HAVING` sees the first solution of a group.)
+    let tail = if by.is_empty() {
+        pick(&[
+            "",
+            "",
+            "HAVING (COUNT(*) > 3)",
+            "HAVING (?m > 2)",
+            "HAVING (?n < 3)",
+            "HAVING (?n != 1 && COUNT(*) > 3)",
+            "HAVING (?m > SUM(?m) / COUNT(*))",
+            "LIMIT 1",
+            "LIMIT 0",
+        ])
+    } else {
+        pick(&[
+            "",
+            "",
+            "HAVING (COUNT(*) > 1)",
+            "HAVING (?m > 2)",
+            "HAVING (?n < 3) LIMIT 2",
+            "ORDER BY DESC(COUNT(*))",
+            "LIMIT 2",
+            "ORDER BY DESC(?t) LIMIT 3",
+        ])
+    };
+    let filter = pick(&[
+        "",
+        "",
+        "",
+        "FILTER(?m > 1)",
+        "FILTER(?n < 3)",
+        "FILTER(?n < 3 || BOUND(?m)) FILTER(?m != 2)",
+        "FILTER(isIRI(?o))",
+    ]);
+    format!("SELECT {key} {outer} WHERE {{ {{ {inner} }} {filter} }} {by} {tail}")
 }
 
 /// A random query that only counts the solutions of patterns around one
@@ -725,6 +860,8 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
     let seed = Cell::new(0xC0FFEE);
     let (groups, counts) = (Cell::new(0), Cell::new(0));
     let (optionals, unseen) = (Cell::new(0), Cell::new(0));
+    let kept = Cell::new(0);
+    let _keep = KeepAll::new();
     on_every_store("queries", 0xD1FF, &|ctx, db, st| {
         // Other queries for every store.
         seed.set(seed.get() + 1);
@@ -738,6 +875,13 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
             counts.set(counts.get() + stats.index_counts);
             optionals.set(optionals.get() + stats.skipped_optionals);
             unseen.set(unseen.get() + stats.unseen_keys);
+            // And again, from the group sizes the store may have kept.
+            let (again, stats) = answer(db, st, &q, TopKOptions::ALL);
+            assert!(
+                again == full,
+                "{ctx}, again: {q}\n got {again}\nwant {full}"
+            );
+            kept.set(kept.get() + u64::from(stats.group_sizes > 0 && stats.counted_groups == 0));
         }
     });
     // Each rule was at work many times.
@@ -746,8 +890,42 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
         ("counts", &counts),
         ("optionals", &optionals),
         ("unseen keys", &unseen),
+        ("kept sizes", &kept),
     ] {
         assert!(n.get() > 100, "{rule}: {} times", n.get());
+    }
+}
+
+/// Aggregates over the counts of a sub-`SELECT` are those of the evaluation,
+/// whether the store has to count or has kept the sizes.
+#[test]
+fn random_aggregates_of_group_counts_answer_as_without_the_rule_on_every_store() {
+    let _keep = KeepAll::new();
+    let seed = Cell::new(0x512E);
+    let (taken, kept, by_groups) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    on_every_store("sizes", 0xD1FE, &|ctx, db, st| {
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        for _ in 0..200 {
+            let q = random_size_query(&mut rng);
+            let (full, _) = answer(db, st, &q, TopKOptions::NONE);
+            for _ in 0..2 {
+                let (got, stats) = answer(db, st, &q, TopKOptions::ALL);
+                assert!(got == full, "{ctx}: {q}\n got {got}\nwant {full}");
+                taken.set(taken.get() + stats.size_aggregates);
+                by_groups.set(by_groups.get() + stats.index_groups);
+                if stats.counted_groups == 0 {
+                    kept.set(kept.get() + stats.size_aggregates);
+                }
+            }
+        }
+    });
+    for (what, n) in [
+        ("from the sizes", &taken),
+        ("kept ones", &kept),
+        ("from the groups", &by_groups),
+    ] {
+        assert!(n.get() > 500, "{what}: {} times", n.get());
     }
 }
 
@@ -846,5 +1024,262 @@ fn random_counts_of_shared_objects_answer_as_without_the_rule_on_every_store() {
     });
     for (what, n) in [("by object", &walks), ("by subject", &subjects)] {
         assert!(n.get() > 50, "counted {what}: {} times", n.get());
+    }
+}
+
+// ---- the group sizes a store keeps ---------------------------------------------------
+
+/// The data of a predicate `many` with more groups than a summary of their
+/// sizes names: 4000 objects with three subjects each, 6000 with two and 9000
+/// with one.
+fn many() -> String {
+    let mut out = String::new();
+    for i in 0..19_000 {
+        let n = match i {
+            0..4000 => 3,
+            4000..10_000 => 2,
+            _ => 1,
+        };
+        for j in 0..n {
+            // (No object's subjects are the same, nor in their order.)
+            let s = iri(&format!("s{}", (i * 7 + j * 13) % 60));
+            // Objects of equal size alternate between ids of either half.
+            let o = iri(&format!("m{}", i * 6007 % 19_000));
+            out.push_str(&format!("{s} {} {o} .\n", iri("many")));
+        }
+    }
+    out
+}
+
+/// The databases that keep group sizes, over the data `nt`, each with its name
+/// and whether a transaction's changes are in the store itself.
+fn each_layout(tag: &str, nt: &str, run: &dyn Fn(&str, Database, bool)) {
+    let tmp = TempDir::new(tag);
+    let file = tmp.path().join("data.nt");
+    fs::write(&file, nt).unwrap();
+    let db = Database::build_from_files("agg", &[&file]).unwrap();
+    run("memory", db, true);
+    for (mode, name) in [
+        (DiskQueryMode::Stream, "disk/stream"),
+        (DiskQueryMode::Materialize, "disk/materialize"),
+    ] {
+        let dir = tmp.path().join(name.replace('/', "_"));
+        let in_store = mode == DiskQueryMode::Materialize;
+        run(name, open_disk(&dir, &file, mode), in_store);
+    }
+    #[cfg(feature = "rocksdb")]
+    {
+        let dir = tmp.path().join("rocks");
+        drop(Database::build_rocksdb_from_files("agg", &dir, &[&file]).unwrap());
+        run("rocksdb", Database::open_rocksdb(&dir).unwrap(), true);
+    }
+}
+
+/// The groups of a predicate are counted by the first query that asks for
+/// them, not by the next ones, until the predicate changes: through the
+/// database's store, and through an overlay that changes another predicate. A
+/// transaction's changes are counted once if the store has them, each time if
+/// they lie over it; after a rollback the old sizes are there again.
+#[test]
+fn groups_are_counted_once_until_their_predicate_changes() {
+    let _keep = KeepAll::new();
+    each_layout("kept", &(data(7) + &many()), &|name, mut db, in_store| {
+        // (groups, whether the summary names those that are shown)
+        let queries = [
+            (
+                "?o (COUNT(*) AS ?n) { ?s :many ?o } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 9",
+                true,
+            ),
+            (
+                "?o (COUNT(*) AS ?n) { ?s :many ?o } GROUP BY ?o ORDER BY DESC(?n) LIMIT 5000",
+                true,
+            ),
+            (
+                "?o (COUNT(*) AS ?n) { ?s :many ?o } GROUP BY ?o ORDER BY ?n ?o LIMIT 9",
+                false,
+            ),
+            (
+                "(COUNT(*) AS ?n) { ?s :many ?o } GROUP BY ?s HAVING(COUNT(*) > 500) ORDER BY ?n",
+                true,
+            ),
+        ];
+        // Whether the groups were counted; the answer is the evaluation's.
+        let ask = |db: &Database, st: &dyn TripleSource, q: &str| {
+            let q = format!("PREFIX : <http://ex/> SELECT {q}");
+            let (full, _) = answer(db, st, &q, TopKOptions::NONE);
+            let (got, stats) = answer(db, st, &q, TopKOptions::ALL);
+            assert!(got == full, "{name}: {q}\n got {got}\nwant {full}");
+            assert_eq!(stats.index_groups, 1, "{name}: {q}");
+            stats.counted_groups > 0
+        };
+        let [first, tied, unnamed, by_subject] = queries.map(|q| q.0);
+        assert!(ask(&db, db.backend(), first), "{name}: the first");
+        // Groups that tie need their smallest subjects, which RocksDB does not
+        // read before a query asks for them.
+        let again = ask(&db, db.backend(), tied);
+        assert_eq!(again, name == "rocksdb", "{name}: with ties");
+        assert!(ask(&db, db.backend(), by_subject), "{name}: by subject");
+        let mut other = Overlay::new();
+        let one = db.dict().predicate_id("<http://ex/one>").unwrap();
+        let s1 = db.dict().entity_id("<http://ex/s1>").unwrap();
+        assert!(other.insert(db.backend(), IdTriple::new(s1, one, s1)));
+        for (q, named) in queries {
+            for _ in 0..2 {
+                assert_eq!(ask(&db, db.backend(), q), !named, "{name}: {q}");
+                let over = other.view(db.backend());
+                assert_eq!(ask(&db, &over, q), !named, "{name}, overlay: {q}");
+            }
+        }
+
+        // Known terms only: an id that a rollback frees is a change, too.
+        let changes = [
+            "DELETE DATA { <http://ex/s7> <http://ex/many> <http://ex/m6007> }",
+            "INSERT DATA { <http://ex/s1> <http://ex/many> <http://ex/m1> , <http://ex/m2> }",
+        ];
+        for commit in [false, true] {
+            db.begin().unwrap();
+            assert!(!ask(&db, db.backend(), first), "{name}: nothing changed");
+            for change in changes {
+                db.query(change).unwrap();
+                assert!(ask(&db, db.backend(), first), "{name}: after a change");
+                assert_eq!(ask(&db, db.backend(), first), !in_store, "{name}: again");
+            }
+            if commit {
+                db.commit().unwrap();
+                // What the store had already is still right, but RocksDB
+                // deletes its undo journal now: a write like any other.
+                assert_eq!(
+                    ask(&db, db.backend(), first),
+                    !in_store || name == "rocksdb",
+                    "{name}: committed"
+                );
+            } else {
+                db.rollback().unwrap();
+                // The changes are undone in the store, or never came there.
+                assert_eq!(
+                    ask(&db, db.backend(), first),
+                    in_store,
+                    "{name}: rolled back"
+                );
+            }
+            assert!(
+                !ask(&db, db.backend(), first),
+                "{name}: after the transaction"
+            );
+        }
+        // By itself, a change of the predicate or of another one: a store that
+        // knows no more than that it was changed drops everything.
+        db.query(changes[0].replace("DELETE", "INSERT").as_str())
+            .unwrap();
+        assert!(ask(&db, db.backend(), first), "{name}: inserted");
+        assert!(ask(&db, db.backend(), unnamed), "{name}: not named");
+        db.query("INSERT DATA { <http://ex/s1> <http://ex/one> <http://ex/s1> }")
+            .unwrap();
+        let tells = matches!(db.backend(), Backend::Memory(_));
+        assert_eq!(
+            ask(&db, db.backend(), first),
+            !tells,
+            "{name}: another predicate"
+        );
+    });
+}
+
+/// Random queries over groups between random writes, commits and rollbacks —
+/// each asked twice, of stores that keep every predicate's sizes — answer as
+/// the evaluation does; so do the named graphs.
+#[test]
+fn kept_group_sizes_answer_like_the_evaluation_between_writes() {
+    let _keep = KeepAll::new();
+    let seed = Cell::new(0x6E0);
+    let (kept, unnamed, graphs) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    each_layout("writes", &(data(0x17) + &many()), &|name, mut db, _| {
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        for g in 0..3 {
+            for i in 0..40 {
+                let (s, o) = (rng.below(9), rng.below(5) + g);
+                let p = i % 2;
+                db.query(&format!(
+                    "INSERT DATA {{ GRAPH <http://ex/g{g}> \
+                     {{ <http://ex/s{s}> <http://ex/p{p}> <http://ex/s{o}> }} }}"
+                ))
+                .unwrap();
+            }
+        }
+        for step in 0..150 {
+            let change = |rng: &mut Rng| {
+                let p = ["p0", "p1", "p2", "one", "many", "many"][rng.below(6) as usize];
+                let o = match p {
+                    "many" => format!("m{}", rng.below(19_000)),
+                    _ => format!("s{}", rng.below(80)),
+                };
+                let s = rng.below(60);
+                let triple = format!("<http://ex/s{s}> <http://ex/{p}> <http://ex/{o}>");
+                let (what, graph) = (["INSERT", "DELETE"][rng.below(2) as usize], rng.below(8));
+                match graph {
+                    0..3 => format!("{what} DATA {{ GRAPH <http://ex/g{graph}> {{ {triple} }} }}"),
+                    3 if p != "many" => {
+                        format!("DELETE WHERE {{ <http://ex/s{s}> <http://ex/{p}> ?o }}")
+                    }
+                    _ => format!("{what} DATA {{ {triple} }}"),
+                }
+            };
+            match rng.below(12) {
+                0..3 => {
+                    for _ in 0..1 + rng.below(3) {
+                        db.query(&change(&mut rng)).unwrap();
+                    }
+                }
+                3 if !db.in_transaction() => db.begin().unwrap(),
+                3 | 4 if db.in_transaction() => db.rollback().unwrap(),
+                5 if db.in_transaction() => db.commit().unwrap(),
+                _ => {}
+            }
+            let mut q = match rng.below(3) {
+                0 => random_size_query(&mut rng),
+                _ => random_query(&mut rng),
+            };
+            if rng.below(3) == 0 {
+                let p = PREDICATES[rng.below(4) as usize];
+                q = q.replace(&format!("<http://ex/{p}>"), "<http://ex/many>");
+            }
+            // In every named graph, or in the default one.
+            let named = q.starts_with("SELECT") && rng.below(4) == 0;
+            if named {
+                q = format!("SELECT * WHERE {{ GRAPH ?in {{ {{ {q} }} }} }}");
+            }
+            let query = sparql::parse(&q).unwrap_or_else(|e| panic!("{e}: {q}"));
+            let ask = |options| {
+                let store = Any(db.backend(), None);
+                let ev = Evaluator::new(db.dict(), &store)
+                    .with_named(db.named_graphs())
+                    .with_topk_options(options);
+                let r = ev.evaluate(&query).map_err(|e| e.to_string());
+                (format!("{r:?}"), ev.stats())
+            };
+            let (full, _) = ask(TopKOptions::NONE);
+            for round in 1..=2 {
+                let (got, stats) = ask(TopKOptions::ALL);
+                assert!(
+                    got == full,
+                    "{name}, step {step}, round {round}: {q}\n got {got}\nwant {full}"
+                );
+                if round == 2 && stats.index_groups > 0 {
+                    let of = match (named, stats.counted_groups) {
+                        (true, _) => &graphs,
+                        (_, 0) => &kept,
+                        _ => &unnamed,
+                    };
+                    of.set(of.get() + 1);
+                }
+            }
+        }
+    });
+    for (what, n) in [
+        ("kept", &kept),
+        ("counted again", &unnamed),
+        ("in named graphs", &graphs),
+    ] {
+        assert!(n.get() > 10, "{what}: {} times", n.get());
     }
 }

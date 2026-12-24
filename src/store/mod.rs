@@ -26,12 +26,18 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 mod backend;
+pub(crate) mod group_counts;
 pub(crate) mod list_account;
 pub mod overlay;
 pub mod read_scope;
 
 pub use backend::Backend;
+#[doc(hidden)]
+pub use group_counts::keep_group_counts_from;
+pub use group_counts::{GroupCounts, GroupSide, SizeClass};
 pub use overlay::{Overlay, OverlayChanges, OverlayView};
+
+use group_counts::KeptGroups;
 
 std::thread_local! {
     /// See [`bulk_load_sorted`].
@@ -235,7 +241,9 @@ pub enum DistinctStat {
 /// a reader may take the list with, and for
 /// [`subject_runs`](Self::subject_runs), the subjects with their counts
 /// where an index has them, and [`by_object`](Self::by_object), the triples
-/// in the order of their objects.
+/// in the order of their objects. [`group_counts`](Self::group_counts) keeps
+/// what the engine counted in a predicate, for the queries after this one; a
+/// wrapper that does not forward it has every query count anew.
 pub trait TripleSource {
     /// `s p o` — does this exact triple exist?
     fn exists(&self, sub: EntityLiteralId, pred: PredId, obj: EntityLiteralId) -> bool;
@@ -454,6 +462,24 @@ pub trait TripleSource {
     fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
         let _ = (pred, first_subs);
         None
+    }
+    /// How many groups of each size the triples of `pred` form by `side`, and
+    /// which the largest are: what `make` gives, which reads the predicate.
+    /// It depends on the predicate's triples alone, so a store that knows when
+    /// they change may keep the summary, and give it until then without
+    /// calling `make`; it must not keep one that was made while a read failed.
+    /// With `firsts` the summary has to know the smallest subjects of an
+    /// object's groups ([`GroupCounts::firsts`]). `None` when `make` gave none:
+    /// it was cancelled, or the predicate is too large. The default calls it.
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        let _ = (pred, side, firsts);
+        make().map(Arc::new)
     }
 
     // ---- provided lazy scans (see the trait docs) --------------------------
@@ -809,6 +835,17 @@ impl TripleSource for TripleStore {
         self.data.entity_sets.put(bits, &set);
         set
     }
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        let triples = self.count_so_by_p(pred);
+        let kept = &self.data.group_counts;
+        kept.kept_or_made(0, triples, (pred, side), firsts, make)
+    }
     fn has_subject(&self, sub: EntityLiteralId) -> bool {
         !TripleStore::po_by_s(self, sub).is_empty()
     }
@@ -926,6 +963,10 @@ struct StoreData {
     /// The entities with the predicate bits of queries, listed once.
     #[serde(skip)]
     entity_sets: EntitySets,
+    /// The predicates' groups by size, as counted for queries. A change drops
+    /// those of its predicate; a copy of the indexes takes them along.
+    #[serde(skip)]
+    group_counts: KeptGroups,
 }
 
 /// The distinct objects of the predicates with few of them for their
@@ -1120,6 +1161,7 @@ impl From<TripleStoreData> for StoreData {
             pred_stats: BTreeMap::new(),
             object_lists: ObjectLists::default(),
             entity_sets: EntitySets::default(),
+            group_counts: KeptGroups::default(),
         };
         store.recompute_pred_stats();
         store
@@ -1500,6 +1542,7 @@ impl StoreData {
         if new_object {
             self.object_lists.forget(pred);
         }
+        self.group_counts.forget(pred);
         self.entity_sets.clear();
         self.triple_count += 1;
         true
@@ -1532,6 +1575,7 @@ impl StoreData {
         if last_object {
             self.object_lists.forget(pred);
         }
+        self.group_counts.forget(pred);
         self.entity_sets.clear();
         self.prune_empty(sub, pred, obj);
         self.triple_count -= 1;
@@ -1576,6 +1620,7 @@ impl StoreData {
             run.clear();
             run.extend(group.iter().map(|t| (t.sub, t.obj)));
             merge_sorted_into(self.p2so.entry(group[0].pred).or_default(), &run);
+            self.group_counts.forget(group[0].pred);
         }
         self.triple_count += triples.len() as u64;
     }
@@ -1632,6 +1677,7 @@ impl StoreData {
         triples.sort_unstable_by_key(|t| (t.pred, t.sub, t.obj));
         for group in triples.chunk_by(|a, b| a.pred == b.pred) {
             let pred = group[0].pred;
+            self.group_counts.forget(pred);
             let Some(list) = self.p2so.get_mut(&pred) else {
                 continue;
             };
@@ -1685,6 +1731,7 @@ impl StoreData {
         self.pred_stats = stats;
         self.object_lists = ObjectLists::default();
         self.entity_sets = EntitySets::default();
+        self.group_counts = KeptGroups::default();
     }
 
     /// See [`TripleStore::bulk_load`].
@@ -2506,6 +2553,101 @@ mod tests {
         sets.put(&bits(5), &Arc::new(vec![1u32; 1 << 23]));
         assert!(sets.get(&bits(5)).is_none());
         assert_eq!(sets.0.lock().unwrap().sets.len(), left);
+    }
+
+    /// The groups' sizes are those of the store they are asked of: a change
+    /// of the predicate drops its summary, whichever way it is made, in this
+    /// store alone; a change of another predicate leaves it.
+    #[test]
+    fn kept_group_counts_follow_every_change() {
+        use group_counts::Group;
+
+        // The number of `p`'s triples and groups by `side` by its summary,
+        // which must be right, and whether it had to be made.
+        let ask = |s: &TripleStore, p: PredId, side: GroupSide| {
+            let mut made = false;
+            let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
+            for &(sub, obj) in s.so_by_p(p) {
+                let key = if side == GroupSide::Subject { sub } else { obj };
+                *sizes.entry(key).or_default() += 1;
+            }
+            let counts = s.group_counts(p, side, false, &mut || {
+                made = true;
+                let group = |(&key, &n): (&u32, &u32)| Group { first: 0, key, n };
+                let groups: Vec<Group> = sizes.iter().map(group).collect();
+                GroupCounts::of(&groups, false, &|| false)
+            });
+            let mut want: BTreeMap<u32, u32> = BTreeMap::new();
+            for &n in sizes.values() {
+                *want.entry(n).or_default() += 1;
+            }
+            let counts = counts.unwrap();
+            let got = counts.classes().iter().map(|c| (c.size, c.groups));
+            assert_eq!(got.collect::<BTreeMap<_, _>>(), want);
+            made
+        };
+        let both = |s: &TripleStore, p: PredId| {
+            [GroupSide::Subject, GroupSide::Object].map(|side| ask(s, p, side))
+        };
+        let mut s = TripleStore::new();
+        // Predicates 1 and 2 are long enough, 3 is not.
+        s.bulk_load((0..6100).map(|i| match i {
+            0..6000 => IdTriple::new(i % 700, 1 + i % 2, i % 1300),
+            _ => IdTriple::new(i, 3, 5),
+        }));
+        for p in [1, 2] {
+            assert_eq!((both(&s, p), both(&s, p)), ([true; 2], [false; 2]));
+        }
+        assert_eq!((both(&s, 3), both(&s, 3)), ([true; 2], [true; 2]));
+        let before = s.clone();
+        let many = [IdTriple::new(8000, 1, 8), IdTriple::new(8001, 1, 8)];
+        type Change<'a> = &'a dyn Fn(&mut TripleStore);
+        // The first two change neither the number of subjects nor of objects.
+        let changes: [(&str, Change<'_>); 6] = [
+            ("insert", &|s| assert!(s.insert(IdTriple::new(0, 1, 8)))),
+            ("remove", &|s| assert!(s.remove(IdTriple::new(0, 1, 8)))),
+            ("insert many", &|s| {
+                assert_eq!(s.insert_many(&many), [true, true]);
+            }),
+            ("remove many", &|s| {
+                assert_eq!(s.remove_many(&many), [true, true]);
+            }),
+            ("a predicate goes", &|s| {
+                let all: Vec<IdTriple> = s.iter_all().filter(|t| t.pred == 1).collect();
+                assert_eq!(s.remove_many(&all), vec![true; all.len()]);
+                assert_eq!(s.insert_many(&all), vec![true; all.len()]);
+            }),
+            ("bulk load", &|s| s.bulk_load([IdTriple::new(8002, 1, 8)])),
+        ];
+        // The first four in the store itself; then in a copy, as another one
+        // is published before each, and in a spare one they are replayed in.
+        for (n, i) in [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5]
+            .into_iter()
+            .enumerate()
+        {
+            if n == 4 {
+                s.keep_spare_copies();
+            }
+            let published = (n >= 4).then(|| s.clone());
+            let (what, change) = changes[i];
+            change(&mut s);
+            assert_eq!(s.has_spare_copy(), n >= 4 && i < 4, "{what}");
+            assert_eq!(both(&s, 1), [true; 2], "{what}");
+            assert_eq!(both(&s, 1), [false; 2], "{what}: kept again");
+            if let Some(published) = published {
+                assert_eq!(both(&published, 1), [false; 2], "{what}: the copy's");
+            }
+            assert_eq!(both(&s, 2), [what == "bulk load"; 2], "{what}: the other's");
+        }
+        assert!(!s.insert(IdTriple::new(8002, 1, 8)));
+        assert_eq!(both(&s, 1), [false; 2], "nothing changed");
+        assert_eq!(
+            (both(&before, 1), both(&before, 2)),
+            ([false; 2], [false; 2])
+        );
+        // Neither written nor read.
+        let read: TripleStore = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+        assert_eq!(both(&read, 1), [true; 2]);
     }
 
     #[test]
