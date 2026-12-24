@@ -2590,7 +2590,6 @@ mod tests {
             [GroupSide::Subject, GroupSide::Object].map(|side| ask(s, p, side))
         };
         let mut s = TripleStore::new();
-        s.keep_spare_copies();
         // Predicates 1 and 2 are long enough, 3 is not.
         s.bulk_load((0..6100).map(|i| match i {
             0..6000 => IdTriple::new(i % 700, 1 + i % 2, i % 1300),
@@ -2620,16 +2619,24 @@ mod tests {
             }),
             ("bulk load", &|s| s.bulk_load([IdTriple::new(8002, 1, 8)])),
         ];
-        // The first four twice, the second time in a spare copy they were
-        // replayed in.
-        for i in [0, 1, 2, 3, 0, 1, 2, 3, 4, 5] {
+        // The first four in the store itself; then in a copy, as another one
+        // is published before each, and in a spare one they are replayed in.
+        for (n, i) in [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5]
+            .into_iter()
+            .enumerate()
+        {
+            if n == 4 {
+                s.keep_spare_copies();
+            }
+            let published = (n >= 4).then(|| s.clone());
             let (what, change) = changes[i];
-            let published = s.clone();
             change(&mut s);
-            assert_eq!(s.has_spare_copy(), i < 4, "{what}");
+            assert_eq!(s.has_spare_copy(), n >= 4 && i < 4, "{what}");
             assert_eq!(both(&s, 1), [true; 2], "{what}");
             assert_eq!(both(&s, 1), [false; 2], "{what}: kept again");
-            assert_eq!(both(&published, 1), [false; 2], "{what}: the copy's");
+            if let Some(published) = published {
+                assert_eq!(both(&published, 1), [false; 2], "{what}: the copy's");
+            }
             assert_eq!(both(&s, 2), [what == "bulk load"; 2], "{what}: the other's");
         }
         assert!(!s.insert(IdTriple::new(8002, 1, 8)));

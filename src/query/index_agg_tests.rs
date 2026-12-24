@@ -572,10 +572,14 @@ fn counted_groups_are_taken_as_they_were_summed_up() {
             other[at].n = n;
             assert!(taken(other).is_none(), "{order}: {n}");
         }
-        let mut other = all.clone();
-        other[at].n = 3;
-        // (In one run they are as many as before.)
-        assert_eq!(taken(other).is_none(), !stay, "{order}");
+        // One more of the last size, for which there is no room, or of the one
+        // before it. (In one run they are as many as before.)
+        for (from, to) in [(2, 4), (3, 4), (4, 3)] {
+            let mut other = all.clone();
+            let at = all.iter().position(|g| g.n == from).unwrap();
+            other[at].n = to;
+            assert_eq!(taken(other).is_none(), !stay, "{order}: {from} to {to}");
+        }
     }
 }
 
