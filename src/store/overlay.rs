@@ -57,7 +57,7 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 use super::{
-    read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
+    read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
     ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
     TripleVisitor,
 };
@@ -1189,6 +1189,14 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return make().map(Arc::new);
         }
         self.base.group_counts(pred, side, firsts, make)
+    }
+
+    /// The base's for a predicate no change concerns; none for another one.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.value_order(pred)
     }
 
     fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {

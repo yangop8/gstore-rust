@@ -94,6 +94,7 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
+use super::best_first::Seek;
 use super::topk::BgpPlan;
 use super::*;
 use crate::query::value::{order_key_text, order_key_tuple, OrdF64, OrderKey};
@@ -139,6 +140,8 @@ pub(super) struct HeapBound<'q> {
     arrived: Cell<u64>,
     checked: Cell<u64>,
     dropped: Cell<u64>,
+    /// How often the heap has to be emptied and filled anew.
+    restarts: Cell<u32>,
 }
 
 impl<'q> HeapBound<'q> {
@@ -154,7 +157,15 @@ impl<'q> HeapBound<'q> {
             arrived: Cell::new(0),
             checked: Cell::new(0),
             dropped: Cell::new(0),
+            restarts: Cell::new(0),
         }
+    }
+
+    /// Whether the solutions the heap has taken are void: `seen` is how often
+    /// that was so when its reader last asked.
+    pub(super) fn starts_over(&self, seen: &mut u32) -> bool {
+        let restarts = self.restarts.get();
+        std::mem::replace(seen, restarts) != restarts
     }
 
     /// A solution went to the heap, which `kept` it or not; `worst` gives the
@@ -255,6 +266,29 @@ impl<'b> KeyBound<'b> {
         }
     }
 
+    /// Whether the heap is full.
+    pub(super) fn is_full(&self) -> bool {
+        self.heap.worst.borrow().is_some()
+    }
+
+    /// The solutions that went to the heap are void: it starts over, and so
+    /// does the bound.
+    pub(super) fn start_over(&self) {
+        let heap = self.heap;
+        *heap.worst.borrow_mut() = None;
+        heap.changed.set(false);
+        heap.read.set(true);
+        heap.arrived.set(0);
+        heap.checked.set(0);
+        heap.dropped.set(0);
+        heap.restarts.set(heap.restarts.get() + 1);
+        *self.seen.borrow_mut() = Seen::default();
+        self.passed.set(0);
+        self.window.set((0, 0));
+        self.pause.set(0);
+        self.next_pause.set(FIRST_PAUSE);
+    }
+
     /// Whether the key is the value of `var` itself, not an expression.
     fn is_value(&self) -> bool {
         self.derived.is_empty() && matches!(self.heap.key.expr, Expr::Var(_))
@@ -311,6 +345,10 @@ pub(super) struct Bound<'b> {
     /// Whether an operator above has work to do for each row, besides
     /// handing it on.
     work_above: bool,
+    /// Set while every solution of the pattern goes to the heap or is dropped,
+    /// at a small cost: the pattern may leave out what `best_first` finds that
+    /// the heap does not need.
+    seek: Option<&'b Seek>,
 }
 
 /// The step of a left-deep plan that checks a bound ([`Bound::in_steps`]).
@@ -349,13 +387,35 @@ impl<'b> Bound<'b> {
         Bound {
             key,
             work_above: false,
+            seek: None,
         }
+    }
+
+    /// The same bound for the rows of a heap that is `seek`, if its first key
+    /// is the variable itself.
+    pub(super) fn seeking(self, seek: &'b Seek) -> Bound<'b> {
+        Bound {
+            seek: self.key.is_value().then_some(seek),
+            ..self
+        }
+    }
+
+    /// See [`Bound::seeking`]; none below an operator that may do more than to
+    /// hand on or drop each row.
+    pub(super) fn seek(&self) -> Option<&'b Seek> {
+        self.seek
+    }
+
+    /// The same bound for a pattern that is evaluated in full.
+    pub(super) fn in_full(self) -> Bound<'b> {
+        Bound { seek: None, ..self }
     }
 
     /// The same bound below an operator that does work for each row.
     pub(super) fn below_work(self) -> Bound<'b> {
         Bound {
             work_above: true,
+            seek: None,
             ..self
         }
     }
@@ -383,6 +443,16 @@ impl<'b> Bound<'b> {
             key: self.key,
             depth,
             object,
+        })
+    }
+
+    /// [`in_steps`](Self::in_steps); where no step checks the bound, one that
+    /// is no step of the plan's.
+    pub(super) fn in_every_step(self, p: &BgpPlan) -> StepBound<'b> {
+        self.in_steps(p).unwrap_or(StepBound {
+            key: self.key,
+            depth: usize::MAX,
+            object: false,
         })
     }
 
@@ -473,11 +543,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         inner: &GraphPattern,
         derived: &'b mut Option<KeyBound<'b>>,
     ) -> Option<Bound<'b>> {
-        let bound = bound
-            .filter(|_| self.expr_is_skippable(bind.expr))?
-            .below_work();
+        let above = bound.filter(|_| self.expr_is_skippable(bind.expr))?;
+        let bound = above.below_work();
         if bind.col != bound.var() {
-            return Some(bound);
+            // (An expression that is pushed into a BGP costs little.)
+            let seek = above.seek.filter(|_| self.expr_pushable(bind.expr));
+            return Some(Bound { seek, ..bound });
         }
         let vars = pattern_vars(inner, bind.layout);
         // The operand binds the variable already (no query says so): the

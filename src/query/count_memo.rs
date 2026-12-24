@@ -21,8 +21,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::signature::Signature;
 use crate::store::{
-    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, ObjectCounts,
-    PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
+    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
 };
 
 use super::candidates::ConstEdge;
@@ -276,6 +276,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     ) -> Option<Arc<GroupCounts>> {
         self.inner.group_counts(pred, side, firsts, make)
     }
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        self.inner.value_order(pred)
+    }
     fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
         self.memo_within((Count::SByPo, pred, obj), limit, || {
             self.inner.count_s_by_po_within(pred, obj, limit)
@@ -302,6 +305,7 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::value_order::ValueOrders;
     use crate::store::{ObjectRun, Overlay, OverlayView, TripleStore};
     use std::cell::Cell;
 
@@ -330,6 +334,7 @@ mod tests {
     struct Counting {
         store: TripleStore,
         asked: Cell<u32>,
+        orders: ValueOrders,
     }
 
     impl TripleSource for Counting {
@@ -442,6 +447,10 @@ mod tests {
                 _ => make().map(Arc::new),
             }
         }
+        fn value_order(&self, p: u32) -> Option<KeptOrder<'_>> {
+            let objects = move || vec![p, 5];
+            Some(KeptOrder::new(&self.orders, 0, p, 55, objects))
+        }
         fn count_s_by_po_within(&self, p: u32, o: u32, limit: u64) -> Option<u64> {
             (p != 4).then_some(u64::from(p * o) + limit)
         }
@@ -481,6 +490,7 @@ mod tests {
         let src = Counting {
             store,
             asked: Cell::new(0),
+            orders: ValueOrders::default(),
         };
         let check = |wrapper: &dyn TripleSource| {
             assert_eq!(wrapper.distinct_stat_probes(DistinctStat::Subjects), 71);
@@ -509,6 +519,8 @@ mod tests {
                 let counts = wrapper.group_counts(p, side, firsts, &mut || None);
                 assert_eq!(counts.is_some(), kept, "{p}, {side:?}, {firsts}");
             }
+            let kept = wrapper.value_order(3).unwrap();
+            assert_eq!((kept.lookup(), kept.objects()), (55, vec![3, 5]));
             assert_eq!(wrapper.count_s_by_po_within(3, 8, 70), Some(94));
             assert_eq!(wrapper.count_s_by_po_within(4, 8, 70), None);
             assert_eq!(wrapper.count_o_by_sp_within(6, 3, 70), Some(76));
@@ -536,6 +548,7 @@ mod tests {
         overlay.insert(&src, IdTriple::new(5, 1, 9));
         let view = OverlayView::new(&src, &overlay);
         assert!(view.object_counts(3, false).is_some());
+        assert!(view.value_order(3).is_some() && view.value_order(1).is_none());
         assert_eq!(
             *view.listed_entities(&Signature::new(), &mut || vec![1]),
             [1]
@@ -543,6 +556,7 @@ mod tests {
         overlay.insert(&src, IdTriple::new(5, 3, 9));
         let view = OverlayView::new(&src, &overlay);
         assert_eq!(view.object_counts(3, false), None);
+        assert!(view.value_order(3).is_none());
         let mut asked = false;
         let counts = view.group_counts(3, GroupSide::Object, true, &mut || {
             asked = true;
@@ -572,6 +586,7 @@ mod tests {
         let src = Counting {
             store,
             asked: Cell::new(0),
+            orders: ValueOrders::default(),
         };
         let memo = CountMemo::new(&src);
         for _ in 0..3 {

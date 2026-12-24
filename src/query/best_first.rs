@@ -1,0 +1,804 @@
+//! `ORDER BY ?v LIMIT k` read from its best end.
+//!
+//! The heap of a top-k query keeps the `k` best solutions, but the pattern
+//! gives them in the order of the subjects: every value of `?v` is looked at
+//! to find the few that count, `FILTER(?v < 1000)` or not. When the store
+//! keeps the values of `?x <p> ?v` in `ORDER BY` order
+//! ([`TripleSource::value_order`]), the pattern is evaluated for the best
+//! values first, and once the heap is full nothing else can enter it.
+//!
+//! # The same answer
+//!
+//! The values are taken from the best end in *batches* that end between two
+//! values `ORDER BY` tells apart. For a batch, the prepared plan runs as it
+//! is, with the candidate sets of `?x` and `?v` cut to the batch: an executor
+//! reads each pattern in one order and drops what is not in the sets
+//! ([`value_sets`](super::value_sets) relies on the same), so the solutions of
+//! the batch come as they would have come in a full evaluation, in the same
+//! order and as often. They go into the same heap. Two solutions with the
+//! same first key are in one batch, so the ties of the `ORDER BY` are decided
+//! as before; a solution of a later batch has a worse first key than all of
+//! the earlier ones. When the heap is full after a batch, or no value is left,
+//! it holds what a full evaluation would have left in it.
+//!
+//! # When it is tried
+//!
+//! The first key is a variable `?v`, ascending or descending, and the WHERE
+//! clause one BGP under FILTERs whose conjuncts are all pushed into it
+//! (`filter_push`), BINDs of other variables and `GRAPH <g>`: operators that
+//! hand on each solution, or drop it, at a small cost ([`Bound::seek`]). The
+//! BGP has `?x <p> ?v`, and its left-deep plan starts with a pattern whose
+//! subject is `?x`, so that the candidates of `?x` are all it reads.
+//!
+//! # What it may cost
+//!
+//! Costs are entries of a posting list handed out, as in
+//! [`value_sets`](super::value_sets); the store says what a look-up costs. An
+//! attempt that fails is paid on top of the full evaluation. So there is none
+//! where the values it needs *at least* cost more than a [`SHARE`]th of the
+//! plan's first scan, which the full evaluation cannot do without; and one
+//! ends as soon as it has cost that much. Everything is counted before it is
+//! done: the values tested, the subjects of a run of ties (which are not
+//! begun when there are too many), the look-ups of the plan
+//! ([`Evaluator::overspent`]). A failed attempt leaves nothing behind: the
+//! heap starts over, the candidate sets are put back, and the full evaluation
+//! runs as if there had been none.
+//!
+//! What makes an attempt fail is a FILTER, or a join, that drops the solutions
+//! with the best values, which no statistic tells beforehand. The conjuncts on
+//! `?v` itself are tested before a subject is looked up, and where they
+//! compare it with a constant, only values in reach of that are looked at
+//! ([`Reach`]): `FILTER(?v < 1000)` begins at 1000. So pages by key cost the
+//! same however far down they are.
+//!
+//! An order is made for the queries to come, by one that finds that its
+//! predecessors have paid for it (`store::value_order`): never by the first.
+
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use super::key_bound::{Bound, StepBound};
+use super::topk::{BgpPlan, Flow, Sink};
+use super::value_sets::{Starts, DECODE, LEAST_START, ROW};
+use super::*;
+use crate::query::value::{datetime_instant, order_key_tuple, OrdF64, OrderKey};
+use crate::store::read_scope::{note_read_error, ReadScope};
+use crate::store::{KeptOrder, ValueOrder};
+
+const GO: Flow = ControlFlow::Continue(());
+const STOP: Flow = ControlFlow::Break(());
+
+/// An attempt may cost one in this many of what the full evaluation costs at
+/// least.
+const SHARE: u64 = 8;
+/// The cost of a subject read from a value's list, and looked for among the
+/// candidates of its variable.
+const SUBJECT: u64 = 4;
+const CANDIDATE: u64 = 16;
+/// The cost of a value looked for among those known to pass.
+const KNOWN: u64 = 16;
+/// The cost of putting one value in order: it is read about twice.
+const ORDERED: u64 = 2 * DECODE;
+/// An order that costs more than this many times what the query costs without
+/// it is not made during that query, whoever has paid for it.
+const MOST_PRICE: u64 = 4;
+
+/// When a top-k query is evaluated from its best values on, on this thread. A
+/// test hook: the differential tests compare the modes.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BestFirst {
+    /// Never.
+    Off,
+    /// Where it is expected to pay (the default).
+    Auto,
+    /// Wherever the conditions hold, at whatever cost, and the order is made at
+    /// once.
+    Always,
+    /// The same, but an attempt may cost this much at most.
+    Within(u64),
+}
+
+thread_local! {
+    /// See [`best_first_on_this_thread`].
+    static MODE: Cell<BestFirst> = const { Cell::new(BestFirst::Auto) };
+}
+
+/// Set the [`BestFirst`] mode of this thread until the returned guard is
+/// dropped (the previous mode is then restored).
+#[doc(hidden)]
+pub fn best_first_on_this_thread(mode: BestFirst) -> BestFirstGuard {
+    BestFirstGuard {
+        previous: MODE.with(|m| m.replace(mode)),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Restores the previous [`BestFirst`] mode of this thread when dropped
+/// ([`best_first_on_this_thread`]). The guard is `!Send`: dropped on another
+/// thread it would restore that thread's mode.
+#[doc(hidden)]
+#[must_use = "the mode is restored when the guard is dropped"]
+pub struct BestFirstGuard {
+    previous: BestFirst,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for BestFirstGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        let _ = MODE.try_with(|m| m.set(previous));
+    }
+}
+
+/// The heap whose rows an operator hands on: how many it keeps, and in which
+/// order.
+pub(super) struct Seek {
+    pub(super) k: usize,
+    pub(super) descending: bool,
+    /// The first key is the only one.
+    pub(super) one_key: bool,
+}
+
+/// What an attempt has left to spend (`u64::MAX` outside of one), and what a
+/// look-up costs it.
+pub(super) struct Meter {
+    left: Cell<u64>,
+    lookup: Cell<u64>,
+}
+
+impl Default for Meter {
+    fn default() -> Meter {
+        Meter {
+            left: Cell::new(u64::MAX),
+            lookup: Cell::new(0),
+        }
+    }
+}
+
+/// Values that `ORDER BY` does not tell apart, those of them that can be a
+/// solution's, and how many triples have them.
+struct Tie {
+    values: Vec<u32>,
+    triples: u64,
+}
+
+/// The values of an order not taken yet, best first: a range of places in it,
+/// taken from one end.
+struct Walk<'o> {
+    order: &'o ValueOrder,
+    left: Range<usize>,
+    descending: bool,
+}
+
+impl Walk<'_> {
+    /// The places of the best values left that tie.
+    fn next_tie(&mut self) -> Option<Range<usize>> {
+        let Range { mut start, mut end } = self.left;
+        if start >= end {
+            return None;
+        }
+        if self.descending {
+            start = end - 1;
+            while start > self.left.start && self.order.ties_with_previous(start) {
+                start -= 1;
+            }
+            self.left.end = start;
+        } else {
+            end = start + 1;
+            while end < self.left.end && self.order.ties_with_previous(end) {
+                end += 1;
+            }
+            self.left.start = end;
+        }
+        Some(start..end)
+    }
+}
+
+/// Where the values a conjunct `?v op constant` may hold for lie in the
+/// `ORDER BY` order: between two points of one group of keys. A value in reach
+/// is still tested.
+struct Reach {
+    group: u8,
+    low: Option<Point>,
+    high: Option<Point>,
+}
+
+enum Point {
+    Number(OrdF64),
+    Text(String),
+}
+
+impl Point {
+    /// Where `key`, of the point's group, stands to it.
+    fn order(&self, key: &OrderKey) -> Ordering {
+        match self {
+            Point::Number(n) => key.1.cmp(n),
+            Point::Text(t) => key.3.as_str().cmp(t),
+        }
+    }
+}
+
+impl Reach {
+    /// The reach of `value` under `op`; `None` when there is none, or it is
+    /// not known.
+    fn of(op: CompareOp, value: &Value) -> Option<Reach> {
+        let (group, low, high) = match value {
+            Value::Bool(_) => (4, None, None),
+            Value::Iri(text) => (2, Point::text(text), Point::text(text)),
+            Value::Str { value, .. } => (5, Point::text(value), Point::text(value)),
+            v if v.is_numeric() => {
+                // Numbers are compared at the precision of the less precise
+                // one, a float's at worst; the order has them as doubles. What
+                // is further away than such a rounding compares as it is
+                // ordered. (But not beyond the largest float, which are all
+                // equal to its infinity.)
+                let n = v.as_f64().filter(|n| n.abs() < f64::from(f32::MAX) / 2.0)?;
+                let slack = n.abs() * f64::from(f32::EPSILON) * 4.0 + f64::from(f32::MIN_POSITIVE);
+                let point = |n| Some(Point::Number(OrdF64(n)));
+                (3, point(n - slack), point(n + slack))
+            }
+            v => {
+                let at = || Some(Point::Number(OrdF64(datetime_instant(v)?)));
+                (6, Some(at()?), at())
+            }
+        };
+        let (low, high) = match op {
+            CompareOp::Lt | CompareOp::Le => (None, high),
+            CompareOp::Gt | CompareOp::Ge => (low, None),
+            CompareOp::Eq => (low, high),
+            CompareOp::Ne => return None,
+        };
+        Some(Reach { group, low, high })
+    }
+
+    /// Where `key` stands to the reach: before it, in it, or behind it.
+    fn place(&self, key: &OrderKey) -> Ordering {
+        key.0.cmp(&self.group).then_with(|| {
+            let beyond = |p: &Option<Point>, side| p.as_ref().is_some_and(|p| p.order(key) == side);
+            if beyond(&self.low, Ordering::Less) {
+                Ordering::Less
+            } else if beyond(&self.high, Ordering::Greater) {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+    }
+}
+
+impl Point {
+    fn text(text: &str) -> Option<Point> {
+        Some(Point::Text(text.to_owned()))
+    }
+}
+
+/// `value op term` as `term op value`.
+fn flipped(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Lt => CompareOp::Gt,
+        CompareOp::Le => CompareOp::Ge,
+        CompareOp::Gt => CompareOp::Lt,
+        CompareOp::Ge => CompareOp::Le,
+        CompareOp::Eq | CompareOp::Ne => op,
+    }
+}
+
+/// Why an attempt ended without an answer.
+enum Failed {
+    /// It has cost what it may.
+    TooDear,
+    /// The query was cancelled.
+    Stopped,
+}
+
+impl<'a, S: TripleSource> Evaluator<'a, S> {
+    /// Whether the attempt that is running, if one is, cannot pay for `units`
+    /// more.
+    #[inline]
+    pub(super) fn overspent(&self, units: u64) -> bool {
+        let left = self.meter.left.get();
+        if left == u64::MAX {
+            return false;
+        }
+        self.meter.left.set(left.saturating_sub(units));
+        left < units
+    }
+
+    /// [`overspent`](Self::overspent) with the cost of one more look-up.
+    #[inline]
+    pub(super) fn overspent_by_lookup(&self) -> bool {
+        self.overspent(self.meter.lookup.get())
+    }
+
+    /// Whether every conjunct `filter` pushes that mentions one variable
+    /// mentions that of `bound`, and there is one: an attempt needs no sets of
+    /// the values they admit.
+    pub(super) fn seeks_tested_values(
+        &self,
+        filter: &BgpFilter<'_>,
+        bound: Option<Bound<'_>>,
+        layout: &VarLayout,
+    ) -> bool {
+        let Some(bound) = bound.filter(|b| b.seek().is_some()) else {
+            return false;
+        };
+        let tests = filter.tests_of_one_variable(layout);
+        !tests.is_empty() && tests.iter().all(|(v, _)| *v == bound.var())
+    }
+
+    /// Evaluate the BGP `plan` for the best values of the first `ORDER BY` key
+    /// only, where that is expected to be enough (see the
+    /// [module docs](self)): `Break` when it was, or the query was cancelled;
+    /// `Continue` when it has to be evaluated in full, and is as it was.
+    /// `sched`: the schedule of `filter` for the plan, if there is one yet.
+    pub(super) fn best_first(
+        &self,
+        plan: &mut BgpPlan,
+        layout: &VarLayout,
+        filter: Option<&BgpFilter<'_>>,
+        sched: Option<&Schedule<'_>>,
+        bound: Option<Bound<'_>>,
+        sink: &mut Sink<'_>,
+    ) -> ControlFlow<Flow> {
+        const FULL: ControlFlow<Flow> = ControlFlow::Continue(());
+        let Some((bound, seek)) = bound.and_then(|b| Some((b, b.seek()?))) else {
+            return FULL;
+        };
+        let mode = MODE.try_with(Cell::get).unwrap_or(BestFirst::Off);
+        if mode == BestFirst::Off || plain_plans() || filter.is_some_and(BgpFilter::has_rest) {
+            return FULL;
+        }
+        let v = bound.var();
+        let Some((x, pred)) = start_of(plan, v, layout) else {
+            return FULL;
+        };
+        let Some(kept) = self.store.value_order(pred) else {
+            return FULL;
+        };
+
+        let full = Starts::of(&plan.plans, &plan.exec, self.store).cost(ROW, &plan.cands);
+        let (budget, at_any_cost) = match mode {
+            BestFirst::Always => (u64::MAX - 1, true),
+            BestFirst::Within(units) => (units, true),
+            _ => (full / SHARE, false),
+        };
+        let tests = filter.map_or_else(Vec::new, |f| f.tests_of_one_variable(layout));
+        let tests = tests.into_iter().find(|(w, _)| *w == v);
+        let tests = tests.map_or_else(Vec::new, |(_, tests)| tests);
+        let values = self.store.pred_distinct_obj(pred);
+        let need = self.least_need(plan, (x, pred), values, seek.k, tests.len(), kept.lookup());
+        if !at_any_cost && (full < LEAST_START || need > budget) {
+            return FULL;
+        }
+        let Some(order) = self.order_for(&kept, values, full, need, at_any_cost) else {
+            return FULL;
+        };
+
+        let before = self.stats.get();
+        let made = filter.filter(|f| sched.is_none() && !f.is_inert());
+        let made = made.map(|f| f.schedule(&plan.plans, &plan.exec, &plan.known, layout));
+        let mut attempt = Attempt {
+            ev: self,
+            layout,
+            pred,
+            lookup: kept.lookup(),
+            left: budget,
+            tests,
+            x: (x, plan.cands.remove(&x)),
+            v: (v, plan.cands.remove(&v)),
+            known: std::mem::take(&mut plan.known),
+            sched: sched.or(made.as_ref()),
+            step: bound.in_every_step(plan),
+            bound,
+            seek,
+            looked: 0,
+        };
+        let members = std::mem::take(&mut plan.members);
+        let end = attempt.run(plan, &order, sink);
+        plan.members = members;
+        plan.known = std::mem::take(&mut attempt.known);
+        for (slot, set) in [&mut attempt.x, &mut attempt.v] {
+            match set.take() {
+                Some(set) => plan.cands.insert(*slot, set),
+                None => plan.cands.remove(slot),
+            };
+        }
+        let spent = budget - attempt.left;
+        drop(attempt);
+        drop(made);
+
+        let now = self.stats.get();
+        if matches!(end, Err(Failed::TooDear)) {
+            // The full evaluation counts what it counts without an attempt
+            // before it.
+            self.stats.set(EvalStats {
+                best_first_subjects: now.best_first_subjects,
+                ..before
+            });
+            bound.key().start_over();
+        }
+        self.bump(|s| {
+            s.best_first_runs += u64::from(end.is_ok());
+            s.best_first_work = s.best_first_work.saturating_add(spent);
+        });
+        match end {
+            Ok(()) => {
+                kept.credit(full.saturating_sub(spent));
+                ControlFlow::Break(GO)
+            }
+            Err(Failed::Stopped) => ControlFlow::Break(STOP),
+            Err(Failed::TooDear) => FULL,
+        }
+    }
+
+    /// The least an attempt has to cost: `k` solutions, one of each subject,
+    /// with the candidates of `?x` spread evenly over the values.
+    fn least_need(
+        &self,
+        plan: &BgpPlan,
+        (x, pred): (usize, PredId),
+        values: usize,
+        k: usize,
+        tests: usize,
+        lookup: u64,
+    ) -> u64 {
+        let card = (self.store.pred_card(pred) as u64).max(1);
+        let (k, values) = (k as u64, (values as u64).max(1));
+        let candidates = plan.cands.get(&x).map(|c| c.len() as u64);
+        // One in `share` triples of the predicate has a candidate.
+        let share = card / candidates.unwrap_or(card).clamp(1, card);
+        let subjects = k.saturating_mul(share).min(card);
+        let read = subjects.div_ceil(card.div_ceil(values)).min(values);
+        let each = SUBJECT + candidates.map_or(0, |_| CANDIDATE);
+        let steps = plan.exec.order.len() as u64;
+        let searches = tests as u64 * probes(values as usize);
+        read.saturating_mul(2 * lookup)
+            .saturating_add(subjects.saturating_mul(each))
+            .saturating_add(k.saturating_mul(steps * lookup))
+            .saturating_add(searches.saturating_mul(DECODE))
+    }
+
+    /// The order of the values of `kept`'s predicate: the one kept, or one made
+    /// now if it is due (or `at_once`). `None` when there is none yet; the
+    /// query then pays what it costs without: `full` for the first scan, and a
+    /// look at each value, less the `need` it would have had.
+    fn order_for(
+        &self,
+        kept: &KeptOrder<'_>,
+        values: usize,
+        full: u64,
+        need: u64,
+        at_once: bool,
+    ) -> Option<Arc<ValueOrder>> {
+        if let Some(order) = kept.get() {
+            return Some(order);
+        }
+        if !value_order::can_be_ordered(values) {
+            return None;
+        }
+        let price = (values as u64).saturating_mul(ORDERED);
+        let looks = (full / ROW).min(values as u64).saturating_mul(DECODE);
+        let without = full.saturating_add(looks);
+        let affordable = price <= without.saturating_mul(MOST_PRICE);
+        if !at_once && !(affordable && kept.is_due(values, price)) {
+            kept.pay(without.saturating_sub(need));
+            return None;
+        }
+        let scope = ReadScope::enter();
+        let order = self.order_of_values(kept.objects());
+        let failed = scope.take_error();
+        drop(scope);
+        if let Some(e) = failed {
+            note_read_error(e);
+            return None;
+        }
+        let order = Arc::new(order?);
+        self.bump(|s| s.value_orders_made += 1);
+        kept.put(&order, price);
+        Some(order)
+    }
+}
+
+/// How many values are looked at to find both ends of a reach among `values`.
+fn probes(values: usize) -> u64 {
+    2 * u64::from(values.max(1).ilog2() + 1)
+}
+
+/// An evaluation from the best values on.
+struct Attempt<'t, 'a, S: TripleSource> {
+    ev: &'t Evaluator<'a, S>,
+    layout: &'t VarLayout,
+    /// `<p>`.
+    pred: PredId,
+    /// The cost of a look-up, and what may still be spent.
+    lookup: u64,
+    left: u64,
+    /// The conjuncts on `?v` alone.
+    tests: Vec<&'t Expr>,
+    /// The slots of `?x` and `?v`, and the candidates the plan has for them.
+    x: (usize, Option<Arc<Vec<u32>>>),
+    v: (usize, Option<Arc<Vec<u32>>>),
+    known: super::value_sets::KnownValues,
+    sched: Option<&'t Schedule<'t>>,
+    bound: Bound<'t>,
+    step: StepBound<'t>,
+    seek: &'t Seek,
+    /// How many values and subjects were looked at, for the polls.
+    looked: usize,
+}
+
+type Tried<T> = std::result::Result<T, Failed>;
+
+impl<S: TripleSource> Attempt<'_, '_, S> {
+    /// Spend `units`, if they are left.
+    fn spend(&mut self, units: u64) -> Tried<()> {
+        let left = self.left.checked_sub(units);
+        self.left = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(Failed::TooDear)
+    }
+
+    /// Look at one more value or subject.
+    fn poll(&mut self) -> Tried<()> {
+        self.looked += 1;
+        if self.looked.is_multiple_of(SCAN_POLL) && self.ev.cancelled() {
+            return Err(Failed::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Run `plan` for one batch of values after the other, from the best end of
+    /// `order`, until the heap is full or no value is left.
+    fn run(&mut self, plan: &mut BgpPlan, order: &ValueOrder, sink: &mut Sink<'_>) -> Tried<()> {
+        let (ev, v) = (self.ev, self.v.0);
+        let mut walk = Walk {
+            order,
+            left: self.in_reach(order)?,
+            descending: self.seek.descending,
+        };
+        // The values that pass the conjuncts on `?v`: those found beforehand, or
+        // the ones they hold for.
+        let known = std::mem::take(&mut self.known);
+        let passing = known.iter().find(|(w, _)| *w == v);
+        let passing = passing.map(|(_, ids)| ids.as_slice());
+        let tests = std::mem::take(&mut self.tests);
+        let many = usize::try_from(self.left / DECODE).unwrap_or(usize::MAX);
+        let test = ev.test_of_values(&tests, many.min(walk.left.len()), self.layout);
+        let cost = match (passing, tests.as_slice(), &self.v.1) {
+            (None, [_, ..], _) => DECODE,
+            (None, [], None) => 1,
+            _ => KNOWN,
+        };
+        let candidates = self.v.1.clone();
+        let candidates = candidates.as_deref().map(Vec::as_slice);
+        let mut row = Binding::unbound(self.layout.len());
+        let mut passes = |id: u32| {
+            row[v] = Some(id);
+            in_candidates(candidates, id)
+                && passing.map_or_else(|| test(&row), |ids| ids.binary_search(&id).is_ok())
+        };
+        let end = self.batches(plan, &mut walk, &mut |id| (cost, passes(id)), sink);
+        self.known = known;
+        end
+    }
+
+    /// [`run`](Self::run) with the `walk` through the order and the test of a
+    /// value, which says what it cost.
+    fn batches(
+        &mut self,
+        plan: &mut BgpPlan,
+        walk: &mut Walk<'_>,
+        passes: &mut dyn FnMut(u32) -> (u64, bool),
+        sink: &mut Sink<'_>,
+    ) -> Tried<()> {
+        // At least so many subjects are taken at a time.
+        let mut target = self.seek.k.max(1);
+        let mut waiting: Option<Tie> = None;
+        loop {
+            let (mut values, mut subjects) = (Vec::new(), Vec::new());
+            let (mut ties, mut dear) = (0, false);
+            while subjects.len() < target {
+                let next = match waiting.take() {
+                    Some(tie) => Ok(Some(tie)),
+                    None => self.next_tie(walk, passes),
+                };
+                let tie = match next {
+                    Ok(Some(tie)) => tie,
+                    Ok(None) => break,
+                    Err(Failed::Stopped) => return Err(Failed::Stopped),
+                    // What was found before may be enough.
+                    Err(Failed::TooDear) => {
+                        dear = true;
+                        break;
+                    }
+                };
+                // Where the first solutions of a tie are the best ones, a tie of
+                // many is a batch of its own.
+                if self.seek.one_key && ties > 0 && tie.triples > target as u64 {
+                    waiting = Some(tie);
+                    break;
+                }
+                if self
+                    .spend(tie.triples.saturating_mul(self.per_subject()))
+                    .is_err()
+                {
+                    dear = true;
+                    break;
+                }
+                let before = subjects.len();
+                self.read_subjects(&tie, &mut subjects)?;
+                if subjects.len() > before {
+                    values.extend(tie.values);
+                    ties += 1;
+                }
+            }
+            if subjects.is_empty() {
+                return if dear { Err(Failed::TooDear) } else { Ok(()) };
+            }
+            values.sort_unstable();
+            subjects.sort_unstable();
+            subjects.dedup();
+            plan.cands.insert(self.v.0, Arc::new(values));
+            let first = (ties == 1 && self.seek.one_key).then_some(target);
+            self.run_batch(plan, &subjects, first, sink)?;
+            if self.bound.key().is_full() {
+                return Ok(());
+            }
+            if dear {
+                return Err(Failed::TooDear);
+            }
+            target = target.saturating_mul(2);
+        }
+    }
+
+    /// The cost of a subject of a value.
+    fn per_subject(&self) -> u64 {
+        SUBJECT + self.x.1.as_ref().map_or(0, |_| CANDIDATE)
+    }
+
+    /// The next values that tie, of which one passes, and have no more triples
+    /// than can be paid for; `None` when no value is left.
+    fn next_tie(
+        &mut self,
+        walk: &mut Walk<'_>,
+        passes: &mut dyn FnMut(u32) -> (u64, bool),
+    ) -> Tried<Option<Tie>> {
+        while let Some(places) = walk.next_tie() {
+            let (mut values, mut triples) = (Vec::new(), 0u64);
+            for &id in &walk.order.ids()[places] {
+                self.poll()?;
+                let (cost, passes) = passes(id);
+                self.spend(cost)?;
+                if !passes {
+                    continue;
+                }
+                self.spend(2 * self.lookup)?;
+                let most = (self.left / self.per_subject()).saturating_sub(triples);
+                let n = self.ev.store.count_s_by_po_within(self.pred, id, most);
+                triples += n.filter(|n| *n <= most).ok_or(Failed::TooDear)?;
+                values.push(id);
+            }
+            if !values.is_empty() {
+                return Ok(Some(Tie { values, triples }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Append the subjects of `tie` that are candidates.
+    fn read_subjects(&mut self, tie: &Tie, subjects: &mut Vec<u32>) -> Tried<()> {
+        let (ev, pred) = (self.ev, self.pred);
+        let candidates = self.x.1.clone();
+        let candidates = candidates.as_deref().map(Vec::as_slice);
+        for &value in &tie.values {
+            let mut read = Ok(());
+            let _ = ev.store.for_each_s_by_po(pred, value, &mut |s| {
+                read = self.poll();
+                if read.is_err() {
+                    return STOP;
+                }
+                if in_candidates(candidates, s) {
+                    subjects.push(s);
+                }
+                GO
+            });
+            read?;
+        }
+        ev.bump(|s| s.best_first_subjects += tie.triples);
+        Ok(())
+    }
+
+    /// Run `plan` for the candidates `subjects` of `?x`, ascending. With
+    /// `first` the solutions all tie: once the heap is full it takes no more of
+    /// them, so they are evaluated a piece at a time, at first for that many
+    /// subjects. (The plan starts with `?x`: the pieces give their solutions one
+    /// after the other in the order of the whole.)
+    fn run_batch(
+        &mut self,
+        plan: &mut BgpPlan,
+        subjects: &[u32],
+        first: Option<usize>,
+        sink: &mut Sink<'_>,
+    ) -> Tried<()> {
+        let (ev, key) = (self.ev, self.bound.key());
+        let mut rest = subjects;
+        let mut size = first.unwrap_or(rest.len());
+        while !rest.is_empty() {
+            let (piece, others) = rest.split_at(size.min(rest.len()));
+            rest = others;
+            size = size.saturating_mul(2);
+            self.spend((piece.len() as u64).saturating_mul(self.lookup))?;
+            plan.cands.insert(self.x.0, Arc::new(piece.to_vec()));
+            // (They belong to the sets.)
+            plan.members = Default::default();
+            ev.meter.left.set(self.left);
+            ev.meter.lookup.set(self.lookup);
+            let start = Binding::unbound(self.layout.len());
+            let step = Some(self.step);
+            let flow = ev.stream_left_deep(plan, self.sched, step, 0, start, &mut |b| {
+                sink(b)?;
+                if first.is_some() && key.is_full() {
+                    return STOP;
+                }
+                GO
+            });
+            self.left = ev.meter.left.replace(u64::MAX);
+            if ev.cancelled() {
+                return Err(Failed::Stopped);
+            }
+            if first.is_some() && key.is_full() {
+                return Ok(());
+            }
+            if flow.is_break() {
+                self.left = 0;
+                return Err(Failed::TooDear);
+            }
+        }
+        Ok(())
+    }
+
+    /// The places of `order` that the conjuncts on `?v` leave which compare it
+    /// with a constant: no value outside of them passes.
+    fn in_reach(&mut self, order: &ValueOrder) -> Tried<Range<usize>> {
+        let ev = self.ev;
+        let ids = order.ids();
+        let mut left = 0..ids.len();
+        for i in 0..self.tests.len() {
+            let Expr::Compare(op, a, b) = self.tests[i] else {
+                continue;
+            };
+            let (op, value) = match term_test::term_slot(a, self.layout) {
+                Some(_) => (*op, b),
+                None => (flipped(*op), a),
+            };
+            let value = ev.constant(value, self.layout);
+            let Some(reach) = value.and_then(|value| Reach::of(op, &value)) else {
+                continue;
+            };
+            self.spend(probes(left.len()).saturating_mul(DECODE))?;
+            let place = |id: u32| reach.place(&order_key_tuple(&ev.id_to_value(id, false)));
+            let within = &ids[left.clone()];
+            let start = within.partition_point(|&id| place(id) == Ordering::Less);
+            let len = within[start..].partition_point(|&id| place(id) == Ordering::Equal);
+            left = left.start + start..left.start + start + len;
+        }
+        Ok(left)
+    }
+}
+
+/// The variable `?x` of a pattern `?x <p> ?v` of `plan`, `v` being the slot of
+/// `?v`, and `<p>` — when the plan is left-deep and starts with a pattern whose
+/// subject is `?x`.
+fn start_of(plan: &BgpPlan, v: usize, layout: &VarLayout) -> Option<(usize, PredId)> {
+    if plan.exec.tree.is_some() || !mixed_slots(&plan.plans, layout).is_empty() {
+        return None;
+    }
+    let x = plan.plans[*plan.exec.order.first()?].s.var()?;
+    let binds = |p: &PatPlan| match (p.s, p.p, p.o) {
+        (Slot::Var(s), Slot::Const(pred), Slot::Var(o)) => (s == x && o == v).then_some(pred),
+        _ => None,
+    };
+    let pred = plan.plans.iter().find_map(binds)?;
+    (x != v).then_some((x, pred))
+}

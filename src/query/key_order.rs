@@ -60,7 +60,7 @@ fn is_number_group(group: u8) -> bool {
 
 /// `x` as bits that compare as [`OrdF64`] does: `-0.0` equals `0.0`, NaN is
 /// last.
-fn ordered_bits(x: f64) -> u64 {
+pub(super) fn ordered_bits(x: f64) -> u64 {
     if x.is_nan() {
         return u64::MAX;
     }
@@ -73,7 +73,7 @@ fn ordered_bits(x: f64) -> u64 {
 }
 
 /// The first 8 bytes of `text`, padded with zeros, as a number.
-fn first_bytes(text: &[u8]) -> u64 {
+pub(super) fn first_bytes(text: &[u8]) -> u64 {
     let mut b = [0u8; 8];
     let n = text.len().min(8);
     b[..n].copy_from_slice(&text[..n]);
@@ -106,6 +106,11 @@ impl KeyColumn {
     /// How many keys the column has: the number of the next one.
     pub(super) fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// The bytes of its texts.
+    pub(super) fn text_len(&self) -> usize {
+        self.texts.len()
     }
 
     /// Append the key of `value`.
@@ -149,7 +154,7 @@ impl KeyColumn {
     }
 
     /// Compute the keys' short forms, once all keys are there.
-    fn seal(&mut self) {
+    pub(super) fn seal(&mut self) {
         // Per group the first text and how much of it all others share.
         let mut shared: [Option<(usize, usize)>; 7] = [None; 7];
         for (i, k) in self.keys.iter().enumerate() {
@@ -206,7 +211,7 @@ impl KeyColumn {
 
     /// The order of two keys of a sealed column, by their short forms if
     /// those tell.
-    fn order(&self, a: u32, b: u32) -> Ordering {
+    pub(super) fn order(&self, a: u32, b: u32) -> Ordering {
         let short = |i: u32| self.keys[i as usize].short;
         short(a).cmp(&short(b)).then_with(|| self.compare(a, b))
     }

@@ -174,6 +174,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::ControlFlow;
 
+use super::best_first::Seek;
 use super::key_bound::{Bound, Derived, HeapBound, KeyBound, StepBound};
 use super::*;
 use crate::query::value::{order_key_tuple, OrderKey};
@@ -401,6 +402,17 @@ pub struct EvalStats {
     /// Passes over a pair list at hand that found the subjects of such values,
     /// in place of a list for each value.
     pub value_set_passes: u64,
+    /// `ORDER BY ?v … LIMIT` evaluations answered from the best values of `?v`
+    /// on, without a look at the others.
+    pub best_first_runs: u64,
+    /// The subjects those values have, as the store listed them — also in
+    /// attempts at such an evaluation that were given up.
+    pub best_first_subjects: u64,
+    /// What the attempts cost, in entries of a posting list. (One that was
+    /// given up is counted here only.)
+    pub best_first_work: u64,
+    /// Predicates whose values were put in `ORDER BY` order for that.
+    pub value_orders_made: u64,
 }
 
 /// Adds the rows the `RowIndex`es of this thread looked at while it lived
@@ -424,6 +436,15 @@ impl Drop for JoinProbeCount {
 pub(super) type Flow = ControlFlow<()>;
 const GO: Flow = ControlFlow::Continue(());
 const STOP: Flow = ControlFlow::Break(());
+
+/// What [`Evaluator::stream_bounded`] hands to a heap.
+enum ToHeap<'h> {
+    /// A solution, and the bound to tell when the heap has taken it or not, if
+    /// there is one.
+    Row(Binding, Option<&'h HeapBound<'h>>),
+    /// Those so far are void: they come again.
+    StartOver,
+}
 
 /// A consumer of streamed solutions.
 pub(super) type Sink<'s> = dyn FnMut(Binding) -> Flow + 's;
@@ -622,6 +643,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             GraphPattern::Empty => sink(Binding::unbound(layout.len())),
             GraphPattern::Bgp(tps) => self.stream_bgp(tps, layout, &HashMap::new(), bound, sink),
             GraphPattern::Union(a, b) => {
+                let bound = bound.map(Bound::in_full);
                 self.stream_pattern(a, layout, bound, sink)?;
                 self.stream_pattern(b, layout, bound, sink)
             }
@@ -755,6 +777,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     .collect();
                 if shared.is_empty() {
                     // No shared variable: MINUS removes nothing.
+                    let bound = bound.map(Bound::in_full);
                     return self.stream_pattern(a, layout, bound, sink);
                 }
                 // The right side, hashed on the shared variables (review
@@ -844,6 +867,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             GraphTerm::Var(v) => {
                 let vi = layout.index[v];
+                let bound = bound.map(Bound::in_full);
                 for (&gid, gstore) in named {
                     let sub = self.graph_sub_evaluator(gstore, named);
                     sub.stream_pattern(inner, layout, bound, &mut |mut b| {
@@ -1211,7 +1235,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 sink(identity)
             }
-            PreparedBgp::Plan(p) => {
+            PreparedBgp::Plan(mut p) => {
                 // A mixed variable in predicate position: the left-deep order
                 // with id translation, as `eval_bgp_constrained` runs it.
                 // Nothing is pushed into such a BGP, and no bound checked.
@@ -1239,14 +1263,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     Some(tree) => {
                         self.stream_join_tree(tree, &p, sched.as_ref(), bound, layout, sink)
                     }
-                    None => self.stream_left_deep(
-                        &p,
-                        sched.as_ref(),
-                        bound.and_then(|b| b.in_steps(&p)),
-                        0,
-                        Binding::unbound(layout.len()),
-                        sink,
-                    ),
+                    None => {
+                        let sched = sched.as_ref();
+                        let tried = self.best_first(&mut p, layout, filter, sched, bound, sink);
+                        if let ControlFlow::Break(flow) = tried {
+                            return flow;
+                        }
+                        let bound = bound.and_then(|b| b.in_steps(&p));
+                        let start = Binding::unbound(layout.len());
+                        self.stream_left_deep(&p, sched, bound, 0, start, sink)
+                    }
                 }
             }
         }
@@ -1301,7 +1327,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let Some(&pi) = p.exec.order.get(depth) else {
             return sink(binding);
         };
-        if self.cancelled() {
+        // (An attempt of `best_first` pays for a look-up here, and for each row
+        // below; for the first step's it has.)
+        if self.cancelled() || (depth > 0 && self.overspent_by_lookup()) {
             return STOP;
         }
         let plan = &p.plans[pi];
@@ -1332,6 +1360,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 && unify(&mut nb, &plan.o, o)
             {
                 self.note_bindings(1);
+                if self.overspent(value_sets::ROW) {
+                    return STOP;
+                }
                 if let Some(sched) = sched.filter(|_| !checks.is_empty()) {
                     if !self.pushed_hold(sched, checks.iter().copied(), &nb) {
                         dropped += 1;
@@ -1535,7 +1566,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let rows = if q.distinct {
             self.heap_top_k_distinct(q, pattern, layout, &ctx, result_vars, k)?
         } else {
-            let best = self.heap_top_k(pattern, layout, &ctx, k);
+            let best = self.heap_top_k(pattern, layout, &ctx, k, true);
             self.check_cancel()?;
             best.iter()
                 .map(|b| self.project_items(b, &ctx.full, layout.len(), q, result_vars))
@@ -1570,7 +1601,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         self.bump(|s| s.heap_topk += 1);
         let ctx = OrderCtx::new(layout, &c.order_by, None);
-        Ok(Some(self.heap_top_k(&c.pattern, layout, &ctx, k)))
+        Ok(Some(self.heap_top_k(&c.pattern, layout, &ctx, k, false)))
     }
 
     /// Extend a WHERE solution with the SELECT-expression columns the full
@@ -1615,12 +1646,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// The `k` best solutions of `pattern` by `ctx`'s keys, ties in solution
     /// order, best first — the first `k` of the full path's stable sort.
+    /// `best_first`: the pattern may be evaluated from the best values of the
+    /// first key on (module `best_first`).
     fn heap_top_k(
         &self,
         pattern: &GraphPattern,
         layout: &VarLayout,
         ctx: &OrderCtx<'_>,
         k: usize,
+        best_first: bool,
     ) -> Vec<Binding> {
         // Keys without effects are computed lazily: a later key only while
         // the earlier ones tie with the worst solution kept (module
@@ -1628,7 +1662,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `key_bound`). Any other key is computed for every solution.
         if ctx.order_by.iter().all(|o| self.expr_is_skippable(&o.expr)) {
             let mut top = self.top_rows(k, ctx.order_by, &ctx.full, false);
-            self.stream_bounded(pattern, layout, ctx, true, &mut |mut b, worst| {
+            let seek = Seek {
+                k,
+                descending: ctx.order_by.first().is_some_and(|o| o.descending),
+                one_key: ctx.order_by.len() == 1,
+            };
+            let seek = best_first.then_some(&seek);
+            self.stream_bounded(pattern, layout, ctx, true, seek, &mut |row| {
+                let (mut b, worst) = match row {
+                    ToHeap::Row(b, worst) => (b, worst),
+                    ToHeap::StartOver => {
+                        top.clear();
+                        return GO;
+                    }
+                };
                 self.order_extend(ctx, &mut b);
                 let kept = self.push_top(&mut top, b, &ctx.full);
                 if let Some(worst) = worst {
@@ -1665,26 +1712,40 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// fills ([`key_bound`](super::key_bound)): solutions it excludes are left
     /// out. No bound — every solution arrives — where that module's
     /// conditions do not hold or, without `allowed`, a condition of the caller.
+    /// With `seek`, what the heap keeps, the solutions may come from the best
+    /// ones on (module `best_first`).
     fn stream_bounded(
         &self,
         pattern: &GraphPattern,
         layout: &VarLayout,
         ctx: &OrderCtx<'_>,
         allowed: bool,
-        sink: &mut dyn FnMut(Binding, Option<&HeapBound<'_>>) -> Flow,
+        seek: Option<&Seek>,
+        sink: &mut dyn FnMut(ToHeap<'_>) -> Flow,
     ) {
         let root = allowed
             .then(|| self.heap_bound_root(ctx.order_by, &ctx.aliases, &ctx.full, layout.len()))
             .flatten();
         let (Some((var, derived)), Some(first)) = (root, ctx.order_by.first()) else {
-            let _ = self.stream_pattern(pattern, layout, None, &mut |b| sink(b, None));
+            let _ = self.stream_pattern(pattern, layout, None, &mut |b| sink(ToHeap::Row(b, None)));
             return;
         };
         let worst = HeapBound::new(first, &ctx.full);
         let key = KeyBound::new(&worst, var, derived);
-        let _ = self.stream_pattern(pattern, layout, Some(Bound::new(&key)), &mut |b| {
-            sink(b, Some(&worst))
+        let mut bound = Bound::new(&key);
+        if let Some(seek) = seek {
+            bound = bound.seeking(seek);
+        }
+        let mut restarts = 0;
+        let _ = self.stream_pattern(pattern, layout, Some(bound), &mut |b| {
+            if worst.starts_over(&mut restarts) {
+                sink(ToHeap::StartOver)?;
+            }
+            sink(ToHeap::Row(b, Some(&worst)))
         });
+        if worst.starts_over(&mut restarts) {
+            let _ = sink(ToHeap::StartOver);
+        }
         let (checked, dropped) = worst.counts();
         self.bump(|s| {
             s.bound_checked = s.bound_checked.wrapping_add(checked);
@@ -1719,7 +1780,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 SelectItem::Var(_) => true,
             }),
         };
-        self.stream_bounded(pattern, layout, ctx, skippable, &mut |mut b, worst| {
+        self.stream_bounded(pattern, layout, ctx, skippable, None, &mut |row| {
+            // (Nothing is void without a `seek`.)
+            let ToHeap::Row(mut b, worst) = row else {
+                return GO;
+            };
             self.order_extend(ctx, &mut b);
             let key = std::rc::Rc::new(self.sort_key(ctx.order_by, &b, &ctx.full));
             let row = match self.project_items(&b, &ctx.full, layout.len(), q, result_vars) {

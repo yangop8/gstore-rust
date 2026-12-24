@@ -74,10 +74,11 @@ use crate::signature::Signature;
 use crate::store::group_counts::KeptGroups;
 use crate::store::list_account::{ListAccounts, Walk};
 use crate::store::read_scope::{note_read_error, ReadScope};
+use crate::store::value_order::ValueOrders;
 use crate::store::{
     visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
-    MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor, PairVisitor,
-    TripleSource, TripleVisitor,
+    KeptOrder, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor,
+    PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::list_cache::{pair_list, CachedList, ListCache, ListKey, Listed, LIST_CACHE_MIN_LEN};
@@ -720,6 +721,10 @@ impl DiskTxn {
 /// No write failure is injected.
 const NO_INJECTION: u64 = u64::MAX;
 
+/// The cost of finding the triples of a subject or an object, for
+/// [`KeptOrder`].
+const ORDER_LOOKUP: u64 = 256;
+
 /// The on-disk triple store of a Stream-mode database (see the module docs):
 /// a [`TripleSource`] + [`MutableStore`] over a [`DiskStore`], with a
 /// transaction overlay, a writer gate for [`DiskReadView`]s and a broken
@@ -740,6 +745,9 @@ pub struct DiskTriples {
     /// The groups by size of the committed store's predicates, as counted for
     /// queries.
     groups: KeptGroups,
+    /// The distinct objects of the committed store's predicates in `ORDER BY`
+    /// order, as made for queries.
+    orders: ValueOrders,
     /// Triple and quad changes applied since the last successful commit
     /// point (see [`unsynced_writes`](Self::unsynced_writes)).
     unsynced: AtomicU64,
@@ -784,6 +792,7 @@ impl DiskTriples {
             fail_after: AtomicU64::new(NO_INJECTION),
             lists: Mutex::new(ListCache::default()),
             groups: KeptGroups::default(),
+            orders: ValueOrders::default(),
             unsynced: AtomicU64::new(0),
         })
     }
@@ -1839,6 +1848,18 @@ impl TripleSource for DiskTriples {
         let (epoch, triples) = (self.epoch(), self.store.pred_num(pred) as u64);
         self.groups
             .kept_or_made(epoch, triples, (pred, side), firsts, make)
+    }
+    /// Kept until the store changes; none for a predicate that a transaction
+    /// may have changed. Its objects are read past the `ListCache`: they are
+    /// read once, and a million of them would push other lists out.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return None;
+        }
+        let objects = move || DiskSource::new(&self.store).objs_by_p(pred);
+        let epoch = self.epoch();
+        let orders = &self.orders;
+        Some(KeptOrder::new(orders, epoch, pred, ORDER_LOOKUP, objects))
     }
     /// Read from the POS leaves; none for a predicate that a transaction
     /// may have changed.

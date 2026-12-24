@@ -30,14 +30,17 @@ pub(crate) mod group_counts;
 pub(crate) mod list_account;
 pub mod overlay;
 pub mod read_scope;
+pub(crate) mod value_order;
 
 pub use backend::Backend;
 #[doc(hidden)]
 pub use group_counts::keep_group_counts_from;
 pub use group_counts::{GroupCounts, GroupSide, SizeClass};
 pub use overlay::{Overlay, OverlayChanges, OverlayView};
+pub use value_order::{KeptOrder, ValueOrder};
 
 use group_counts::KeptGroups;
+use value_order::ValueOrders;
 
 std::thread_local! {
     /// See [`bulk_load_sorted`].
@@ -498,6 +501,13 @@ pub trait TripleSource {
         let _ = (pred, side, firsts);
         make().map(Arc::new)
     }
+    /// Where the store keeps the distinct objects of `pred` in `ORDER BY` order
+    /// for the queries that make and use it; `None` (the default) for a store
+    /// that keeps nothing, or while it cannot tell when those objects change.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        let _ = pred;
+        None
+    }
 
     // ---- provided lazy scans (see the trait docs) --------------------------
 
@@ -867,6 +877,11 @@ impl TripleSource for TripleStore {
         let kept = &self.data.group_counts;
         kept.kept_or_made(0, triples, (pred, side), firsts, make)
     }
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        let objects = move || TripleStore::objs_by_p(self, pred);
+        let kept = &self.data.value_orders;
+        Some(KeptOrder::new(kept, 0, pred, ORDER_LOOKUP, objects))
+    }
     fn has_subject(&self, sub: EntityLiteralId) -> bool {
         !TripleStore::po_by_s(self, sub).is_empty()
     }
@@ -988,7 +1003,22 @@ struct StoreData {
     /// those of its predicate; a copy of the indexes takes them along.
     #[serde(skip)]
     group_counts: KeptGroups,
+    /// The distinct objects of predicates in `ORDER BY` order. A change of
+    /// those objects drops the order; a copy of the indexes takes the others
+    /// along.
+    #[serde(skip)]
+    value_orders: ValueOrders,
 }
+
+/// The distinct objects of `pred` change: what was made of them goes.
+fn forget_objects(lists: &mut ObjectLists, orders: &mut ValueOrders, pred: PredId) {
+    lists.forget(pred);
+    orders.forget(pred);
+}
+
+/// The cost of finding the triples of a subject or an object, for
+/// [`KeptOrder`].
+const ORDER_LOOKUP: u64 = 96;
 
 /// The distinct objects of the predicates with few of them for their
 /// triples (a year, a type, a country), as asked for: the indexes have no
@@ -1183,6 +1213,7 @@ impl From<TripleStoreData> for StoreData {
             object_lists: ObjectLists::default(),
             entity_sets: EntitySets::default(),
             group_counts: KeptGroups::default(),
+            value_orders: ValueOrders::default(),
         };
         store.recompute_pred_stats();
         store
@@ -1561,7 +1592,7 @@ impl StoreData {
         stat.0 += usize::from(new_subject);
         stat.1 += usize::from(new_object);
         if new_object {
-            self.object_lists.forget(pred);
+            forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
         }
         self.group_counts.forget(pred);
         self.entity_sets.clear();
@@ -1594,7 +1625,7 @@ impl StoreData {
             stat.1 -= usize::from(last_object);
         }
         if last_object {
-            self.object_lists.forget(pred);
+            forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
         }
         self.group_counts.forget(pred);
         self.entity_sets.clear();
@@ -1629,7 +1660,8 @@ impl StoreData {
             for same in group.chunk_by(|a, b| a.pred == b.pred) {
                 if range_by_first(list, same[0].pred).is_empty() {
                     self.pred_stats.entry(same[0].pred).or_default().1 += 1;
-                    self.object_lists.forget(same[0].pred);
+                    let pred = same[0].pred;
+                    forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
                 }
             }
             run.clear();
@@ -1688,7 +1720,8 @@ impl StoreData {
                     if let Some(stat) = self.pred_stats.get_mut(&same[0].pred) {
                         stat.1 -= 1;
                     }
-                    self.object_lists.forget(same[0].pred);
+                    let pred = same[0].pred;
+                    forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
                 }
             }
             if list.is_empty() {
@@ -1753,6 +1786,7 @@ impl StoreData {
         self.object_lists = ObjectLists::default();
         self.entity_sets = EntitySets::default();
         self.group_counts = KeptGroups::default();
+        self.value_orders = ValueOrders::default();
     }
 
     /// See [`TripleStore::bulk_load`].

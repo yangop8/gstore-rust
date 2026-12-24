@@ -484,7 +484,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
     /// constant's, or that of an expression without variables, as `-5` or
     /// `LCASE("Text")` (a pushed conjunct has no effects and no state). `None`
     /// for any other, and for an error.
-    fn constant(&self, e: &Expr, layout: &VarLayout) -> Option<Value> {
+    pub(super) fn constant(&self, e: &Expr, layout: &VarLayout) -> Option<Value> {
         if let Expr::Const(t) = e {
             return Some(Value::from_term(t));
         }
