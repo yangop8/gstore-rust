@@ -104,7 +104,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::dirlock::{DirLock, SideLock};
 use super::fsutil::{self, SnapshotWriter};
-use super::load_threads::{LoadThreads, Part};
+use super::load_threads::{worth_sharing, LoadThreads, Part};
 use super::open_options::{default_open_options, DiskQueryMode, OpenOptions};
 use super::{
     build_vstree, disk_vstree_entries, memory_vstree_entries, Database, Meta, BACKUP_OFFSET_FILE,
@@ -150,6 +150,11 @@ const PENDING_BATCH: usize = 65_536;
 /// on threads beside it: some 0.2 s of work. A shorter open would gain little,
 /// and lose on a busy machine, where a new thread waits for a core.
 pub(super) const SIDE_BY_SIDE_FROM: u64 = 64 << 20;
+
+/// Steps ([`Database::load_disk_materialize`]) of the parts of a Materialize-mode
+/// open, without the longest, from which they are read on threads beside it: some
+/// 0.1 s of work.
+pub(super) const MATERIALIZE_SIDE_BY_SIDE_FROM: u64 = 1_000_000;
 
 /// What a restore holds from before it stages a backup until the staged copy
 /// is installed ([`Database::lock_restore_target`]): the target directory's
@@ -1004,14 +1009,7 @@ impl Database {
                 Box::new(|| vstree = Some(fsutil::read_bincode(&dir.join(VSTREE_FILE)))),
             ),
         ];
-        let largest = parts.iter().map(|&(size, _)| size).max().unwrap_or(0);
-        if parts.iter().map(|&(size, _)| size).sum::<u64>() - largest >= side_by_side_from {
-            threads.run(parts.into());
-        } else {
-            for (_, part) in parts {
-                part();
-            }
-        }
+        threads.run_if_long(parts.into(), side_by_side_from);
         // Of several unreadable members the first in this order is reported,
         // whichever failed first.
         const RUN: &str = "every part has run";
@@ -1304,7 +1302,10 @@ impl Database {
         reconcile_legacy_shadow(dir, &mut ds)?;
         let mut db = match options.disk_query_mode {
             DiskQueryMode::Stream => Database::load_disk_stream(dir, ds, options),
-            DiskQueryMode::Materialize => Database::load_disk_materialize(dir, ds),
+            DiskQueryMode::Materialize => {
+                let threads = LoadThreads::of_process();
+                Database::load_disk_materialize(dir, ds, threads, MATERIALIZE_SIDE_BY_SIDE_FROM)
+            }
         }?;
         db.dir_lock = Some(lock);
         Ok(db)
@@ -1341,14 +1342,59 @@ impl Database {
         Ok(db)
     }
 
-    /// The Materialize-mode half of [`load_disk_with`](Self::load_disk_with).
-    fn load_disk_materialize(dir: &Path, mut ds: DiskStore) -> Result<Database> {
-        // `DiskStore::dictionary` keeps every id as stored (a freed id is a
-        // free hole, a term stored twice is refused), so the working set's
-        // ids are the store's and `vstree.kv` (built over them) lines up.
-        let (dict, store) = ds.to_memory()?;
+    /// The Materialize-mode half of [`load_disk_with`](Self::load_disk_with):
+    /// the dictionary, the default graph and the named graphs are read side by
+    /// side on `threads` if they are large enough: if all but the longest take
+    /// `side_by_side_from` steps together.
+    pub(super) fn load_disk_materialize(
+        dir: &Path,
+        mut ds: DiskStore,
+        threads: &LoadThreads,
+        side_by_side_from: u64,
+    ) -> Result<Database> {
+        // How long a part takes, in the time a triple takes: a term, which is
+        // read, copied and hashed on its own, takes up to twice as long. The
+        // counts are those of the file's header, whatever they are: they only
+        // decide which thread does what.
+        let steps = |count: u64| count.min(1 << 40);
+        let terms = [ds.entity_num(), ds.literal_num(), ds.predicate_num()];
+        let terms: u64 = terms.iter().map(|&n| steps(n as u64)).sum();
+        let (terms, triples) = (2 * terms, steps(ds.triple_count()));
+        let quads = steps(ds.quad_count());
+        // Side by side, each part reads the file through a cache of its own; a
+        // file that cannot be opened once more is read by this thread alone.
+        let reader = || ds.second_reader(&dir.join(KV_FILE));
+        let readers = if worth_sharing(&[terms, triples, quads], side_by_side_from) {
+            reader().zip(reader())
+        } else {
+            None
+        };
+        let (for_terms, for_quads) = readers.as_ref().map_or((&ds, &ds), |(t, q)| (t, q));
+        let from = readers.as_ref().map_or(u64::MAX, |_| side_by_side_from);
+        let (mut dict, mut store, mut named) = (None, None, None);
+        let parts: [Part; 3] = [
+            // `DiskStore::dictionary` keeps every id as stored (a freed id is a
+            // free hole, a term stored twice is refused), so the working set's
+            // ids are the store's and `vstree.kv` (built over them) lines up.
+            (terms, Box::new(|| dict = Some(for_terms.dictionary()))),
+            (
+                triples,
+                Box::new(|| store = Some(ds.default_graph_to_memory())),
+            ),
+            (
+                quads,
+                Box::new(|| named = Some(for_quads.named_to_memory())),
+            ),
+        ];
+        threads.run_if_long(parts.into(), from);
+        drop(readers);
+        // Of several unreadable parts the first in this order is reported,
+        // whichever failed first.
+        const RUN: &str = "every part has run";
+        let dict = dict.expect(RUN)?;
+        let store = store.expect(RUN)?;
+        let named = named.expect(RUN)?;
         let aligned = dictionary_aligned(&dict, &ds);
-        let named = ds.named_to_memory()?;
         let name = disk_db_name(dir);
         // Out-of-core VS-tree: open the persisted paged node file, unless an
         // update since it was built made it stale (or it is missing) — then
@@ -1621,7 +1667,8 @@ impl Database {
         let rocks =
             RocksStore::open_with(&rocks_dir, &crate::backend::rocks::RocksTuning::default())?;
         let (dict, named, name) = if rocks.get_meta(rocks_layout::LAYOUT_KEY)?.is_some() {
-            let dict = rocks_layout::dictionary_from_terms(rocks.load_terms()?)?;
+            let terms = rocks.terms_as(|key| Arc::from(key))?;
+            let dict = rocks_layout::dictionary_from_terms(terms)?;
             let named = rocks_layout::named_from_quads(rocks.quads()?);
             let name = match rocks.get_meta(rocks_layout::NAME_KEY)? {
                 Some(n) => String::from_utf8_lossy(&n).into_owned(),
@@ -3029,6 +3076,7 @@ pub(crate) mod restore_probe {
 mod rocks_layout {
     use std::collections::{BTreeMap, HashSet};
     use std::path::Path;
+    use std::sync::Arc;
 
     use super::{fsutil, Meta, DICT_FILE, LEGACY_SUFFIX, META_FILE, NAMED_FILE};
     use crate::backend::rocks::{RocksStore, TermSpace};
@@ -3139,7 +3187,7 @@ mod rocks_layout {
     }
 
     /// Rebuild the in-memory dictionary from the `dict` CF, keeping every id
-    /// exactly as stored ([`Dictionary::from_slots`]). Gaps (ids freed by
+    /// exactly as stored ([`Dictionary::from_shared`]). Gaps (ids freed by
     /// reclamation, or interned but never used by a persisted triple) become
     /// free ids; a term stored under two ids is refused.
     ///
@@ -3150,10 +3198,10 @@ mod rocks_layout {
     /// ~100 GB and abort the process (review db#18); it now fails the open
     /// as a corrupt dictionary.
     pub(super) fn dictionary_from_terms(
-        terms: Vec<(TermSpace, u32, String)>,
+        terms: Vec<(TermSpace, u32, Arc<str>)>,
     ) -> Result<Dictionary> {
         use crate::dict::{ENTITY_ID_LIMIT, LITERAL_INDEX_LIMIT, PREDICATE_ID_LIMIT};
-        let mut slots: [Vec<Option<String>>; 3] = Default::default();
+        let mut slots: [Vec<Option<Arc<str>>>; 3] = Default::default();
         for (space, id, key) in terms {
             let (i, first, limit) = match space {
                 TermSpace::Entity => (0, 0, ENTITY_ID_LIMIT),
@@ -3190,7 +3238,7 @@ mod rocks_layout {
             v.push(Some(key));
         }
         let [ent, lit, pred] = slots;
-        Dictionary::from_slots(ent, lit, pred)
+        Dictionary::from_shared(ent, lit, pred)
             .map_err(|e| GStoreError::Database(format!("corrupt RocksDB dictionary: {e}")))
     }
 

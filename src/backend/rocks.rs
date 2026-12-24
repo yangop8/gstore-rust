@@ -2162,6 +2162,11 @@ impl RocksStore {
 
     /// Every stored dictionary term as `(space, id, key)`, in `(space, id)` order.
     pub fn load_terms(&self) -> Result<Vec<(TermSpace, u32, String)>> {
+        self.terms_as(str::to_string)
+    }
+
+    /// [`load_terms`](Self::load_terms), each key in the form `make` gives it.
+    pub(crate) fn terms_as<S>(&self, make: impl Fn(&str) -> S) -> Result<Vec<(TermSpace, u32, S)>> {
         let mut out = Vec::new();
         self.try_scan(CF_DICT, &[], |k, v| {
             let space = (k.len() == TAG1_LEN)
@@ -2170,7 +2175,7 @@ impl RocksStore {
                 .ok_or_else(|| "corrupt rocksdb dictionary key".to_string())?;
             let key = std::str::from_utf8(v)
                 .map_err(|_| "non-UTF-8 rocksdb dictionary term".to_string())?;
-            out.push((space, de(&k[1..5]), key.to_string()));
+            out.push((space, de(&k[1..5]), make(key)));
             Ok(true)
         })
         .map_err(|e| e.into_error("dictionary"))?;

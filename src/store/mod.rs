@@ -1326,27 +1326,30 @@ fn group_sorted(pairs: impl Iterator<Item = (u32, (u32, u32))> + Clone) -> AdjMa
     runs.into_iter().collect()
 }
 
-/// The number of predicate ids up to the largest in `triples`, if it is small
-/// beside the number of triples: then [`deal_by_predicate`] is faster than a
-/// sort. With a predicate for every few triples it is not, and its counters
+/// How many of `triples` each predicate has, by id up to the largest, if the ids
+/// are few beside the triples: then [`deal_by_predicate`] is faster than a
+/// sort. With a predicate for every few triples it is not, and the counters
 /// would take more room than the triples of a small store with a few large
 /// predicate ids (a named graph of a large database).
-fn few_predicates(triples: &[IdTriple]) -> Option<usize> {
+fn few_predicates(triples: &[IdTriple]) -> Option<Vec<usize>> {
     const TRIPLES_PER_ID: usize = 16;
     let most = triples.len() / TRIPLES_PER_ID;
     let ids = triples.iter().map(|t| t.pred as usize + 1).max()?;
-    (ids <= most).then_some(ids)
+    if ids > most {
+        return None;
+    }
+    let mut counts = vec![0; ids];
+    for t in triples {
+        counts[t.pred as usize] += 1;
+    }
+    Some(counts)
 }
 
 /// The predicate map of a store from its subject map: `(sub, obj)` pairs per
 /// predicate, exactly sized lists. The subject map lists its triples in
 /// `(sub, pred, obj)` order, so each predicate gets its pairs in their order.
-/// Every predicate id is below `preds`.
-fn deal_by_predicate(s2po: &AdjMap<EntityLiteralId>, preds: usize) -> AdjMap<PredId> {
-    let mut counts = vec![0usize; preds];
-    for &(pred, _) in s2po.values().flatten() {
-        counts[pred as usize] += 1;
-    }
+/// `counts` says how many each has ([`few_predicates`]).
+fn deal_by_predicate(s2po: &AdjMap<EntityLiteralId>, counts: Vec<usize>) -> AdjMap<PredId> {
     let mut lists: Vec<Vec<(u32, u32)>> = counts.into_iter().map(Vec::with_capacity).collect();
     for (&sub, po) in s2po {
         for &(pred, obj) in po {
@@ -1719,18 +1722,26 @@ impl StoreData {
     /// are freed first, so that the finished maps do not stand beside them.
     fn bulk_load_into_empty(&mut self, mut triples: Vec<IdTriple>) {
         count_bulk_load_sorted(triples.len() as u64);
-        triples.sort_unstable_by_key(spo_key);
-        triples.dedup();
+        // Another store's scan has them in order, each once.
+        if !triples.is_sorted_by(|a, b| spo_key(a) < spo_key(b)) {
+            triples.sort_unstable_by_key(spo_key);
+            triples.dedup();
+        }
         self.triple_count = triples.len() as u64;
         self.s2po = group_sorted(triples.iter().map(|t| (t.sub, (t.pred, t.obj))));
         sort_spo_by_object(&mut triples);
         self.o2ps = group_sorted(triples.iter().map(|t| (t.obj, (t.pred, t.sub))));
         let pso_key = |t: &IdTriple| (t.pred, t.sub, t.obj);
         let in_order = triples.is_sorted_by_key(pso_key);
-        match few_predicates(&triples).filter(|_| !in_order) {
-            Some(preds) => {
+        let counts = if in_order {
+            None
+        } else {
+            few_predicates(&triples)
+        };
+        match counts {
+            Some(counts) => {
                 drop(triples);
-                self.p2so = deal_by_predicate(&self.s2po, preds);
+                self.p2so = deal_by_predicate(&self.s2po, counts);
             }
             None => {
                 if !in_order {
@@ -2698,12 +2709,17 @@ mod tests {
     fn predicate_counters_are_few_beside_the_triples() {
         let ids = |n: u32, id: fn(u32) -> u32| -> Option<usize> {
             let triples: Vec<IdTriple> = (0..n).map(|i| IdTriple::new(i, id(i), i)).collect();
-            few_predicates(&triples)
+            let counts = few_predicates(&triples)?;
+            for (p, &count) in (0..).zip(&counts) {
+                assert_eq!(count, (0..n).filter(|&i| id(i) == p).count(), "{p}");
+            }
+            Some(counts.len())
         };
         assert_eq!(ids(0, |_| 0), None);
         assert_eq!(ids(15, |_| 0), None);
         assert_eq!(ids(16, |_| 0), Some(1));
         assert_eq!(ids(1600, |i| i % 100), Some(100));
+        assert_eq!(ids(1605, |i| 9 + i % 7 * (i % 13)), Some(82));
         assert_eq!(ids(1600, |i| i % 101), None);
         assert_eq!(ids(1600, |i| i), None);
         assert_eq!(ids(5000, |_| 1_999_999_999), None);

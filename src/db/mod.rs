@@ -64,6 +64,8 @@ pub use admin::{SchemaEdge, SchemaGraph, SchemaNode};
 pub use persist::StorageKind;
 
 #[cfg(test)]
+mod disk_open_tests;
+#[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
 mod layout_matrix_tests;

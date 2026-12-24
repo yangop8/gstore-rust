@@ -1,17 +1,18 @@
 //! The threads that load the independent parts of a database side by side.
 //!
-//! Opening a database reads files that do not depend on each other and can be
-//! decoded at the same time on several cores ([`LoadThreads::run`]). But a
-//! server opens databases while it answers queries on others, and may open
-//! several at once: the cores are shared by all opens of the process, so there
-//! is one limit for the process ([`MAX_LOADING`]) and not one for each open.
+//! Opening a database reads files, or parts of one file, that do not depend on
+//! each other and can be decoded at the same time on several cores
+//! ([`LoadThreads::run`]). But a server opens databases while it answers queries
+//! on others, and may open several at once: the cores are shared by all opens of
+//! the process, so there is one limit for the process ([`MAX_LOADING`]) and not
+//! one for each open.
 //!
 //! The limit is a limit on *additional* threads: a thread that opens a
 //! database and has parts to share out counts, but never waits. An open that
 //! finds the limit reached (or runs on a machine with one core) loads its parts
 //! one after the other on its own thread. The result is the same either way.
-//! An open without such parts (a small snapshot, another layout) does not come
-//! here and is not counted.
+//! An open without such parts (a small database, another layout) starts no
+//! thread and is not counted ([`LoadThreads::run_if_long`]).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -35,6 +36,14 @@ fn helpers(parts: &[Part<'_>]) -> usize {
     let total: u64 = parts.iter().map(|&(size, _)| size).sum();
     let longest = parts.iter().map(|&(size, _)| size).max().unwrap_or(0);
     (3 * (total - longest)).div_ceil(4 * longest.max(1)) as usize
+}
+
+/// Whether parts of these sizes are worth a thread: whether all but the longest
+/// are at least `from` long together. What takes a moment only is not: a new
+/// thread waits for a core where all are busy.
+pub(crate) fn worth_sharing(sizes: &[u64], from: u64) -> bool {
+    let longest = sizes.iter().max().unwrap_or(&0);
+    sizes.iter().sum::<u64>() - longest >= from
 }
 
 /// The threads that are loading, and how many there may be.
@@ -70,6 +79,20 @@ impl LoadThreads {
         LoadThreads {
             limit: OnceLock::from(limit),
             ..LoadThreads::unlimited_yet()
+        }
+    }
+
+    /// Run `parts`, each once: side by side ([`run`](Self::run)) if they are
+    /// [worth sharing](worth_sharing), else one after the other on the calling
+    /// thread, in their order.
+    pub(crate) fn run_if_long(&self, parts: Vec<Part<'_>>, side_by_side_from: u64) {
+        let sizes: Vec<u64> = parts.iter().map(|&(size, _)| size).collect();
+        if worth_sharing(&sizes, side_by_side_from) {
+            self.run(parts);
+        } else {
+            for (_, part) in parts {
+                part();
+            }
         }
     }
 
@@ -213,6 +236,36 @@ mod tests {
         assert_eq!(started(&[0, 60, 61, 90]), 2);
         assert_eq!(started(&[9, 9, 9, 1]), 2);
         assert_eq!(started(&[9, 9, 9, 9]), 3);
+    }
+
+    #[test]
+    fn short_parts_run_in_order_on_the_calling_thread() {
+        let run = |sizes: [u64; 3], from: u64| {
+            let threads = LoadThreads::new(4);
+            let order = Mutex::new(Vec::new());
+            let parts = sizes.iter().enumerate().map(|(n, &size)| -> Part {
+                let (order, threads) = (&order, &threads);
+                let run = move || {
+                    order.lock().unwrap().push((n, on_load_thread()));
+                    // Only an open that shares its parts out is counted.
+                    assert_eq!(count(&threads.loading) > 0, sizes == [4, 50, 6]);
+                };
+                (size, Box::new(run))
+            });
+            threads.run_if_long(parts.collect(), from);
+            assert_eq!(count(&threads.loading), 0);
+            (order.into_inner().unwrap(), count(&threads.started))
+        };
+        let in_order: Vec<_> = (0..3).map(|n| (n, false)).collect();
+        // The longest part does not count: it stays on the calling thread.
+        for sizes in [[3, 50, 6], [50, 0, 9], [0, 9, 9], [0, 0, 0]] {
+            assert_eq!(run(sizes, 10), (in_order.clone(), 0), "{sizes:?}");
+        }
+        let (mut order, started) = run([4, 50, 6], 10);
+        order.sort_unstable();
+        assert_eq!(order.iter().map(|&(n, _)| n).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!((order[1].1, started), (false, 1));
+        LoadThreads::new(4).run_if_long(Vec::new(), 1);
     }
 
     #[test]
