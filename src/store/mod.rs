@@ -26,6 +26,7 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 mod backend;
+pub(crate) mod group_counts;
 pub(crate) mod list_account;
 pub mod overlay;
 pub mod read_scope;

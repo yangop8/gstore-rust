@@ -308,6 +308,9 @@ pub struct EvalStats {
     /// `OFFSET + LIMIT` without a heap: [`heap_topk`](Self::heap_topk) does
     /// not count them.)
     pub index_groups: u64,
+    /// The group sizes for which those computed `HAVING` and the SELECT
+    /// expressions: once per size, whatever the number of groups.
+    pub group_sizes: u64,
     /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
     /// not change a count.
     pub skipped_optionals: u64,

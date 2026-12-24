@@ -252,12 +252,27 @@ pub(super) fn order_by_keys<R: Copy>(
     k: usize,
     descending: &[bool],
     stop: &dyn Fn() -> bool,
-    mut keys: impl FnMut(usize, &[R]) -> Option<RowKeys>,
+    keys: impl FnMut(usize, &[R]) -> Option<RowKeys>,
 ) -> Option<Vec<Range<usize>>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     if k > 0 && rows.len() > 1 {
         runs.push(0..rows.len());
     }
+    order_runs_by_keys(rows, k, runs, descending, stop, keys)
+}
+
+/// [`order_by_keys`] for rows that are in the order of earlier keys already:
+/// `runs` are the ones that tie on those (two or more rows each, one run
+/// after the other, all beginning before `k`), and only they are put in
+/// order.
+pub(super) fn order_runs_by_keys<R: Copy>(
+    rows: &mut [R],
+    k: usize,
+    mut runs: Vec<Range<usize>>,
+    descending: &[bool],
+    stop: &dyn Fn() -> bool,
+    mut keys: impl FnMut(usize, &[R]) -> Option<RowKeys>,
+) -> Option<Vec<Range<usize>>> {
     let mut tied: Vec<R> = Vec::new();
     let mut entries: Vec<Entry> = Vec::new();
     for (level, &descending) in descending.iter().enumerate() {

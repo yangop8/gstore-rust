@@ -249,6 +249,105 @@ fn long_lists_are_not_gathered_for_a_count() {
     }
 }
 
+/// The sizes come first: `HAVING` and the SELECT expressions are computed
+/// for the sizes that can be shown, not for every one, when the groups are
+/// ordered by their size, and once per size otherwise; and the rows are the
+/// same wherever the cut falls.
+#[test]
+fn only_the_sizes_that_can_be_shown_are_computed() {
+    // 120 sizes with two objects each.
+    let (dict, store) = data(401, 240, |i| 1 + i / 2);
+    let query = |having: &str, order: &str| {
+        format!(
+            "SELECT ?o (COUNT(*) AS ?n) (?n AS ?m) (?m * 2 AS ?t) WHERE {{ ?s :p ?o }} \
+             GROUP BY ?o {having} ORDER BY {order}"
+        )
+    };
+    for (having, order, sizes) in [
+        ("", "DESC(?n) ?o LIMIT 6", 3),
+        ("", "DESC(?n) ?o LIMIT 7", 4),
+        ("", "?n LIMIT 5 OFFSET 4", 5),
+        ("", "DESC(?m) DESC(?n) (STR(?o)) LIMIT 1", 1),
+        ("", "DESC(COUNT(?s)) LIMIT 0", 0),
+        ("HAVING (COUNT(*) < 100)", "DESC(?n) LIMIT 2", 22),
+        ("HAVING (COUNT(*) > 200)", "DESC(?n) LIMIT 2", 120),
+        ("", "DESC(?n) ?o", 120),
+        // Not the size itself, or not at first.
+        ("", "DESC(?t) ?o LIMIT 6", 120),
+        ("", "?o ?n LIMIT 6", 120),
+        ("", "(?n > 50) ?n ?o LIMIT 9", 120),
+    ] {
+        let q = query(having, order);
+        let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+        assert_eq!((stats.index_groups, stats.group_sizes), (1, sizes), "{q}");
+        assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+    }
+}
+
+/// The groups of the chosen sizes: when they are one run, they stay where they
+/// were counted, and groups that are not the ones summed up are noticed — also
+/// if there are more of a size than there is room for.
+#[test]
+fn counted_groups_are_taken_as_they_were_summed_up() {
+    let (dict, store) = data(401, 40, |i| 1 + i % 4);
+    let ev = Evaluator::new(&dict, &store);
+    let p = dict.predicate_id("<http://ex/p>").unwrap();
+    let chosen = |order: &str| {
+        let q = format!(
+            "{PREFIX}SELECT ?o (COUNT(*) AS ?n) WHERE {{ ?s :p ?o }} GROUP BY ?o \
+             HAVING (COUNT(*) > 1) ORDER BY {order}"
+        );
+        let Ok(Query::Select(q)) = parse(&q) else {
+            panic!("a SELECT");
+        };
+        let layout = VarLayout::build(&q.pattern);
+        let plan = ev.lone_pattern(&q.pattern, &layout).unwrap();
+        let gq = ev.group_query(&q, &q.pattern, plan, &layout).unwrap();
+        let counts = GroupCounts::of(&ev.count_objects(p, 1 << 20), true, &|| false).unwrap();
+        let chosen = ev.chosen_sizes(&gq, &counts, usize::MAX).unwrap();
+        (counts, chosen)
+    };
+    let all = ev.count_objects(p, 1 << 20);
+    let of_size = |g: &Group| (2..=4).contains(&g.n);
+    let picked = all.iter().filter(|g| of_size(g)).count();
+    assert_eq!(picked, 30);
+    // (key, whether the groups stay in place, the runs)
+    let one: Vec<_> = std::iter::once(0..30).collect();
+    for (order, stay, runs) in [
+        ("?o", true, one),
+        ("?n", false, vec![0..10, 10..20, 20..30]),
+    ] {
+        let (counts, chosen) = chosen(order);
+        assert_eq!(chosen.runs.len(), runs.len());
+        let taken = |all: Vec<Group>| {
+            let at = all.as_ptr();
+            let groups = ev.groups_of(all, &counts, &chosen, &runs)?;
+            Some((at == groups.as_ptr(), groups))
+        };
+        let (stayed, groups) = taken(all.clone()).unwrap();
+        assert_eq!((stayed, groups.len()), (stay, 30), "{order}");
+        for g in &groups {
+            let size = counts.classes()[chosen.classes[g.n as usize]].size;
+            assert!(all.contains(&Group { n: size, ..*g }), "{order}");
+        }
+        // One is missing; or its count is, in part: a group more of a size
+        // chosen, and one less of another.
+        let at = all.iter().position(|g| g.n == 4).unwrap();
+        let mut less = all.clone();
+        less.remove(at);
+        assert!(taken(less).is_none(), "{order}");
+        for n in [1, 5] {
+            let mut other = all.clone();
+            other[at].n = n;
+            assert!(taken(other).is_none(), "{order}: {n}");
+        }
+        let mut other = all.clone();
+        other[at].n = 3;
+        // (In one run they are as many as before.)
+        assert_eq!(taken(other).is_none(), !stay, "{order}");
+    }
+}
+
 /// Without the bounded cut every group is ordered, and the rows are the same.
 #[test]
 fn the_cut_is_optional() {
@@ -443,8 +542,13 @@ fn the_passes_stop_when_cancelled() {
         .unwrap();
     let mut groups = ev.count_objects(p, 1 << 20);
     assert_eq!(groups.len(), 3000);
-    let sizes = ev.size_rows(&gq, &mut groups);
-    assert_eq!((groups.len(), sizes.len()), (3000, 3));
+    let counts = GroupCounts::of(&groups, true, &|| false).unwrap();
+    let chosen = ev.chosen_sizes(&gq, &counts, usize::MAX).unwrap();
+    assert_eq!(chosen.classes, [2, 1, 0], "ascending");
+    let runs: Vec<_> = (0..3).map(|i| i * 1000..(i + 1) * 1000).collect();
+    let of_sizes = |groups: &[Group], runs| ev.groups_of(groups.to_vec(), &counts, &chosen, runs);
+    let picked = of_sizes(&groups, &runs).unwrap();
+    assert_eq!(picked.len(), 3000);
 
     cancel.store(true, AtomicOrdering::SeqCst);
     assert!(ev.count_objects(p, 1 << 20).is_empty());
@@ -455,17 +559,17 @@ fn the_passes_stop_when_cancelled() {
     ] {
         gq.grouped_by = grouped_by;
         assert!(ev.index_groups(&gq).unwrap().0.is_empty());
+        assert!(ev.chosen_groups(&gq, usize::MAX).is_none());
     }
+    assert!(ev.chosen_sizes(&gq, &counts, usize::MAX).is_none());
+    let one_run: Vec<_> = std::iter::once(0..3000).collect();
+    assert!(of_sizes(&groups, &runs).is_none());
+    assert!(of_sizes(&groups, &one_run).is_none());
     let key = Expr::Var("n".into());
-    assert!(ev.size_keys(&gq, &key, &groups, &sizes).is_none());
+    assert!(ev.size_keys(&gq, &key, &picked, &chosen.rows).is_none());
     assert!(ev.term_keys(&gq, &groups).is_none());
     assert!(ev.of_term_keys(&gq, &key, &groups).is_none());
-    let all: Vec<_> = std::iter::once(0..groups.len()).collect();
-    assert!(ev.find_first_subjects(p, &mut groups, &all).is_none());
-    assert!(ev
-        .order_groups(&gq, &mut groups, true, &sizes, usize::MAX)
-        .is_none());
-    assert!(ev.size_rows(&gq, &mut groups).is_empty());
+    assert!(ev.find_first_subjects(p, &mut groups, &one_run).is_none());
     let r = ev.index_group_rows(select, &select.pattern, &layout);
     assert!(matches!(r, Err(GStoreError::Cancelled)));
 }
