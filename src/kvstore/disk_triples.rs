@@ -285,7 +285,7 @@ impl TripleSource for DiskSource<'_> {
         f: &mut PairVisitor<'_>,
     ) -> ControlFlow<()> {
         let pairs = self.count_so_by_p(pred);
-        let list = KeptLists::new(PAIR_READ_COST).pair_list(pred, pairs);
+        let list = KeptLists::new(PAIR_READ_COST).pair_list(0, pred, pairs);
         let mut walk = ListAccounts::default().walk(0, &list, reader.after);
         match walk_pairs(self.store, pred, &mut walk, reader, f) {
             WalkEnd::Stopped => ControlFlow::Break(()),
@@ -1419,26 +1419,6 @@ impl DiskTriples {
         })
     }
 
-    /// The list `so_by_p` gives, lent as [`with_so_by_p`] says; `listed` gives
-    /// the committed one.
-    ///
-    /// [`with_so_by_p`]: TripleSource::with_so_by_p
-    fn lend_pairs(
-        &self,
-        pred: PredId,
-        listed: impl FnOnce() -> Listed<(u32, u32)>,
-        f: &mut PairListVisitor<'_>,
-    ) {
-        if !self.readable() {
-            return f(&[]);
-        }
-        let base = DiskSource::new(&self.store);
-        match self.overlay_of(pred) {
-            Some(overlay) => OverlayView::new(&base, overlay).with_so_by_p(pred, f),
-            None => f(listed().as_slice()),
-        }
-    }
-
     /// The pairs of `pred` in the committed store for a reader that may stop
     /// early. The list, where [`KeptLists`] has it. Else a walk from subject
     /// to subject, as far as the predicate's
@@ -1454,7 +1434,8 @@ impl DiskTriples {
         if let Some(hit) = self.lists.at_hand(epoch, ListKey::SoByP(pred)) {
             return visit_pairs(hit.iter().copied(), f);
         }
-        let list = self.lists.pair_list(pred, self.store.pred_num(pred) as u64);
+        let pairs = self.store.pred_num(pred) as u64;
+        let list = self.lists.pair_list(epoch, pred, pairs);
         let mut walk = self.lists.walk(epoch, &list, reader.after);
         let last = match walk_pairs(&self.store, pred, &mut walk, reader, f) {
             WalkEnd::Cut(last) => last,
@@ -1707,13 +1688,16 @@ impl TripleSource for DiskTriples {
     /// predicate (the lists of the others are the committed store's, which are
     /// the ones kept). A broken store lends an empty one after reporting.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
-        self.lend_pairs(pred, || self.listed_so_by_p(pred), f)
-    }
-    /// The same, but the lists in memory make room for this one once only.
-    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
-        let read = || DiskSource::new(&self.store).so_by_p(pred);
-        let listed = || self.lists.pairs_for_lookups(self.epoch(), pred, read);
-        self.lend_pairs(pred, listed, f)
+        if !self.readable() {
+            return f(&[]);
+        }
+        match self.overlay_of(pred) {
+            Some(overlay) => {
+                let base = DiskSource::new(&self.store);
+                OverlayView::new(&base, overlay).with_so_by_p(pred, f)
+            }
+            None => f(self.listed_so_by_p(pred).as_slice()),
+        }
     }
     /// A list that is kept, if no transaction may have changed it. Neither its
     /// price nor its place is touched by asking for one that is not there.
@@ -2046,7 +2030,7 @@ mod tests {
             .map(|&(s, p, o)| IdTriple::new(s, p, o))
             .collect();
         dt.insert_many(all).unwrap();
-        let list = dt.lists.pair_list(1, 3000);
+        let list = dt.lists.pair_list(dt.epoch(), 1, 3000);
         assert_eq!(dt.count_so_by_p(1), 3000);
         let reader = EarlyReader {
             after: 1,
@@ -2129,7 +2113,7 @@ mod tests {
         let mut dt = seeded(&p, 4);
         let pairs = (0..4000u32).map(|i| IdTriple::new(i, 1, i % 9));
         dt.insert_many(pairs).unwrap();
-        let list = dt.lists.pair_list(1, 4000);
+        let list = dt.lists.pair_list(dt.epoch(), 1, 4000);
         let reader = EarlyReader {
             after: 1,
             cancelled: &|| false,
@@ -2365,10 +2349,14 @@ mod tests {
         assert_eq!(cost(&dt), Some(0));
         // A longer one drops it: that it is asked for again says little now.
         let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
-        let long = || vec![(0, 0); longest];
-        dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        for _ in 0..2 {
+            let long = || vec![(0, 0); longest];
+            dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        }
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
-        dt.with_so_by_p(1, &mut |_| ());
+        for _ in 0..5 {
+            dt.with_so_by_p(1, &mut |_| ());
+        }
         assert_eq!(cost(&dt), Some(0));
         // After a write nobody has asked for anything.
         assert!(dt.insert_triple(IdTriple::new(3, 0, 1)).unwrap());
@@ -2428,8 +2416,11 @@ mod tests {
         dt.with_so_by_p(2, &mut |_| ());
         assert!(lent(&dt, 1).is_some());
         let rest = (LIST_CACHE_BYTES - 2 * LIST_ENTRY_OVERHEAD) / 8 - n as usize;
-        let long = || vec![(0, 0); rest];
-        dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        for _ in 0..2 {
+            assert!(lent(&dt, 1).is_some());
+            let long = || vec![(0, 0); rest];
+            dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        }
         assert_eq!((lent(&dt, 1).is_some(), lent(&dt, 2)), (true, None));
 
         dt.begin().unwrap();
@@ -2442,12 +2433,12 @@ mod tests {
         assert_eq!(lent(&dt, 1), None);
     }
 
-    /// A list read in place of lookups is kept where there is room, and else
-    /// makes the others go once, when it is asked for again: a reader that
-    /// takes turns with others leaves them theirs from then on.
+    /// A list is let in where there is room, or in the place of others that
+    /// nobody has asked for since it was last read, whatever it is read for;
+    /// one that is not costs the lists in use nothing, and its price stays.
     #[test]
-    fn a_list_read_for_lookups_drops_others_once() {
-        let p = tmp("for_lookups");
+    fn a_list_without_a_place_drops_no_other() {
+        let p = tmp("no_place");
         let _files = Files(p.clone());
         let mut dt = seeded(&p, 4);
         for i in 0..LIST_CACHE_MIN_LEN as u32 {
@@ -2455,36 +2446,39 @@ mod tests {
                 dt.insert_triple(IdTriple::new(i, pred, 2)).unwrap();
             }
         }
-        let price = |pred| dt.pair_list_cost(pred).unwrap() / dt.count_so_by_p(pred);
-        // A step: it asks for the price, and takes the list.
+        // A step of a query, and a reader that has no other way.
         let step = |pred| {
-            let cost = price(pred);
+            let cost = dt.pair_list_cost(pred).unwrap() / dt.count_so_by_p(pred);
             let mut pairs = 0;
             dt.with_so_by_p_for_lookups(pred, &mut |l| pairs = l.len());
             assert_eq!(pairs as u64, dt.count_so_by_p(pred));
             cost
         };
-        // Everything another reader wants, but for `free` bytes.
-        let fill = |free: usize| {
-            let long = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD - free) / 8;
-            let long = || vec![(0, 0); long];
-            dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        let read = |pred| dt.with_so_by_p(pred, &mut |_| ());
+        let held = |pred| dt.lists.holds(dt.epoch(), ListKey::SoByP(pred));
+        // Everything another reader wants, but for 8 bytes.
+        let other = || {
+            let long = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8 - 1;
+            dt.lists
+                .list(dt.epoch(), ListKey::SoByP(9), || vec![(0, 0); long]);
         };
         assert_eq!((step(1), step(1)), (PAIR_READ_COST, 0), "there is room");
-        fill(8);
-        let other = || dt.lists.holds(dt.epoch(), ListKey::SoByP(9));
-        assert_eq!(step(2), PAIR_READ_COST);
-        assert!(other(), "a list wanted for the first time drops none");
-        assert_eq!((step(2), other()), (PAIR_READ_AGAIN_COST, false));
-        assert_eq!(step(2), 0);
-        fill(8);
-        for pred in [1, 2, 1, 2] {
-            assert_eq!((step(pred), other()), (PAIR_READ_COST, true));
+        read(1);
+        other();
+        assert!(held(1) && !held(9));
+        other();
+        assert!(!held(1) && held(9), "nobody has asked for 1 since");
+        for _ in 0..5 {
+            assert_eq!(step(2), PAIR_READ_COST);
+            read(1);
+            other();
+            assert!(!held(1) && !held(2) && held(9), "in use all the time");
         }
-        // A reader that has no other way gets its place each time.
-        dt.with_so_by_p(1, &mut |_| ());
-        assert_eq!((step(1), other()), (0, false));
-        assert_eq!((step(2), step(2)), (PAIR_READ_COST, 0), "room again");
+        read(1);
+        assert_eq!((held(1), held(9)), (false, true));
+        assert_eq!(step(1), PAIR_READ_COST);
+        assert_eq!((step(1), held(9)), (0, false));
+        assert_eq!((step(2), step(2)), (PAIR_READ_AGAIN_COST, 0), "room again");
     }
 
     /// The triples by object: the tree is searched for the first one and for

@@ -2880,13 +2880,6 @@ impl TripleSource for RocksStore {
         f(self.listed_so_by_p(pred).as_slice())
     }
 
-    /// The same, but the lists in memory make room for this one once only.
-    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
-        let read = || self.read_so_by_p(pred);
-        let list = self.lists.pairs_for_lookups(self.epoch(), pred, read);
-        f(list.as_slice())
-    }
-
     /// A list that is kept.
     fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
         let list = self.lists.at_hand(self.epoch(), ListKey::SoByP(pred));
@@ -3291,7 +3284,7 @@ impl RocksStore {
         scan: impl FnOnce(Seeks) -> (ControlFlow<()>, u64, bool),
     ) -> ControlFlow<()> {
         let epoch = self.epoch();
-        let list = self.lists.pair_list(pred, pairs);
+        let list = self.lists.pair_list(epoch, pred, pairs);
         let mut walk = self.lists.walk(epoch, &list, reader.after);
         let least = lazy_seeks(pairs);
         let budget = walk.budget / WALK_SEEK_COST;
@@ -5244,7 +5237,7 @@ mod tests {
         let (list, all) = (store.so_by_p(P), store.iter_all_by_pred());
         assert_eq!(list.len(), N as usize);
         let price = u64::from(N) * PAIR_READ_COST;
-        let pairs = store.lists.pair_list(P, u64::from(N));
+        let pairs = store.lists.pair_list(store.epoch(), P, u64::from(N));
         assert!(!pairs.kept);
         let budget = |store: &RocksStore| store.lists.walk(store.epoch(), &pairs, 1).budget;
         // The pairs of an early scan stopped at the `stop`-th.

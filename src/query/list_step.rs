@@ -39,9 +39,8 @@
 //!
 //! The list is held for the time of the step, in place of any pairs of its
 //! own: nothing is collected from it, so what a step holds besides its rows is
-//! known before it reads. A store that caches lists is told that this one
-//! only saves look-ups ([`TripleSource::with_so_by_p_for_lookups`]): it is
-//! not to push out the lists of others again and again.
+//! known before it reads. A store that keeps lists decides whether this one is
+//! worth the place of others.
 //!
 //! What a look-up costs depends on the one before it. A subject next to the
 //! last one is found a few keys further on in the same page, while one far

@@ -105,8 +105,6 @@ impl Walk {
 struct Account {
     /// A reader that could look its subjects up asked for the price.
     asked: bool,
-    /// Another one did after that.
-    again: bool,
     /// The cache has held the list.
     was_kept: bool,
     /// What walks have cost, while the cache would keep the list.
@@ -157,16 +155,8 @@ impl ListAccounts {
     pub(crate) fn price(&mut self, epoch: u64, list: &PairList) -> u64 {
         let a = self.account(epoch, list.pred);
         let price = ListAccounts::now(a, list);
-        a.again = a.asked;
         a.asked = true;
         price
-    }
-
-    /// Whether the price of the list of `pred` was asked for more than once,
-    /// and the cache has not held it.
-    pub(crate) fn wanted_again(&mut self, epoch: u64, pred: PredId) -> bool {
-        let a = self.account(epoch, pred);
-        a.again && !a.was_kept
     }
 
     /// The walk that a reader of `list`, which the cache does not hold, may
@@ -286,14 +276,11 @@ mod tests {
         assert_eq!(a.price(1, &LIST), PRICE);
         // Asked for once: 8 a pair, for both. The walks have cost more.
         assert_eq!(a.walk(1, &LIST, 1).budget, 0);
-        assert!(!a.wanted_again(1, LIST.pred));
         assert_eq!(a.price(1, &LIST), 40_000);
-        assert!(a.wanted_again(1, LIST.pred));
         // Dropped after it was kept: the full price again, for both.
         a.read(1, LIST.pred, 0, true);
         assert_eq!(a.price(1, &LIST), PRICE);
         assert_eq!(a.price(1, &LIST), PRICE);
-        assert!(!a.wanted_again(1, LIST.pred));
         assert_eq!(a.walk(1, &LIST, 1).budget, PRICE);
         // A list that is not kept never gets cheaper; nor does one that
         // costs less than the lower price.

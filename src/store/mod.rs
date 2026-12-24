@@ -404,9 +404,9 @@ pub trait TripleSource {
     }
     /// [`with_so_by_p`](Self::with_so_by_p) for a reader that takes the list
     /// in place of lookups about as dear as
-    /// [`pair_list_cost`](Self::pair_list_cost): a store that caches lists
-    /// should not drop one others use for it time and again, which would cost
-    /// them more than this reader saves.
+    /// [`pair_list_cost`](Self::pair_list_cost), which a store that keeps
+    /// lists may treat in another way. (None in this crate does: whether a
+    /// list pushes out others does not depend on what it is read for.)
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.with_so_by_p(pred, f)
     }

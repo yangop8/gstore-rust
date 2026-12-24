@@ -134,17 +134,58 @@ pub struct KeptListCounts {
     pub bytes: usize,
 }
 
-/// Lists that share a budget: what was asked for least recently makes room
-/// for another.
+/// How many lists that are not here a [`Shelf`] remembers at most.
+const MOST_WANTED: usize = 4096;
+
+/// A list on a [`Shelf`].
+struct Held {
+    list: CachedList,
+    /// When it was last asked for: its place in [`Shelf::order`].
+    asked: u64,
+    /// How often it was asked for since it came.
+    uses: u32,
+}
+
+/// What a [`Shelf`] knows of a list that was asked for and is not here.
+#[derive(Clone, Copy)]
+struct Wanted {
+    /// When it was asked for: from then on `paid` counts.
+    since: u64,
+    /// What reading it has cost its readers since.
+    paid: u64,
+    /// It was here, and others pushed it out before it was asked for twice.
+    pushed: bool,
+}
+
+impl Wanted {
+    /// What its readers have to pay, the last read of it included, for a list
+    /// that costs `price` to be let in where others have to go.
+    fn needed(&self, price: u64) -> u64 {
+        price.saturating_mul(if self.pushed { 3 } else { 1 })
+    }
+}
+
+/// Lists that share a budget, let in *by use*. While there is room every list
+/// is. After that one is let in only in the place of lists that nobody has
+/// asked for since it was itself last asked for, and else read, used and
+/// dropped: that several queries in turn, whose lists do not fit in together,
+/// push out each other's, and read all of them each time, is what a cache that
+/// lets in every list does. So the ones that came first stay for as long as
+/// they are used, and what is used no more makes room for a list the second
+/// time that one is asked for.
+///
+/// Two lists of which each is asked for twice in a row could still push each
+/// other out all the time. A list that this happens to has to be asked for two
+/// times more before it comes back.
 struct Shelf {
     budget: usize,
     bytes: usize,
-    /// Counts the times a list was asked for, or added.
-    asked: u64,
+    /// Counts the times a list was asked for.
+    clock: u64,
     /// The keys by when that last was; the first is the next to go.
     order: BTreeMap<u64, ListKey>,
-    /// The lists, with their places in `order`.
-    lists: HashMap<ListKey, (CachedList, u64)>,
+    lists: HashMap<ListKey, Held>,
+    wanted: HashMap<ListKey, Wanted>,
 }
 
 impl Shelf {
@@ -152,43 +193,118 @@ impl Shelf {
         Shelf {
             budget,
             bytes: 0,
-            asked: 0,
+            clock: 0,
             order: BTreeMap::new(),
             lists: HashMap::new(),
+            wanted: HashMap::new(),
         }
     }
 
     fn get(&mut self, key: ListKey) -> Option<CachedList> {
-        let (list, place) = self.lists.get_mut(&key)?;
-        // (The list asked for last has its place already.)
-        if *place != self.asked {
-            self.order.remove(place);
-            self.asked += 1;
-            *place = self.asked;
-            self.order.insert(*place, key);
-        }
-        Some(list.clone())
+        let held = self.lists.get_mut(&key)?;
+        self.order.remove(&held.asked);
+        self.clock += 1;
+        held.asked = self.clock;
+        held.uses = held.uses.saturating_add(1);
+        self.order.insert(self.clock, key);
+        Some(held.list.clone())
     }
 
-    /// `false`: it is here already, or longer than the budget.
-    fn put(&mut self, key: ListKey, list: CachedList) -> bool {
+    /// Whether `bytes` more fit in once the lists go that nobody has asked for
+    /// since the one of `key` was asked for (none, if it never was).
+    fn has_place(&self, key: ListKey, bytes: usize) -> bool {
+        if bytes > self.budget {
+            return false;
+        }
+        let mut lacking = (self.bytes + bytes).saturating_sub(self.budget);
+        let since = self.wanted.get(&key).map_or(0, |w| w.since);
+        for (&asked, old) in &self.order {
+            if lacking == 0 || asked >= since {
+                break;
+            }
+            lacking = lacking.saturating_sub(self.lists[old].list.bytes());
+        }
+        lacking == 0
+    }
+
+    /// Whether the list of `key`, of so many `bytes`, will be let in when it
+    /// is read now, which costs `price`.
+    fn lets_in(&self, key: ListKey, bytes: usize, price: u64) -> bool {
+        let fits = self.bytes + bytes <= self.budget;
+        let paid = |w: &Wanted| w.paid.saturating_add(price) >= w.needed(price);
+        fits || (self.wanted.get(&key).is_some_and(paid) && self.has_place(key, bytes))
+    }
+
+    /// `list`, which is not here, was read at a cost of `price`. Whether it
+    /// was let in.
+    fn put(&mut self, key: ListKey, list: CachedList, price: u64) -> bool {
         let bytes = list.bytes();
-        if bytes > self.budget || self.lists.contains_key(&key) {
+        if self.lists.contains_key(&key) {
+            // (Another reader has read it at the same time.)
+            return false;
+        }
+        if !self.lets_in(key, bytes, price) {
+            self.pay(key, bytes, price);
             return false;
         }
         while self.bytes + bytes > self.budget {
             let Some((_, old)) = self.order.pop_first() else {
                 break;
             };
-            if let Some((gone, _)) = self.lists.remove(&old) {
-                self.bytes -= gone.bytes();
+            self.push_out(old);
+        }
+        self.wanted.remove(&key);
+        self.clock += 1;
+        self.bytes += bytes;
+        self.order.insert(self.clock, key);
+        let held = Held {
+            list,
+            asked: self.clock,
+            uses: 0,
+        };
+        self.lists.insert(key, held);
+        true
+    }
+
+    /// The list of `key`, which costs `price` and has no place, was read all
+    /// the same. When its readers have paid enough, and lists that are in use
+    /// were in its way, they start again.
+    fn pay(&mut self, key: ListKey, bytes: usize, price: u64) {
+        if bytes > self.budget {
+            return;
+        }
+        self.clock += 1;
+        let wanted = self.wanted_mut(key);
+        wanted.paid = wanted.paid.saturating_add(price);
+        if wanted.paid >= wanted.needed(price) && !self.has_place(key, bytes) {
+            let clock = self.clock;
+            let wanted = self.wanted_mut(key);
+            (wanted.since, wanted.paid) = (clock, price);
+        }
+    }
+
+    /// What is known of the list of `key`; wanted from now on, if nothing is.
+    fn wanted_mut(&mut self, key: ListKey) -> &mut Wanted {
+        if self.wanted.len() >= MOST_WANTED && !self.wanted.contains_key(&key) {
+            let oldest = self.wanted.iter().min_by_key(|(_, w)| w.since);
+            if let Some(oldest) = oldest.map(|(&key, _)| key) {
+                self.wanted.remove(&oldest);
             }
         }
-        self.asked += 1;
-        self.bytes += bytes;
-        self.order.insert(self.asked, key);
-        self.lists.insert(key, (list, self.asked));
-        true
+        self.wanted.entry(key).or_insert(Wanted {
+            since: self.clock,
+            paid: 0,
+            pushed: false,
+        })
+    }
+
+    /// Drop the list of `key`, whose place is gone from the order.
+    fn push_out(&mut self, key: ListKey) {
+        if let Some(old) = self.lists.remove(&key) {
+            self.bytes -= old.list.bytes();
+            let wanted = self.wanted_mut(key);
+            (wanted.since, wanted.pushed) = (old.asked, old.uses < 2);
+        }
     }
 
     fn clear(&mut self) {
@@ -202,8 +318,8 @@ impl Shelf {
 /// their order do not change.
 ///
 /// Bounded by [`LIST_CACHE_BYTES`] for the lists and [`SET_CACHE_BYTES`] for
-/// the sets; what was asked for least recently goes first. (Not what is the
-/// cheapest to read again: once a set is kept, the dear lists it was made of
+/// the sets; which of them stay, says [`Shelf`]. (Not the ones that are the
+/// dearest to read again: once a set is kept, the dear lists it was made of
 /// are out of use, and would hold their places against the pair lists its
 /// query goes on to read.)
 struct ListCache {
@@ -249,25 +365,15 @@ impl ListCache {
         }
     }
 
-    /// Whether to [`put`](Self::put) the pair list of `pred`, `pairs` long,
-    /// which a reader took in place of lookups: where there is room for it, or
-    /// others have to make some once, when it is
-    /// [wanted again](ListAccounts::wanted_again). After that the ones that
-    /// are here stay. (Lists that do not fit in together and are wanted in
-    /// turns would push each other out each time, and none would ever be
-    /// here.)
-    fn has_place(&mut self, epoch: u64, pred: PredId, pairs: usize) -> bool {
-        self.lists.bytes + LIST_ENTRY_OVERHEAD + pairs * 8 <= self.lists.budget
-            || self.accounts.wanted_again(epoch, pred)
-    }
-
-    /// Keep `list`, if there is room for it.
+    /// Keep `list`, which was just read, if it is let in.
     fn put(&mut self, epoch: u64, key: ListKey, list: CachedList) -> bool {
         let first = match &list {
             CachedList::Pairs(pairs) => pairs.first().map_or(0, |x| x.0),
             CachedList::Ids(_) => 0,
         };
-        let kept = self.shelf(&key).put(key, list);
+        // (Nobody pays for a list but by reading it, so any price will do.)
+        let price = list.bytes() as u64;
+        let kept = self.shelf(&key).put(key, list, price);
         self.kept += u64::from(kept);
         if let (true, ListKey::SoByP(pred)) = (kept, key) {
             self.accounts.read(epoch, pred, first, true);
@@ -300,22 +406,29 @@ impl KeptLists {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The pair list of `pred`, `pairs` long, as this store reads it. (That of
-    /// [`INVALID_PRED_ID`] stands for all triples together, which are never
-    /// kept.)
-    pub(crate) fn pair_list(&self, pred: PredId, pairs: u64) -> PairList {
-        let longest = self
-            .cache()
-            .lists
-            .budget
-            .saturating_sub(LIST_ENTRY_OVERHEAD)
-            / 8;
+    /// The pair list of `pred`, `pairs` long, as this store reads it, and
+    /// whether it would be kept now. (That of [`INVALID_PRED_ID`] stands for
+    /// all triples together, which never are.)
+    pub(crate) fn pair_list(&self, epoch: u64, pred: PredId, pairs: u64) -> PairList {
+        let mut cache = self.cache();
+        let bytes = usize::try_from(
+            pairs
+                .saturating_mul(8)
+                .saturating_add(LIST_ENTRY_OVERHEAD as u64),
+        );
+        let kept = pred != INVALID_PRED_ID
+            && pairs >= LIST_CACHE_MIN_LEN as u64
+            && cache.is_of(epoch)
+            && bytes.is_ok_and(|bytes| {
+                cache
+                    .lists
+                    .lets_in(ListKey::SoByP(pred), bytes, bytes as u64)
+            });
         PairList {
             pred,
             pairs,
             per_pair: self.per_pair,
-            kept: pred != INVALID_PRED_ID
-                && (LIST_CACHE_MIN_LEN as u64..=longest as u64).contains(&pairs),
+            kept,
         }
     }
 
@@ -335,45 +448,16 @@ impl KeptLists {
     }
 
     /// The list of `key`: from the cache, or `read` — and then kept if it is
-    /// long, unless a read failed (it may be cut short).
+    /// long and [let in](Shelf), unless a read failed (it may be cut short).
     pub(crate) fn list<T: Entry>(
         &self,
         epoch: u64,
         key: ListKey,
         read: impl FnOnce() -> Vec<T>,
     ) -> Listed<T> {
-        match self.at_hand(epoch, key) {
-            Some(list) => Listed::Cached(list),
-            None => self.read(epoch, key, read, |_, _| true),
+        if let Some(list) = self.at_hand(epoch, key) {
+            return Listed::Cached(list);
         }
-    }
-
-    /// The pair list of `pred` for a reader that takes it in place of
-    /// look-ups: kept as [`ListCache::has_place`] says.
-    pub(crate) fn pairs_for_lookups(
-        &self,
-        epoch: u64,
-        pred: PredId,
-        read: impl FnOnce() -> Vec<(u32, u32)>,
-    ) -> Listed<(u32, u32)> {
-        let key = ListKey::SoByP(pred);
-        match self.at_hand(epoch, key) {
-            Some(list) => Listed::Cached(list),
-            None => self.read(epoch, key, read, |cache, pairs| {
-                cache.has_place(epoch, pred, pairs)
-            }),
-        }
-    }
-
-    /// `read` the list of `key`, and keep it if it is long and `keep`, given
-    /// its length, says so.
-    fn read<T: Entry>(
-        &self,
-        epoch: u64,
-        key: ListKey,
-        read: impl FnOnce() -> Vec<T>,
-        keep: impl FnOnce(&mut ListCache, usize) -> bool,
-    ) -> Listed<T> {
         let (mut list, failed) = noting_failure(read);
         if list.len() < LIST_CACHE_MIN_LEN || failed {
             return Listed::Read(list);
@@ -381,7 +465,7 @@ impl KeptLists {
         list.shrink_to_fit();
         let mut cache = self.cache();
         cache.read += 1;
-        if !cache.is_of(epoch) || !keep(&mut cache, list.len()) {
+        if !cache.is_of(epoch) {
             return Listed::Read(list);
         }
         let list = Arc::new(list);
@@ -422,7 +506,7 @@ impl KeptLists {
         if self.holds(epoch, ListKey::SoByP(pred)) {
             return 0;
         }
-        let list = self.pair_list(pred, pairs);
+        let list = self.pair_list(epoch, pred, pairs);
         self.cache().accounts.price(epoch, &list)
     }
 
@@ -443,7 +527,8 @@ impl KeptLists {
         self.cache().accounts.cut(epoch, list, walk);
     }
 
-    /// `list` was read and is not kept: it starts with the subject `first`.
+    /// `list` was read, whether or not it is kept: it starts with the subject
+    /// `first`.
     pub(crate) fn starts_with(&self, epoch: u64, list: &PairList, first: EntityLiteralId) {
         self.cache().accounts.read(epoch, list.pred, first, false);
     }
@@ -509,10 +594,15 @@ mod tests {
     fn check(lists: &KeptLists) {
         let cache = lists.cache();
         for shelf in [&cache.lists, &cache.sets] {
-            let bytes: usize = shelf.lists.values().map(|(list, _)| list.bytes()).sum();
+            let bytes: usize = shelf.lists.values().map(|x| x.list.bytes()).sum();
             assert_eq!(shelf.bytes, bytes);
             assert!(bytes <= shelf.budget);
             assert_eq!(shelf.order.len(), shelf.lists.len());
+            for (asked, key) in &shelf.order {
+                assert_eq!(shelf.lists[key].asked, *asked);
+            }
+            assert!(shelf.wanted.len() <= MOST_WANTED);
+            assert!(!shelf.wanted.keys().any(|key| shelf.lists.contains_key(key)));
         }
     }
 
@@ -535,44 +625,122 @@ mod tests {
                 assert_eq!(held, round > 0 || i == 2);
             }
         }
+        // Another set comes in when it is asked for again.
         assert!(!ask(&lists, set_key(2), half));
+        assert!(!ask(&lists, set_key(2), half) && ask(&lists, set_key(2), half));
         assert_eq!(lists.counts().held, 5);
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(!ask(&lists, set_key(3), SET_CACHE_BYTES / 4));
         }
         assert_eq!(lists.counts().held, 5);
     }
 
-    /// The list that is not asked for goes first, not the one that was read
-    /// first.
+    /// The lists that are asked for in turn stay, and one that does not fit in
+    /// beside them is read each time and costs them nothing: over 50 rounds
+    /// each of them is read once. (With the ones used last kept, every list
+    /// would be read in every round.)
     #[test]
-    fn a_list_in_use_outlives_one_that_is_not() {
+    fn lists_that_do_not_fit_in_together_do_not_push_each_other_out() {
+        let lists = lists();
+        for round in 0..50 {
+            for i in 0..5 {
+                let held = ask(&lists, ListKey::SoByP(i), THIRD);
+                assert_eq!(held, round > 0 && i < 3, "round {round}, list {i}");
+            }
+        }
+        let counts = lists.counts();
+        assert_eq!((counts.kept, counts.held, counts.read), (3, 3, 3 + 2 * 50));
+    }
+
+    /// Lists that are out of use make room for others the second time those
+    /// are asked for; one in use does not, whatever comes and goes beside it.
+    #[test]
+    fn a_list_in_use_outlives_those_that_are_not() {
         let lists = lists();
         let used = ListKey::SoByP(100);
         ask(&lists, used, THIRD);
         for pred in 0..20 {
-            ask(&lists, ListKey::SoByP(pred), THIRD);
-            assert!(ask(&lists, used, THIRD), "after {pred}");
+            for time in 0..4 {
+                let held = ask(&lists, ListKey::SoByP(pred), THIRD);
+                let let_in = if pred < 2 { 1 } else { 2 };
+                assert_eq!(held, time >= let_in, "list {pred}, time {time}");
+                assert!(ask(&lists, used, THIRD), "after {pred}");
+            }
+        }
+    }
+
+    /// Two lists, one of which fits in, each asked for twice in a row: they
+    /// do not go on pushing each other out. Nor does that keep the one out for
+    /// good that is asked for more often than the other from some time on.
+    #[test]
+    fn neighbours_do_not_take_turns_in_the_cache() {
+        let lists = lists();
+        let half = LIST_CACHE_BYTES / 2 / 8 + 1;
+        let [a, b] = [ListKey::SoByP(1), ListKey::SoByP(2)];
+        for _ in 0..50 {
+            for key in [a, a, b, b] {
+                ask(&lists, key, half);
+            }
+        }
+        let counts = lists.counts();
+        assert!(counts.kept <= 4, "{counts:?}");
+        assert!(counts.read <= 2 * 50 + 10, "{counts:?}");
+        for key in [a, b, a] {
+            let mut asked = 0;
+            while !ask(&lists, key, half) {
+                asked += 1;
+            }
+            assert!(asked <= 6, "{asked}");
+            for _ in 0..3 {
+                assert!(ask(&lists, key, half));
+            }
         }
     }
 
     /// A query makes a set of the subjects of two predicates, which it does
     /// not ask for again, and then reads their pair lists, which just fit:
-    /// from the second time on it reads nothing.
+    /// from the third time on it reads nothing.
     #[test]
     fn what_a_set_was_made_of_makes_room() {
         let lists = lists();
-        for round in 0..3 {
+        for round in 0..4 {
             if !ask(&lists, set_key(1), 1 << 19) {
                 assert_eq!(round, 0);
                 for p in [1, 2] {
                     ask(&lists, ListKey::SubsByP(p), 1 << 21);
                 }
             }
-            for (p, len) in [(1, 7 << 18), (2, 3 << 21)] {
+            for (p, len, first) in [(1, 7 << 18, 1), (2, 3 << 21, 2)] {
                 let held = ask(&lists, ListKey::SoByP(p), len);
-                assert_eq!(held, round > 0, "round {round}, list {p}");
+                assert_eq!(held, round >= first, "round {round}, list {p}");
             }
+        }
+    }
+
+    /// Lists of all sizes asked for at random: the books are in order all the
+    /// time, as `ask` checks, and the ones asked for most often are there.
+    #[test]
+    fn the_books_are_in_order_whatever_is_asked_for() {
+        let lists = lists();
+        lists.start_with(1 << 20);
+        let mut x = 7u64;
+        let mut hits = [0; 3];
+        for _ in 0..6000 {
+            x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405);
+            let of = [3, 30, 3000][(x >> 33) as usize % 3];
+            let i = (x >> 40) as u32 % of;
+            let len = LIST_CACHE_MIN_LEN + (i as usize * 991) % 9000;
+            let key = match i % 3 {
+                0 => ListKey::SoByP(i),
+                1 => ListKey::SByPo(i, of),
+                _ => set_key(i),
+            };
+            hits[(x >> 33) as usize % 3] += u32::from(ask(&lists, key, len));
+        }
+        assert!(hits[0] > 1500 && hits[2] < 500, "{hits:?}");
+        // What was wanted long ago is forgotten.
+        for i in 0..MOST_WANTED as u32 + 500 {
+            ask(&lists, ListKey::SByPo(1, i), LIST_CACHE_MIN_LEN);
         }
     }
 
@@ -586,7 +754,7 @@ mod tests {
         }
         ask(&lists, set_key(1), 0);
         assert_eq!(lists.counts().held, 4);
-        let key = ListKey::SoByP(8);
+        let key = ListKey::SoByP(1);
         assert!(lists.holds(0, key) && !lists.holds(1, key));
         assert_eq!((lists.counts().held, lists.counts().bytes), (0, 0));
         let pairs = || vec![(7, 7); 5000];
@@ -601,7 +769,7 @@ mod tests {
             lists.list(2, key, Vec::<(u32, u32)>::new).as_slice(),
             pairs()
         );
-        assert_eq!(lists.price(2, 8, 5000), 0);
+        assert_eq!(lists.price(2, 1, 5000), 0);
         check(&lists);
     }
 
