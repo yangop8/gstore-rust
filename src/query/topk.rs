@@ -421,13 +421,19 @@ pub(super) struct BgpPlan {
 
 impl BgpPlan {
     /// The candidate sets of the ends of pattern `i`, for its scans.
+    #[inline]
     fn end_sets(&self, i: usize) -> EndSets<'_> {
+        EndSets::of(&self.plans[i], &self.cands, || self.members_of(i))
+    }
+
+    /// What the tests of pattern `i`'s objects have in common.
+    fn members_of(&self, i: usize) -> &Members {
         let members = self.members.get_or_init(|| {
             let mut all = Vec::new();
             all.resize_with(self.plans.len(), Members::default);
             all
         });
-        EndSets::of(&self.plans[i], &self.cands, &members[i])
+        &members[i]
     }
 }
 
@@ -1238,8 +1244,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return GO;
         }
         let mut fresh = Vec::new();
-        let members = p.end_sets(pi).members;
-        self.extend(&binding, plan, &p.cands, members, &mut fresh);
+        self.extend(&binding, plan, &p.cands, p.members_of(pi), &mut fresh);
         for mut nb in fresh {
             if self.mixed_leave(&mut nb, mixed, caches) {
                 self.stream_mixed(p, mixed, caches, depth + 1, nb, sink)?;
@@ -1285,7 +1290,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut dropped = 0usize;
         // `STOP` when the sink stopped or a cancel cut the scan short.
         let wanted = self.wanted();
-        self.scan_candidates(&binding, plan, sets, wanted, &mut |s, pr, o| {
+        self.scan_candidates(&binding, plan, &sets, wanted, &mut |s, pr, o| {
             if checks.is_empty() && excluded(s, o) {
                 return GO;
             }
@@ -1346,7 +1351,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // check themselves (the sink polls the others).
                 let mut dropped = 0usize;
                 let wanted = self.wanted();
-                self.scan_candidates(&empty, plan, sets, wanted, &mut |s, pr, o| {
+                self.scan_candidates(&empty, plan, &sets, wanted, &mut |s, pr, o| {
                     if checks.is_none() && excluded(s, o) {
                         return GO;
                     }

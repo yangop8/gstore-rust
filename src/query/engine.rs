@@ -5428,11 +5428,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) {
         let before = out.len();
         // The subject's / object's candidate sets, looked up once per call.
-        let sets = EndSets::of(plan, cands, members);
+        let sets = EndSets::of(plan, cands, || members);
         // The scan polls the cancel flag (review robust#5): the caller turns
         // the cut-short output into Cancelled. It hands out candidates only,
         // and is read to its end here.
-        let _ = self.scan_candidates(binding, plan, sets, None, &mut |s, p, o| {
+        let _ = self.scan_candidates(binding, plan, &sets, None, &mut |s, p, o| {
             let mut nb = binding.clone();
             if unify(&mut nb, &plan.s, s)
                 && unify(&mut nb, &plan.p, p)
@@ -5495,7 +5495,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         binding: &Binding,
         plan: &PatPlan,
-        sets: EndSets<'_>,
+        sets: &EndSets<'_>,
         wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
@@ -5560,7 +5560,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn scan_pairs(
         &self,
         pairs: &[(u32, u32)],
-        sets: EndSets<'_>,
+        sets: &EndSets<'_>,
         f: &mut dyn FnMut(u32, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
@@ -5569,12 +5569,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let f: &mut dyn FnMut(u32, u32) -> ControlFlow<()> = f;
             for part in run.chunks(SCAN_POLL) {
                 polls.before(part.len())?;
-                let Some(set) = sets.objects else {
+                let Some((set, members)) = sets.objects else {
                     part.iter().try_for_each(|&(s, o)| f(s, o))?;
                     continue;
                 };
-                sets.members.note(part.len());
-                match sets.members.tests(set) {
+                members.note(part.len());
+                match members.tests(set) {
                     Tests::Bitmap(bits) => {
                         let mut found = part.iter().filter(|q| bits.has(q.1));
                         found.try_for_each(|&(s, o)| f(s, o))?;
@@ -5634,13 +5634,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         binding: &Binding,
         plan: &PatPlan,
-        sets: EndSets<'_>,
+        sets: &EndSets<'_>,
         wanted: Option<usize>,
         step: &dyn Fn() -> ControlFlow<()>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
-        let (s_cands, o_cands) = (sets.subjects, sets.objects);
+        let (s_cands, o_cands) = (sets.subjects, sets.objects.map(|(set, _)| set));
         if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
             return self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
@@ -9499,18 +9499,23 @@ fn slot_candidates<'c>(slot: &Slot, cands: &'c Candidates) -> Option<&'c [u32]> 
 #[derive(Clone, Copy)]
 pub(super) struct EndSets<'c> {
     subjects: Option<&'c [u32]>,
-    objects: Option<&'c [u32]>,
-    /// What the tests of the objects have in common, in all scans by the
-    /// pattern.
-    members: &'c Members,
+    /// The objects' set, with what the tests against it have in common in all
+    /// scans by the pattern.
+    objects: Option<(&'c [u32], &'c Members)>,
 }
 
 impl<'c> EndSets<'c> {
-    fn of(plan: &PatPlan, cands: &'c Candidates, members: &'c Members) -> EndSets<'c> {
+    /// The sets for a scan by `plan`. (Once for each row of the steps before,
+    /// most of which have none: `members` is asked for only where it is used.)
+    #[inline(always)]
+    fn of(
+        plan: &PatPlan,
+        cands: &'c Candidates,
+        members: impl FnOnce() -> &'c Members,
+    ) -> EndSets<'c> {
         EndSets {
             subjects: slot_candidates(&plan.s, cands),
-            objects: slot_candidates(&plan.o, cands),
-            members,
+            objects: slot_candidates(&plan.o, cands).map(|set| (set, members())),
         }
     }
 }

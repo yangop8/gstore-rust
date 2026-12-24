@@ -51,12 +51,12 @@ fn scan<S: TripleSource>(
     stop: Option<usize>,
 ) -> (Triples, ControlFlow<()>) {
     let mut got = Vec::new();
+    let members = Members::default();
     let sets = EndSets {
         subjects: s,
-        objects: o,
-        members: &Members::default(),
+        objects: o.map(|set| (set, &members)),
     };
-    let flow = ev.scan_candidates(binding, plan, sets, wanted, &mut |s, p, o| {
+    let flow = ev.scan_candidates(binding, plan, &sets, wanted, &mut |s, p, o| {
         got.push((s, p, o));
         if Some(got.len()) == stop {
             ControlFlow::Break(())
