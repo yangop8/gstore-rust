@@ -13,10 +13,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use gstore::dict::Dictionary;
+use gstore::dict::{Dictionary, DiskTermSource};
+use gstore::kvstore::{DiskDict, DiskStore};
 use gstore::model::id::{EntityLiteralId, PredId};
 use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
@@ -887,5 +889,54 @@ fn a_predicate_is_not_read_to_list_the_objects_for_few_rows() {
             let seen = (on.asked.object_lists_given, on.visited);
             assert_eq!(seen, (lists, visited), "{q}: {on:?}");
         });
+    }
+}
+
+/// The files of a store on disk, removed when dropped — also when the test
+/// fails.
+struct Files(PathBuf);
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("kv.wal"));
+    }
+}
+
+/// Out of core, the objects are read page by page, past the dictionary's cache;
+/// but strings that lie apart are left in the cache for the next query.
+#[test]
+fn strings_far_apart_are_read_through_the_cache() {
+    let n = 3000;
+    let mut text = String::new();
+    let mut line = |s: &str, p: &str, o: String| {
+        text.push_str(&format!("<http://ex/{s}> <http://ex/{p}> \"{o}\" .\n"));
+    };
+    // Ten literals of `:note` between two of `:apart`.
+    for i in 0..n {
+        line(&format!("a{i}"), "apart", format!("apart {i}"));
+        for j in 0..10 {
+            line(&format!("n{i}x{j}"), "note", format!("note {i} {j}"));
+        }
+    }
+    let name = format!("gstore_value_sets_work_{}.kv", std::process::id());
+    let files = Files(std::env::temp_dir().join(name));
+    drop(Files(files.0.clone()));
+    let store = DiskStore::build_str(&files.0, 1024, &text).unwrap();
+    let eager = store.dictionary().unwrap();
+    for (p, objects, kept) in [("apart", n, true), ("note", 10 * n, false)] {
+        let q = format!("{PREFIX}SELECT * WHERE {{ ?s :{p} ?t FILTER(REGEX(?t, \"77.7$\")) }}");
+        let q = parse(&q).unwrap();
+        let run = |dict: &Dictionary| {
+            let ev = Evaluator::new(dict, &store);
+            (ev.evaluate(&q).unwrap(), ev.stats().values_visited)
+        };
+        let lazy = Arc::new(DiskDict::open_shared(store.shared_pager()).unwrap());
+        let (rows, visited) = run(&Dictionary::from_backing(Arc::clone(&lazy) as _));
+        assert_eq!(visited, objects, "{p}");
+        assert_eq!((rows, objects), run(&eager), "{p}");
+        let cached = lazy.cache_stats().term_entries as u64;
+        assert_eq!(cached >= objects, kept, "{p}: {cached}");
+        assert!(kept || cached < objects / 10, "{p}: {cached}");
     }
 }

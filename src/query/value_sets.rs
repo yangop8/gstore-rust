@@ -76,6 +76,7 @@ use super::filter_push::BgpFilter;
 use super::term_test::TermTests;
 use super::topk::PreparedBgp;
 use super::*;
+use crate::kvstore::ivarray::SLOTS_PER_DIR;
 
 /// Whether FILTERs are turned into value sets on this thread
 /// ([`value_sets_on_this_thread`]). A test and benchmark hook, not an API.
@@ -157,6 +158,11 @@ const VISIT: u64 = 16;
 /// lead to most of them, and how many objects or subjects of each at most.
 const REACH_SAMPLE: usize = 32;
 const REACH_DEPTH: usize = 64;
+/// How many ids a page of an out-of-core dictionary must give to be read for
+/// them rather than each string from the cache.
+const DENSE: usize = 4;
+/// About how many strings that cache holds at least (64 MiB as a default).
+const CACHED_STRINGS: usize = 1 << 18;
 /// "No limit" ([`ValueSets::Always`]), with room for sums.
 const NO_LIMIT: u64 = u64::MAX / 16;
 /// The most FILTERs remembered as not worth another try; past them nothing
@@ -532,6 +538,16 @@ fn any_soon(
     found
 }
 
+/// Whether the strings of `ids`, ascending, lie apart in an out-of-core
+/// dictionary, so that it reads a page for nearly each, and are few enough for
+/// its cache: they are read through that then, as for the rows, and the next
+/// query finds them there.
+fn are_apart(ids: &[u32]) -> bool {
+    let page = |id: &u32| id / SLOTS_PER_DIR as u32;
+    let pages = ids.chunk_by(|a, b| page(a) == page(b)).count();
+    ids.len() <= CACHED_STRINGS && ids.len() < DENSE * pages
+}
+
 /// How many neighbours a set has along a [`Link`].
 #[derive(Clone, Copy)]
 struct Weight {
@@ -827,6 +843,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         }
         self.visited += objects.len() as u64;
         let mut passing = Vec::new();
+        let mut test = |id, key: &str| {
+            if compiled.iter().all(|test| test.hold(|_| Some(key))) {
+                passing.push(id);
+            }
+        };
+        let keep = ev.dict.is_disk_backed() && are_apart(&objects);
         let literals = objects.partition_point(|&id| id < LITERAL_FIRST_ID);
         let (entities, literals) = objects.split_at(literals);
         for (space, ids) in [(Space::Entity, entities), (Space::Literal, literals)] {
@@ -835,11 +857,16 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 if ev.cancelled() {
                     return Err(Stop::Cancelled);
                 }
-                ev.dict.visit_sorted(space, piece, &mut |id, key| {
-                    if compiled.iter().all(|test| test.hold(|_| Some(key))) {
-                        passing.push(id);
+                if !keep {
+                    ev.dict.visit_sorted(space, piece, &mut test);
+                    continue;
+                }
+                ev.dict.prefetch(piece, &[]);
+                for &id in piece {
+                    if let Some(key) = ev.lookup_key(id, false) {
+                        test(id, &key);
                     }
-                });
+                }
             }
         }
         if !untested.is_empty() {
