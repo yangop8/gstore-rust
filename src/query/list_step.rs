@@ -22,8 +22,8 @@
 //!   where the look-ups of these rows ([`Evaluator::seeks_cost`]) cost more,
 //!   and it is not longer than [`LIST_LIMIT`] allows. Look-ups that cost less
 //!   are reported ([`TripleSource::note_lookups`]): a store that keeps lists
-//!   names less for this one then, until the steps of one query after the other
-//!   have paid for it.
+//!   may name less for this one then, until the steps of one query after the
+//!   other have paid for it.
 //! * It is 0 and the store reads the predicate's index
 //!   ([`TripleSource::by_object`]): an on-disk store has the list in its cache.
 //!   It is used from [`MIN_ROWS`] rows on, as moving on in it is a few

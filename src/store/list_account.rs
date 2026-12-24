@@ -9,7 +9,9 @@
 //!   ([`TripleSource::pair_list_cost`](super::TripleSource::pair_list_cost)),
 //!   and reads the list where doing without it would cost more. Else it says
 //!   what that has cost
-//!   ([`TripleSource::note_lookups`](super::TripleSource::note_lookups)).
+//!   ([`TripleSource::note_lookups`](super::TripleSource::note_lookups)). The
+//!   RocksDB store goes by that; the on-disk one does not listen, for its
+//!   look-ups are quick.
 //! * A scan whose reader may stop early
 //!   ([`TripleSource::for_each_so_by_p_early`](super::TripleSource::for_each_so_by_p_early))
 //!   *walks* the predicate's subjects one by one. It is told how far it may

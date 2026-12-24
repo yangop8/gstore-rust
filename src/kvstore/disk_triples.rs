@@ -1710,8 +1710,14 @@ impl TripleSource for DiskTriples {
         f(&hit);
         true
     }
-    /// 0 for a list that is kept; else what reading it takes, less what its
-    /// readers have spent on doing without it if it will be kept.
+    /// 0 for a list that is kept; else what reading it takes, less what early
+    /// scans that ended before they had read it have cost, if it will be kept.
+    ///
+    /// Not less for the look-ups that were made in its place:
+    /// [`note_lookups`](TripleSource::note_lookups) does nothing here. A look-up
+    /// in the page cache takes about a microsecond, so that a query that does
+    /// without a list of millions of pairs would buy it only by its fourth to
+    /// sixth run, and that run would take several times as long as the others.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         if !self.readable() {
             return Some(0);
@@ -1722,14 +1728,6 @@ impl TripleSource for DiskTriples {
         }
         let (epoch, pairs) = (self.epoch(), base.count_so_by_p(pred));
         Some(self.lists.price(epoch, pred, pairs))
-    }
-    /// Counted for the committed list, unless a transaction may have changed
-    /// the predicate.
-    fn note_lookups(&self, pred: PredId, cost: u64) {
-        if self.readable() && self.overlay_of(pred).is_none() {
-            let pairs = self.store.pred_num(pred) as u64;
-            self.lists.pay(self.epoch(), pred, pairs, cost);
-        }
     }
     /// Kept, unless a transaction holds changes, or a read failed.
     fn listed_entities(
@@ -2335,10 +2333,11 @@ mod tests {
         assert_eq!(twice(&dt, 1), ((3000, true), (3000, false)));
     }
 
-    /// A list costs what reading it takes, less what its readers have spent
-    /// without it if it would be kept; nothing while it is held; and all of it
-    /// again when it had to make room for another, or is too long, or too
-    /// short, to be kept. After a write it starts afresh.
+    /// A list costs what reading it takes, less what scans that did without it
+    /// have spent, if it would be kept, but not what look-ups have; nothing
+    /// while it is held; and all of it again when it had to make room for
+    /// another, or is too long, or too short, to be kept. After a write it
+    /// starts afresh.
     #[test]
     fn a_list_costs_less_the_more_was_spent_without_it() {
         let p = tmp("price");
@@ -2352,11 +2351,14 @@ mod tests {
         let first = Some(n * PAIR_READ_COST);
         let cost = |dt: &DiskTriples| dt.pair_list_cost(1);
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
-        dt.note_lookups(1, 1000);
-        dt.note_lookups(1, 100);
+        dt.note_lookups(1, u64::MAX);
+        assert_eq!(cost(&dt), first);
+        let pay = |cost| dt.lists.pay(dt.epoch(), 1, n, cost);
+        pay(1000);
+        pay(100);
         let paid = 1100 * LOOKUP_WEIGHT;
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST - paid));
-        dt.note_lookups(1, u64::MAX);
+        pay(u64::MAX);
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST / LEAST_PART));
         dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
         assert_eq!(cost(&dt), Some(0));
@@ -2388,9 +2390,6 @@ mod tests {
         assert!(dt.insert_triple(IdTriple::new(2, 0, 1)).unwrap());
         assert_eq!(cost(&dt), Some(0));
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
-        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
-        // (The list of this view is made anew each time: it is not paid for.)
-        dt.note_lookups(1, u64::MAX);
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
     }

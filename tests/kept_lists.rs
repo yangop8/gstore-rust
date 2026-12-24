@@ -300,9 +300,10 @@ fn with_things(layout: &str, dir: &Path) -> Database {
     open(layout, &data, dir)
 }
 
-/// A query that does without a list pays for it: asked again and again it reads
-/// each list once, before long, and none from then on. One that costs little
-/// without them never reads any.
+/// On RocksDB a query that does without a list pays for it: asked again and
+/// again it reads each list once, before long, and none from then on. One that
+/// costs little without them never reads any; nor does any on the on-disk store,
+/// where they all cost less.
 #[test]
 fn queries_that_come_again_buy_their_lists_once() {
     for layout in LAYOUTS {
@@ -310,6 +311,7 @@ fn queries_that_come_again_buy_their_lists_once() {
         let mut db = with_things(layout, dir.path());
         for (q, lists) in [(LABELS, 1), (NOTES, 1), (SHARED, 2), (APART, 0)] {
             room(&db, 64 << 20);
+            let lists = if *layout == "rocksdb" { lists } else { 0 };
             // (The first one reads what its seeds are made of.)
             reads(&mut db, [q]);
             let read = reads(&mut db, [q; 12]);
