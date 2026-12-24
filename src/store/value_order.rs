@@ -231,7 +231,7 @@ impl std::fmt::Debug for ValueOrders {
 }
 
 /// Where a store keeps the order of one predicate's values (see
-/// [`TripleSource::value_orders`](super::TripleSource::value_orders)). Costs
+/// [`TripleSource::value_order`](super::TripleSource::value_order)). Costs
 /// are the query engine's, in entries of a posting list handed out.
 pub struct KeptOrder<'s> {
     orders: &'s ValueOrders,
@@ -282,9 +282,10 @@ impl<'s> KeptOrder<'s> {
     }
 
     /// Whether to make the order of `values` values now, at `price`: it has
-    /// been paid for, and there is room for it. The account begins anew then,
-    /// so no other query makes it at the same time, and none soon if this one
-    /// does not get to [`put`](Self::put) it.
+    /// been paid for, and there is room for it. Once it has been paid for, the
+    /// account begins anew: so no other query makes it at the same time, and
+    /// none soon if this one does not get to [`put`](Self::put) it; and if
+    /// there is no room, the orders nobody asks for from now on make some.
     pub(crate) fn is_due(&self, values: usize, price: u64) -> bool {
         let Ok(mut kept) = self.orders.0.lock() else {
             return false;
@@ -297,12 +298,12 @@ impl<'s> KeptOrder<'s> {
         if account.order.is_some() || account.rent < due.max(1) {
             return false;
         }
+        account.rent = 0;
         let opened = account.opened;
         if kept.room_for(bytes_of(values), opened).is_none() {
             return false;
         }
         let account = kept.account(self.pred);
-        account.rent = 0;
         account.raised = (account.raised + 1).min(MOST_RAISED);
         true
     }
@@ -488,9 +489,9 @@ mod tests {
             [['.', '.'], ['m', '.'], ['u', '.'], ['u', '.'], ['u', '.']]
         );
         assert_eq!(orders.held(), (1, bytes_of(large)));
-        // The first one is not asked for any more. (The second's account was
-        // opened before it last was: that has to end first.)
-        assert_eq!((0..2).map(|_| ask(3)).collect::<String>(), ".m");
+        // The first one is not asked for any more: its room goes to the second,
+        // which was paid for since.
+        assert_eq!((0..3).map(|_| ask(2)).collect::<String>(), "muu");
         assert!(place(&orders, 0, 1).get().is_none());
         assert_eq!(orders.held(), (1, bytes_of(large)));
         // One beyond the bound is never due.

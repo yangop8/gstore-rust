@@ -372,7 +372,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if !at_any_cost && (full < LEAST_START || need > budget) {
             return FULL;
         }
-        let Some(order) = self.order_for(&kept, values, full, need, at_any_cost) else {
+        // What the evaluation costs without an order: the first scan, and a look
+        // at each value.
+        let looks = (full / ROW).min(values as u64).saturating_mul(DECODE);
+        let without = full.saturating_add(looks);
+        let Some(order) = self.order_for(&kept, values, without, need, at_any_cost) else {
             return FULL;
         };
 
@@ -425,7 +429,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         });
         match end {
             Ok(()) => {
-                kept.credit(full.saturating_sub(spent));
+                kept.credit(without.saturating_sub(spent));
                 ControlFlow::Break(GO)
             }
             Err(Failed::Stopped) => ControlFlow::Break(STOP),
@@ -462,13 +466,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// The order of the values of `kept`'s predicate: the one kept, or one made
     /// now if it is due (or `at_once`). `None` when there is none yet; the
-    /// query then pays what it costs without: `full` for the first scan, and a
-    /// look at each value, less the `need` it would have had.
+    /// query then pays what it costs `without`, less the `need` it would have
+    /// had.
     fn order_for(
         &self,
         kept: &KeptOrder<'_>,
         values: usize,
-        full: u64,
+        without: u64,
         need: u64,
         at_once: bool,
     ) -> Option<Arc<ValueOrder>> {
@@ -479,8 +483,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         }
         let price = (values as u64).saturating_mul(ORDERED);
-        let looks = (full / ROW).min(values as u64).saturating_mul(DECODE);
-        let without = full.saturating_add(looks);
         let affordable = price <= without.saturating_mul(MOST_PRICE);
         if !at_once && !(affordable && kept.is_due(values, price)) {
             kept.pay(without.saturating_sub(need));
