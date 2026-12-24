@@ -46,8 +46,10 @@
 //! The subjects of many objects are read off the predicate's pair list where the
 //! store has it at hand ([`TripleSource::with_pairs_at_hand`]), in one pass that
 //! tests each pair's object, if that costs less than counting each object's
-//! subjects and reading them. They come ascending then. How many there are shows
-//! on the way: past half of the triples the pass ends, and the set is not used.
+//! subjects and reading them. (Not where each test would be a search, as for
+//! objects that are entities and literals: `members::are_quick`.) They come
+//! ascending then. How many there are shows on the way: past half of the triples
+//! the pass ends, and the set is not used.
 //!
 //! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
 //! of the start only: what sets cost for all such readers of a query together
@@ -725,7 +727,10 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let store = self.ev.store;
         let members = (ids.len() as u64).saturating_mul(MEMBER);
         let worth = self.worth(at, link);
-        if let Some(all) = self.pairs_at_hand(link).filter(|n| n / PASSED < members) {
+        let passes = |&all: &u64| {
+            all / PASSED < members && members::are_quick(ids, usize::try_from(all).unwrap_or(0))
+        };
+        if let Some(all) = self.pairs_at_hand(link).filter(passes) {
             return Ok((all / PASSED <= worth).then_some(Weight {
                 found: (ids.len() as u64).min(all / 2),
                 all,
@@ -793,7 +798,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
 
     /// The subjects of `ids`, objects, along `link`, ascending and distinct, and
     /// how many triples they have: from one pass over the predicate's pair list.
-    /// `None` once these are more than half of the list: that is no selection.
+    /// `None` once these are more than half of the list, which is no selection,
+    /// or more than [`MOST_NEIGHBOURS`].
     fn pass(&self, ids: &[u32], link: Link) -> Made<Option<(Vec<u32>, u64)>> {
         let members = Members::default();
         let (mut found, mut triples) = (Vec::new(), 0u64);
@@ -802,7 +808,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         self.ev.store.with_pairs_at_hand(link.pred, &mut |pairs| {
             members.note(pairs.len());
             let tests = members.tests(ids);
-            let most = pairs.len() as u64 / 2;
+            let half = if self.always {
+                u64::MAX
+            } else {
+                pairs.len() as u64 / 2
+            };
+            let most = half.min(MOST_NEIGHBOURS);
             end = Ok(Some(()));
             for part in pairs.chunks(SCAN_POLL) {
                 if self.ev.cancelled() {
@@ -817,7 +828,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                         }
                     }
                 }
-                if triples > most && !self.always {
+                if triples > most {
                     end = Ok(None);
                     return;
                 }

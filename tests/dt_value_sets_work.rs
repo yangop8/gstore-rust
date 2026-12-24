@@ -718,6 +718,39 @@ fn many_values_are_found_in_one_pass() {
     }
 }
 
+/// A pass that would search for the object of every pair is not made: the ids of
+/// entities and literals lie too far apart for a bitmap. The set is given up, as
+/// it is where no list is at hand.
+#[test]
+fn entities_and_literals_are_not_found_in_a_pass() {
+    // 20,000 films with 600 makers, as many of them literals as not.
+    let data = Data::new((0..FILMS).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let maker = f * 7 % 600;
+        let name = format!("{maker:03}");
+        let maker = if maker % 2 == 0 {
+            lit(&name)
+        } else {
+            iri(&name)
+        };
+        [
+            (film.clone(), "maker", maker),
+            (film, "title", lit(&format!("T{f}"))),
+        ]
+    }));
+    let end = "?f :title ?t FILTER(REGEX(STR(?m), \"[0-9][0-3][0-9]$\")";
+    // All of the objects, and the literals or the entities among them.
+    for (and, passes) in [("", 0), (" && isLITERAL(?m)", 1), (" && isIRI(?m)", 1)] {
+        let q = format!("SELECT * WHERE {{ ?f :maker ?m . {end}{and}) }}");
+        for streaming in [false, true] {
+            let off = go(&data, &q, ValueSets::Off, streaming, Like::Lending);
+            let on = go(&data, &q, ValueSets::Auto, streaming, Like::Lending);
+            assert!(on.rows == off.rows && !on.rows.is_empty(), "{q}");
+            assert_eq!(on.passes, passes, "{q}: {on:?}");
+        }
+    }
+}
+
 /// What a pass finds is counted in triples, as the scan counts them, also
 /// where a subject has many: three quarters of the tags are no selection,
 /// although there are only a tenth as many films.
