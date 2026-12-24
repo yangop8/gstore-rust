@@ -315,6 +315,9 @@ pub struct EvalStats {
     /// store kept the sizes of an earlier query and with them the groups that
     /// are shown.
     pub counted_groups: u64,
+    /// Aggregate queries over a sub-SELECT that counts such groups, computed
+    /// from the sizes of the groups instead of its solutions.
+    pub size_aggregates: u64,
     /// `OPTIONAL`s of count-only SELECTs left unevaluated because they could
     /// not change a count.
     pub skipped_optionals: u64,

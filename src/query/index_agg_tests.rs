@@ -229,6 +229,203 @@ fn groups_of_one_pattern_come_from_the_index() {
     }
 }
 
+/// `S` in the queries below: the groups of `:p` by object, with their sizes.
+const COUNTED: &str = "SELECT ?o (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?o";
+
+/// An aggregate over the counts of a sub-`SELECT` is computed from the sizes
+/// of its groups when it is one of the kinds that can be, with the rows of the
+/// evaluation; each query next to those falls through.
+#[test]
+fn aggregates_of_group_counts_come_from_the_sizes() {
+    let (dict, store) = data(13, 45, |i| 1 + i * i % 7);
+    let taken = [
+        "(COUNT(*) AS ?k) { { S } }",
+        "(AVG(?n) AS ?a) (SUM(?n) AS ?t) (COUNT(?n) AS ?k) { { S } }",
+        "(MIN(?n) AS ?a) (MAX(?n) AS ?b) (COUNT(DISTINCT ?n) AS ?k) (MIN(DISTINCT ?n) AS ?c) { { S } }",
+        "(SUM(?n * 2 - 1) AS ?t) (MAX(STR(?n)) AS ?m) (SUM(-?n) / COUNT(*) AS ?x) { { S } }",
+        "(SUM(?m) AS ?t) { { SELECT (COUNT(*) + 1 AS ?m) { ?s :p ?o } GROUP BY ?s } }",
+        "?p (COUNT(*) AS ?k) { { SELECT (COUNT(*) AS ?p) { ?s ?q ?o } GROUP BY ?q } } GROUP BY ?p",
+        // A variable that has no value, and no group at all.
+        "(COUNT(?x) AS ?k) (COUNT(*) AS ?j) { { S } }",
+        "(COUNT(*) AS ?k) (SUM(?n) AS ?t) (AVG(?n) AS ?a) (MIN(?n) AS ?m) { { S HAVING(COUNT(*) > 99) } }",
+        "?n (COUNT(*) AS ?k) { { S HAVING(COUNT(*) > 99) } } GROUP BY ?n",
+        // Histograms, in the order of the first groups or another one.
+        "?n (COUNT(*) AS ?k) { { S } } GROUP BY ?n",
+        "?n (COUNT(*) AS ?k) { { S } } GROUP BY ?n ORDER BY DESC(?k) LIMIT 2",
+        "DISTINCT (COUNT(*) AS ?k) { { S } } GROUP BY ?n ORDER BY ?n",
+        "(COUNT(*) AS ?k) (SUM(?n) AS ?t) { { S } } GROUP BY (?n > 2)",
+        "?n (COUNT(*) AS ?k) { { S ORDER BY (?n > 2) } } GROUP BY ?n",
+        "?n (COUNT(*) AS ?k) { { S ORDER BY DESC(?n > 2) (-?n < -5) } } GROUP BY ?n",
+        // The order does not matter, or the size decides it.
+        "(COUNT(*) AS ?k) (MAX(?n) AS ?m) { { S ORDER BY (STR(?o)) } }",
+        "(SUM(?n) AS ?t) (COUNT(*) AS ?k) { { S ORDER BY DESC(?n) ?o LIMIT 7 } }",
+        "(SUM(?n) AS ?t) (COUNT(*) AS ?k) { { S ORDER BY ?n OFFSET 5 } }",
+        "?n (COUNT(*) AS ?k) { { S ORDER BY DESC(?n) (STR(?o)) LIMIT 21 OFFSET 8 } } GROUP BY ?n",
+        "(COUNT(?n) AS ?k) { { S ORDER BY ?n LIMIT 0 } }",
+        // Nothing is read: only how many groups there are.
+        "(COUNT(*) AS ?k) { { S LIMIT 7 } }",
+        "(COUNT(*) AS ?k) { { S ORDER BY DESC(?n) ?o LIMIT 9 OFFSET 40 } }",
+        "(COUNT(*) AS ?k) (SUM(2) AS ?t) { { S ORDER BY ?o OFFSET 7 } } HAVING(COUNT(*) > 2)",
+        "(COUNT(*) AS ?k) { { S ORDER BY (STR(?o)) OFFSET 99 } } GROUP BY ?x",
+        // The first solution's `?n`.
+        "(COUNT(*) AS ?k) { { S } } HAVING(?n > 3)",
+        "(COUNT(*) AS ?k) { { S } } HAVING(?n < 3)",
+        "(COUNT(*) AS ?k) { { S ORDER BY ?n } } HAVING(?n = 1 && COUNT(*) > 4)",
+        "(COUNT(*) AS ?k) { { S ORDER BY DESC(?n) } } HAVING(?n = 1)",
+        "(COUNT(*) AS ?k) { { S ORDER BY (?n < 4) } } HAVING(?n > 5)",
+        "(COUNT(*) AS ?k) { { S } } GROUP BY (?n > 2) HAVING(?n != 5)",
+        // Pure filters over the size.
+        "(COUNT(*) AS ?k) { { S } FILTER(?n > 2) }",
+        "?n (COUNT(*) AS ?k) { { S ORDER BY ?n LIMIT 30 } FILTER(?n > 2) FILTER(?n * ?n != 16) } GROUP BY ?n",
+        "(COUNT(*) AS ?k) { { S } FILTER(?x) }",
+        // An error, as in the evaluation.
+        "?n (COUNT(*) AS ?k) { { S } }",
+    ];
+    let not_taken = [
+        // The groups themselves are read.
+        "(COUNT(?o) AS ?k) { { S } }",
+        "(COUNT(DISTINCT *) AS ?k) { { S } }",
+        "(MAX(STR(?o)) AS ?m) { { S } }",
+        "(COUNT(*) AS ?k) { { S } FILTER(isIRI(?o)) }",
+        "?o (COUNT(*) AS ?k) { { S } } GROUP BY ?o",
+        "(COUNT(*) AS ?k) { { S } } HAVING(isIRI(?o))",
+        // Aggregates that a weight does not compute.
+        "(SUM(DISTINCT ?n) AS ?t) { { S } }",
+        "(AVG(DISTINCT ?n) AS ?t) { { S } }",
+        "(SAMPLE(?n) AS ?t) { { S } }",
+        "(GROUP_CONCAT(?n) AS ?t) { { S } }",
+        "(GROUP_CONCAT(DISTINCT ?n) AS ?t) { { S } }",
+        // Not integers by their form.
+        "(SUM(?n / 2) AS ?t) { { S } }",
+        "(SUM(?n * 1.5) AS ?t) { { S } }",
+        "(AVG(STR(?n)) AS ?t) { { S } }",
+        "(SUM(IF(?n > 2, ?n, 0)) AS ?t) { { S } }",
+        "(SUM(?x) AS ?t) { { S } }",
+        // Which groups are there, or which comes first, is not a matter of
+        // the size.
+        "(COUNT(*) AS ?k) (MAX(?n) AS ?m) { { S LIMIT 7 } }",
+        "(COUNT(*) AS ?k) { { S LIMIT 7 } FILTER(?n > 2) }",
+        "(COUNT(*) AS ?k) (MAX(?n) AS ?m) { { S OFFSET 7 } }",
+        "(MAX(?n) AS ?m) { { S ORDER BY (?n > 2) LIMIT 7 } }",
+        "(MAX(?n) AS ?m) { { S ORDER BY ?o LIMIT 7 } }",
+        "?n (COUNT(*) AS ?k) { { S ORDER BY ?o } } GROUP BY ?n",
+        "?n (COUNT(*) AS ?k) { { S ORDER BY (?n > 2) ?o } } GROUP BY ?n",
+        "(COUNT(*) AS ?k) { { S ORDER BY ?o } } HAVING(?n > 3)",
+        // More than the sub-SELECT.
+        "(COUNT(*) AS ?k) { { S } ?s :other ?s }",
+        "(COUNT(*) AS ?k) { { S } BIND(1 AS ?x) }",
+        "?x (COUNT(*) AS ?k) { { S } } GROUP BY (?n > 2 AS ?x)",
+        "(COUNT(*) AS ?k) { { S } } VALUES ?k { 45 }",
+        "(COUNT(*) AS ?k) { { S VALUES ?n { 1 } } }",
+        "(COUNT(*) AS ?k) { { SELECT DISTINCT (COUNT(*) AS ?n) { ?s :p ?o } GROUP BY ?o } }",
+        "(COUNT(*) AS ?k) { { SELECT (COUNT(*) AS ?n) { ?s :p ?o } GROUP BY ?s ?o } }",
+        "(COUNT(*) AS ?k) { { SELECT (COUNT(*) AS ?n) { ?s :p ?o } } }",
+        "(COUNT(*) AS ?k) { { S } FILTER EXISTS { ?s :nope ?n } }",
+        // An error, reported by the general path.
+        "* { { S } } GROUP BY ?n",
+    ];
+    for (queries, rule) in [(&taken[..], 1), (&not_taken[..], 0)] {
+        for q in queries {
+            let q = format!("SELECT {}", q.replace("{ S ", &format!("{{ {COUNTED} ")));
+            let (fast, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
+            let (full, full_stats) = eval(&dict, &store, &q, TopKOptions::NONE);
+            assert_eq!(fast, full, "{q}");
+            assert_eq!(stats.size_aggregates, rule, "{q}");
+            assert_eq!(full_stats.size_aggregates, 0, "{q}");
+            if rule == 1 {
+                // No group was put in order, and none became a solution.
+                assert_eq!((stats.index_groups, stats.bgp_bindings), (0, 0), "{q}");
+            }
+        }
+    }
+}
+
+/// Sums of any length: of integers whose sum has more than 64 bits, and of
+/// ones that have themselves, for which the groups become solutions after all.
+#[test]
+fn sums_over_the_sizes_are_exact() {
+    // Of one to five subjects.
+    let (dict, store) = data(13, 45, |i| 1 + i * i % 7);
+    let max = i64::MAX;
+    for (of, taken) in [
+        (format!("{max}"), true),
+        (format!("?n - {max}"), true),
+        (format!("?n * {}", max / 5), true),
+        (format!("?n * {}", max / 4), false),
+        (format!("?n + {max}"), false),
+        // (Only the value counts, not what is computed on the way.)
+        (format!("-({max} + ?n) + {max}"), true),
+        ("99999999999999999999".to_string(), false),
+    ] {
+        for tail in ["", "GROUP BY ?n", "GROUP BY (?n > 3)"] {
+            let q = format!(
+                "PREFIX : <http://ex/> SELECT (SUM({of}) AS ?t) (AVG({of}) AS ?a)                  (COUNT({of}) AS ?k) WHERE {{ {{ {COUNTED} }} }} {tail}"
+            );
+            let query = parse(&q).unwrap();
+            for integer_division in [IntegerDivision::Decimal, IntegerDivision::Truncate] {
+                let [(full, _), (got, stats)] = [TopKOptions::NONE, TopKOptions::ALL].map(|opts| {
+                    let ev = Evaluator::new(&dict, &store)
+                        .with_topk_options(opts)
+                        .with_integer_division(integer_division);
+                    (ev.evaluate(&query).unwrap(), ev.stats())
+                });
+                assert_eq!(got, full, "{q}");
+                assert_eq!(stats.size_aggregates, u64::from(taken), "{q}");
+            }
+        }
+    }
+}
+
+/// Named graphs are stores of their own, whose sizes are kept like the
+/// default graph's.
+#[test]
+fn group_sizes_of_named_graphs_are_their_own() {
+    let (mut dict, store) = data(401, 900, |i| 1 + i % 7);
+    let mut named = BTreeMap::new();
+    for g in 0..4 {
+        let id = dict.intern_term(&Term::iri(format!("http://ex/g{g}")));
+        let mut part = TripleStore::new();
+        let kept = store.iter_all().filter(|t| t.sub % 4 >= g);
+        part.bulk_load(kept.collect::<Vec<_>>());
+        named.insert(id, part);
+    }
+    // The last one is too small for its sizes to be kept.
+    let small = named.values().map(|part| part.triple_count() < 2048);
+    assert_eq!(small.filter(|small| *small).count(), 2);
+    let empty = TripleStore::new();
+    for (q, by_size) in [
+        (
+            "SELECT ?g ?k ?t { GRAPH ?g { SELECT (COUNT(*) AS ?k) (SUM(?n) AS ?t) { { S } } } }",
+            4,
+        ),
+        ("SELECT * { GRAPH ?g { S ORDER BY DESC(?n) LIMIT 5 } }", 0),
+    ] {
+        let q = q
+            .replace("S }", &format!("{COUNTED} }}"))
+            .replace("S ORDER", &format!("{COUNTED} ORDER"));
+        let q = parse(&format!("{PREFIX}{q}")).unwrap();
+        let ask = |options| {
+            let ev = Evaluator::new(&dict, &empty)
+                .with_named(&named)
+                .with_topk_options(options);
+            (ev.evaluate(&q).unwrap(), ev.stats())
+        };
+        let (full, _) = ask(TopKOptions::NONE);
+        for _ in 0..2 {
+            let (got, stats) = ask(TopKOptions::ALL);
+            assert_eq!(got, full);
+            assert_eq!(stats.size_aggregates + stats.index_groups, 4);
+            assert_eq!(stats.size_aggregates, by_size);
+        }
+        let (_, stats) = ask(TopKOptions::ALL);
+        assert!(
+            (1..900 * 2).contains(&stats.counted_groups),
+            "{}",
+            stats.counted_groups
+        );
+    }
+}
+
 /// The predicates are asked for their counts one by one only in a store that
 /// has enough triples for each predicate of the dictionary: a small named
 /// graph under a dictionary of many predicates is scanned.
@@ -733,6 +930,18 @@ fn the_passes_stop_when_cancelled() {
     assert!(ev.term_keys(&gq, &groups).is_none());
     assert!(ev.of_term_keys(&gq, &key, &groups).is_none());
     assert!(ev.find_first_subjects(p, &mut groups, &one_run).is_none());
+    let sols: Vec<&Binding> = chosen.rows.iter().collect();
+    for func in [AggFunc::Count, AggFunc::Sum, AggFunc::Avg] {
+        let of = ev.weighed_aggregate(func, Some(&key), &sols, &[1; 3], &gq.glayout);
+        assert_eq!(of, None);
+    }
+    let over = query(&format!("SELECT (SUM(?n) AS ?t) {{ {{ {COUNTED} }} }}"));
+    let Query::Select(over) = &over else {
+        panic!("a SELECT");
+    };
+    let outer = VarLayout::build(&over.pattern);
+    let r = ev.size_aggregate_rows(over, &over.pattern, &outer);
+    assert!(matches!(r, Err(GStoreError::Cancelled)));
     let r = ev.index_group_rows(select, &select.pattern, &layout);
     assert!(matches!(r, Err(GStoreError::Cancelled)));
 }

@@ -135,8 +135,46 @@
 //! objects without their subjects (RocksDB, from its counters) is not asked
 //! for the smallest subjects then: they are read for the groups that do tie,
 //! if there are any.
+//!
+//! # Aggregates over the groups
+//!
+//! `SELECT (AVG(?n) AS ?mean) { SELECT ?o (COUNT(*) AS ?n) WHERE { ?s <p> ?o }
+//! GROUP BY ?o }` — an aggregate query over a sub-`SELECT` of the kind above of
+//! which it reads only columns that depend on the group's size — has as many
+//! different solutions as there are sizes. It is computed from the summary: one
+//! solution per size, with the number of its groups that `OFFSET` and `LIMIT`
+//! of the sub-`SELECT` leave as its *weight*. `COUNT`, `SUM` and `AVG` count a
+//! solution as often as its weight says, everything else is the general path's
+//! aggregation: grouping, `HAVING`, aliases, order, cut.
+//!
+//! **When.** The WHERE clause is that sub-`SELECT` (without `DISTINCT`), or it
+//! and pure `FILTER`s. The query has no trailing `VALUES`; what it names of the
+//! sub-`SELECT` is not the grouping variable; its `GROUP BY` keys and the
+//! arguments of its aggregates are pure. The aggregates are `COUNT`, `SUM`,
+//! `AVG`, `MIN` and `MAX`, the first, the last two and no other also with
+//! `DISTINCT`, which repeated solutions do not change (nor do they a `MIN` or
+//! `MAX`, which decides between equal values by the term). The arguments of
+//! `SUM` and `AVG` are integers by their form — counts, integer constants, `+`,
+//! `-`, `*` and aliases of those —, as adding a double `k` times is not
+//! multiplying it by `k`. Whether one of them leaves the integers (the 64 bits
+//! of one) is seen only once the groups are counted: such a query takes the
+//! general path then, which asks for the groups again (a store that does not
+//! keep their sizes counts them twice).
+//!
+//! **Order.** Which solution comes first matters to a query with `GROUP BY`,
+//! whose groups are numbered by their first solutions, and to one with
+//! `HAVING`, which sees the first solution's value of a column outside an
+//! aggregate, also when the solutions are one group. The solutions of
+//! different sizes come in the order of the sub-`SELECT` when its first key is
+//! the size itself. Otherwise sizes can tie, and then one size's solutions
+//! stand between another's: such a sub-`SELECT` is taken only without `OFFSET`
+//! and `LIMIT`, and if the order matters only when all its keys depend on the
+//! size; the sizes that tie then come in the order of their first groups
+//! ([`SizeClass::first`](crate::store::SizeClass::first)). A query that reads
+//! no column at all (`COUNT(*)`) only asks how many groups there are, in
+//! whatever order.
 
-use super::aggregate::{plain, CountItem};
+use super::aggregate::{plain, reads_only, variables_read, CountItem};
 use super::key_order::{order_by_keys, order_runs_by_keys, order_ties, RowKeys};
 use super::*;
 use crate::store::group_counts::{BySize, Group, GroupCounts};
@@ -217,6 +255,24 @@ impl GroupQuery {
         matches!(self.keys.first(), Some(GroupKey::Size(e)) if self.is_size(e))
     }
 
+    /// Whether `e`, over the columns of the group rows, is an integer whenever
+    /// it has a value — of any length: it may overflow.
+    fn is_integer(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => self.glayout.index.get(v).is_some_and(|&col| {
+                let alias = self.aliases.iter().find(|(at, _)| *at == col);
+                self.aggs.iter().any(|&(at, _)| at == col)
+                    || alias.is_some_and(|(_, e)| self.is_integer(e))
+            }),
+            Expr::Const(t) => matches!(Value::from_term(t), Value::Int(_)),
+            Expr::Unary(_, a) => self.is_integer(a),
+            Expr::Arith(ArithOp::Add | ArithOp::Sub | ArithOp::Mul, a, b) => {
+                self.is_integer(a) && self.is_integer(b)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `e`, over the group rows, is the group's size: an aggregate, or
     /// an alias of one.
     fn is_size(&self, e: &Expr) -> bool {
@@ -230,6 +286,23 @@ impl GroupQuery {
         // (An expression names aliases before it only.)
         self.aggs.contains(&(col, true)) || alias.is_some_and(|(_, e)| self.is_size(e))
     }
+}
+
+/// An aggregate query over the rows of a [`GroupQuery`] that reads nothing of
+/// them but what depends on the groups' sizes (see the module docs).
+struct SizeAggregate<'q> {
+    /// Without `ORDER BY` keys when the order of its rows does not matter.
+    groups: GroupQuery,
+    /// Which of its rows there are: from its `OFFSET`, up to its `LIMIT`.
+    shown: std::ops::Range<usize>,
+    /// Whether it matters which row comes first.
+    ordered: bool,
+    /// The columns that are read, in the query's solutions and in the rows.
+    columns: Vec<(usize, usize)>,
+    /// The `FILTER`s over the rows.
+    filters: &'q [Expr],
+    /// The arguments of `SUM` and `AVG`.
+    sums: Vec<Expr>,
 }
 
 /// The sizes whose groups a [`GroupQuery`] may show (see
@@ -756,6 +829,249 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             keys,
             descending: q.order_by.iter().map(|o| o.descending).collect(),
         })
+    }
+
+    // ---- aggregates over the sizes of groups ------------------------------
+
+    /// The rows of the aggregate query `q` when its WHERE clause `pattern` is
+    /// a sub-`SELECT` of group counts of which it reads only what depends on
+    /// the groups' sizes (see the module docs): ordered, with `DISTINCT`,
+    /// `OFFSET` and `LIMIT` still to be applied. `None` when it is not, or
+    /// early termination is off.
+    pub(super) fn size_aggregate_rows(
+        &self,
+        q: &SelectQuery,
+        pattern: &GraphPattern,
+        layout: &VarLayout,
+    ) -> Result<Option<Vec<Binding>>> {
+        if !self.topk.early_termination || plain() {
+            return Ok(None);
+        }
+        let (filters, inner) = match pattern {
+            GraphPattern::Filter(filters, inner) => (filters.as_slice(), &**inner),
+            inner => (&[][..], inner),
+        };
+        let GraphPattern::SubSelect(sub) = inner else {
+            return Ok(None);
+        };
+        let Some(of) = self.size_aggregate(q, filters, sub, layout) else {
+            return Ok(None);
+        };
+        let weighed = self.weighed_solutions(&of, layout);
+        self.check_cancel()?;
+        let Some((solutions, weights)) = weighed else {
+            return Ok(None);
+        };
+        self.bump(|s| s.size_aggregates += 1);
+        let rows = self.eval_aggregation(&solutions, Some(&weights), layout, &HashSet::new(), q)?;
+        self.check_cancel()?;
+        Ok(Some(rows))
+    }
+
+    /// `q` over the rows of `sub`, as far as `filters` let them pass, if its
+    /// answer is a matter of the sizes of the groups of `sub`. Looks at the
+    /// queries only.
+    fn size_aggregate<'q>(
+        &self,
+        q: &SelectQuery,
+        filters: &'q [Expr],
+        sub: &SelectQuery,
+        layout: &VarLayout,
+    ) -> Option<SizeAggregate<'q>> {
+        if sub.distinct || q.values.is_some() {
+            return None;
+        }
+        let mut read = variables_read(q)?;
+        for f in filters {
+            if !reads_only(f, &mut read) || !self.order_key_is_pure(f) {
+                return None;
+            }
+        }
+        let Projection::Items(items) = &q.projection else {
+            return None;
+        };
+        let mut lifted = Vec::new();
+        let selected = items.iter().filter_map(|it| match it {
+            SelectItem::Var(_) => None,
+            SelectItem::Expr(e, _) => Some(e),
+        });
+        let sorted = q.order_by.iter().map(|o| &o.expr);
+        for e in selected.chain(&q.having).chain(sorted) {
+            lift_aggregates(e, &mut lifted);
+        }
+        let mut sums = Vec::new();
+        for aggregate in lifted {
+            let Expr::Aggregate {
+                func,
+                distinct,
+                arg,
+                ..
+            } = aggregate
+            else {
+                return None;
+            };
+            if arg.as_ref().is_some_and(|e| !self.order_key_is_pure(e)) {
+                return None;
+            }
+            match func {
+                AggFunc::Count | AggFunc::Min | AggFunc::Max => {}
+                AggFunc::Sum | AggFunc::Avg if !distinct => sums.push(*arg?),
+                AggFunc::Sum | AggFunc::Avg | AggFunc::Sample | AggFunc::GroupConcat => {
+                    return None
+                }
+            }
+        }
+        if !q.group_by.iter().all(|e| self.order_key_is_pure(e)) {
+            return None;
+        }
+
+        let inner = VarLayout::build(&sub.pattern);
+        let plan = self.lone_pattern(&sub.pattern, &inner)?;
+        let mut groups = self.group_query(sub, &sub.pattern, plan, &inner)?;
+        let mut columns = Vec::new();
+        for (name, &col) in sub.result_vars().iter().zip(&groups.items) {
+            if read.contains(name.as_str()) {
+                if col == groups.col {
+                    return None;
+                }
+                columns.push((*layout.index.get(name)?, col));
+            }
+        }
+        // (The query names the rows' columns as they name themselves.)
+        if !sums.iter().all(|e| groups.is_integer(e)) {
+            return None;
+        }
+        // Rows of which nothing is read are all the same: it matters neither
+        // which of them are cut off nor how they are ordered.
+        let read = !columns.is_empty();
+        let ordered = read && (!q.group_by.is_empty() || !q.having.is_empty());
+        let offset = sub.offset.unwrap_or(0);
+        let cut = read && (offset > 0 || sub.limit.is_some());
+        if !cut && !ordered {
+            groups.keys.clear();
+            groups.descending.clear();
+        }
+        let sizes_tell = groups.is_by_size() || !cut && groups.size_keys() == groups.keys.len();
+        if !sizes_tell {
+            return None;
+        }
+        let end = sub.limit.map_or(usize::MAX, |n| offset.saturating_add(n));
+        Some(SizeAggregate {
+            groups,
+            shown: offset..end,
+            ordered,
+            columns,
+            filters,
+            sums,
+        })
+    }
+
+    /// The solutions of a [`SizeAggregate`], over `layout`: one per size of
+    /// the groups that are shown and pass the filters, and how many of them it
+    /// stands for. `None` when cancelled, as
+    /// [`index_groups`](Self::index_groups), or when the value of a sum's
+    /// argument is not an integer of 64 bits.
+    fn weighed_solutions(
+        &self,
+        of: &SizeAggregate<'_>,
+        layout: &VarLayout,
+    ) -> Option<(Vec<Binding>, Vec<u64>)> {
+        let gq = &of.groups;
+        let firsts = of.ordered && !gq.is_by_size();
+        let (counts, _) = self.group_sizes(gq, firsts)?;
+        if firsts && !counts.firsts() {
+            return None;
+        }
+        let chosen = self.chosen_sizes(gq, &counts, of.shown.end)?;
+        let class = |row: usize| counts.classes()[chosen.classes[row]];
+        let mut solutions = Vec::with_capacity(chosen.rows.len());
+        let mut weights = Vec::with_capacity(chosen.rows.len());
+        let mut before = 0usize;
+        let mut seen = 0usize;
+        for run in &chosen.runs {
+            let mut run: Vec<usize> = run.clone().collect();
+            if of.ordered {
+                run.sort_unstable_by_key(|&row| class(row).first);
+            }
+            for row in run {
+                if seen.is_multiple_of(POLL) && self.cancelled() {
+                    return None;
+                }
+                seen += 1;
+                // Which groups of a size are cut off makes no difference.
+                let start = before;
+                before += class(row).groups as usize;
+                let shown = start.max(of.shown.start)..before.min(of.shown.end);
+                if shown.is_empty() {
+                    continue;
+                }
+                let mut b = Binding::unbound(layout.len());
+                for &(to, from) in &of.columns {
+                    b[to] = chosen.rows[row][from];
+                }
+                let passes = |f: &Expr| self.eval_ebv(f, &b, layout) == Some(true);
+                if !of.filters.iter().all(passes) {
+                    continue;
+                }
+                for e in &of.sums {
+                    let value = self.eval_value(e, &b, layout);
+                    if value.is_some_and(|v| v.is_numeric() && !matches!(v, Value::Int(_))) {
+                        return None;
+                    }
+                }
+                solutions.push(b);
+                weights.push(shown.len() as u64);
+            }
+        }
+        Some((solutions, weights))
+    }
+
+    /// `COUNT`, `SUM` or `AVG` of `arg` over `sols`, each as many times as
+    /// `weights` says: what `eval_aggregate` gives for them repeated, as long
+    /// as the numbers among the values are `Value::Int`s. (No value when
+    /// cancelled.)
+    pub(super) fn weighed_aggregate(
+        &self,
+        func: AggFunc,
+        arg: Option<&Expr>,
+        sols: &[&Binding],
+        weights: &[u64],
+        layout: &VarLayout,
+    ) -> Option<u32> {
+        // How many solutions have a value, and how many of those a number.
+        let (mut count, mut numbers) = (0u64, 0u64);
+        // (2¹⁶ sizes of less than 2³¹ groups, times an integer of 64 bits.)
+        let mut sum = 0i128;
+        for (i, (b, &weight)) in sols.iter().zip(weights).enumerate() {
+            if i.is_multiple_of(POLL) && self.cancelled() {
+                return None;
+            }
+            let value = match arg {
+                None => Some(None),
+                Some(e) => self.eval_value(e, b, layout).map(Some),
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            count += weight;
+            if let Some(Value::Int(n)) = value {
+                numbers += weight;
+                sum += i128::from(n) * i128::from(weight);
+            }
+        }
+        // (Adding brings a sum of 64 bits back to one.)
+        let sum = Value::BigInt(sum).arith(ArithOp::Add, &Value::Int(0))?;
+        let value = match func {
+            AggFunc::Count => return Some(self.int_id(count as i64)),
+            AggFunc::Avg if numbers == 0 => Value::Int(0),
+            AggFunc::Avg => {
+                let by = Value::Int(numbers as i64);
+                sum.arith_with(ArithOp::Div, &by, self.integer_division)?
+            }
+            AggFunc::Sum => sum,
+            AggFunc::Min | AggFunc::Max | AggFunc::Sample | AggFunc::GroupConcat => return None,
+        };
+        Some(self.value_to_id(&value))
     }
 
     /// The groups of `gq`, in any order, and whether they know the smallest

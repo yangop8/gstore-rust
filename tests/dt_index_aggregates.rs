@@ -645,6 +645,109 @@ fn random_query(rng: &mut Rng) -> String {
     }
 }
 
+/// An aggregate over the counts of a random grouping.
+fn random_size_query(rng: &mut Rng) -> String {
+    let mut pick = |from: &[&str]| from[rng.below(from.len() as u32) as usize].to_string();
+    let p = pick(PREDICATES);
+    let g = pick(&["?o", "?o", "?s"]);
+    let having = pick(&["", "", "HAVING (COUNT(*) > 1)", "HAVING (COUNT(*) < 4)"]);
+    let n = pick(&[
+        "COUNT(*)",
+        "COUNT(*)",
+        "COUNT(*)",
+        "COUNT(*)",
+        "COUNT(?s) * -1",
+        "IF(COUNT(*) > 3, 3, COUNT(*))",
+        "COUNT(*) / 2",
+        "STR(COUNT(*))",
+        "IF(COUNT(*) > 2, 1/0, COUNT(*))",
+        "9223372036854775807",
+    ]);
+    let order = pick(&[
+        "",
+        "ORDER BY ?n",
+        "ORDER BY DESC(?n)",
+        "ORDER BY DESC(?n) ?g",
+        "ORDER BY (COUNT(*) > 2) ?g",
+        "ORDER BY (COUNT(*) > 2)",
+        "ORDER BY ?g",
+        // (The sizes that tie on the first key are not neighbours.)
+        "ORDER BY (COUNT(*) = 3)",
+        "ORDER BY (COUNT(*) / 3 > 1) (COUNT(*) < 9)",
+    ]);
+    let cut = pick(&[
+        "",
+        "",
+        "LIMIT 1",
+        "LIMIT 7",
+        "LIMIT 5 OFFSET 3",
+        "LIMIT 40",
+        "OFFSET 2",
+        "LIMIT 0",
+    ]);
+    let inner = format!(
+        "SELECT ?g ({n} AS ?n) (COUNT(?o) AS ?m) WHERE {{ ?s <http://ex/{p}> ?o }} GROUP BY ?g {having} {order} {cut}"
+    )
+    .replace("?g", &g);
+    let outer = pick(&[
+        "(COUNT(*) AS ?k) (SUM(?n) AS ?t)",
+        "(COUNT(*) AS ?k) (SUM(?m * 2 - 1) AS ?t)",
+        "(COUNT(*) AS ?k) (MAX(?n) AS ?t)",
+        "(AVG(?n) AS ?t) (AVG(?m) AS ?u)",
+        "(MIN(?n) AS ?t) (MAX(?m) AS ?u)",
+        "(SAMPLE(?n) AS ?t) (SAMPLE(?m) AS ?u)",
+        "(COUNT(DISTINCT ?n) AS ?t) (SUM(DISTINCT ?m) AS ?u)",
+        "(GROUP_CONCAT(DISTINCT ?n; SEPARATOR=\",\") AS ?t)",
+        "(GROUP_CONCAT(?n; SEPARATOR=\",\") AS ?t)",
+        "(SUM(?n * ?m) AS ?t) (SUM(?n) / COUNT(?m) AS ?u)",
+        "(SUM(IF(?m > 1, ?m, 0)) AS ?t)",
+        "(COUNT(?o) AS ?t)",
+        "(COUNT(?zz) AS ?t) (SUM(?zz) AS ?u) (AVG(?zz) AS ?v)",
+    ]);
+    let (key, by) = match pick(&["", "", "?n", "?m", "is", "expr"]).as_str() {
+        "" => ("", ""),
+        "?n" => ("?n", "GROUP BY ?n"),
+        "?m" => ("?m", "GROUP BY ?m"),
+        "is" => ("", "GROUP BY (?m > 2)"),
+        _ => ("?x", "GROUP BY (?m > 2 AS ?x)"),
+    };
+    // (Outside an aggregate, `HAVING` sees the first solution of a group.)
+    let tail = if by.is_empty() {
+        pick(&[
+            "",
+            "",
+            "HAVING (COUNT(*) > 3)",
+            "HAVING (?m > 2)",
+            "HAVING (?n < 3)",
+            "HAVING (?n != 1 && COUNT(*) > 3)",
+            "HAVING (?m > SUM(?m) / COUNT(*))",
+            "LIMIT 1",
+            "LIMIT 0",
+        ])
+    } else {
+        pick(&[
+            "",
+            "",
+            "HAVING (COUNT(*) > 1)",
+            "HAVING (?m > 2)",
+            "HAVING (?n < 3) LIMIT 2",
+            "ORDER BY DESC(COUNT(*))",
+            "LIMIT 2",
+            "ORDER BY DESC(?t) LIMIT 3",
+        ])
+    };
+    let filter = pick(&[
+        "",
+        "",
+        "",
+        "FILTER(?m > 1)",
+        "FILTER(?n < 3)",
+        "FILTER(?n < 3 || BOUND(?m)) FILTER(?m != 2)",
+        "FILTER(isIRI(?o))",
+    ]);
+    format!("SELECT {key} {outer} WHERE {{ {{ {inner} }} {filter} }} {by} {tail}")
+}
+
 /// A random query that only counts the solutions of patterns around one
 /// subject variable — mostly a star whose counts are sums of products, also
 /// ones just outside — and a query of the star's own solutions with a
@@ -790,6 +893,39 @@ fn random_aggregates_answer_as_without_the_rules_on_every_store() {
         ("kept sizes", &kept),
     ] {
         assert!(n.get() > 100, "{rule}: {} times", n.get());
+    }
+}
+
+/// Aggregates over the counts of a sub-`SELECT` are those of the evaluation,
+/// whether the store has to count or has kept the sizes.
+#[test]
+fn random_aggregates_of_group_counts_answer_as_without_the_rule_on_every_store() {
+    let _keep = KeepAll::new();
+    let seed = Cell::new(0x512E);
+    let (taken, kept, by_groups) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    on_every_store("sizes", 0xD1FE, &|ctx, db, st| {
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        for _ in 0..200 {
+            let q = random_size_query(&mut rng);
+            let (full, _) = answer(db, st, &q, TopKOptions::NONE);
+            for _ in 0..2 {
+                let (got, stats) = answer(db, st, &q, TopKOptions::ALL);
+                assert!(got == full, "{ctx}: {q}\n got {got}\nwant {full}");
+                taken.set(taken.get() + stats.size_aggregates);
+                by_groups.set(by_groups.get() + stats.index_groups);
+                if stats.counted_groups == 0 {
+                    kept.set(kept.get() + stats.size_aggregates);
+                }
+            }
+        }
+    });
+    for (what, n) in [
+        ("from the sizes", &taken),
+        ("kept ones", &kept),
+        ("from the groups", &by_groups),
+    ] {
+        assert!(n.get() > 500, "{what}: {} times", n.get());
     }
 }
 
@@ -1094,7 +1230,10 @@ fn kept_group_sizes_answer_like_the_evaluation_between_writes() {
                 5 if db.in_transaction() => db.commit().unwrap(),
                 _ => {}
             }
-            let mut q = random_query(&mut rng);
+            let mut q = match rng.below(3) {
+                0 => random_size_query(&mut rng),
+                _ => random_query(&mut rng),
+            };
             if rng.below(3) == 0 {
                 let p = PREDICATES[rng.below(4) as usize];
                 q = q.replace(&format!("<http://ex/{p}>"), "<http://ex/many>");
