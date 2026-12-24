@@ -185,7 +185,9 @@ use crate::query::value::{order_key_tuple, OrderKey};
 /// `VALUES`) take the counts from the store or from the streamed WHERE
 /// solutions instead of materializing them, and a query that counts per
 /// value of one variable of a single triple pattern reads the groups from
-/// an index. `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep
+/// an index, or takes them from the summary the store keeps of their sizes;
+/// so does an aggregate query over a sub-SELECT of that kind that reads only
+/// its counts. `bounded_heap` lets `ORDER BY … LIMIT` after `GROUP BY` keep
 /// (or, for groups read from an index, sort) only the best OFFSET+LIMIT
 /// group rows. The other aggregate savings (counting ids instead of decoded
 /// terms, grouping on ids, computing each sort key once) change no answer
@@ -197,9 +199,10 @@ pub struct TopKOptions {
     /// SELECT whose only projections are counts (`COUNT(*)`, `COUNT(?v)`,
     /// `COUNT(DISTINCT ?v)`) counts the streamed solutions — or, over a
     /// single triple pattern, reads the store's exact statistics, and with
-    /// `GROUP BY` one of its variables the runs of an index; and a SELECT
-    /// over nothing but a sub-SELECT does not compute the `ORDER BY` keys of
-    /// that one it cannot see.
+    /// `GROUP BY` one of its variables the runs of an index or the sizes the
+    /// store keeps; aggregates over the counts of such a sub-SELECT are
+    /// computed from the sizes; and a SELECT over nothing but a sub-SELECT
+    /// does not compute the `ORDER BY` keys of that one it cannot see.
     pub early_termination: bool,
     /// `ORDER BY` + `LIMIT`: keep the best OFFSET+LIMIT solutions in a
     /// bounded heap instead of sorting all of them — after `GROUP BY` too
