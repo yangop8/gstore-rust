@@ -5,17 +5,20 @@
 //!
 //! No clocks: a store wrapper notes what is asked of the store, and
 //! `EvalStats` counts the triples the scans look at (`scanned`), the BGPs
-//! whose start was cut (`value_sets`) and what the sets cost
-//! (`value_set_work`, in entries of a list read). Every query gives the same
+//! whose start was cut (`value_sets`), what the sets cost (`value_set_work`, in
+//! entries of a list read) and the objects tested in place of the rows
+//! (`values_visited`). Every query gives the same
 //! rows in the same order without them. Rows on every storage layout:
 //! `tests/dt_value_sets.rs`.
 
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use gstore::dict::Dictionary;
+use gstore::dict::{Dictionary, DiskTermSource};
+use gstore::kvstore::{DiskDict, DiskStore};
 use gstore::model::id::{EntityLiteralId, PredId};
 use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
@@ -243,6 +246,8 @@ struct Went {
     scanned: u64,
     value_sets: u64,
     work: u64,
+    visited: u64,
+    checks: u64,
     asked: Asked,
 }
 
@@ -250,11 +255,13 @@ impl std::fmt::Debug for Went {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} rows, {} scanned, {} cut, work {}, {:?}",
+            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {:?}",
             self.rows.len(),
             self.scanned,
             self.value_sets,
             self.work,
+            self.visited,
+            self.checks,
             self.asked
         )
     }
@@ -286,6 +293,8 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, shards: bool) -> W
         scanned: stats.scanned,
         value_sets: stats.value_sets,
         work: stats.value_set_work,
+        visited: stats.values_visited,
+        checks: stats.term_checks,
         asked,
     }
 }
@@ -678,5 +687,256 @@ fn a_cancelled_query_stops_making_sets() {
             "{trip}: {out:?}"
         );
         assert!(after <= 1024, "{after} calls after a cancel at {trip}");
+    }
+}
+
+/// A text test that would read the string of each row of a predicate reads
+/// those of its objects instead, once each and in their order.
+#[test]
+fn a_text_test_of_all_rows_goes_through_the_objects() {
+    let data = films();
+    let all = FILMS as u64;
+    let title = |test: &str| format!("{{ ?f :title ?t FILTER({test}) }}");
+    let some = title("CONTAINS(?t, \"77\")");
+    let late = "{ ?f :year ?y . ?f :title ?t FILTER(?y > 1 && CONTAINS(?t, \"77\")) }";
+    for (q, rows) in [
+        // Selected, counted and sorted; few pass, none or all.
+        (format!("SELECT * WHERE {some}"), 560),
+        (format!("SELECT (COUNT(*) AS ?c) WHERE {some}"), 1),
+        (format!("SELECT * WHERE {some} ORDER BY ?t LIMIT 9"), 9),
+        (
+            format!("SELECT * WHERE {}", title("REGEX(?t, \"^t.*77$\", \"i\")")),
+            200,
+        ),
+        (
+            format!("SELECT * WHERE {}", title("STRENDS(LCASE(?t), \"no\")")),
+            0,
+        ),
+        (
+            format!("SELECT * WHERE {}", title("STRSTARTS(STR(?t), \"T\")")),
+            FILMS,
+        ),
+        // Another test of the values that pass.
+        (
+            format!(
+                "SELECT * WHERE {}",
+                title("CONTAINS(?t, \"7\") && STRLEN(?t) = 3")
+            ),
+            18,
+        ),
+        // Bound by a look-up for each film, none of them dropped before.
+        (format!("SELECT * WHERE {late}"), 560),
+    ] {
+        compare(&data, &q, |off, on| {
+            assert_eq!(on.rows.len(), rows, "{q}");
+            assert_eq!((off.visited, on.visited), (0, all), "{q}: {on:?}");
+            // (And the hundred years, tested once.)
+            assert!(on.checks <= all + 100, "{q}: {on:?}");
+            assert!(off.checks + 10 >= all, "{q}: {off:?}");
+        });
+    }
+}
+
+/// Where the rows are fewer than the objects, may be fewer, or need not all
+/// be read, each row is tested as before.
+#[test]
+fn a_text_test_of_some_rows_reads_no_other_string() {
+    let data = films();
+    let some = "CONTAINS(?t, \"77\")";
+    for (group, most) in [
+        // Rows cut by another set, or by candidates.
+        (
+            "?f :year ?y . ?f :title ?t FILTER(?y < 1902 && CONTAINS(?t, \"7\"))",
+            600,
+        ),
+        ("?f :title ?t FILTER(CONTAINS(?t, \"T777\"))", 20),
+        // Few rows.
+        (
+            "?f :list ?l . ?f :title ?t FILTER(REGEX(?t, \"7.7\"))",
+            2010,
+        ),
+        // Another test of the row, which may drop it.
+        (
+            "?f :title ?t FILTER(STRENDS(STR(?f), \"9\") && REGEX(?t, \"7.7\"))",
+            22_000,
+        ),
+        (
+            "?f :title ?t FILTER(STR(?f) != STR(?t) && REGEX(?t, \"7.7\"))",
+            20_000,
+        ),
+        // Not decided on the string.
+        ("?f :title ?t FILTER(STRLEN(?t) = 2)", 0),
+    ] {
+        compare(&data, &format!("SELECT * WHERE {{ {group} }}"), |_, on| {
+            assert_eq!(on.visited, 0, "{group}: {on:?}");
+            assert!(on.checks <= most, "{group}: {on:?}");
+        });
+    }
+    // A reader that stops early (without the options that let it, it reads all).
+    for q in [
+        format!("SELECT * WHERE {{ ?f :title ?t FILTER({some}) }} LIMIT 5"),
+        format!("ASK {{ ?f :title ?t FILTER({some}) }}"),
+        format!("ASK {{ ?f :year 1900 FILTER EXISTS {{ ?f :title ?t FILTER({some}) }} }}"),
+    ] {
+        let on = go(&data, &q, ValueSets::Auto, true, false);
+        assert_eq!(on.visited, 0, "{q}: {on:?}");
+        assert!(on.checks < FILMS as u64 / 10, "{q}: {on:?}");
+    }
+    // A heap that is full drops the films by their year, which the first scan
+    // binds, before the title is looked up; not by the title.
+    let sorted = |key: &str| {
+        let group = "?f :year ?y . ?f :title ?t FILTER(?y > 1 && CONTAINS(?t, \"7\"))";
+        let q = format!("SELECT * WHERE {{ {group} }} ORDER BY {key} ?f LIMIT 5");
+        go(&data, &q, ValueSets::Auto, true, false)
+    };
+    for key in ["DESC(?y)", "?y"] {
+        let on = sorted(key);
+        assert_eq!((on.rows.len(), on.visited), (5, 0), "{key}: {on:?}");
+        assert!(on.checks < FILMS as u64 / 10, "{key}: {on:?}");
+    }
+    assert_eq!(sorted("?t").visited, FILMS as u64);
+    // A store over shards lists no objects.
+    let q = format!("SELECT * WHERE {{ ?f :title ?t FILTER({some}) }}");
+    for streaming in [false, true] {
+        let on = go(&data, &q, ValueSets::Auto, streaming, true);
+        assert_eq!((on.rows.len(), on.visited), (560, 0), "{on:?}");
+    }
+}
+
+/// A text the plan binds after its first scan is tested beforehand only where
+/// the rows of that scan are sure to lead to most of the texts.
+#[test]
+fn a_text_bound_later_is_tested_first_only_if_the_rows_get_there() {
+    // 3,000 things with a title, the first ones of them with a `:some`; other
+    // subjects have a `:some`, an `:alien` and a `:both` too. (The plan starts
+    // with the smaller predicate; a few titles are of others.)
+    let things = (0..3000).flat_map(|i| {
+        let (thing, alien) = (iri(&format!("s{i}")), iri(&format!("y{i}")));
+        let some = if i < 1000 { &thing } else { &alien }.clone();
+        [
+            (thing.clone(), "a", int(i % 7)),
+            (thing.clone(), "b", int(i % 5)),
+            (thing, "title", lit(&format!("T{i}"))),
+            (some, "some", int(i % 7)),
+            (alien, "alien", int(i % 7)),
+        ]
+    });
+    let others = (0..50).map(|i| (iri(&format!("x{i}")), "title", lit(&format!("T{i}"))));
+    let data = Data::new(things.chain(others));
+    let text = "REGEX(?t, \"7.7\")";
+    for (group, visited) in [
+        (format!("?s :a ?a ; :title ?t FILTER({text})"), 3000),
+        (
+            format!("?s :a ?a ; :title ?t FILTER(?a < 9 && {text})"),
+            3000,
+        ),
+        // The rows the other test leaves.
+        (format!("?s :a ?a ; :title ?t FILTER(?a < 1 && {text})"), 0),
+        // Subjects without a title, or most of them.
+        (format!("?s :alien ?a ; :title ?t FILTER({text})"), 0),
+        (format!("?s :some ?a ; :title ?t FILTER({text})"), 0),
+        // A pattern, or a test, before.
+        (format!("?s :a ?a ; :b ?a ; :title ?t FILTER({text})"), 0),
+        (
+            format!("?s :a ?a ; :title ?t FILTER(STR(?a) != STR(?t) && {text})"),
+            0,
+        ),
+    ] {
+        compare(&data, &format!("SELECT * WHERE {{ {group} }}"), |_, on| {
+            assert_eq!(on.visited, visited, "{group}: {on:?}");
+        });
+    }
+}
+
+#[test]
+fn a_cancelled_query_stops_testing_objects() {
+    let data = films();
+    let q = "SELECT * WHERE { ?f :title ?t FILTER(CONTAINS(?t, \"77\")) }";
+    // Raised by the list of the objects, the second one asked for (the first
+    // would be for a few of them only).
+    let store = Probe {
+        trip: 2,
+        ..Probe::new(&data.store)
+    };
+    let ev = Evaluator::new(&data.dict, &store).with_cancel(Arc::clone(&store.flag));
+    let out = ev.evaluate(&parse(&format!("{PREFIX}{q}")).unwrap());
+    assert!(matches!(out, Err(GStoreError::Cancelled)), "{out:?}");
+    assert_eq!(store.asked.borrow().object_lists_given, 1);
+    let checks = ev.stats().term_checks;
+    assert!(checks <= 1024, "{checks} objects tested after the cancel");
+}
+
+/// A predicate has more triples than objects, and the store may read them all to
+/// list these: not for a plan that starts with far fewer rows.
+#[test]
+fn a_predicate_is_not_read_to_list_the_objects_for_few_rows() {
+    let things = (0..60_000).flat_map(|i| {
+        let thing = iri(&format!("s{i}"));
+        let few = (i % 10 == 0).then(|| (thing.clone(), "few", int(i)));
+        let half = (i % 2 == 0).then(|| (thing.clone(), "half", int(i)));
+        [
+            Some((thing, "label", lit(&format!("L{}", i / 12)))),
+            few,
+            half,
+        ]
+        .into_iter()
+        .flatten()
+    });
+    let data = Data::new(things);
+    for (start, lists, visited) in [("few", 0, 0), ("half", 1, 5000)] {
+        let q = format!("SELECT * WHERE {{ ?s :{start} ?n ; :label ?l FILTER(REGEX(?l, \"7\")) }}");
+        compare(&data, &q, |_, on| {
+            let seen = (on.asked.object_lists_given, on.visited);
+            assert_eq!(seen, (lists, visited), "{q}: {on:?}");
+        });
+    }
+}
+
+/// The files of a store on disk, removed when dropped — also when the test
+/// fails.
+struct Files(PathBuf);
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("kv.wal"));
+    }
+}
+
+/// Out of core, the objects are read page by page, past the dictionary's cache;
+/// but strings that lie apart are left in the cache for the next query.
+#[test]
+fn strings_far_apart_are_read_through_the_cache() {
+    let n = 3000;
+    let mut text = String::new();
+    let mut line = |s: &str, p: &str, o: String| {
+        text.push_str(&format!("<http://ex/{s}> <http://ex/{p}> \"{o}\" .\n"));
+    };
+    // Ten literals of `:note` between two of `:apart`.
+    for i in 0..n {
+        line(&format!("a{i}"), "apart", format!("apart {i}"));
+        for j in 0..10 {
+            line(&format!("n{i}x{j}"), "note", format!("note {i} {j}"));
+        }
+    }
+    let name = format!("gstore_value_sets_work_{}.kv", std::process::id());
+    let files = Files(std::env::temp_dir().join(name));
+    drop(Files(files.0.clone()));
+    let store = DiskStore::build_str(&files.0, 1024, &text).unwrap();
+    let eager = store.dictionary().unwrap();
+    for (p, objects, kept) in [("apart", n, true), ("note", 10 * n, false)] {
+        let q = format!("{PREFIX}SELECT * WHERE {{ ?s :{p} ?t FILTER(REGEX(?t, \"77.7$\")) }}");
+        let q = parse(&q).unwrap();
+        let run = |dict: &Dictionary| {
+            let ev = Evaluator::new(dict, &store);
+            (ev.evaluate(&q).unwrap(), ev.stats().values_visited)
+        };
+        let lazy = Arc::new(DiskDict::open_shared(store.shared_pager()).unwrap());
+        let (rows, visited) = run(&Dictionary::from_backing(Arc::clone(&lazy) as _));
+        assert_eq!(visited, objects, "{p}");
+        assert_eq!((rows, objects), run(&eager), "{p}");
+        let cached = lazy.cache_stats().term_entries as u64;
+        assert_eq!(cached >= objects, kept, "{p}: {cached}");
+        assert!(kept || cached < objects / 10, "{p}: {cached}");
     }
 }

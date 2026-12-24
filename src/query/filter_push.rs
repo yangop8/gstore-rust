@@ -66,13 +66,15 @@
 //! A pushed conjunct of one variable remembers its verdict per value of
 //! the variable, for up to 4096 values (`Verdicts`): over millions of
 //! partial solutions with a few hundred distinct years, `?y >= 1975` is
-//! evaluated once per year. And one that compares its variable with a
-//! constant is *compiled* (`Check`) once it has been evaluated a few times:
-//! its operands are not looked up and parsed again for each solution, the
-//! variable's value is read from the dictionary's string without building a
-//! term, and an equality only terms known beforehand can satisfy (`= "x"`,
-//! `= <iri>`, `sameTerm`, `IN` over such) compares ids and reads no string
-//! at all. The verdict is that of the expression in every case.
+//! evaluated once per year. And one that tests variables against constants
+//! is *compiled* (`Check`) once it has been evaluated a few times: its
+//! operands are not looked up and parsed again for each solution. An equality
+//! only terms known beforehand can satisfy (`= "x"`, `= <iri>`, `sameTerm`,
+//! `IN` over such) compares ids and reads no string at all; a comparison, `IN`
+//! and `NOT IN` over any constants (looked up, however many they are), and
+//! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX`, alone or under `||`, are
+//! decided on the dictionary's string, without building a term (module
+//! `term_test`). The verdict is that of the expression in every case.
 //!
 //! # Before the joins
 //!
@@ -116,6 +118,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 
 use super::key_bound::{Bound, Derived};
+use super::term_test::{term_slot, TermTests};
 use super::topk::{Flow, Sink};
 use super::*;
 
@@ -340,6 +343,11 @@ impl BgpFilter<'_> {
         tests
     }
 
+    /// The variables of each pushed conjunct, by slot.
+    pub(super) fn pushed_vars(&self) -> impl Iterator<Item = &[usize]> {
+        self.pushed.iter().map(|(_, vars)| vars.as_slice())
+    }
+
     /// Where each pushed conjunct is checked under the plan `exec` of the
     /// compiled patterns `plans` (see the [module docs](self)). Where the
     /// values that pass all conjuncts of a variable are `known`, membership
@@ -506,13 +514,8 @@ enum Check {
     General,
     /// The variable of this slot has one of these ids.
     Is(usize, IdSet),
-    /// `?v op value` for the variable of this slot, or `value op ?v`.
-    Compare {
-        var: usize,
-        op: CompareOp,
-        value: Value,
-        value_first: bool,
-    },
+    /// One of the terms its variables are bound to passes its test.
+    Terms(TermTests),
 }
 
 /// Ids to look for once per solution. (A binary search takes a jump that the
@@ -522,17 +525,32 @@ enum IdSet {
     /// At most [`FEW_IDS`].
     Few(Vec<u32>),
     Many(HashSet<u32, FxBuildHasher>),
+    /// A bit for each id from the first one on, where that takes no more room
+    /// than a list of the ids: most values of a predicate.
+    Dense {
+        first: u32,
+        bits: Vec<u64>,
+    },
 }
 
 const FEW_IDS: usize = 8;
 
 impl IdSet {
+    /// The set of `ids`, ascending.
     fn new(ids: &[u32]) -> IdSet {
-        if ids.len() <= FEW_IDS {
-            IdSet::Few(ids.to_vec())
-        } else {
-            IdSet::Many(ids.iter().copied().collect())
+        let (&[first, .., last], true) = (ids, ids.len() > FEW_IDS) else {
+            return IdSet::Few(ids.to_vec());
+        };
+        let words = (last - first) as usize / 64 + 1;
+        if words > ids.len() / 2 {
+            return IdSet::Many(ids.iter().copied().collect());
         }
+        let mut bits = vec![0u64; words];
+        for id in ids {
+            let at = id - first;
+            bits[at as usize / 64] |= 1 << (at % 64);
+        }
+        IdSet::Dense { first, bits }
     }
 
     #[inline]
@@ -540,6 +558,10 @@ impl IdSet {
         match self {
             IdSet::Few(ids) => ids.contains(&id),
             IdSet::Many(ids) => ids.contains(&id),
+            IdSet::Dense { first, bits } => id.checked_sub(*first).is_some_and(|at| {
+                let word = bits.get(at as usize / 64);
+                word.is_some_and(|word| word >> (at % 64) & 1 != 0)
+            }),
         }
     }
 }
@@ -547,11 +569,27 @@ impl IdSet {
 /// After how many evaluations a pushed conjunct is compiled: a schedule that
 /// sees a few solutions only (a BGP run once per solution of an `EXISTS`)
 /// must not pay for it — [`Check::Is`] looks its constants up in the
-/// dictionary.
+/// dictionary. (And see [`terms_after`].)
 const COMPILE_AFTER: u32 = 8;
 
+/// After how many evaluations [`Check::Terms`] of `conjunct` pays: more than
+/// [`COMPILE_AFTER`] for a long `IN` list, which is read and sorted for it. An
+/// evaluation compares with a constant in a tenth of the time that takes, and
+/// `n` values found in the list are at `n` different places of it, `n / 2`
+/// from its start on average.
+fn terms_after(conjunct: &Expr) -> u32 {
+    fn listed(e: &Expr) -> usize {
+        match e {
+            Expr::In { list, .. } => list.len(),
+            Expr::And(a, b) | Expr::Or(a, b) => listed(a) + listed(b),
+            _ => 0,
+        }
+    }
+    COMPILE_AFTER.max(4 * listed(conjunct).isqrt() as u32)
+}
+
 /// The [`Check`] of a pushed conjunct, made at its [`COMPILE_AFTER`]th
-/// evaluation.
+/// evaluation or [later](terms_after).
 #[derive(Default)]
 struct LazyCheck {
     evaluated: Cell<u32>,
@@ -785,14 +823,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn check_holds(&self, sched: &Schedule<'_>, c: usize, b: &Binding) -> bool {
         let conjunct = sched.filter.pushed[c].0;
         let lazy = &sched.checks[c];
-        let evaluated = lazy.evaluated.get();
-        let check = if evaluated < COMPILE_AFTER {
+        if lazy.check.get().is_none() {
+            let evaluated = lazy.evaluated.get();
             lazy.evaluated.set(evaluated + 1);
-            &Check::General
-        } else {
-            lazy.check
-                .get_or_init(|| self.compile_check(conjunct, sched.layout))
-        };
+            if let Some(check) = self.compile_check(conjunct, evaluated, sched.layout) {
+                let _ = lazy.check.set(check);
+            }
+        }
+        let check = lazy.check.get().unwrap_or(&Check::General);
         self.holds_by(check, conjunct, b, sched.layout)
     }
 
@@ -801,27 +839,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match check {
             Check::General => self.eval_ebv(conjunct, b, layout) == Some(true),
             Check::Is(v, ids) => b[*v].is_some_and(|id| ids.contains(id)),
-            Check::Compare {
-                var,
-                op,
-                value,
-                value_first,
-            } => b[*var]
-                .and_then(|id| self.lookup_key(id, false))
-                .and_then(|key| Value::from_dict_key(&key))
-                .is_some_and(|x| {
-                    let (l, r) = if *value_first {
-                        (value, &x)
-                    } else {
-                        (&x, value)
-                    };
-                    compare_values(*op, l, r) == Some(true)
-                }),
+            Check::Terms(tests) => tests.hold(|v| b[v].and_then(|id| self.lookup_key(id, false))),
         }
     }
 
     /// Whether all of `conjuncts`, pushed ones, hold on a solution of
-    /// `layout`, for a caller with about `n` solutions to test.
+    /// `layout`, for a caller with about `n` solutions to test, each with a
+    /// value of its own.
     pub(super) fn test_of_values<'t>(
         &'t self,
         conjuncts: &'t [&'t Expr],
@@ -829,12 +853,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &'t VarLayout,
     ) -> impl Fn(&Binding) -> bool + 't {
         let compiled = |&c: &&'t Expr| {
-            let check = if n > COMPILE_AFTER as usize {
-                self.compile_check(c, layout)
-            } else {
-                Check::General
-            };
-            (c, check)
+            let is = (n > COMPILE_AFTER as usize).then(|| self.is_check(c, layout));
+            let check = is.flatten().or_else(|| {
+                let tests = (n > terms_after(c) as usize).then(|| self.term_tests(c, layout));
+                tests.flatten().map(Check::Terms)
+            });
+            (c, check.unwrap_or(Check::General))
         };
         let checks: Vec<(&Expr, Check)> = conjuncts.iter().map(compiled).collect();
         move |b| {
@@ -843,26 +867,30 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// The compiled form of a pushed conjunct over solutions of `layout`. The
-    /// variables of a pushed conjunct are bound by a scan before it is
-    /// checked: their ids are the dictionary's, never a computed term's.
-    fn compile_check(&self, conjunct: &Expr, layout: &VarLayout) -> Check {
-        if let Some((v, ids)) = self.equal_ids(conjunct, layout) {
-            return Check::Is(v, IdSet::new(&ids));
-        }
-        if let Expr::Compare(op, a, b) = conjunct {
-            for (var, value, value_first) in [(a, b, false), (b, a, true)] {
-                if let (Some(var), Expr::Const(t)) = (term_slot(var, layout), value.as_ref()) {
-                    return Check::Compare {
-                        var,
-                        op: *op,
-                        value: Value::from_term(t),
-                        value_first,
-                    };
-                }
+    /// The compiled form of a pushed conjunct over solutions of `layout` once it
+    /// was evaluated on `evaluated` of them; `None` where that does not pay yet.
+    fn compile_check(&self, conjunct: &Expr, evaluated: u32, layout: &VarLayout) -> Option<Check> {
+        if evaluated == COMPILE_AFTER {
+            if let Some(check) = self.is_check(conjunct, layout) {
+                return Some(check);
             }
         }
-        Check::General
+        if evaluated < terms_after(conjunct) {
+            return None;
+        }
+        // (The query keeps the values it reads of an out-of-core dictionary for
+        // the next time they are compared.)
+        let kept = |tests: &TermTests| self.dict.is_disk_backed() && tests.few_numbers();
+        let tests = self.term_tests(conjunct, layout).filter(|t| !kept(t));
+        Some(tests.map_or(Check::General, Check::Terms))
+    }
+
+    /// [`Check::Is`] of a pushed conjunct over solutions of `layout`, if it is
+    /// one. The variables of a pushed conjunct are bound by a scan before it is
+    /// checked: their ids are the dictionary's, never a computed term's.
+    fn is_check(&self, conjunct: &Expr, layout: &VarLayout) -> Option<Check> {
+        let (v, ids) = self.equal_ids(conjunct, layout)?;
+        Some(Check::Is(v, IdSet::new(&ids)))
     }
 
     /// The slot of the one variable of `e` and the ids of the terms that make
@@ -1063,18 +1091,31 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Prepare the BGP `tps` under the pushdown `bf`: with its estimates, and
     /// its candidates cut to the values it admits (module `value_sets`), for
-    /// a reader that may stop after `wanted` solutions (`None`: that reads
-    /// all).
+    /// a reader of all solutions.
     fn prepare_filtered_bgp(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
         str_constraints: &SubstringConstraints,
         bf: &BgpFilter<'_>,
-        wanted: Option<usize>,
     ) -> PreparedBgp {
         let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
-        self.cut_to_values(prepared, bf, layout, wanted)
+        self.cut_to_values(prepared, bf, layout, None, None)
+    }
+
+    /// [`prepare_filtered_bgp`](Self::prepare_filtered_bgp) for the reader of
+    /// the streamed solutions: one that may stop early
+    /// ([`wanted`](Self::wanted)), or drops solutions by `bound`.
+    fn prepare_streamed_bgp(
+        &self,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        str_constraints: &HashMap<usize, Vec<String>>,
+        bf: &BgpFilter<'_>,
+        bound: Option<Bound<'_>>,
+    ) -> PreparedBgp {
+        let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
+        self.cut_to_values(prepared, bf, layout, self.wanted(), bound.map(|b| b.var()))
     }
 
     /// The pushdown of the FILTER expressions `filters` directly over the
@@ -1104,7 +1145,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // Mandatory-substring constraints (CONTAINS/STRSTARTS/…)
                 // prune candidates by the dictionary's texts before the join.
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, None);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
                 self.retain_rest(&mut rows, &bf, layout);
                 rows
@@ -1146,7 +1187,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, None);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
                 self.retain_rest(&mut rows, &bf, layout);
                 rows
@@ -1188,7 +1229,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, self.wanted());
+                let prepared = self.prepare_streamed_bgp(tps, layout, &cons, &bf, bound);
                 let bound = below_rest(bound, &bf);
                 self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
@@ -1291,8 +1332,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared =
-                    self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, self.wanted());
+                let prepared = self.prepare_streamed_bgp(tps, layout, &HashMap::new(), &bf, bound);
                 let bound = below_rest(bound, &bf);
                 self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
@@ -1350,20 +1390,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
         let prepared = self.prepare_bgp_restricted(tps, layout, &cons, &bf.estimates, r);
         // (After `r`: a small set of it leaves nothing to save.)
-        let prepared = self.cut_to_values(prepared, &bf, layout, None);
+        let prepared = self.cut_to_values(prepared, &bf, layout, None, None);
         let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
         self.retain_rest(&mut rows, &bf, layout);
         rows
     }
-}
-
-/// The slot of the variable `e` is, if it holds entity and literal ids.
-fn term_slot(e: &Expr, layout: &VarLayout) -> Option<usize> {
-    match e {
-        Expr::Var(name) => layout.index.get(name).copied(),
-        _ => None,
-    }
-    .filter(|&v| !layout.is_pred[v])
 }
 
 /// `bound` for the BGP `bf` is over: what `bf` leaves for the complete

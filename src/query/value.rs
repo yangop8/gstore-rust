@@ -219,6 +219,19 @@ pub(crate) fn key_term(s: &str) -> Option<Term> {
     Term::from_dict_key(s).or_else(|| crate::parser::ntriples::parse_term(s).ok())
 }
 
+/// The kinds of literals `=` tells apart ([`Value::literal_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteralKind {
+    Number,
+    /// A valid `xsd:dateTime` or `xsd:date`.
+    Instant,
+    Boolean,
+    /// A string, with or without a language tag.
+    Text,
+    /// A literal the engine does not compute with, or an ill-typed one.
+    Other,
+}
+
 impl Value {
     /// The value of the term the dictionary key `key` names: exactly
     /// [`from_term`](Self::from_term) of [`key_term`], read from the key
@@ -543,6 +556,26 @@ impl Value {
             ) if a == b && da == db => Some(true),
             _ => None,
         }
+    }
+
+    /// What [`sparql_eq`](Self::sparql_eq) compares this value as, if it is a
+    /// literal's. An IRI or a blank node (`None` here) is equal or unequal to
+    /// any value; two literals of different kinds are a type error, and so are
+    /// two [`Other`](LiteralKind::Other) ones that are not the same term; any
+    /// two of another kind are equal or unequal.
+    pub(crate) fn literal_kind(&self) -> Option<LiteralKind> {
+        Some(match self {
+            Value::Iri(_) | Value::Blank(_) => return None,
+            Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Decimal(_)
+            | Value::Float(_)
+            | Value::Double(_) => LiteralKind::Number,
+            Value::Bool(_) => LiteralKind::Boolean,
+            Value::Str { .. } => LiteralKind::Text,
+            Value::Typed { .. } if datetime_instant(self).is_some() => LiteralKind::Instant,
+            Value::Typed { .. } => LiteralKind::Other,
+        })
     }
 
     /// SPARQL ordering relation for `<`, `>`, `<=`, `>=`. `None` = incomparable.
@@ -1105,7 +1138,7 @@ const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 /// Lets dateTime comparisons in FILTER/ORDER BY order chronologically — even
 /// across time zones. A missing timezone is treated as UTC (a pragmatic
 /// simplification of SPARQL's indeterminate-comparison rule).
-fn datetime_instant(v: &Value) -> Option<f64> {
+pub(crate) fn datetime_instant(v: &Value) -> Option<f64> {
     let Value::Typed { value, datatype } = v else {
         return None;
     };
@@ -1481,6 +1514,23 @@ mod tests {
             }
         }
         assert!(texts > 100, "{texts}");
+    }
+
+    #[test]
+    fn literals_of_different_kinds_are_a_type_error() {
+        let values: Vec<Value> = every_form().iter().map(Value::from_term).collect();
+        for a in &values {
+            for b in &values {
+                let comparable = match (a.literal_kind(), b.literal_kind()) {
+                    (None, _) | (_, None) => true,
+                    (Some(LiteralKind::Other), Some(LiteralKind::Other)) => {
+                        a.sparql_eq(b) == Some(true)
+                    }
+                    (a, b) => a == b,
+                };
+                assert_eq!(a.sparql_eq(b).is_some(), comparable, "{a:?} = {b:?}");
+            }
+        }
     }
 
     #[test]

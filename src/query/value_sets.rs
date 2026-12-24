@@ -43,6 +43,22 @@
 //! no objects: there only an equality with one value is used, at the end of a
 //! pattern the plan starts with.
 //!
+//! One set is made at any size. A text test (`CONTAINS`, `REGEX`, …) of a
+//! whole predicate reads the string of every object, row by row in the order of
+//! the subjects: out of core that is a page of the dictionary for nearly each
+//! of them. Where the plan is about to test at least as many rows as a
+//! predicate has objects, the objects are tested first, in the order the
+//! dictionary holds their strings, and a row is then only looked up in the set
+//! ([`Reduction::objects_passing`]). That replaces the tests of the rows, so it
+//! is not counted against what the scans cost; but to list the objects a store
+//! may have to read all triples of the predicate, which must cost no more than
+//! the rows do. It is done last, when all other sets have cut the rows, for a
+//! reader of all of them only, and not where another conjunct may drop rows as
+//! early. A variable the plan binds after its first scan may see fewer rows
+//! too: it must be bound by the next look-up, a sample of the objects must show
+//! that most of them have a row there, and the reader must not be a top-k heap
+//! that drops the scan's rows by their key once it is full.
+//!
 //! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
 //! of the start only: what sets cost for all such readers of a query together
 //! is bounded ([`EARLY_WORK`], and a start row for every solution wanted), so
@@ -57,8 +73,10 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use super::filter_push::BgpFilter;
+use super::term_test::TermTests;
 use super::topk::PreparedBgp;
 use super::*;
+use crate::kvstore::ivarray::SLOTS_PER_DIR;
 
 /// Whether FILTERs are turned into value sets on this thread
 /// ([`value_sets_on_this_thread`]). A test and benchmark hook, not an API.
@@ -132,8 +150,19 @@ const EARLY_ROW: u64 = 32;
 /// The cost of one neighbour read into a set, where one list gives them all;
 /// those of more are sorted ([`Reduction::per_neighbour`]).
 const NEIGHBOUR: u64 = 3;
-/// The most neighbours read for one set (64 MiB of ids).
+/// The most neighbours, or values, read for one set (64 MiB of ids).
 const MOST_NEIGHBOURS: u64 = 1 << 24;
+/// The cost of testing one of many values in the order of the dictionary.
+const VISIT: u64 = 16;
+/// How many objects are looked at to see whether the rows of the first scan
+/// lead to most of them, and how many objects or subjects of each at most.
+const REACH_SAMPLE: usize = 32;
+const REACH_DEPTH: usize = 64;
+/// How many ids a page of an out-of-core dictionary must give to be read for
+/// them rather than each string from the cache.
+const DENSE: usize = 4;
+/// About how many strings that cache holds at least (64 MiB as a default).
+const CACHED_STRINGS: usize = 1 << 18;
 /// "No limit" ([`ValueSets::Always`]), with room for sums.
 const NO_LIMIT: u64 = u64::MAX / 16;
 /// The most FILTERs remembered as not worth another try; past them nothing
@@ -188,13 +217,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The prepared BGP with its candidate sets cut to the values that the
     /// conjuncts `bf` pushes admit (see the [module docs](self)); its plan is
     /// the same. `wanted`: after how many solutions their reader may stop
-    /// ([`Evaluator::wanting`]), `None` when it reads all.
+    /// ([`Evaluator::wanting`]), `None` when it reads all. `bound`: the
+    /// variable whose values a full top-k heap of that reader bounds.
     pub(super) fn cut_to_values(
         &self,
         prepared: PreparedBgp,
         bf: &BgpFilter<'_>,
         layout: &VarLayout,
         wanted: Option<usize>,
+        bound: Option<usize>,
     ) -> PreparedBgp {
         let PreparedBgp::Plan(mut plan) = prepared else {
             return prepared;
@@ -229,6 +260,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
 
         let whole = ROWS.map(|row| starts.cost(row, &plan.cands));
+        let left_deep = plan.exec.tree.is_none();
         let mut r = Reduction {
             ev: self,
             layout,
@@ -239,15 +271,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             whole,
             most,
             spent: 0,
+            visited: 0,
             starts,
             wanted: wanted.filter(|_| !always),
+            bound,
             always,
+            filter: bf,
+            second: plan.exec.order.get(1).filter(|_| left_deep).copied(),
         };
         let stop = r.run(&tested).err();
         let (spent, cut) = (r.spent, r.starts.cost(ROW, r.cands) < cost);
+        let visited = r.visited;
         self.bump(|s| {
-            s.value_set_work = s.value_set_work.saturating_add(spent);
+            let work = spent.saturating_add(visited.saturating_mul(VISIT));
+            s.value_set_work = s.value_set_work.saturating_add(work);
             s.value_sets += u64::from(cut);
+            s.values_visited = s.values_visited.saturating_add(visited);
         });
         if wanted.is_some() {
             let early = &self.value_sets.early;
@@ -257,7 +296,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             Some(Stop::Empty) => return PreparedBgp::Empty,
             // (The caller reports it.)
             Some(Stop::Cancelled) => {}
-            None if !cut => {
+            None if !cut && visited == 0 => {
                 self.value_sets.given_up.borrow_mut().insert(attempt());
             }
             None => {}
@@ -333,6 +372,14 @@ impl StartScan<'_> {
         [&self.pattern.s, &self.pattern.o]
             .iter()
             .any(|slot| matches!(slot, Slot::Var(x) if *x == v))
+    }
+
+    /// About how many rows it gives under the candidates `cands`.
+    fn rows(&self, cands: &Candidates) -> u64 {
+        let members = |slot: &Slot| slot_candidates(slot, cands).map(|c| c.len() as u64);
+        let ends = [&self.pattern.s, &self.pattern.o].into_iter();
+        let known = [self.card, self.counted].into_iter().flatten();
+        known.chain(ends.filter_map(members)).min().unwrap_or(0)
     }
 
     /// Whether a set of the values of `v` always helps the scan: `v` is its
@@ -456,14 +503,50 @@ struct Reduction<'r, 'a, S: TripleSource> {
     /// What may be spent at most, whatever there is to save.
     most: u64,
     spent: u64,
+    /// The values tested in place of the rows ([`Self::objects_passing`]).
+    visited: u64,
     /// After how many solutions the reader may stop, if it may
     /// (`None` in [`ValueSets::Always`]).
     wanted: Option<usize>,
+    /// The variable whose values the reader's heap bounds once it is full.
+    bound: Option<usize>,
     /// [`ValueSets::Always`].
     always: bool,
+    filter: &'r BgpFilter<'r>,
+    /// The pattern looked up for each row of the only first scan, if that is
+    /// how the plan goes on.
+    second: Option<usize>,
 }
 
 type Made<T> = std::result::Result<T, Stop>;
+
+/// Whether one of the first [`REACH_DEPTH`] ids that `list` visits is `right`.
+fn any_soon(
+    list: impl FnOnce(&mut IdVisitor<'_>) -> ControlFlow<()>,
+    right: impl Fn(u32) -> bool,
+) -> bool {
+    let mut looked = 0;
+    let mut found = false;
+    let _ = list(&mut |id| {
+        looked += 1;
+        found = right(id);
+        if found || looked == REACH_DEPTH {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+/// Whether the strings of `ids`, ascending, lie apart in an out-of-core
+/// dictionary, so that it reads a page for nearly each, and are few enough for
+/// its cache: they are read through that then, as for the rows, and the next
+/// query finds them there.
+fn are_apart(ids: &[u32]) -> bool {
+    let page = |id: &u32| id / SLOTS_PER_DIR as u32;
+    let pages = ids.chunk_by(|a, b| page(a) == page(b)).count();
+    ids.len() <= CACHED_STRINGS && ids.len() < DENSE * pages
+}
 
 /// How many neighbours a set has along a [`Link`].
 #[derive(Clone, Copy)]
@@ -490,16 +573,24 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             }
         }
         self.carry(sets)?;
-        let mut sets = Vec::new();
+        let (mut sets, mut many) = (Vec::new(), Vec::new());
         for (v, tests) in others {
             if !self.always && self.starts.cost(ROW, self.cands) < LEAST_START {
                 return Ok(());
             }
-            if let Some(ids) = self.tested_values(v, tests)? {
-                sets.push((v, ids));
+            match self.tested_values(v, tests)? {
+                Some(ids) => sets.push((v, ids)),
+                None => many.push((v, tests)),
             }
         }
-        self.carry(sets)
+        self.carry(sets)?;
+        many.sort_by_key(|&(v, _)| self.distance[v]);
+        for (v, tests) in many {
+            if let Some(ids) = self.objects_passing(v, tests)? {
+                self.carry(vec![(v, ids)])?;
+            }
+        }
+        Ok(())
     }
 
     /// Cut the scans the plan starts with to `sets`, and to what they lead to.
@@ -680,6 +771,178 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             (None, Some(cands)) if cands.len() <= affordable => Some(cands.to_vec()),
             _ => None,
         }
+    }
+
+    /// The values of the variable of slot `v` that pass its conjuncts `tests`,
+    /// text tests among them, out of all objects of a predicate — where the plan
+    /// would test at least as many rows, for a reader that wants no fewer
+    /// solutions. (A store over shards lists no objects.)
+    fn objects_passing(&mut self, v: usize, tests: &[&Expr]) -> Made<Option<Vec<u32>>> {
+        let (ev, always) = (self.ev, self.always);
+        if self.cands.contains_key(&v) {
+            return Ok(None);
+        }
+        // The scans that bind it, and the pattern looked up next if that does.
+        let late = self.distance[v] != 0;
+        let second = self
+            .second
+            .filter(|&at| late && self.binds_from_start(at, v));
+        if late && second.is_none() && !always {
+            return Ok(None);
+        }
+        let scans = self.starts.scans.iter().filter(|s| late || s.binds(v));
+        // A heap that is full drops rows of the first scan by their key, before
+        // the texts they lead to are looked up.
+        let bounded = |b: usize| scans.clone().any(|s| s.binds(b));
+        if late && self.bound.is_some_and(bounded) && !always {
+            return Ok(None);
+        }
+        let rows = scans.clone().map(|s| s.rows(self.cands));
+        let rows = rows.fold(0, u64::saturating_add);
+        let few_wanted = self.wanted.is_some_and(|n| (n as u64) < rows);
+        let patterns = scans.map(|s| s.at).chain(second);
+        let bound: Vec<usize> = patterns
+            .flat_map(|at| optimizer::plan_vars(&self.plans[at]))
+            .collect();
+        if few_wanted || (self.others_test(v, &bound) && !always) {
+            return Ok(None);
+        }
+        // (The other conjuncts are left for the values that pass these.)
+        let mut compiled = Vec::new();
+        let mut untested = Vec::new();
+        for &test in tests {
+            match ev.term_tests(test, self.layout) {
+                Some(test) => compiled.push(test),
+                None => untested.push(test),
+            }
+        }
+        if !compiled.iter().any(TermTests::read_text) {
+            return Ok(None);
+        }
+        // (A store may read all triples of a predicate to list its objects.)
+        let (most, budget) = if always {
+            (NO_LIMIT, NO_LIMIT)
+        } else {
+            (rows, rows.saturating_mul(ROW))
+        };
+        let mut most = most.min(MOST_NEIGHBOURS) as usize;
+        let mut fewest = None;
+        for link in self.plans.iter().filter_map(|p| Link::from(v, p)) {
+            if link.from_object {
+                if let Some(objects) = ev.store.objs_by_p_within(link.pred, most, budget) {
+                    most = objects.len().saturating_sub(1);
+                    fewest = Some(objects);
+                }
+            }
+        }
+        let Some(objects) = fewest else {
+            return Ok(None);
+        };
+        if late && !always && !self.reached(&objects) {
+            return Ok(None);
+        }
+        self.visited += objects.len() as u64;
+        let mut passing = Vec::new();
+        let mut test = |id, key: &str| {
+            if compiled.iter().all(|test| test.hold(|_| Some(key))) {
+                passing.push(id);
+            }
+        };
+        let keep = ev.dict.is_disk_backed() && are_apart(&objects);
+        let literals = objects.partition_point(|&id| id < LITERAL_FIRST_ID);
+        let (entities, literals) = objects.split_at(literals);
+        for (space, ids) in [(Space::Entity, entities), (Space::Literal, literals)] {
+            // (A backend may hold a lock during a visit.)
+            for piece in ids.chunks(SCAN_POLL) {
+                if ev.cancelled() {
+                    return Err(Stop::Cancelled);
+                }
+                if !keep {
+                    ev.dict.visit_sorted(space, piece, &mut test);
+                    continue;
+                }
+                ev.dict.prefetch(piece, &[]);
+                for &id in piece {
+                    if let Some(key) = ev.lookup_key(id, false) {
+                        test(id, &key);
+                    }
+                }
+            }
+        }
+        if !untested.is_empty() {
+            passing = ev.values_passing(passing, v, &untested, self.layout)?;
+        }
+        if passing.is_empty() {
+            return Err(Stop::Empty);
+        }
+        self.known.push((v, passing.clone()));
+        Ok(Some(passing))
+    }
+
+    /// Whether another conjunct than those of the variable of slot `v` alone may
+    /// drop rows that bind the variables `bound` and no more: one of them,
+    /// except of a variable whose passing values are known.
+    fn others_test(&self, v: usize, bound: &[usize]) -> bool {
+        let settled = |w: usize| w == v || self.known.iter().any(|&(k, _)| k == w);
+        self.filter.pushed_vars().any(|vars| {
+            let done = matches!(vars, &[w] if settled(w));
+            !done && vars.iter().all(|w| bound.contains(w))
+        })
+    }
+
+    /// Whether pattern `at` binds the variable of slot `v` as the object of one
+    /// that the plan's first scan binds.
+    fn binds_from_start(&self, at: usize, v: usize) -> bool {
+        let link = Link::from(v, &self.plans[at]);
+        link.is_some_and(|link| link.from_object && self.distance[link.to] == 0)
+    }
+
+    /// Whether the rows of the plan's first scan lead by its second pattern to
+    /// most of the triples that have one of `objects`: seen from some of them,
+    /// spread evenly.
+    fn reached(&self, objects: &[u32]) -> bool {
+        let store = self.ev.store;
+        let (Some(at), [scan]) = (self.second, self.starts.scans.as_slice()) else {
+            return false;
+        };
+        let (Slot::Var(w), Slot::Const(pred)) = (self.plans[at].s, self.plans[at].p) else {
+            return false;
+        };
+        let admits = |slot: usize, id: u32| {
+            let known = self.known.iter().filter(|(v, _)| *v == slot);
+            let sets = self.cands.get(&slot).map(|c| c.as_slice()).into_iter();
+            let mut sets = sets.chain(known.map(|(_, ids)| ids.as_slice()));
+            sets.all(|set| set.binary_search(&id).is_ok())
+        };
+        let starts = |id: u32| {
+            admits(w, id)
+                && match (scan.pattern.s, scan.pattern.p, scan.pattern.o) {
+                    (Slot::Var(s), Slot::Const(p), Slot::Var(o)) if s == w && o != w => {
+                        any_soon(|f| store.for_each_o_by_sp(id, p, f), |x| admits(o, x))
+                    }
+                    (Slot::Var(s), Slot::Const(p), Slot::Var(o)) if o == w && s != w => {
+                        any_soon(|f| store.for_each_s_by_po(p, id, f), |x| admits(s, x))
+                    }
+                    // (A pattern with a constant end: the variable's candidates.)
+                    _ => self.cands.contains_key(&w),
+                }
+        };
+        let apart = objects.len().div_ceil(REACH_SAMPLE).max(1);
+        let sample = objects.iter().step_by(apart);
+        let seen = sample.len();
+        let from = |&&object: &&u32| {
+            let mut first = None;
+            let _ = store.for_each_s_by_po(pred, object, &mut |id| {
+                first = Some(id);
+                ControlFlow::Break(())
+            });
+            first.is_some_and(starts)
+        };
+        let reached = sample.filter(from).count();
+        // (A text several subjects have is tested for each.)
+        let triples = (store.pred_card(pred) as u64).max(objects.len() as u64);
+        let rows = (reached as u64).saturating_mul(triples);
+        rows.saturating_mul(4) >= (seen as u64).saturating_mul(objects.len() as u64 * 3)
     }
 
     /// Cut the candidates of the variable of slot `v` to `ids`.
