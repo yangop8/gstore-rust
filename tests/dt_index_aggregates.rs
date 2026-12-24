@@ -1112,8 +1112,12 @@ fn groups_are_counted_once_until_their_predicate_changes() {
             assert_eq!(stats.index_groups, 1, "{name}: {q}");
             stats.counted_groups > 0
         };
-        let [first, _, unnamed, by_subject] = queries.map(|q| q.0);
+        let [first, tied, unnamed, by_subject] = queries.map(|q| q.0);
         assert!(ask(&db, db.backend(), first), "{name}: the first");
+        // Groups that tie need their smallest subjects, which RocksDB does not
+        // read before a query asks for them.
+        let again = ask(&db, db.backend(), tied);
+        assert_eq!(again, name == "rocksdb", "{name}: with ties");
         assert!(ask(&db, db.backend(), by_subject), "{name}: by subject");
         let mut other = Overlay::new();
         let one = db.dict().predicate_id("<http://ex/one>").unwrap();

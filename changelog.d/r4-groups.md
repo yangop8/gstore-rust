@@ -14,9 +14,11 @@
   summary of the groups: how many there are of each size, and up to 16,384 of
   the largest by name. The next query over the same groups counts nothing —
   another `LIMIT`, another `HAVING`, another way to order them, or the
-  aggregates below — unless it shows groups the summary does not name. Valid
-  until the predicate changes in the in-memory store, until anything changes
-  in the on-disk one and in RocksDB. A Stream transaction that has changed
+  aggregates below — unless it shows groups the summary does not name. (In
+  RocksDB, whose counters do not know which group comes first, the first query
+  that orders by the count alone counts once more.) Valid until the predicate
+  changes in the in-memory store, until anything changes in the on-disk one
+  and in RocksDB. A Stream transaction that has changed
   something counts for itself and keeps nothing; in memory and in RocksDB the
   writes of an open transaction are in the store, so what its queries count is
   kept, and its rollback is a change like any other. Stores over shards keep
