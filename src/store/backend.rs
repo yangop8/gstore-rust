@@ -5,13 +5,15 @@
 //! of a Stream-mode database, and RocksDB (feature `rocksdb`).
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 
 use super::{
-    DistinctStat, IdVisitor, MutableStore, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
-    TripleSource, TripleStore, TripleVisitor,
+    DistinctStat, EarlyReader, IdVisitor, MutableStore, ObjectCounts, PairListVisitor, PairVisitor,
+    SubjectRuns, TripleSource, TripleStore, TripleVisitor,
 };
 
 /// The runtime-selectable storage backend the [`Database`](crate::Database)
@@ -237,6 +239,13 @@ impl TripleSource for Backend {
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
     }
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        backend_dispatch!(self, s, TripleSource::listed_entities(s, bits, list))
+    }
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         backend_dispatch!(self, s, TripleSource::subject_runs(s, pred))
     }
@@ -306,6 +315,25 @@ impl TripleSource for Backend {
     }
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         backend_dispatch!(self, s, TripleSource::for_each_triple(s, f))
+    }
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::for_each_so_by_p_early(s, pred, reader, f)
+        )
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_triple_early(s, reader, f))
     }
 }
 

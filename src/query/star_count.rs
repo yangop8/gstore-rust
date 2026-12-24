@@ -215,7 +215,7 @@ struct Tally<'s> {
     arms: Vec<Range<usize>>,
     /// The candidate set of the subject (sorted), and the walk's position in
     /// it. Without one the walk follows the first arm.
-    candidates: Option<Vec<u32>>,
+    candidates: Option<Arc<Vec<u32>>>,
     at: usize,
     /// The walk goes on at the first subject from here on.
     from: u32,

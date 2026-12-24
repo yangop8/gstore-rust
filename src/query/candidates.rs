@@ -12,6 +12,7 @@
 //! satisfy all the variable's constant-edge constraints — sound and precise.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::kvstore::StringIndex;
 use crate::model::id::PredId;
@@ -21,8 +22,10 @@ use super::engine::{FxBuildHasher, PatPlan, Slot};
 
 /// Candidate id sets per variable index (sorted, de-duplicated). Keyed with
 /// the engine's fast deterministic hasher: the executor looks a variable's set
-/// up for every triple it tests.
-pub(crate) type Candidates = HashMap<usize, Vec<u32>, FxBuildHasher>;
+/// up for every triple it tests. A set may be one the store keeps for the
+/// queries to come ([`TripleSource::listed_entities`]), so whoever changes a
+/// set makes sure that it is the only one to have it ([`Arc::make_mut`]).
+pub(crate) type Candidates = HashMap<usize, Arc<Vec<u32>>, FxBuildHasher>;
 
 /// The cost of one membership test (a store lookup) in list entries read,
 /// for the choice between testing a candidate set's members and reading a
@@ -196,7 +199,7 @@ pub(crate) fn generate_noting(
                 set = sorted_intersect(&set, &edge.list(store, note));
             }
         }
-        cand.insert(var, set);
+        cand.insert(var, Arc::new(set));
     }
 
     // Pass 2 — propagation: for a variable that already has candidates, a
@@ -309,17 +312,17 @@ fn intersect_into(cand: &mut Candidates, var: usize, mut list: Vec<u32>) {
     }
     match cand.get_mut(&var) {
         None => {
-            cand.insert(var, list);
+            cand.insert(var, Arc::new(list));
         }
         Some(existing) => {
-            *existing = sorted_intersect(existing, &list);
+            *existing = Arc::new(sorted_intersect(existing, &list));
         }
     }
 }
 
 /// Intersection of two sorted, de-duplicated slices: a binary search of each
 /// member of the much shorter one in the other, else one merge pass.
-fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
+pub(super) fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let log = (usize::BITS - large.len().leading_zeros()) as usize;
     if small.len().saturating_mul(log) < small.len() + large.len() {
@@ -454,7 +457,7 @@ mod tests {
         ];
         let c = generate(&plans, &s);
         // s_by_po(type,Grad) = {1,2,3}; s_by_po(takes,c0) = {2,5}; ∩ = {2}
-        assert_eq!(c.get(&0), Some(&vec![2]));
+        assert_eq!(*c[&0], [2]);
     }
 
     #[test]
@@ -462,7 +465,7 @@ mod tests {
         let s = store();
         let plans = vec![pp(Slot::Var(0), Slot::Const(0), Slot::Const(100))];
         let c = generate(&plans, &s);
-        assert_eq!(c.get(&0), Some(&vec![1, 2, 3]));
+        assert_eq!(*c[&0], [1, 2, 3]);
     }
 
     #[test]
@@ -471,7 +474,7 @@ mod tests {
         // <2> takesCourse ?o   → ?o = {200}
         let plans = vec![pp(Slot::Const(2), Slot::Const(1), Slot::Var(0))];
         let c = generate(&plans, &s);
-        assert_eq!(c.get(&0), Some(&vec![200]));
+        assert_eq!(*c[&0], [200]);
     }
 
     #[test]
@@ -491,7 +494,7 @@ mod tests {
         let cons = HashMap::from([(2usize, vec!["MARK".to_string()])]);
         let mut cand = Candidates::default();
         refine_with_substrings(&mut cand, &cons, &idx, &plans);
-        assert_eq!(cand.get(&2), Some(&vec![10, 12]));
+        assert_eq!(*cand[&2], [10, 12]);
 
         // A predicate-position variable is skipped (separate id space).
         let cons_p = HashMap::from([(1usize, vec!["MARK".to_string()])]);
@@ -500,9 +503,9 @@ mod tests {
         assert!(!cand_p.contains_key(&1));
 
         // Tightens an existing candidate set: {10,11} ∩ {10,12} = {10}.
-        let mut cand_t: Candidates = [(2usize, vec![10, 11])].into_iter().collect();
+        let mut cand_t: Candidates = [(2usize, vec![10, 11].into())].into_iter().collect();
         refine_with_substrings(&mut cand_t, &cons, &idx, &plans);
-        assert_eq!(cand_t.get(&2), Some(&vec![10]));
+        assert_eq!(*cand_t[&2], [10]);
     }
 
     /// The pass-1 algorithm before the shortest-first ordering and member

@@ -87,6 +87,7 @@
 //! single path rule and the checked removal are what keep a log from
 //! meeting a file it does not belong to.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -122,6 +123,11 @@ pub type PageId = u32;
 /// The sticky failed state of a [`Pager`] (see the module docs), shareable
 /// without the pager's lock: set once with the reason, never cleared.
 pub type FailureFlag = Arc<OnceLock<String>>;
+
+thread_local! {
+    /// See [`Pager::file_reads`].
+    static FILE_READS: Cell<u64> = const { Cell::new(0) };
+}
 
 /// A cache frame: one resident page.
 struct Frame {
@@ -664,6 +670,7 @@ impl Pager {
             }
         }
         // Miss: read from the file without holding the cache lock.
+        FILE_READS.with(|n| n.set(n.get().wrapping_add(1)));
         let data = Arc::new(self.read_from_file(id)?);
         let mut cache = self.cache();
         if let Some(&i) = cache.map.get(&id) {
@@ -672,6 +679,12 @@ impl Pager {
         }
         cache.insert_clean(id, Arc::clone(&data), self.capacity);
         Ok(data)
+    }
+
+    /// How many pages this thread has read from a file because they were not
+    /// cached (of any pager).
+    pub(crate) fn file_reads() -> u64 {
+        FILE_READS.with(Cell::get)
     }
 
     /// Read a page into an owned buffer (a copy of

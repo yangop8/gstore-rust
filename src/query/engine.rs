@@ -209,7 +209,7 @@ use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::{self, note_read_error};
-use crate::store::{IdVisitor, TripleSource, TripleStore};
+use crate::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
 
 use super::candidates::{self, Candidates, MergeCursor};
 use super::count_memo::CountMemo;
@@ -444,6 +444,15 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
         }
         j < m && members[j] == x
     });
+}
+
+/// [`retain_sorted`] for a candidate set. One the store keeps is left as it
+/// is; the variable gets the members in both as a set of its own.
+fn narrow(set: &mut Arc<Vec<u32>>, members: &[u32]) {
+    match Arc::get_mut(set) {
+        Some(own) => retain_sorted(own, members),
+        None => *set = Arc::new(candidates::sorted_intersect(set, members)),
+    }
 }
 
 /// The cost, in posting-list entries, of testing `members` entities for
@@ -5045,7 +5054,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // non-entity (a literal object) has no entry. An empty
                         // tree filters nothing (as a walk of it).
                         if !vstree.is_empty() {
-                            existing.retain(|&x| is_entity_id(x));
+                            Arc::make_mut(existing).retain(|&x| is_entity_id(x));
                         }
                         vs_policy::count(|s| s.skipped += 1);
                         continue;
@@ -5055,6 +5064,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // every page whose union holds the query: test the
                         // predicate bits against the store instead.
                         if !vstree.is_empty() {
+                            let existing = Arc::make_mut(existing);
                             existing.retain(|&x| is_entity_id(x));
                             self.retain_with_predicate_bits(existing, &residual);
                         }
@@ -5093,9 +5103,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                         if !vstree.can_probe() {
                             // An out-of-core tree: the entities with those
-                            // bits come from the posting lists.
+                            // bits come from the posting lists, or from the
+                            // store that kept them when a query listed them
+                            // before.
                             if !vstree.is_empty() {
-                                let set = self.entities_with_predicate_bits(&sig);
+                                let list = &mut || self.entities_with_predicate_bits(&sig);
+                                let set = self.store.listed_entities(&sig, list);
                                 candidates.insert(vidx, set);
                             }
                             vs_policy::count(|s| s.listed += 1);
@@ -5116,7 +5129,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if let Some(existing) = candidates.get_mut(&vidx) {
                 if vstree.can_probe() && existing.len() <= probe_limit {
                     if !vstree.is_empty() {
-                        existing.retain(|&x| vstree.probe(x, &sig));
+                        Arc::make_mut(existing).retain(|&x| vstree.probe(x, &sig));
                     }
                     vs_policy::count(|s| s.probed += 1);
                     continue;
@@ -5134,9 +5147,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 vs.sort_unstable();
                 vs.dedup();
                 match candidates.get_mut(&vidx) {
-                    Some(existing) => retain_sorted(existing, &vs),
+                    Some(existing) => narrow(existing, &vs),
                     None => {
-                        candidates.insert(vidx, vs);
+                        candidates.insert(vidx, Arc::new(vs));
                     }
                 }
             }
@@ -5472,10 +5485,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The store is read through its lazy scans
     /// ([`TripleSource::for_each_triple`] and the other `for_each_*`), so a
     /// caller that stops early (the streaming executor of `ASK`, `EXISTS`,
-    /// `LIMIT`) reads only as far as it went; and the cancel flag is polled
-    /// at every [`SCAN_POLL`]-th triple or candidate looked at, handed out
-    /// or not, so even one unbounded scan stops soon after a cancel
-    /// (`Break`; the caller reports it).
+    /// `LIMIT`) reads only as far as it went — and `wanted` tells the store
+    /// that it may, for a predicate it would read whole before the first
+    /// triple ([`TripleSource::for_each_so_by_p_early`]); and the cancel flag
+    /// is polled at every [`SCAN_POLL`]-th triple or candidate looked at,
+    /// handed out or not, so even one unbounded scan stops soon after a
+    /// cancel (`Break`; the caller reports it).
     pub(super) fn scan_candidates(
         &self,
         binding: &Binding,
@@ -5541,7 +5556,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
         if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
-            return self.scan_triples(binding, plan, &mut |s, p, o| {
+            return self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
                 if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
                     f(s, p, o)?;
@@ -5698,7 +5713,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 let mut subjects = s_cands.map(MergeCursor::new);
                 let mut past_last = false;
-                let flow = self.store.for_each_so_by_p(p, &mut |s, o| {
+                let flow = self.scan_predicate(p, wanted, &mut |s, o| {
                     step()?;
                     match subjects.as_mut().map_or(Some(true), |c| c.seek(s)) {
                         Some(true) if in_candidates(o_cands, o) => f(s, p, o)?,
@@ -5749,7 +5764,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                     }
                 } else {
-                    return self.store.for_each_triple(&mut |t| {
+                    return self.scan_store(wanted, &mut |t| {
                         step()?;
                         if in_candidates(s_cands, t.sub) && in_candidates(o_cands, t.obj) {
                             f(t.sub, t.pred, t.obj)?;
@@ -5764,7 +5779,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 DONE
             }
-            _ => self.scan_triples(binding, plan, &mut |s, p, o| {
+            _ => self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
                 if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
                     f(s, p, o)?;
@@ -5780,7 +5795,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// (The executors read them lazily: [`scan_triples`](Self::scan_triples).)
     fn candidate_triples(&self, binding: &Binding, plan: &PatPlan) -> Vec<(u32, PredId, u32)> {
         let mut out = Vec::new();
-        let _ = self.scan_triples(binding, plan, &mut |s, p, o| {
+        let _ = self.scan_triples(binding, plan, None, &mut |s, p, o| {
             out.push((s, p, o));
             ControlFlow::Continue(())
         });
@@ -5789,11 +5804,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// [`candidate_triples`](Self::candidate_triples), handed to `f` one at a
     /// time from the tightest index's lazy scan until it breaks (`Break`
-    /// then).
+    /// then). `wanted`: after how many solutions the caller may stop (see the
+    /// field).
     fn scan_triples(
         &self,
         binding: &Binding,
         plan: &PatPlan,
+        wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let ks = slot_known(&plan.s, binding);
@@ -5818,10 +5835,36 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             (None, Some(p), Some(o)) => self.store.for_each_s_by_po(p, o, &mut |s| f(s, p, o)),
             (Some(s), None, None) => self.store.for_each_po_by_s(s, &mut |p, o| f(s, p, o)),
-            (None, Some(p), None) => self.store.for_each_so_by_p(p, &mut |s, o| f(s, p, o)),
+            (None, Some(p), None) => self.scan_predicate(p, wanted, &mut |s, o| f(s, p, o)),
             (None, None, Some(o)) => self.store.for_each_ps_by_o(o, &mut |p, s| f(s, p, o)),
-            (None, None, None) => self.store.for_each_triple(&mut |t| f(t.sub, t.pred, t.obj)),
+            (None, None, None) => self.scan_store(wanted, &mut |t| f(t.sub, t.pred, t.obj)),
         }
+    }
+
+    /// The pairs of predicate `p`: as a store hands them out that expects its
+    /// reader to stop early, if `wanted` says that it may.
+    fn scan_predicate(
+        &self,
+        p: PredId,
+        wanted: Option<usize>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let Some(after) = wanted else {
+            return self.store.for_each_so_by_p(p, f);
+        };
+        let cancelled = &|| self.cancelled();
+        let reader = EarlyReader { after, cancelled };
+        self.store.for_each_so_by_p_early(p, &reader, f)
+    }
+
+    /// [`scan_predicate`](Self::scan_predicate) for every triple.
+    fn scan_store(&self, wanted: Option<usize>, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        let Some(after) = wanted else {
+            return self.store.for_each_triple(f);
+        };
+        let cancelled = &|| self.cancelled();
+        let reader = EarlyReader { after, cancelled };
+        self.store.for_each_triple_early(&reader, f)
     }
 
     // ---- value resolution -------------------------------------------------
@@ -9346,7 +9389,7 @@ fn slot_known(slot: &Slot, binding: &Binding) -> Option<u32> {
 /// The candidate set of a variable slot, if it has one.
 fn slot_candidates<'c>(slot: &Slot, cands: &'c Candidates) -> Option<&'c [u32]> {
     match slot {
-        Slot::Var(v) => cands.get(v).map(Vec::as_slice),
+        Slot::Var(v) => cands.get(v).map(|set| set.as_slice()),
         Slot::Const(_) => None,
     }
 }
@@ -10859,14 +10902,14 @@ mod join_method_tests {
             let mut cands = Candidates::default();
             match round % 3 {
                 0 => {
-                    cands.insert(0, set(20, 400));
+                    cands.insert(0, set(20, 400).into());
                 }
                 1 => {
-                    cands.insert(1, set(15, 500));
+                    cands.insert(1, set(15, 500).into());
                 }
                 _ => {
-                    cands.insert(0, set(30, 400));
-                    cands.insert(1, set(200, 500));
+                    cands.insert(0, set(30, 400).into());
+                    cands.insert(1, set(200, 500).into());
                 }
             }
             let binding = Binding::unbound(2);
@@ -10921,18 +10964,18 @@ mod join_method_tests {
             let mut cands = Candidates::default();
             match round % 4 {
                 0 => {
-                    cands.insert(0, set(12, 450));
+                    cands.insert(0, set(12, 450).into());
                 }
                 1 => {
-                    cands.insert(2, set(9, 450));
+                    cands.insert(2, set(9, 450).into());
                 }
                 2 => {
-                    cands.insert(0, set(30, 450));
-                    cands.insert(2, set(300, 450));
+                    cands.insert(0, set(30, 450).into());
+                    cands.insert(2, set(300, 450).into());
                 }
                 _ => {
                     // Too many candidates to look up: the scan.
-                    cands.insert(0, set(4000, 450));
+                    cands.insert(0, set(4000, 450).into());
                 }
             }
             let binding = Binding::unbound(3);

@@ -589,9 +589,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     continue;
                 }
                 match p.cands.entry(*v) {
-                    Entry::Occupied(mut e) => retain_sorted(e.get_mut(), values),
+                    Entry::Occupied(mut e) => narrow(e.get_mut(), values),
                     Entry::Vacant(e) => {
-                        e.insert(values.clone());
+                        e.insert(Arc::new(values.clone()));
                     }
                 }
             }

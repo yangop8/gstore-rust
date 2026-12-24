@@ -613,8 +613,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let Some(ids) = self.values_to_test(v) else {
             // (Candidates of a substring index, or of other patterns.)
             let most = self.step(v, v, 4) / MEMBER;
-            let few = |c: &&Vec<u32>| c.len() as u64 <= most;
-            return Ok(self.cands.get(&v).filter(few).cloned());
+            let few = self.cands.get(&v).filter(|c| c.len() as u64 <= most);
+            return Ok(few.map(|c| c.to_vec()));
         };
         let all = ids.len();
         let ids = self.keep_passing(v, ids, tests)?;
@@ -654,7 +654,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let store = self.ev.store;
         let worth = self.step(v, v, 4);
         let affordable = usize::try_from(worth / DECODE).unwrap_or(usize::MAX);
-        let candidates = self.cands.get(&v).map(Vec::len);
+        let candidates = self.cands.get(&v).map(|c| c.len());
         // (The statistic is not asked for: a store over shards would gather
         // the list for it, and list nothing.)
         let mut most = candidates.map_or(affordable, |n| affordable.min(n.saturating_sub(1)));
@@ -677,7 +677,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 }
                 Some(objects)
             }
-            (None, Some(cands)) if cands.len() <= affordable => Some(cands.clone()),
+            (None, Some(cands)) if cands.len() <= affordable => Some(cands.to_vec()),
             _ => None,
         }
     }
@@ -687,10 +687,10 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let set = match self.cands.entry(v) {
             Entry::Occupied(e) => {
                 let set = e.into_mut();
-                retain_sorted(set, ids);
+                narrow(set, ids);
                 set
             }
-            Entry::Vacant(e) => e.insert(ids.to_vec()),
+            Entry::Vacant(e) => e.insert(Arc::new(ids.to_vec())),
         };
         if set.is_empty() {
             return Err(Stop::Empty);

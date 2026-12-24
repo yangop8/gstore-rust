@@ -56,8 +56,9 @@ use crate::model::{IdTriple, Term, Triple};
 use crate::parser::nquads::Quad;
 use crate::parser::{import, sparql};
 use crate::query::{Evaluator, QueryResult};
+use crate::store::list_account::Walk;
 use crate::store::read_scope::ReadScope;
-use crate::store::{MutableStore, ObjectCounts, ObjectRun, TripleSource, TripleStore};
+use crate::store::{MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource, TripleStore};
 
 use super::bptree::{be32, BTree, LeafCursor};
 use super::disk_dict::{self, DiskDict};
@@ -326,6 +327,38 @@ const SPO_WALK_SCORE_ON: u32 = 48;
 /// [`SpoWalk`] steps over, and an eighth or less where each one is a descent
 /// of its own.
 pub(crate) const PAIR_READ_COST: u64 = 20;
+
+/// What [`DiskStore::try_walk_so_by_p`] spends, in the same unit (measured
+/// against the read of a list whose pages are cached): a search of the tree
+/// for a subject; a step to one in the leaf at hand; and a pair.
+const WALK_SEEK_COST: u64 = 320;
+const WALK_STEP_COST: u64 = 80;
+const WALK_PAIR_COST: u64 = 10;
+/// A page that was not in the page cache costs what the pairs on a page of
+/// the list do, so a walk never reads much more of the file than the list
+/// it stands for — which lies in one piece there, and the walk's pages do
+/// not.
+const WALK_PAGE_COST: u64 = PAGE_SIZE as u64 / 18 * PAIR_READ_COST;
+/// How many steps a walk makes between two looks at the cancel flag.
+const WALK_POLL: u64 = 1024;
+/// The most objects of one subject a walk reads before it visits them.
+const WALK_RUN: usize = 1024;
+/// After how many steps without a pair a walk looks where the subjects of its
+/// predicate may start.
+const WALK_LOST: u64 = 256;
+
+/// How far a walk over a predicate's pairs went
+/// ([`DiskStore::try_walk_so_by_p`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkEnd {
+    /// The visitor broke, or the scan was cancelled.
+    Stopped,
+    /// Every pair was visited.
+    Done,
+    /// The budget ran out, or will before the first pair; the last pair
+    /// visited, if any.
+    Cut(Option<(EntityLiteralId, EntityLiteralId)>),
+}
 
 thread_local! {
     static SPO_WALK: RefCell<SpoWalk> = RefCell::new(SpoWalk::default());
@@ -2021,6 +2054,174 @@ impl DiskStore {
         }
     }
 
+    /// Visit the `(s, o)` pairs of predicate `p` in the order of
+    /// [`try_so_by_p`](Self::try_so_by_p), without reading the predicate's
+    /// POS range: from subject to subject through the SPO tree, passing over
+    /// the ones that do not have `p`. What the walk does is charged to
+    /// `walk`, in the unit of
+    /// [`pair_list_cost`](TripleSource::pair_list_cost), before the pairs of
+    /// a subject are visited; when its budget is spent it stops between two
+    /// subjects — or within one, whose objects are read [`WALK_RUN`] at a
+    /// time. `cancelled` is asked every [`WALK_POLL`] steps, whether or not
+    /// a pair was found; the walk stops as if the visitor had broken it.
+    /// Neither is called with the pager locked.
+    ///
+    /// Subjects are numbered as they were loaded, so the ones that have `p`
+    /// may well start behind many that do not (all the works of a catalogue
+    /// before its authors). A walk that finds none for a while looks how far
+    /// it still has to go
+    /// ([`first_subject_guess`](Self::first_subject_guess)), and gives up if
+    /// it will not get there.
+    pub(crate) fn try_walk_so_by_p(
+        &self,
+        p: PredId,
+        walk: &mut Walk,
+        cancelled: &dyn Fn() -> bool,
+        f: &mut PairVisitor<'_>,
+    ) -> io::Result<WalkEnd> {
+        let start = walk.first;
+        let mut last = None;
+        // The smallest key the walk has not passed; `None` past the last one.
+        let mut next: Option<SpoKey> = Some((start, p, 0));
+        // The leaf the walk stands in, and the entry read from it last; as of
+        // this write generation of the pager (see [`SpoWalk`]).
+        let mut cursor: Option<(LeafCursor, SpoKey)> = None;
+        let mut generation = 0;
+        let mut run: Vec<u32> = Vec::new();
+        let mut step = 0u64;
+        while let Some(at) = next {
+            step += 1;
+            if walk.left() == 0 {
+                return Ok(WalkEnd::Cut(last));
+            }
+            if step.is_multiple_of(WALK_POLL) && cancelled() {
+                return Ok(WalkEnd::Stopped);
+            }
+            if step == WALK_LOST && last.is_none() {
+                let guess = io(self.first_subject_guess(p))?;
+                let (passed, ahead) = (at.0 - start, guess.saturating_sub(at.0));
+                let there = u128::from(walk.spent) * u128::from(ahead);
+                if there > u128::from(walk.left()) * u128::from(passed) {
+                    return Ok(WalkEnd::Cut(None));
+                }
+            }
+            run.clear();
+            let sub = {
+                let pager = self.read_pager();
+                if generation != pager.write_generation() {
+                    generation = pager.write_generation();
+                    cursor = None;
+                }
+                let reads = Pager::file_reads();
+                let key = key3(at.0, at.1, at.2);
+                let mut spent = 0;
+                // The first entry at or above `at`: the one read last, one
+                // ahead in the same leaf, or the tree is searched for it.
+                let (mut leaf, first) = match cursor.take() {
+                    Some((leaf, k)) if k >= at => (leaf, Some(k)),
+                    here => {
+                        let mut leaf = here.map(|(leaf, _)| leaf);
+                        let ahead = match &mut leaf {
+                            Some(leaf) => io(leaf.seek_in_leaf(&key))?,
+                            None => false,
+                        };
+                        let mut leaf = match leaf {
+                            Some(leaf) if ahead => leaf,
+                            _ => io(self.spo.cursor_ge(&pager, &key))?,
+                        };
+                        spent += if ahead {
+                            WALK_STEP_COST
+                        } else {
+                            WALK_SEEK_COST
+                        };
+                        let k = io(next_spo(&mut leaf, &pager))?;
+                        (leaf, k)
+                    }
+                };
+                let Some(mut k) = first else {
+                    return Ok(WalkEnd::Done);
+                };
+                if k < at {
+                    return Err(to_io(malformed("index keys out of order")));
+                }
+                let s = k.0;
+                let mut ends = k.1 != p;
+                while !ends {
+                    run.push(k.2);
+                    let Some(entry) = io(next_spo(&mut leaf, &pager))? else {
+                        break;
+                    };
+                    if entry <= k {
+                        return Err(to_io(malformed("index keys out of order")));
+                    }
+                    k = entry;
+                    ends = (k.0, k.1) != (s, p) || run.len() >= WALK_RUN;
+                }
+                spent += run.len() as u64 * WALK_PAIR_COST;
+                spent += (Pager::file_reads() - reads) * WALK_PAGE_COST;
+                walk.spent = walk.spent.saturating_add(spent);
+                next = match run.last() {
+                    // This subject starts below `p`.
+                    None if k.1 < p => Some((s, p, 0)),
+                    // The run goes on: with this entry.
+                    Some(_) if ends && (k.0, k.1) == (s, p) => Some(k),
+                    _ => s.checked_add(1).map(|s| (s, p, 0)),
+                };
+                cursor = Some((leaf, k));
+                s
+            };
+            if last.is_none() && !run.is_empty() {
+                walk.first = sub;
+            }
+            for &o in &run {
+                last = Some((sub, o));
+                if f(sub, o).is_break() {
+                    return Ok(WalkEnd::Stopped);
+                }
+            }
+        }
+        Ok(WalkEnd::Done)
+    }
+
+    /// About where the subjects of predicate `p` start, told by a sample of
+    /// its entries in the POS tree: a few subjects of its first object, and of
+    /// objects ever farther from it (the ids of subjects and objects may well
+    /// go up, or down, together). The start is taken to lie before the least
+    /// of them as far as they lie from one another.
+    fn first_subject_guess(&self, p: PredId) -> Result<EntityLiteralId> {
+        const SUBJECTS: usize = 4;
+        let pager = self.read_pager();
+        let (mut min, mut max) = (EntityLiteralId::MAX, 0);
+        let (mut object, mut first) = (0, None);
+        let mut objects = 0u32;
+        while objects < 32 {
+            let mut cursor = self.pos.cursor_ge(&pager, &cat(p, object))?;
+            let mut last = None;
+            for _ in 0..SUBJECTS {
+                match cursor.next_entry(&pager)? {
+                    Some((k, _)) if k.len() == 12 && id_at(k, 0) == p => {
+                        let (o, s) = (id_at(k, 4), id_at(k, 8));
+                        (min, max) = (min.min(s), max.max(s));
+                        last = Some(o);
+                    }
+                    _ => break,
+                }
+            }
+            let Some(last) = last else { break };
+            let first = *first.get_or_insert(last);
+            let next = first.checked_add(1 << objects).map(|o| o.max(last));
+            let Some(next) = next.and_then(|o| o.checked_add(1)) else {
+                break;
+            };
+            object = next;
+            objects += 1;
+        }
+        Ok(match objects {
+            0 => 0,
+            n => min.saturating_sub((max - min) / n),
+        })
+    }
+
     /// One pass of [`try_for_each_triple`](Self::try_for_each_triple): from
     /// one POS seek, the first predicate `>= from` that has a triple and the
     /// predicates after it for as long as their statistics say all of them
@@ -3020,6 +3221,173 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(Pager::wal_path(&p));
         p
+    }
+
+    /// Removes a test's files when dropped, also when it fails.
+    struct Files(std::path::PathBuf);
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
+
+    /// A walk visits the pairs of a predicate's list, in its order: whole,
+    /// up to a break, and up to wherever its budget ends — between two
+    /// subjects, or within one that has many objects. What it says of the end
+    /// is where the list goes on.
+    #[test]
+    fn walks_visit_the_pairs_of_the_list() {
+        let path = tmp("walks");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 64).unwrap();
+        let mut x = 7u64;
+        let mut random = |n: u32| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) as u32 % n
+        };
+        let mut add = |s, p, o| st.insert_ids(IdTriple::new(s, p, o)).unwrap();
+        // Predicates 1..=4: ever fewer subjects have them; 0 and 6 are below
+        // and above on some of them, 5 is empty.
+        for s in 0..3000 {
+            for p in 0..5u32 {
+                if random(1 << (2 * p)) == 0 {
+                    for _ in 0..=random(3) {
+                        add(s, p, random(500));
+                    }
+                }
+            }
+            if s % 11 == 0 {
+                add(s, 6, s);
+            }
+        }
+        // A subject whose run is read in pieces, the last subject there is,
+        // and one that has nothing but predicate 7.
+        for o in 0..2 * WALK_RUN as u32 + 10 {
+            add(1500, 2, o + 1000);
+        }
+        add(u32::MAX, 3, 9);
+        add(7, 7, 1);
+        for p in 0..9 {
+            let list = st.try_so_by_p(p).unwrap();
+            let walk = |budget: u64, stop: Option<usize>| {
+                let mut seen = Vec::new();
+                let mut walk = Walk::within(budget);
+                let end = st
+                    .try_walk_so_by_p(p, &mut walk, &|| false, &mut |s, o| {
+                        seen.push((s, o));
+                        match stop {
+                            Some(n) if seen.len() == n => ControlFlow::Break(()),
+                            _ => ControlFlow::Continue(()),
+                        }
+                    })
+                    .unwrap();
+                (seen, end)
+            };
+            assert_eq!(walk(u64::MAX, None), (list.clone(), WalkEnd::Done));
+            let n = list.len();
+            for stop in [1, 2, 3, 50, n / 2, n]
+                .into_iter()
+                .filter(|k| (1..=n).contains(k))
+            {
+                let want = (list[..stop].to_vec(), WalkEnd::Stopped);
+                assert_eq!(walk(u64::MAX, Some(stop)), want, "p{p} stopped at {stop}");
+            }
+            let mut inside = false;
+            for budget in (0..1000).step_by(5).chain((1000..200_000).step_by(487)) {
+                let (seen, end) = walk(budget, None);
+                assert_eq!(seen, list[..seen.len()], "p{p}, budget {budget}");
+                match end {
+                    WalkEnd::Cut(last) => {
+                        assert_eq!(last, seen.last().copied());
+                        inside |=
+                            last.is_some_and(|l| list.get(seen.len()).is_some_and(|x| x.0 == l.0));
+                    }
+                    end => assert_eq!((end, seen.len()), (WalkEnd::Done, n)),
+                }
+            }
+            assert_eq!(inside, p == 2, "a run is only left within when it is long");
+        }
+    }
+
+    /// A walk that finds nothing asks whether it was cancelled as often as
+    /// one that does, and does not hold the pager then.
+    #[test]
+    fn a_walk_that_finds_nothing_can_be_cancelled() {
+        let path = tmp("walk_cancel");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 256).unwrap();
+        for s in 0..10_000 {
+            st.insert_ids(IdTriple::new(s, 0, 1)).unwrap();
+            st.insert_ids(IdTriple::new(s, 2, 1)).unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let cancelled = |at: u32| {
+            asked.set(0);
+            let asked = &asked;
+            let st = &st;
+            move || {
+                assert!(st.pager.try_write().is_ok());
+                asked.set(asked.get() + 1);
+                asked.get() == at
+            }
+        };
+        let mut none = |_, _| panic!("nobody has it");
+        let mut whole = Walk::within(u64::MAX);
+        let end = st.try_walk_so_by_p(1, &mut whole, &cancelled(u32::MAX), &mut none);
+        assert_eq!(end.unwrap(), WalkEnd::Done);
+        assert!((9..=30).contains(&asked.get()), "{}", asked.get());
+        let mut walk = Walk::within(u64::MAX);
+        let end = st.try_walk_so_by_p(1, &mut walk, &cancelled(3), &mut none);
+        assert_eq!((end.unwrap(), asked.get()), (WalkEnd::Stopped, 3));
+        assert!(walk.spent < whole.spent / 2);
+    }
+
+    /// The subjects of a predicate start behind many others: a walk that
+    /// cannot get there gives up soon, one that can finds out where, and
+    /// from there on the first pair is at hand.
+    #[test]
+    fn a_walk_far_from_its_first_pair_gives_up_at_once() {
+        let path = tmp("walk_far");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 4096).unwrap();
+        for s in 0..20_000 {
+            st.insert_ids(IdTriple::new(s, 0, 1)).unwrap();
+            if s >= 12_000 {
+                // Few objects, and one for each subject.
+                st.insert_ids(IdTriple::new(s, 1, s % 3)).unwrap();
+                st.insert_ids(IdTriple::new(s, 2, 50_000 - s)).unwrap();
+            }
+        }
+        for p in [1, 2] {
+            let guess = st.first_subject_guess(p).unwrap();
+            assert!((11_900..=16_000).contains(&guess), "p{p}: {guess}");
+            let first = |walk: &mut Walk| {
+                let mut seen = None;
+                let end = st.try_walk_so_by_p(p, walk, &|| false, &mut |s, _| {
+                    seen = Some(s);
+                    ControlFlow::Break(())
+                });
+                (end.unwrap(), seen)
+            };
+            let mut there = Walk::within(u64::MAX);
+            assert_eq!(first(&mut there), (WalkEnd::Stopped, Some(12_000)));
+            assert_eq!(there.first, 12_000);
+            let mut close = Walk::within(there.spent / 2);
+            assert_eq!(first(&mut close), (WalkEnd::Cut(None), None));
+            assert!(close.spent < there.spent / 40, "{close:?}, {there:?}");
+            assert_eq!(close.first, 0);
+            let mut again = Walk {
+                first: there.first,
+                ..Walk::within(1000)
+            };
+            assert_eq!(first(&mut again), (WalkEnd::Stopped, Some(12_000)));
+        }
+        // Subjects all over: no guess that would stop a walk.
+        assert!(st.first_subject_guess(0).unwrap() < 10);
+        assert_eq!(st.first_subject_guess(3).unwrap(), 0);
     }
 
     #[test]
@@ -4847,13 +5215,6 @@ mod tests {
     #[test]
     fn readers_run_while_a_commit_writes_its_log() {
         use std::sync::mpsc::channel;
-        /// Removes the test's files when dropped, also when it fails.
-        struct Files(std::path::PathBuf);
-        impl Drop for Files {
-            fn drop(&mut self) {
-                cleanup(&self.0);
-            }
-        }
         let path = tmp("commit_shared");
         let _files = Files(path.clone());
         let mut ds = DiskStore::open_with(&path, 64, true).unwrap();

@@ -3303,14 +3303,14 @@ mod tests {
             let mut cands = Candidates::default();
             match round % 3 {
                 0 => {
-                    cands.insert(0, set(20, 400));
+                    cands.insert(0, set(20, 400).into());
                 }
                 1 => {
-                    cands.insert(1, set(15, 500));
+                    cands.insert(1, set(15, 500).into());
                 }
                 _ => {
-                    cands.insert(0, set(30, 400));
-                    cands.insert(1, set(200, 500));
+                    cands.insert(0, set(30, 400).into());
+                    cands.insert(1, set(200, 500).into());
                 }
             }
             let empty = Binding::unbound(2);
@@ -3475,7 +3475,7 @@ mod tests {
         let c = Slot::Const;
         let pat = |s, p, o| PatPlan { s, p, o };
         let mut cands = Candidates::default();
-        cands.insert(0, vec![3, 5, 9]);
+        cands.insert(0, vec![3, 5, 9].into());
         // No candidate set on its variables: every triple it matches.
         assert_eq!(first_step_solutions(&pat(v(1), c(2), v(2)), &cands, 40), 40);
         assert_eq!(first_step_solutions(&pat(v(1), c(2), c(7)), &cands, 40), 40);

@@ -15,12 +15,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 use crate::store::{
-    DistinctStat, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
-    TripleVisitor,
+    DistinctStat, EarlyReader, IdVisitor, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns,
+    TripleSource, TripleVisitor,
 };
 
 use super::candidates::ConstEdge;
@@ -176,6 +178,21 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         self.inner.for_each_triple(f)
     }
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_so_by_p_early(pred, reader, f)
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_triple_early(reader, f)
+    }
     fn count_po_by_s(&self, sub: EntityLiteralId) -> u64 {
         self.memo((Count::PoByS, sub, 0), || self.inner.count_po_by_s(sub))
     }
@@ -227,6 +244,13 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     }
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         self.inner.pair_list_cost(pred)
+    }
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        self.inner.listed_entities(bits, list)
     }
     fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
         self.inner.subject_runs(pred)
@@ -349,6 +373,9 @@ mod tests {
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
+        fn listed_entities(&self, _: &Signature, _: &mut dyn FnMut() -> Vec<u32>) -> Arc<Vec<u32>> {
+            Arc::new(vec![99])
+        }
         fn subject_runs(&self, p: u32) -> Option<Box<dyn SubjectRuns + '_>> {
             Some(Box::new(OneRun(p)))
         }
@@ -372,6 +399,21 @@ mod tests {
         fn scan_per_lookup(&self) -> usize {
             17
         }
+        fn for_each_so_by_p_early(
+            &self,
+            p: u32,
+            reader: &EarlyReader<'_>,
+            f: &mut PairVisitor<'_>,
+        ) -> ControlFlow<()> {
+            f(p, reader.after as u32)
+        }
+        fn for_each_triple_early(
+            &self,
+            reader: &EarlyReader<'_>,
+            f: &mut TripleVisitor<'_>,
+        ) -> ControlFlow<()> {
+            f(IdTriple::new(reader.after as u32, 8, 8))
+        }
     }
 
     /// The methods with a correct default a wrapper would only be slow with
@@ -391,6 +433,8 @@ mod tests {
             wrapper.with_so_by_p(3, &mut |l| lent.push(l.to_vec()));
             assert_eq!(lent, [[(7, 7)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
+            let list = &mut || vec![1];
+            assert_eq!(*wrapper.listed_entities(&Signature::new(), list), [99]);
             assert_eq!(wrapper.subject_runs(3).unwrap().seek(1), Some((1, 3)));
             for first_subs in [false, true] {
                 let counts = wrapper.object_counts(3, first_subs);
@@ -404,15 +448,30 @@ mod tests {
             assert_eq!(wrapper.objs_by_p_within(3, 8, 70), Some(vec![3, 8, 70]));
             assert_eq!(wrapper.objs_by_p_within(4, 8, 70), None);
             assert_eq!(wrapper.scan_per_lookup(), 17);
+            let reader = EarlyReader {
+                after: 70,
+                cancelled: &|| false,
+            };
+            let mut seen = Vec::new();
+            let flow = wrapper.for_each_so_by_p_early(3, &reader, &mut |s, o| {
+                seen.push((s, o));
+                ControlFlow::Break(())
+            });
+            assert_eq!((flow.is_break(), seen), (true, vec![(3, 70)]));
         };
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();
         check(&OverlayView::new(&src, &overlay));
-        // Changes to another predicate change nothing; changes to this one
-        // are counted in, so the base's answers no longer do.
+        // Changes to another predicate change nothing (but the entities with
+        // some edges, listed anew); changes to this one are counted in, so
+        // the base's answers no longer do.
         overlay.insert(&src, IdTriple::new(5, 1, 9));
         let view = OverlayView::new(&src, &overlay);
         assert!(view.object_counts(3, false).is_some());
+        assert_eq!(
+            *view.listed_entities(&Signature::new(), &mut || vec![1]),
+            [1]
+        );
         overlay.insert(&src, IdTriple::new(5, 3, 9));
         let view = OverlayView::new(&src, &overlay);
         assert_eq!(view.object_counts(3, false), None);
