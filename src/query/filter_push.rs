@@ -1061,18 +1061,31 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Prepare the BGP `tps` under the pushdown `bf`: with its estimates, and
     /// its candidates cut to the values it admits (module `value_sets`), for
-    /// a reader that may stop after `wanted` solutions (`None`: that reads
-    /// all).
+    /// a reader of all solutions.
     fn prepare_filtered_bgp(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
         str_constraints: &HashMap<usize, Vec<String>>,
         bf: &BgpFilter<'_>,
-        wanted: Option<usize>,
     ) -> PreparedBgp {
         let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
-        self.cut_to_values(prepared, bf, layout, wanted)
+        self.cut_to_values(prepared, bf, layout, None, None)
+    }
+
+    /// [`prepare_filtered_bgp`](Self::prepare_filtered_bgp) for the reader of
+    /// the streamed solutions: one that may stop early
+    /// ([`wanted`](Self::wanted)), or drops solutions by `bound`.
+    fn prepare_streamed_bgp(
+        &self,
+        tps: &[TriplePattern],
+        layout: &VarLayout,
+        str_constraints: &HashMap<usize, Vec<String>>,
+        bf: &BgpFilter<'_>,
+        bound: Option<Bound<'_>>,
+    ) -> PreparedBgp {
+        let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
+        self.cut_to_values(prepared, bf, layout, self.wanted(), bound.map(|b| b.var()))
     }
 
     /// The pushdown of the FILTER expressions `filters` directly over the
@@ -1102,7 +1115,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // Mandatory-substring constraints (CONTAINS/STRSTARTS/…)
                 // prune candidates through the StringIndex before the join.
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, None);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
                 self.retain_rest(&mut rows, &bf, layout);
                 rows
@@ -1144,7 +1157,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, None);
+                let prepared = self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf);
                 let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
                 self.retain_rest(&mut rows, &bf, layout);
                 rows
@@ -1186,7 +1199,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_filtered_bgp(tps, layout, &cons, &bf, self.wanted());
+                let prepared = self.prepare_streamed_bgp(tps, layout, &cons, &bf, bound);
                 let bound = below_rest(bound, &bf);
                 self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
@@ -1289,8 +1302,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared =
-                    self.prepare_filtered_bgp(tps, layout, &HashMap::new(), &bf, self.wanted());
+                let prepared = self.prepare_streamed_bgp(tps, layout, &HashMap::new(), &bf, bound);
                 let bound = below_rest(bound, &bf);
                 self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
                     if self.cancelled() {
@@ -1348,7 +1360,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
         let prepared = self.prepare_bgp_restricted(tps, layout, &cons, &bf.estimates, r);
         // (After `r`: a small set of it leaves nothing to save.)
-        let prepared = self.cut_to_values(prepared, &bf, layout, None);
+        let prepared = self.cut_to_values(prepared, &bf, layout, None, None);
         let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
         self.retain_rest(&mut rows, &bf, layout);
         rows

@@ -780,6 +780,19 @@ fn a_text_test_of_some_rows_reads_no_other_string() {
         assert_eq!(on.visited, 0, "{q}: {on:?}");
         assert!(on.checks < FILMS as u64 / 10, "{q}: {on:?}");
     }
+    // A heap that is full drops the films by their year, which the first scan
+    // binds, before the title is looked up; not by the title.
+    let sorted = |key: &str| {
+        let group = "?f :year ?y . ?f :title ?t FILTER(?y > 1 && CONTAINS(?t, \"7\"))";
+        let q = format!("SELECT * WHERE {{ {group} }} ORDER BY {key} ?f LIMIT 5");
+        go(&data, &q, ValueSets::Auto, true, false)
+    };
+    for key in ["DESC(?y)", "?y"] {
+        let on = sorted(key);
+        assert_eq!((on.rows.len(), on.visited), (5, 0), "{key}: {on:?}");
+        assert!(on.checks < FILMS as u64 / 10, "{key}: {on:?}");
+    }
+    assert_eq!(sorted("?t").visited, FILMS as u64);
     // A store over shards lists no objects.
     let q = format!("SELECT * WHERE {{ ?f :title ?t FILTER({some}) }}");
     for streaming in [false, true] {
@@ -849,4 +862,30 @@ fn a_cancelled_query_stops_testing_objects() {
     assert_eq!(store.asked.borrow().object_lists_given, 1);
     let checks = ev.stats().term_checks;
     assert!(checks <= 1024, "{checks} objects tested after the cancel");
+}
+
+/// A predicate has more triples than objects, and the store may read them all to
+/// list these: not for a plan that starts with far fewer rows.
+#[test]
+fn a_predicate_is_not_read_to_list_the_objects_for_few_rows() {
+    let things = (0..60_000).flat_map(|i| {
+        let thing = iri(&format!("s{i}"));
+        let few = (i % 10 == 0).then(|| (thing.clone(), "few", int(i)));
+        let half = (i % 2 == 0).then(|| (thing.clone(), "half", int(i)));
+        [
+            Some((thing, "label", lit(&format!("L{}", i / 12)))),
+            few,
+            half,
+        ]
+        .into_iter()
+        .flatten()
+    });
+    let data = Data::new(things);
+    for (start, lists, visited) in [("few", 0, 0), ("half", 1, 5000)] {
+        let q = format!("SELECT * WHERE {{ ?s :{start} ?n ; :label ?l FILTER(REGEX(?l, \"7\")) }}");
+        compare(&data, &q, |_, on| {
+            let seen = (on.asked.object_lists_given, on.visited);
+            assert_eq!(seen, (lists, visited), "{q}: {on:?}");
+        });
+    }
 }

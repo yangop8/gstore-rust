@@ -50,11 +50,14 @@
 //! predicate has objects, the objects are tested first, in the order the
 //! dictionary holds their strings, and a row is then only looked up in the set
 //! ([`Reduction::objects_passing`]). That replaces the tests of the rows, so it
-//! is not counted against what the scans cost. It is done last, when all other
-//! sets have cut the rows, for a reader of all of them only, and not where
-//! another conjunct may drop rows as early. A variable the plan binds after its
-//! first scan may see fewer rows too: it must be bound by the next look-up, and
-//! a sample of the objects must show that most of them have a row there.
+//! is not counted against what the scans cost; but to list the objects a store
+//! may have to read all triples of the predicate, which must cost no more than
+//! the rows do. It is done last, when all other sets have cut the rows, for a
+//! reader of all of them only, and not where another conjunct may drop rows as
+//! early. A variable the plan binds after its first scan may see fewer rows
+//! too: it must be bound by the next look-up, a sample of the objects must show
+//! that most of them have a row there, and the reader must not be a top-k heap
+//! that drops the scan's rows by their key once it is full.
 //!
 //! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
 //! of the start only: what sets cost for all such readers of a query together
@@ -208,13 +211,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The prepared BGP with its candidate sets cut to the values that the
     /// conjuncts `bf` pushes admit (see the [module docs](self)); its plan is
     /// the same. `wanted`: after how many solutions their reader may stop
-    /// ([`Evaluator::wanting`]), `None` when it reads all.
+    /// ([`Evaluator::wanting`]), `None` when it reads all. `bound`: the
+    /// variable whose values a full top-k heap of that reader bounds.
     pub(super) fn cut_to_values(
         &self,
         prepared: PreparedBgp,
         bf: &BgpFilter<'_>,
         layout: &VarLayout,
         wanted: Option<usize>,
+        bound: Option<usize>,
     ) -> PreparedBgp {
         let PreparedBgp::Plan(mut plan) = prepared else {
             return prepared;
@@ -263,6 +268,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             visited: 0,
             starts,
             wanted: wanted.filter(|_| !always),
+            bound,
             always,
             filter: bf,
             second: plan.exec.order.get(1).filter(|_| left_deep).copied(),
@@ -496,6 +502,8 @@ struct Reduction<'r, 'a, S: TripleSource> {
     /// After how many solutions the reader may stop, if it may
     /// (`None` in [`ValueSets::Always`]).
     wanted: Option<usize>,
+    /// The variable whose values the reader's heap bounds once it is full.
+    bound: Option<usize>,
     /// [`ValueSets::Always`].
     always: bool,
     filter: &'r BgpFilter<'r>,
@@ -767,6 +775,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             return Ok(None);
         }
         let scans = self.starts.scans.iter().filter(|s| late || s.binds(v));
+        // A heap that is full drops rows of the first scan by their key, before
+        // the texts they lead to are looked up.
+        let bounded = |b: usize| scans.clone().any(|s| s.binds(b));
+        if late && self.bound.is_some_and(bounded) && !always {
+            return Ok(None);
+        }
         let rows = scans.clone().map(|s| s.rows(self.cands));
         let rows = rows.fold(0, u64::saturating_add);
         let few_wanted = self.wanted.is_some_and(|n| (n as u64) < rows);
@@ -777,7 +791,6 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if few_wanted || (self.others_test(v, &bound) && !always) {
             return Ok(None);
         }
-        let mut most = if always { NO_LIMIT } else { rows }.min(MOST_NEIGHBOURS) as usize;
         // (The other conjuncts are left for the values that pass these.)
         let mut compiled = Vec::new();
         let mut untested = Vec::new();
@@ -790,10 +803,17 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if !compiled.iter().any(TermTests::read_text) {
             return Ok(None);
         }
+        // (A store may read all triples of a predicate to list its objects.)
+        let (most, budget) = if always {
+            (NO_LIMIT, NO_LIMIT)
+        } else {
+            (rows, rows.saturating_mul(ROW))
+        };
+        let mut most = most.min(MOST_NEIGHBOURS) as usize;
         let mut fewest = None;
         for link in self.plans.iter().filter_map(|p| Link::from(v, p)) {
             if link.from_object {
-                if let Some(objects) = ev.store.objs_by_p_within(link.pred, most, NO_LIMIT) {
+                if let Some(objects) = ev.store.objs_by_p_within(link.pred, most, budget) {
                     most = objects.len().saturating_sub(1);
                     fewest = Some(objects);
                 }
