@@ -17,11 +17,13 @@ struct Kind {
     /// It reads its triples by object, from an index.
     index: bool,
     cost: Option<u64>,
+    exists: Option<u64>,
 }
 
 const MEMORY: Kind = Kind {
     index: false,
     cost: Some(0),
+    exists: None,
 };
 
 /// A store of the given kind that counts what it is asked for.
@@ -86,6 +88,9 @@ impl TripleSource for Priced<'_> {
     fn pair_list_cost(&self, _: u32) -> Option<u64> {
         add_one(&self.asked);
         self.kind.cost
+    }
+    fn exists_cost(&self) -> Option<u64> {
+        self.kind.exists
     }
     fn count_so_by_p(&self, p: u32) -> u64 {
         add_one(&self.asked);
@@ -255,10 +260,12 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
     let disk = |cost| Kind {
         index: true,
         cost: Some(cost),
+        exists: None,
     };
     let shards = Kind {
         index: false,
         cost: None,
+        exists: None,
     };
     let never = usize::MAX;
     // (39 rows reach 19,968 pairs.)
@@ -310,6 +317,41 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
         let few = rows(0..MIN_ROWS as u32 - 1);
         let auto = go(&store, kind, &few, StepLists::Auto, false);
         assert_eq!((auto.asked, auto.lists), (0, 0), "{what}");
+    }
+}
+
+/// Where a step before has bound the object, too, each row asks for one triple.
+/// A store that answers that by a filter reads the list for more rows than one
+/// that looks the subject up.
+#[test]
+fn a_list_is_read_for_bound_objects_where_it_costs_less_than_asking() {
+    const PAIRS: u32 = 20_000;
+    let store = store((0..PAIRS).map(|s| (s, s / 3)));
+    let cost = u64::from(PAIRS) * 24;
+    let kind = |exists| Kind {
+        index: true,
+        cost: Some(cost),
+        exists,
+    };
+    for (exists, least) in [(None, cost.div_ceil(FAR)), (Some(72), cost.div_ceil(72))] {
+        for n in [least - 1, least] {
+            let mut rows = rows((0..n as u32).map(|i| i * 7919 % PAIRS));
+            for (i, row) in rows.iter_mut().enumerate() {
+                let subject = row[0].unwrap();
+                row[1] = Some(OBJECTS + subject / 3 + u32::from(i % 2 == 0));
+            }
+            let off = go(&store, kind(exists), &rows, StepLists::Off, false);
+            assert_eq!((off.lists, off.lookups), (0, n), "{exists:?}");
+            assert_eq!(off.rows.as_ref().map(Vec::len), Some(n as usize / 2));
+            let auto = go(&store, kind(exists), &rows, StepLists::Auto, false);
+            let want = if n >= least { (1, 0) } else { (0, n) };
+            assert_eq!((auto.lists, auto.lookups), want, "{exists:?}, {n} rows");
+            assert!(auto.rows == off.rows, "{exists:?}, {n} rows");
+        }
+        // Free objects are looked up by subject, whatever an `exists` costs.
+        let free = rows((0..cost.div_ceil(FAR) as u32).map(|i| i * 7919 % PAIRS));
+        let auto = go(&store, kind(exists), &free, StepLists::Auto, false);
+        assert_eq!((auto.lists, auto.lookups), (1, 0), "{exists:?}");
     }
 }
 

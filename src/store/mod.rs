@@ -224,7 +224,9 @@ pub enum DistinctStat {
 /// list, answers `None` always. The defaults count in full (right for a
 /// store whose counts are cheap) and list nothing.
 /// [`scan_per_lookup`](Self::scan_per_lookup) tells what a whole predicate
-/// costs to read against lookups of its subjects.
+/// costs to read against lookups of its subjects,
+/// [`lookup_cost`](Self::lookup_cost) what one of those takes, and
+/// [`exists_cost`](Self::exists_cost) whether asking for one triple takes less.
 ///
 /// ## Whole-predicate reads (provided)
 ///
@@ -377,6 +379,23 @@ pub trait TripleSource {
     /// give (a constant): it never changes an answer.
     fn scan_per_lookup(&self) -> usize {
         64
+    }
+
+    /// What looking the objects of one subject up
+    /// ([`o_by_sp`](Self::o_by_sp)) costs among many subjects in ascending
+    /// order, in the unit of [`pair_list_cost`](Self::pair_list_cost). A hint,
+    /// and cheap to give (a constant): it never changes an answer.
+    fn lookup_cost(&self) -> u64 {
+        64
+    }
+
+    /// What an [`exists`](Self::exists) costs for a triple the store does not
+    /// have, in the unit of [`pair_list_cost`](Self::pair_list_cost), where
+    /// that is far less than looking the objects of its subject up: a filter
+    /// answers it. `None` (the default): about as much. A hint, and cheap to
+    /// give (a constant): it never changes an answer.
+    fn exists_cost(&self) -> Option<u64> {
+        None
     }
 
     /// How many keys the store would look at to answer the distinct-value

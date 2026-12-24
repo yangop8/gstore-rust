@@ -39,6 +39,8 @@ struct Priced<'c> {
     /// Whether it lends the lists that cost nothing where they are only asked
     /// for at hand.
     lends: bool,
+    /// What looking a subject up costs.
+    lookup: u64,
 }
 
 /// The index of [`Priced`]: a copy of the pair list, read from its end.
@@ -99,6 +101,7 @@ impl<'c> Priced<'c> {
             moves: Cell::new(0),
             on_move: Box::new(|_| ()),
             lends: false,
+            lookup: LOOKUP_COST,
         }
     }
 
@@ -158,6 +161,9 @@ impl TripleSource for Priced<'_> {
     }
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         (self.cost)(p)
+    }
+    fn lookup_cost(&self) -> u64 {
+        self.lookup
     }
     fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {
         self.probes
@@ -322,6 +328,42 @@ fn an_optional_that_only_repeats_solutions_is_left_out_of_distinct_counts() {
         let (got, stats) = eval(&dict, &store, &q, TopKOptions::ALL);
         assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
         assert_eq!(stats.skipped_optionals, skipped, "{q}");
+    }
+}
+
+/// What a lookup costs is the store's to say. (One of a triple with a known
+/// object does not depend on it.)
+#[test]
+fn lookups_are_weighed_at_the_stores_price() {
+    const SUBJECTS: usize = 6400;
+    // `:one` and `:few` of 40 subjects, `:all` of every one.
+    let (dict, store) = data(SUBJECTS, &["one", "few", "all"], |p, i| match p {
+        0 | 1 if i % 160 != 3 => 0..0,
+        _ => 0..1,
+    });
+    let id = |p: &str| dict.predicate_id(&format!("<http://ex/{p}>")).unwrap();
+    let length = |p: PredId| store.so_by_p(p).len() as u64;
+    for (lookup, star, lists, lookups) in [
+        (64, ":few ?a ; :all ?b", &["few"][..], 40),
+        (159, ":few ?a ; :all ?b", &["few"], 40),
+        (160, ":few ?a ; :all ?b", &["few", "all"], 0),
+        (160, ":few ?a ; :all ?a", &["few"], 40),
+    ] {
+        let mut copy = TripleStore::new();
+        copy.bulk_load(store.iter_all());
+        let mut priced = Priced::new(copy, |p| Some(length(p)));
+        priced.lookup = lookup;
+        let q = format!("SELECT (COUNT(*) AS ?n) {{ ?c {star} }}");
+        let got = counted(&Evaluator::new(&dict, &priced), &q).unwrap();
+        let mut copy = TripleStore::new();
+        copy.bulk_load(store.iter_all());
+        assert_eq!(got, counted(&Evaluator::new(&dict, &copy), &q).unwrap());
+        let mut read: Vec<PredId> = priced.lists.take();
+        read.sort_unstable();
+        let mut want: Vec<PredId> = lists.iter().map(|p| id(p)).collect();
+        want.sort_unstable();
+        assert_eq!(read, want, "{star}, {lookup} a lookup: the lists read");
+        assert_eq!(priced.lookups.get(), lookups, "{star}, {lookup} a lookup");
     }
 }
 
@@ -1157,7 +1199,7 @@ fn a_walk_by_object_is_weighed_against_the_subjects() {
                 seek,
             })
             .collect();
-        walk_pays(&preds, candidates)
+        walk_pays(&preds, candidates, LOOKUP_COST)
     };
     // A step costs as much as a pair of the lists: a tie is a walk, cheaper
     // lists are read.

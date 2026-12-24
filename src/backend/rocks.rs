@@ -985,6 +985,15 @@ const STEPS_PER_SEEK: u64 = 16;
 /// bloom filter), or as one subject's objects for every ten.
 const PAIR_READ_COST: u64 = 24;
 
+/// What one subject's objects cost in that unit: an iterator seek. (More where
+/// the write buffer and several files have to be searched.)
+const RUN_SEEK_COST: u64 = 10 * PAIR_READ_COST;
+
+/// What an `exists` costs in that unit where the bloom filter answers it. (One
+/// that finds its triple reads the block, and takes two to three times as
+/// long.)
+const EXISTS_COST: u64 = 3 * PAIR_READ_COST;
+
 /// What a subject of a lazy walk costs in the same unit: its counter key, and
 /// a seek to its run in SPO. Measured with the blocks in memory, a walk took
 /// two thirds of the time this says.
@@ -2845,6 +2854,14 @@ impl TripleSource for RocksStore {
     /// ([`so_by_p`](TripleSource::so_by_p)), as much as a lookup.
     fn scan_per_lookup(&self) -> usize {
         16
+    }
+
+    fn lookup_cost(&self) -> u64 {
+        RUN_SEEK_COST
+    }
+
+    fn exists_cost(&self) -> Option<u64> {
+        Some(EXISTS_COST)
     }
 
     // (The bounded counts keep the defaults: a count is one point read.)

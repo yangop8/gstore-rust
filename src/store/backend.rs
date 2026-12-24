@@ -309,6 +309,14 @@ impl TripleSource for Backend {
         backend_dispatch!(self, s, TripleSource::scan_per_lookup(s))
     }
 
+    fn lookup_cost(&self) -> u64 {
+        backend_dispatch!(self, s, TripleSource::lookup_cost(s))
+    }
+
+    fn exists_cost(&self) -> Option<u64> {
+        backend_dispatch!(self, s, TripleSource::exists_cost(s))
+    }
+
     // ---- lazy scans: dispatched, so a variant's lazy override is used ------
 
     fn for_each_po_by_s(&self, sub: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
