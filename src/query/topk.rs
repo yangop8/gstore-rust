@@ -157,9 +157,10 @@
 //! # Cancellation and memory
 //!
 //! The streaming executor polls the cancel flag at every BGP step, after
-//! every 1024th triple a pattern's scan reads, at every filtered solution
-//! and after every 1024th row a heap's bound drops outside a scan, DP-B
-//! before every match; a cancelled query still reports
+//! every 1024th triple a pattern's scan reads, at every filtered solution,
+//! after every 1024th row of an operand that a join or an `OPTIONAL` meets and
+//! after every 1024th row a heap's bound drops outside a scan, DP-B before
+//! every match; a cancelled query still reports
 //! [`GStoreError::Cancelled`](crate::error::GStoreError::Cancelled).
 //! Streaming a BGP holds no candidate list (a backend's lazy scan holds what
 //! it reads at once: the on-disk store one predicate's pairs, or a run of
@@ -727,7 +728,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                                 keep(m)?;
                             }
                         }
-                        OptionalRight::Probe(probe) => probe.for_each_compatible(&l, &mut keep)?,
+                        OptionalRight::Probe(probe) => {
+                            probe.for_each_compatible(&l, &|| self.cancelled(), &mut keep)?
+                        }
                         OptionalRight::Unset => {}
                     }
                     if exhausted {
@@ -916,7 +919,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
             }
         }
-        self.join_start(start, bound, &mut |b| join_dfs(&probes, b, sink))
+        self.join_start(start, bound, &mut |b| {
+            join_dfs(&probes, b, &|| self.cancelled(), sink)
+        })
     }
 
     /// Join the rows `start` a group of conjuncts starts with, in turn, by
@@ -1095,7 +1100,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match probes.split_first() {
             None => sink(b),
             Some((JoinProbe::Rows(probe), rest)) => {
-                probe.for_each_compatible(&b, &mut |m| self.path_join_dfs(rest, layout, m, sink))
+                probe.for_each_compatible(&b, &|| self.cancelled(), &mut |m| {
+                    self.path_join_dfs(rest, layout, m, sink)
+                })
             }
             Some((JoinProbe::Path(p, cache), rest)) => {
                 if self.cancelled() {
@@ -1425,9 +1432,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     None => (None, None),
                 };
                 let mut right: Option<Probe> = None;
-                // Joined rows a pushed conjunct or the bound drops poll the
-                // cancellation check themselves (the sink polls the others).
-                let mut dropped = 0usize;
                 self.stream_join_tree(l, p, sched, below, layout, &mut |lb| {
                     let probe = right.get_or_insert_with(|| {
                         Probe::new(
@@ -1435,7 +1439,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             &shared,
                         )
                     });
-                    probe.for_each_compatible(&lb, &mut |m| {
+                    probe.for_each_compatible(&lb, &|| self.cancelled(), &mut |m| {
                         self.note_bindings(1);
                         let within = |(key, var): (_, usize)| {
                             m[var].is_none_or(|id| self.bound_admits(key, id))
@@ -1444,10 +1448,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                             && here.is_none_or(within)
                         {
                             return sink(m);
-                        }
-                        dropped += 1;
-                        if dropped.is_multiple_of(1024) && self.cancelled() {
-                            return STOP;
                         }
                         GO
                     })
@@ -2594,6 +2594,9 @@ enum OptionalRight {
 pub(super) struct Probe {
     rows: Vec<Binding>,
     index: RowIndex,
+    /// The candidates met by all solutions so far: a poll of the cancellation
+    /// is due every 1024.
+    met: std::cell::Cell<u32>,
 }
 
 impl Probe {
@@ -2602,24 +2605,48 @@ impl Probe {
     /// still checked by the full compatible-merge.
     fn new(rows: Vec<Binding>, hint: &[usize]) -> Probe {
         let index = RowIndex::new(&rows, hint);
-        Probe { rows, index }
+        Probe {
+            rows,
+            index,
+            met: Default::default(),
+        }
     }
 
-    fn for_each_compatible(&self, l: &Binding, f: &mut Sink<'_>) -> Flow {
+    /// Hand `f` every row compatible with `l`, merged with it. `STOP` also
+    /// once the query is `cancelled`: operands that share no variable make a
+    /// solution of every pair of their rows, and nothing else looks meanwhile.
+    fn for_each_compatible(
+        &self,
+        l: &Binding,
+        cancelled: &dyn Fn() -> bool,
+        f: &mut Sink<'_>,
+    ) -> Flow {
         self.index.for_each_candidate(&self.rows, l, |ri| {
-            match merge_bindings(l, &self.rows[ri]) {
-                Some(m) => f(m),
-                None => GO,
+            if let Some(m) = merge_bindings(l, &self.rows[ri]) {
+                f(m)?;
             }
+            let met = self.met.get().wrapping_add(1);
+            self.met.set(met);
+            if met.is_multiple_of(1024) && cancelled() {
+                return STOP;
+            }
+            GO
         })
     }
 }
 
 /// Join `b` with each probe in turn, depth first.
-fn join_dfs(probes: &[Probe], b: Binding, sink: &mut Sink<'_>) -> Flow {
+fn join_dfs(
+    probes: &[Probe],
+    b: Binding,
+    cancelled: &dyn Fn() -> bool,
+    sink: &mut Sink<'_>,
+) -> Flow {
     match probes.split_first() {
         None => sink(b),
-        Some((p, rest)) => p.for_each_compatible(&b, &mut |m| join_dfs(rest, m, sink)),
+        Some((p, rest)) => {
+            p.for_each_compatible(&b, cancelled, &mut |m| join_dfs(rest, m, cancelled, sink))
+        }
     }
 }
 
@@ -3332,6 +3359,36 @@ mod tests {
         assert_eq!(all_excluded(&data, &layout, "e", true, &bushy), 1024);
     }
 
+    /// A product of operands sees a cancellation within 1024 of its rows,
+    /// though none of the operands is read any more and the consumer (the
+    /// heap of an `ORDER BY … LIMIT`) does not look.
+    #[test]
+    fn products_of_operands_poll_the_cancellation() {
+        let (d, s) = graph(100, 1500, 4);
+        for body in [
+            "?a :p0 ?b . { SELECT ?c ?d WHERE { ?c :p1 ?d } }",
+            "?a :p0 ?b . OPTIONAL { ?c :p1 ?d }",
+            "?a :p0 ?b . ?c :p1+ ?d",
+        ] {
+            let gp = bgp(body);
+            let layout = VarLayout::build(&gp);
+            let solutions = |cancel: bool| {
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ev = Evaluator::new(&d, &s).with_cancel(std::sync::Arc::clone(&flag));
+                let mut n = 0;
+                let flow = ev.stream_pattern(&gp, &layout, None, &mut |_| {
+                    n += 1;
+                    flag.store(cancel, std::sync::atomic::Ordering::Relaxed);
+                    GO
+                });
+                assert_eq!(flow.is_break(), cancel, "{body}");
+                n
+            };
+            assert!(solutions(false) > 100_000, "{body}");
+            assert!(solutions(true) <= 1024, "{body}");
+        }
+    }
+
     /// In a bushy plan the bound is checked at the leaf or the join of the
     /// streamed path that brings its variable, wherever that is: exactly the
     /// rows whose key is not worse remain, in order.
@@ -3607,7 +3664,7 @@ mod tests {
             let probe = Probe::new(right.clone(), &shared);
             let mut got = Vec::new();
             for l in &left {
-                let _ = probe.for_each_compatible(l, &mut |m| {
+                let _ = probe.for_each_compatible(l, &|| false, &mut |m| {
                     got.push(m);
                     GO
                 });
