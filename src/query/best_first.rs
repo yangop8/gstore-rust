@@ -40,7 +40,9 @@
 //! ends as soon as it has cost that much. Everything is counted before it is
 //! done: the values tested, the subjects of a run of ties (which are not
 //! begun when there are too many), the look-ups of the plan
-//! ([`Evaluator::overspent`]), the solutions that go to the heap. A failed
+//! ([`Evaluator::overspent`]), the solutions that go to the heap. The first
+//! batch is a small one: when the other solutions cost more than is left, if
+//! they cost as much as the first ones, the attempt ends there. A failed
 //! attempt leaves nothing behind: the heap starts over, the candidate sets are
 //! put back, and the full evaluation runs as if there had been none.
 //!
@@ -80,6 +82,8 @@ const CANDIDATE: u64 = 16;
 const KNOWN: u64 = 16;
 /// The cost of putting one value in order: it is read about twice.
 const ORDERED: u64 = 2 * DECODE;
+/// The most subjects in the first batch: enough to see what a solution costs.
+const FIRST_BATCH: usize = 64;
 /// An order that costs more than this many times what the query costs without
 /// it is not made during that query, whoever has paid for it.
 const MOST_PRICE: u64 = 4;
@@ -398,6 +402,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             bound,
             seek,
             looked: 0,
+            begun: budget,
             found: 0,
         };
         let members = std::mem::take(&mut plan.members);
@@ -530,7 +535,9 @@ struct Attempt<'t, 'a, S: TripleSource> {
     seek: &'t Seek,
     /// How many values and subjects were looked at, for the polls.
     looked: usize,
-    /// How many solutions were handed on to the heap.
+    /// What was left when the first batch began, and how many solutions were
+    /// handed on to the heap since.
+    begun: u64,
     found: usize,
 }
 
@@ -551,6 +558,14 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             return Err(Failed::Stopped);
         }
         Ok(())
+    }
+
+    /// Whether the solutions still missing cost more than is left, if they cost
+    /// as much each as those there are.
+    fn is_hopeless(&self) -> bool {
+        let spent = (self.begun - self.left).checked_div(self.found as u64);
+        let missing = self.seek.k.saturating_sub(self.found) as u64;
+        spent.is_some_and(|each| each.saturating_mul(missing) > self.left)
     }
 
     /// Run `plan` for one batch of values after the other, from the best end of
@@ -598,8 +613,9 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
         sink: &mut Sink<'_>,
     ) -> Tried<()> {
         // At least so many subjects are taken at a time; those taken so far.
-        let mut target = self.seek.k.max(1);
+        let mut target = self.seek.k.clamp(1, FIRST_BATCH);
         let mut taken = 0;
+        self.begun = self.left;
         let mut waiting: Option<Tie> = None;
         loop {
             let (mut values, mut subjects) = (Vec::new(), Vec::new());
@@ -648,22 +664,31 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             plan.cands.insert(self.v.0, Arc::new(values));
             taken += subjects.len();
             let first = (ties == 1 && self.seek.one_key).then_some(target);
+            // (Where no value is left, the solutions are few, but all there are.)
+            let last = waiting.is_none() && walk.left.is_empty();
             let before = self.found;
-            self.run_batch(plan, &subjects, first, sink)?;
+            self.run_batch(plan, &subjects, first, last, sink)?;
             if self.bound.key().is_full() {
                 return Ok(());
             }
             if dear {
                 return Err(Failed::TooDear);
             }
-            // Twice what the solutions still missing take, going by those there
-            // are; more and more where there are none (or enough, but not all
-            // of them came to the heap).
+            if last {
+                return Ok(());
+            }
+            if self.is_hopeless() {
+                return Err(Failed::TooDear);
+            }
+            // What the solutions still missing take, going by those there are, and
+            // some more if not every subject had one; twice as many as before where
+            // there are none (or enough, but not all of them came to the heap).
             let twice = target.saturating_mul(2);
             target = match self.seek.k.checked_sub(self.found) {
                 Some(missing @ 1..) if self.found > before => {
-                    let each = 2 * taken.div_ceil(self.found);
-                    missing.saturating_mul(each).min(twice)
+                    let more = missing.saturating_mul(taken).div_ceil(self.found);
+                    let spare = if self.found < taken { more / 4 + 4 } else { 0 };
+                    more.saturating_add(spare).min(twice)
                 }
                 _ => twice,
             };
@@ -731,12 +756,13 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
     /// `first` the solutions all tie: once the heap is full it takes no more of
     /// them, so they are evaluated a piece at a time, at first for that many
     /// subjects. (The plan starts with `?x`: the pieces give their solutions one
-    /// after the other in the order of the whole.)
+    /// after the other in the order of the whole.) `last`: no batch follows.
     fn run_batch(
         &mut self,
         plan: &mut BgpPlan,
         subjects: &[u32],
         first: Option<usize>,
+        last: bool,
         sink: &mut Sink<'_>,
     ) -> Tried<()> {
         let (ev, key) = (self.ev, self.bound.key());
@@ -776,6 +802,9 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             }
             if flow.is_break() {
                 self.left = 0;
+                return Err(Failed::TooDear);
+            }
+            if !last && !rest.is_empty() && self.is_hopeless() {
                 return Err(Failed::TooDear);
             }
         }

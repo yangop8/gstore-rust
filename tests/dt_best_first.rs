@@ -494,6 +494,10 @@ fn values_that_fail_a_test_cost_no_look_up() {
         // and not many more are read for the tenth.)
         assert!(work.best_first_subjects <= 20, "{q}: {work:?}");
     }
+    // Fewer pass than are asked for: when no value is left, these are all.
+    let few = page("5000 <= ?v && ?v < 5010", "?v").replace("LIMIT 10", "LIMIT 20");
+    let (work, _) = data.both(&few);
+    assert_eq!((work.best_first_runs, work.best_first_subjects), (1, 10));
     // None passes.
     let (work, _) = data.both(&page("?v < -5", "?v"));
     assert_eq!((work.best_first_runs, work.best_first_subjects), (1, 0));
@@ -571,6 +575,33 @@ fn an_attempt_that_fails_costs_little_and_leaves_nothing_behind() {
             ..work
         };
         assert_eq!(rest, all, "{q}: the full evaluation is the same");
+    }
+}
+
+/// An attempt that finds rows, but too few for what it may spend, sees that
+/// after the first of them.
+#[test]
+fn an_attempt_that_will_not_do_ends_early() {
+    let data = items(50_000);
+    let odd = ["1", "3", "5", "7", "9"].map(|d| format!("!STRENDS(?n, \"{d}\")"));
+    let half = format!(
+        "SELECT * WHERE {{ ?x :val ?v ; :name ?n FILTER({}) }} ORDER BY DESC(?v) LIMIT 90",
+        odd.join(" && ")
+    );
+    data.warm(&half);
+    let (work, _) = data.both(&half);
+    assert_eq!(work.best_first_runs, 0);
+    // (It may cost 50,000, and a row costs 900.)
+    assert!((1..=30_000).contains(&work.best_first_work), "{work:?}");
+    // As many without the filter, or with one that drops few, are within reach.
+    for q in [
+        "SELECT * WHERE { ?x :val ?v ; :name ?n } ORDER BY DESC(?v) LIMIT 90",
+        "SELECT * WHERE { ?x :val ?v ; :name ?n FILTER(!STRENDS(?n, \"33\")) } \
+         ORDER BY DESC(?v) LIMIT 80",
+    ] {
+        let (work, _) = data.both(q);
+        assert_eq!(work.best_first_runs, 1, "{q}: {work:?}");
+        assert!(work.best_first_subjects <= 110, "{q}: {work:?}");
     }
 }
 
