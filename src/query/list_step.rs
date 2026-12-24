@@ -74,8 +74,9 @@ pub(super) const MIN_ROWS: usize = 8;
 /// How many pairs of a list in memory may lie between a subject and the next
 /// one, on average, for going on to that one to be faster than looking it up.
 /// (Measured with ascending subjects: at 130 to 850 it was as fast or faster,
-/// at 2,000 a seventh slower. In no order it was faster by a quarter to a third
-/// up to about 100, and on one of two stores no faster at more than 2,000.)
+/// at 2,000 a seventh slower. With subjects in no order it was faster all the
+/// way up to 500: by a quarter to a third at 100 and less, and by a fifth or, in
+/// Materialize mode, as little as 3 % near 500.)
 pub(super) const IN_REACH: usize = 512;
 
 /// What looking up the subject after the last one costs, in the unit of
