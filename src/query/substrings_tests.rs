@@ -95,6 +95,24 @@ const NUMBERS: &[&str] = &[
     "0.0000001",
 ];
 
+/// A number of some digits, with a sign, a point, an exponent and zeros at its
+/// ends now and then.
+fn number(rng: &mut Rng) -> String {
+    let digits = |rng: &mut Rng, most: usize| -> String {
+        let n = rng.below(most + 1);
+        (0..n).map(|_| rng.pick(b"00125") as char).collect()
+    };
+    let most = rng.pick(&[2, 4, 9, 20]);
+    let mut n = rng.pick(&["", "", "", "-", "+"]).to_string();
+    n += &digits(rng, most);
+    n += rng.pick(&["", ".", "."]);
+    n += &digits(rng, most);
+    if rng.below(8) == 0 {
+        n += rng.pick(&["e2", "E-3", "e15"]);
+    }
+    n
+}
+
 /// A string of a few syllables, some with characters a key escapes.
 fn text(rng: &mut Rng) -> String {
     const PARTS: &[&str] = &[
@@ -136,7 +154,8 @@ fn term(rng: &mut Rng) -> Term {
             lang: Some(rng.pick(&["en", "de", "en-GB"]).to_string()),
         },
         3 => Term::typed_literal(text(rng), datatype(rng.pick(DATATYPES))),
-        4 | 5 => Term::typed_literal(rng.pick(NUMBERS), datatype(rng.pick(DATATYPES))),
+        4 => Term::typed_literal(rng.pick(NUMBERS), datatype(rng.pick(DATATYPES))),
+        5 => Term::typed_literal(number(rng), datatype(rng.pick(DATATYPES))),
         _ => Term::plain_literal(text(rng)),
     }
 }
@@ -245,29 +264,39 @@ fn a_scan_lists_what_an_index_lists() {
 }
 
 /// The canonical form of a number and a boolean consists of the bytes a
-/// trigram is ruled out by, and no other literal has one of its own.
+/// trigram is ruled out by; where it is not made (it is a piece of the
+/// literal's own form), and for every other literal, it has no text of its own.
 #[test]
 fn only_numbers_and_booleans_have_a_canonical_form_of_their_own() {
-    let (mut own, mut known) = (0, 0);
+    let mut rng = Rng(0x0dd_1e5);
+    let numbers: Vec<String> = NUMBERS
+        .iter()
+        .map(|n| n.to_string())
+        .chain((0..20_000).map(|_| number(&mut rng)))
+        .collect();
+    let (mut own, mut read, mut pieces) = (0, 0, 0);
     for name in DATATYPES {
         let datatype = format!("http://www.w3.org/2001/XMLSchema#{name}");
-        for &number in NUMBERS {
+        for number in &numbers {
             let value = Value::from_term(&Term::typed_literal(number, datatype.clone()));
             let canonical = value.lexical();
-            if canonical != number {
-                assert!(may_differ(number, &datatype), "{number} {name}");
+            if may_differ(number, &datatype) {
+                own += usize::from(canonical != *number);
+            } else {
+                assert!(number.contains(&canonical), "{number} {name}: {canonical}");
+                read += 1;
+                pieces += usize::from(canonical != *number);
+            }
+            if canonical != *number {
                 for w in canonical.as_bytes().windows(3) {
                     assert!(in_number(&[w[0], w[1], w[2]]), "{canonical}");
                 }
-                own += 1;
-            } else if !may_differ(number, &datatype) {
-                known += 1;
             }
         }
     }
     assert!(
-        own > 100 && known > 300,
-        "{own} differ, {known} are known not to"
+        own > 20_000 && read > 100_000 && pieces > 10_000,
+        "{own} differ, {read} are read as they are, {pieces} of them hold another form"
     );
 }
 
@@ -286,6 +315,18 @@ fn a_typed_literal_is_read_in_its_key() {
     assert!(!holds("true", "1", "integer"));
     assert!(!holds("2021", "2020-01-01", "date"));
     assert!(!holds("12a", "0012", "integer"));
+    assert!(holds("12.0", "12", "double") && !holds("12.0", "12", "decimal"));
+    assert!(holds("-12", "-0012", "integer") && !holds("-12", "0012", "integer"));
+    for (value, name) in [
+        ("0012.500", "decimal"),
+        ("0012", "integer"),
+        ("12.25", "double"),
+        ("12.5", "float"),
+        ("2020-01-01", "date"),
+    ] {
+        let datatype = format!("http://www.w3.org/2001/XMLSchema#{name}");
+        assert!(!may_differ(value, &datatype), "{value} is parsed");
+    }
     assert!(holds("2020-01", "2020-01-01", "date"));
 }
 

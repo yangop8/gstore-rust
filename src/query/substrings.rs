@@ -94,7 +94,7 @@ const FEW_TRIPLES: usize = 4096;
 /// many terms (on RocksDB; less elsewhere).
 const COUNT_COST: usize = 16;
 /// How much of a term's text is looked at to tell how frequent a trigram is.
-const SAMPLE_TEXT: usize = 4096;
+const SAMPLE_TEXT: usize = 1024;
 /// The most lists kept, for a dictionary state or for a query ...
 const KEPT_LISTS: usize = 8;
 /// ... the most ids in them together ...
@@ -671,7 +671,7 @@ impl Trigrams {
     /// The most trigrams looked for one by one; a long text is searched for
     /// more of them in one pass that looks each of its windows up.
     const PASSES: usize = 12;
-    /// The terms of a sample.
+    /// The most terms of a sample.
     const SAMPLE: u32 = 1024;
 
     fn new(grams: Vec<[u8; 3]>) -> Trigrams {
@@ -693,7 +693,7 @@ impl Trigrams {
         // (Of a very long constant only the first ones are compared.)
         let mut seen: Vec<(u32, [u8; 3])> = grams.iter().take(64).map(|&gram| (0, gram)).collect();
         let (first, limit) = (space.first_id(), dict.id_limit(space));
-        let step = (limit.saturating_sub(first) / Self::SAMPLE).max(1);
+        let step = limit.saturating_sub(first).div_ceil(Self::SAMPLE).max(1);
         for id in (first..limit).step_by(step as usize) {
             let Some(term) = dict.resolve(space, id) else {
                 continue;
@@ -784,35 +784,36 @@ impl Trigrams {
     }
 }
 
-/// Whether the canonical form ([`Value::lexical`]) of a literal can be another
-/// than its own: only of a number or a boolean, and not of an integer or a
-/// decimal in [plain digits](in_plain_digits) — which is told without parsing
-/// it.
+/// Whether the canonical form ([`Value::lexical`]) of the literal `value` can
+/// have a trigram that `value` itself does not have. Only that of a number or a
+/// boolean can, and hardly ever that of a number in
+/// [plain digits](in_plain_digits), which is told without parsing it.
 fn may_differ(value: &str, datatype: &str) -> bool {
-    matches!(datatype, xsd::DOUBLE | XSD_FLOAT | xsd::BOOLEAN)
-        || !in_plain_digits(value) && is_numeric_or_boolean_datatype(datatype)
+    match datatype {
+        xsd::BOOLEAN => true,
+        // (A whole number gets a `.0`.)
+        xsd::DOUBLE => !value.contains('.') || !in_plain_digits(value, 15),
+        XSD_FLOAT => !in_plain_digits(value, 6),
+        _ => !in_plain_digits(value, 30) && is_numeric_or_boolean_datatype(datatype),
+    }
 }
 
-/// Whether `value` is written like nearly every integer and decimal is (`12`,
-/// `-7`, `5.50`): as its canonical form, or as no value of its datatype.
-fn in_plain_digits(value: &str) -> bool {
+/// Whether `value` is written like nearly every number is: `12`, `-7`, `5.50`,
+/// `007`, with at most `most` digits. When its datatype holds that many digits
+/// exactly, the canonical form is `value` itself without some zeros at its
+/// ends, so a piece of it.
+fn in_plain_digits(value: &str, most: usize) -> bool {
     let magnitude = value.strip_prefix('-').unwrap_or(value);
-    let negative = magnitude.len() < value.len();
-    let starts = match magnitude.as_bytes() {
-        [b'0'] | [b'0', b'.', ..] => !negative, // (Zero has no sign.)
-        [first, ..] => (b'1'..=b'9').contains(first),
-        [] => false,
+    let (whole, fraction) = match magnitude.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (magnitude, None),
     };
-    let digits = magnitude.bytes().take_while(u8::is_ascii_digit).count();
-    let fraction = &magnitude.as_bytes()[digits..];
-    // (Up to 30 digits are held exactly.)
-    starts
-        && value.len() <= 30
-        && match fraction {
-            [] => true,
-            [b'.', rest @ ..] => !rest.is_empty() && rest.iter().all(u8::is_ascii_digit),
-            _ => false,
-        }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(whole)
+        && fraction.is_none_or(digits)
+        && whole.len() + fraction.map_or(0, str::len) <= most
+        // (Behind a sign, a zero that goes leaves a piece that was not there.)
+        && (magnitude.len() == value.len() || !whole.starts_with('0'))
 }
 
 /// Whether every byte of `gram` occurs in the canonical forms of numbers and
