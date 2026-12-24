@@ -166,7 +166,7 @@ const TRIPLES_PER_SAMPLE: u64 = 256;
 const PROBE_SHARE: u64 = 10;
 const PROBE_LIMIT: u64 = 1 << 11;
 /// The runs a merge hands out before the walk by object is tried: up to a
-/// thousand leaps, or a few thousand steps, which take less time than that.
+/// thousand leaps, or sixteen thousand steps, which take less time than that.
 const BEFORE_PROBE: usize = 16;
 
 /// How a count of the query is read off the star.

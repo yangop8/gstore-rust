@@ -29,7 +29,8 @@ use super::candidates::gallop;
 /// A subject and an object, compared in this order.
 type Pair = (u32, u32);
 
-/// The most steps or leaps between two calls of the visitor.
+/// The most steps or leaps between two calls of the visitor, and the most pairs
+/// it gets at once.
 const POLL: usize = 1024;
 
 /// The leaps at the start of a block, and how many pairs each has to skip on
@@ -58,10 +59,10 @@ fn key(p: Pair) -> u64 {
 }
 
 /// Hand the pairs that are in both `a` and `b` (each ascending, without
-/// duplicates) to `found`, in runs, ascending, until it breaks (`Break`
-/// then). It is called at least every [`POLL`] steps or leaps, with no pair
-/// where none was found, or none can be told yet: a caller that may be
-/// cancelled looks at its flag there.
+/// duplicates) to `found`, in runs of [`POLL`] at most, ascending, until it
+/// breaks (`Break` then). It is called at least every [`POLL`] steps or leaps,
+/// with no pair where none was found, or none can be told yet: a caller that
+/// may be cancelled looks at its flag there.
 pub(crate) fn common_pairs(
     mut a: &[Pair],
     mut b: &[Pair],
@@ -180,7 +181,8 @@ fn merge_block(
     }
     work.steps += (0..LANES).map(|l| i[l] + j[l] - n[l]).sum::<usize>() as u64;
     flow?;
-    out.iter().zip(n).try_for_each(|(out, n)| found(&out[..n]))
+    let mut runs = out.iter().zip(n).flat_map(|(out, n)| out[..n].chunks(POLL));
+    runs.try_for_each(found)
 }
 
 #[cfg(test)]
@@ -207,6 +209,7 @@ mod tests {
         let (mut all, mut calls) = (Vec::new(), 0);
         let mut work = MergeWork::default();
         let flow = common_pairs(a, b, &mut work, &mut |run| {
+            assert!(run.len() <= POLL);
             all.extend_from_slice(run);
             calls += 1;
             ControlFlow::Continue(())
