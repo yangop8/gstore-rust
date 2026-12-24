@@ -18,7 +18,11 @@
     changes its mind half way.
   - Over shards the length is asked for from 64 rows on, and a list is gathered
     only where the look-ups cost more than copying and sorting it.
-  - Stores in memory (snapshot, Materialize) keep their look-ups.
+  - Stores in memory (snapshot, Materialize) keep their look-ups, and so do
+    named graphs, which are in memory on every layout.
+  - The list cache of the on-disk store keeps a list read for a step where there
+    is room, and drops others for it once, when it is asked for again. Queries
+    that live off cached lists keep them next to such steps.
 - **A join step `?s <p> ?o` with `?o` bound and `?s` free walks the predicate in
   the order of its objects** on the on-disk store in Stream mode and on RocksDB:
   from 64 rows on, for the rows whose objects ascend. The others are looked up,
@@ -28,14 +32,18 @@
   two or more predicates) go through the predicates side by side in the order of
   their objects, on the same two stores, and hold no list. Taken where the store
   prices it no higher than the lists or look-ups by subject, and not where every
-  list is in the cache.
+  list is in the cache. Up to 32 subjects of the shortest predicate are looked
+  up in the others first: where none has them all, the count is prepared as
+  before, and goes by object only if its candidates turn out to be many.
 - No solution order changes. No format, REST or CLI change.
 - A predicate changed by the open transaction has no walk by object. Its counts
   and its steps with a bound object are answered as before.
-- API, additions only: the provided method `TripleSource::by_object` with the
-  trait `ByObject`, and the `EvalStats` fields `step_lists`, `step_walks` and
-  `star_walks`. A `TripleSource` that wraps another one should forward
-  `by_object`; without it nothing is walked by object.
+- API, additions only: the provided methods `TripleSource::by_object`, with the
+  trait `ByObject`, and `TripleSource::with_so_by_p_for_lookups`, and the
+  `EvalStats` fields `step_lists`, `step_walks` and `star_walks`. A
+  `TripleSource` that wraps another one should forward both methods; without the
+  first nothing is walked by object, and without the second the store does not
+  learn that a list only saves look-ups.
 - New: `src/query/list_step.rs`, `src/kvstore/pos_order.rs`, and
   `tests/dt_step_lists.rs` (random queries on every layout and over shards, in
   and after a transaction, with named graphs). The random counts of
@@ -53,7 +61,9 @@ none
   walk by object as a third way.
 - Where the docs tell implementors of `TripleSource` what to provide:
   `by_object`, with `step_cost` and `seek_cost` in the unit of
-  `pair_list_cost`.
+  `pair_list_cost`, and `with_so_by_p_for_lookups` where the store caches lists.
+- Where the list cache of the on-disk store is described: the rule for lists
+  read in place of look-ups.
 
 ## Measured numbers
 
@@ -74,9 +84,14 @@ of the seven after it in ms, best of two or three rounds, base → branch.
 | q08 | 120 / 15 → 140 / 16 | 112 / 78 → 200 / 67 | 6.8 / 3.6 → 12 / 3.7 | 39 / 23 → 27 / 21 |
 
 - q07 gains on RocksDB in every run, and on Stream in the first one; q18 on
-  Stream. **q17, q14 and q08 do not change**: no step of theirs reads a list or
-  walks by object. Their steps have few rows, or the streaming executor runs
-  them (q14).
+  Stream. The code as it is now (the walk by object was made faster after the
+  table), three rounds taking turns on Stream, `--warm 15`, as above: q07 716–794
+  / 38–52 → 112–154 / 45–52, q18 275–373 / 182–224 → 298–398 / 107–110, the other
+  three equal within the noise. RocksDB, two rounds: q07 856–1047 / 696–860 →
+  359–472 / 197–283, q18 equal. Before that, q07 was 13 to 22 % slower than the
+  base once warm, in each of four rounds.
+- **q17, q14 and q08 do not change**: no step of theirs reads a list or walks by
+  object. Their steps have few rows, or the streaming executor runs them (q14).
 - On memory and Materialize nothing of this package takes part (`step_lists`,
   `step_walks` and `star_walks` are 0): their differences are noise. q02, q03,
   q16, x02 and x07 were run along and are equal within it.
@@ -99,8 +114,14 @@ runs in ms, base → branch:
 First runs on Stream with the pages evicted, in ms, for the first, second, fourth
 and sixth row: 796–851 → 353–373, 1314–1381 → 580–604, 1139–1150 → 550, 256–279 →
 126–133. Six such queries, q07 and q18 taking turns in one process, so that their
-lists compete for the 32 MiB list cache: a round 2.6–3.9 s → 1.1–2.1 s, and no
-query was slower than on the base in any round.
+lists compete for the 32 MiB list cache: a round 2.6–3.9 s → 1.1–2.1 s (measured
+before the cache kept the lists of others).
+
+Lists that compete, synthetic data, Stream: a count of a star that lives off two
+cached lists of 1.6 million pairs each, in turns with a step of 80,000 scattered
+rows over a third predicate, ms per round after the lists have settled: 40–48 +
+230–250 → 38–46 + 94–100. With every list of a step put into the cache, the
+count alone took 470–540.
 
 Shared objects, synthetic data (200,000 subjects, 300,000 triples per predicate
 unless noted), CPU ms, base → branch:
@@ -114,19 +135,24 @@ unless noted), CPU ms, base → branch:
 | hubs | | 11 → 3–5 | 70 → 22–53 |
 | all triples in common | | 175 → 51 million instructions | 97–104 → 74–83 |
 
-Over 90,000 results of random queries, a third of them counts with shared
+Over 190,000 results of random queries, many of them counts with shared
 objects, on random data and the four layouts, before, in and after a
 transaction, by the price rule and with every step forced through a list or a
-walk: the same as the base's, row by row.
+walk: the same as the base's, row by row. (But for the order in a few results
+after an update, on memory and Materialize, too: two stores of the base that are
+loaded and changed alike differ in it as often.)
 
 **Where the package is slower, or could be:**
 
-- **Counts of two predicates whose objects are shared and whose subjects are
-  not, asked again and again on Stream**: 1.5 → 8.5 ms warm. The base reads both
-  lists in its first two runs and then leaps over the subjects; the walk by
-  object visits every triple each time and never fills the list cache. The
-  first run is 33–36 → 10.6 ms, so the base is ahead from about the fifth
-  identical run on.
+- **Counts over a shared object asked again and again on Stream**, where the base
+  has its lists in the cache from the second run on and the walk by object reads
+  its pages again. Synthetic data in the shape of q07 (0.8 and 2.2 million
+  triples), warm: 41 → 42–45 ms, 1.01 to 1.08 times, and up to 1.15 times in
+  turns with other queries. The first run is 320–510 → 42–106 ms, so the base is
+  ahead only after dozens of runs. The walk goes through more pages than the page
+  cache holds: look-ups that take turns with it were 5 to 10 % slower.
+- Predicates that share objects and no subject: 0.60 → 0.60 ms warm, first run 33
+  → 30 ms on Stream; 80 → 80 ms on RocksDB. The look at 32 subjects does not show.
 - A step at the limit of the price rule. Out of core the rule is on the safe
   side: it takes a scattered look-up for 21 to 25 pairs of a list, where 50 to
   100 were measured (24 to 56 on RocksDB), and up to more than a thousand with
@@ -150,6 +176,7 @@ walk: the same as the base's, row by row.
   times as fast (the first and third row of the table of shapes). The price of a
   look-up does not know how long a predicate the look-ups go through.
 - The walk of counts by object does not learn that a query comes back, which the
-  worst case above would need.
+  first case above would need. Less would do: a page that is read from the file
+  is copied three times on its way into the page cache.
 - The prices were measured on this machine with cached files. Over a cold disk a
   list, read in order, is worth more.
