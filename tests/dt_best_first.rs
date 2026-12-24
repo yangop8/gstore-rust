@@ -490,8 +490,9 @@ fn values_that_fail_a_test_cost_no_look_up() {
         let q = page(test, key);
         let (work, _) = data.both(&q);
         assert_eq!(work.best_first_runs, 1, "{q}");
-        let subjects = if test.contains("?n") { 200 } else { 20 };
-        assert!(work.best_first_subjects <= subjects, "{q}: {work:?}");
+        // (Where one row in ten is dropped, the first ten subjects give nine,
+        // and not many more are read for the tenth.)
+        assert!(work.best_first_subjects <= 20, "{q}: {work:?}");
     }
     // None passes.
     let (work, _) = data.both(&page("?v < -5", "?v"));
@@ -547,6 +548,11 @@ fn an_attempt_that_fails_costs_little_and_leaves_nothing_behind() {
         // So many rows that an attempt needs more than an eighth.
         (
             "SELECT * WHERE { ?x :val ?v ; :name ?n } ORDER BY ?v LIMIT 10000",
+            false,
+        ),
+        // The keys of the rows are part of it.
+        (
+            "SELECT * WHERE { ?x :val ?v ; :name ?n } ORDER BY ?v LIMIT 45",
             false,
         ),
     ] {

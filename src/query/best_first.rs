@@ -40,9 +40,9 @@
 //! ends as soon as it has cost that much. Everything is counted before it is
 //! done: the values tested, the subjects of a run of ties (which are not
 //! begun when there are too many), the look-ups of the plan
-//! ([`Evaluator::overspent`]). A failed attempt leaves nothing behind: the
-//! heap starts over, the candidate sets are put back, and the full evaluation
-//! runs as if there had been none.
+//! ([`Evaluator::overspent`]), the solutions that go to the heap. A failed
+//! attempt leaves nothing behind: the heap starts over, the candidate sets are
+//! put back, and the full evaluation runs as if there had been none.
 //!
 //! What makes an attempt fail is a FILTER, or a join, that drops the solutions
 //! with the best values, which no statistic tells beforehand. The conjuncts on
@@ -398,6 +398,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             bound,
             seek,
             looked: 0,
+            found: 0,
         };
         let members = std::mem::take(&mut plan.members);
         let end = attempt.run(plan, &order, sink);
@@ -460,7 +461,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let searches = tests as u64 * probes(values as usize);
         read.saturating_mul(2 * lookup)
             .saturating_add(subjects.saturating_mul(each))
-            .saturating_add(k.saturating_mul(steps * lookup))
+            .saturating_add(k.saturating_mul(steps * lookup + DECODE))
             .saturating_add(searches.saturating_mul(DECODE))
     }
 
@@ -529,6 +530,8 @@ struct Attempt<'t, 'a, S: TripleSource> {
     seek: &'t Seek,
     /// How many values and subjects were looked at, for the polls.
     looked: usize,
+    /// How many solutions were handed on to the heap.
+    found: usize,
 }
 
 type Tried<T> = std::result::Result<T, Failed>;
@@ -594,8 +597,9 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
         passes: &mut dyn FnMut(u32) -> (u64, bool),
         sink: &mut Sink<'_>,
     ) -> Tried<()> {
-        // At least so many subjects are taken at a time.
+        // At least so many subjects are taken at a time; those taken so far.
         let mut target = self.seek.k.max(1);
+        let mut taken = 0;
         let mut waiting: Option<Tie> = None;
         loop {
             let (mut values, mut subjects) = (Vec::new(), Vec::new());
@@ -642,7 +646,9 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             subjects.sort_unstable();
             subjects.dedup();
             plan.cands.insert(self.v.0, Arc::new(values));
+            taken += subjects.len();
             let first = (ties == 1 && self.seek.one_key).then_some(target);
+            let before = self.found;
             self.run_batch(plan, &subjects, first, sink)?;
             if self.bound.key().is_full() {
                 return Ok(());
@@ -650,7 +656,17 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             if dear {
                 return Err(Failed::TooDear);
             }
-            target = target.saturating_mul(2);
+            // Twice what the solutions still missing take, going by those there
+            // are; more and more where there are none (or enough, but not all
+            // of them came to the heap).
+            let twice = target.saturating_mul(2);
+            target = match self.seek.k.checked_sub(self.found) {
+                Some(missing @ 1..) if self.found > before => {
+                    let each = 2 * taken.div_ceil(self.found);
+                    missing.saturating_mul(each).min(twice)
+                }
+                _ => twice,
+            };
         }
     }
 
@@ -738,7 +754,13 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             ev.meter.lookup.set(self.lookup);
             let start = Binding::unbound(self.layout.len());
             let step = Some(self.step);
+            let found = &mut self.found;
             let flow = ev.stream_left_deep(plan, self.sched, step, 0, start, &mut |b| {
+                // (The heap reads its keys.)
+                if ev.overspent(DECODE) {
+                    return STOP;
+                }
+                *found += 1;
                 sink(b)?;
                 if first.is_some() && key.is_full() {
                     return STOP;
