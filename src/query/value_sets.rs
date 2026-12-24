@@ -150,7 +150,7 @@ const ROW: u64 = 8;
 /// The cost of one distinct value read from the dictionary and tested.
 const DECODE: u64 = 128;
 /// The cost of comparing it with one of the members of a list that is not
-/// compiled, for it holds more than constants.
+/// compiled ([`compiles`]).
 const COMPARED: u64 = 16;
 /// The cost of using one member of a set: its neighbours counted, then read.
 const MEMBER: u64 = 2 * LOOKUP_COST;
@@ -1315,13 +1315,31 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
 
 /// What testing a value of a variable on `tests`, conjuncts of it, costs.
 fn test_cost(tests: &[&Expr]) -> u64 {
-    let compared = |test: &&Expr| match test {
-        Expr::In { list, .. } if !list.iter().all(|e| matches!(e, Expr::Const(_))) => {
-            list.len() as u64
-        }
-        _ => 0,
-    };
+    let compared = |test: &&Expr| if compiles(test) { 0 } else { listed(test) };
     DECODE + COMPARED * tests.iter().map(compared).sum::<u64>()
+}
+
+/// Whether a conjunct with lists in it has a compiled form (see
+/// [`Evaluator::term_tests`]), which does not walk them.
+fn compiles(e: &Expr) -> bool {
+    match e {
+        Expr::And(a, b) | Expr::Or(a, b) => compiles(a) && compiles(b),
+        Expr::In { list, .. } => list.iter().all(|e| matches!(e, Expr::Const(_))),
+        e => listed(e) == 0,
+    }
+}
+
+/// How many members the `IN` lists of `e` have.
+fn listed(e: &Expr) -> u64 {
+    match e {
+        Expr::In { expr, list, .. } => listed(expr) + list.len() as u64,
+        Expr::Not(a) | Expr::Unary(_, a) => listed(a),
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
+            listed(a) + listed(b)
+        }
+        Expr::Builtin(_, args) => args.iter().map(listed).sum(),
+        _ => 0,
+    }
 }
 
 /// How many constants `e` holds where [`Evaluator::equal_ids`] looks them up.

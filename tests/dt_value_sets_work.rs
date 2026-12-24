@@ -1172,8 +1172,9 @@ fn lookups_that_an_earlier_conjunct_spares_are_not_saved_again() {
     });
 }
 
-/// A list that has more than constants is walked for each value: a long one is
-/// not worth that for all values where a short one is.
+/// A list that has more than constants, or that a `!` stands before, is walked
+/// for each value: a long one is not worth that for all values where a short
+/// one is.
 #[test]
 fn values_are_priced_with_the_list_they_are_compared_with() {
     let mut triples = Vec::new();
@@ -1183,17 +1184,18 @@ fn values_are_priced_with_the_list_they_are_compared_with() {
         triples.push((film, "votes", int(f % 199)));
     }
     let data = Data::new(triples);
-    let q = |n: usize| {
-        let list: Vec<String> = (0..n).map(|i| (i * 7).to_string()).collect();
-        format!(
-            "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v FILTER(?v IN ({}, 1/0)) }}",
-            list.join(", ")
-        )
-    };
-    compare(&data, &q(2), |_, on| {
-        assert!(on.work >= 199 * 128, "every value is tested: {on:?}");
-    });
-    compare(&data, &q(60), |_, on| {
-        assert!(on.work < 199 * 128, "{on:?}");
-    });
+    for test in ["?v IN (@, 1/0)", "!(?v NOT IN (@))"] {
+        let q = |n: usize| {
+            let list: Vec<String> = (0..n).map(|i| (i * 7).to_string()).collect();
+            let test = test.replace('@', &list.join(", "));
+            format!("SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v FILTER({test}) }}")
+        };
+        compare(&data, &q(2), |_, on| {
+            assert!(on.work >= 199 * 128, "every value is tested: {on:?}");
+        });
+        // (There are 29 such votes: some members are walked in vain.)
+        compare(&data, &q(60), |_, on| {
+            assert!(on.work < 199 * 128, "{on:?}");
+        });
+    }
 }
