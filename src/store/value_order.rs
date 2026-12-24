@@ -75,8 +75,10 @@ const KEPT_ORDERS_BYTES: usize = 16 << 20;
 /// The most predicates with an account.
 const MOST_ACCOUNTS: usize = 1024;
 
-/// How often the price may be raised ([`Account::raised`]).
-const MOST_RAISED: u32 = 8;
+/// How often the price may be raised ([`Account::raised`]): to a thousand times
+/// what an order costs. That is little enough to spend on orders nobody uses,
+/// and where the writes stop, the next one is not put off for ever.
+const MOST_RAISED: u32 = 5;
 
 /// The orders a store keeps for its queries, and the accounts of its
 /// predicates (see the [module docs](self)). A store that is told of every
@@ -109,8 +111,8 @@ struct Kept {
 struct Account {
     /// What they paid since an order was last made, or tried.
     rent: u64,
-    /// How often the price is multiplied by four: once more for each order that was gone
-    /// before it had saved its price, or that could not be made.
+    /// How often the price is multiplied by four: once more for each order that
+    /// was gone before it had saved its price, or that could not be made.
     raised: u32,
     order: Option<Arc<ValueOrder>>,
     /// The price of `order`, and what it has saved.
@@ -424,18 +426,18 @@ mod tests {
     fn an_order_that_does_not_last_gets_dearer() {
         let mut orders = ValueOrders::default();
         let mut made = Vec::new();
-        for query in 0..400 {
+        for query in 0..5000 {
             if ask(&orders, 0, 1, (10, 20)) == 'm' {
                 made.push(query);
             }
             orders.forget(1);
         }
-        // (After 2, 8, 32, … queries that paid.)
-        assert_eq!(made, [2, 11, 44, 173]);
+        // (After 2, 8, 32, … queries that paid; never after more than 2,048.)
+        assert_eq!(made, [2, 11, 44, 173, 686, 2735, 4784]);
         // The same store told of an epoch, which moves with every write.
         let orders = ValueOrders::default();
         let makes = |epoch: &u64| ask(&orders, *epoch, 1, (10, 20)) == 'm';
-        assert_eq!((0..400).filter(makes).collect::<Vec<_>>(), made);
+        assert_eq!((0..5000).filter(makes).collect::<Vec<_>>(), made);
 
         let mut orders = ValueOrders::default();
         let rounds = (0..5).map(|_| {
