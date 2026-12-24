@@ -1075,3 +1075,56 @@ fn strings_far_apart_are_read_through_the_cache() {
         assert!(kept || cached < objects / 10, "{p}: {cached}");
     }
 }
+
+/// Sets spare the lookups of the rows that the conjuncts of the first scan's
+/// own variable keep, and no others.
+#[test]
+fn lookups_that_an_earlier_conjunct_spares_are_not_saved_again() {
+    let mut triples = Vec::new();
+    for f in 0..6000usize {
+        let film = iri(&format!("f{f}"));
+        triples.push((film.clone(), "year", int(1900 + f % 100)));
+        triples.push((film, "votes", int(f % 199)));
+    }
+    let data = Data::new(triples);
+    let q = |years: &str| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v \
+             FILTER({years} && ?v != 3 && ?v != 5) }}"
+        )
+    };
+    // One year of a hundred: hardly a row is looked up.
+    compare(&data, &q("?y = 1912"), |_, on| {
+        assert_eq!(on.work, 0, "{on:?}");
+    });
+    // Some of them: the votes are tested once each, not for each row.
+    compare(&data, &q("?y > 1912"), |_, on| {
+        assert!(on.work > 0, "{on:?}");
+    });
+}
+
+/// A list that has more than constants is walked for each value: a long one is
+/// not worth that for all values where a short one is.
+#[test]
+fn values_are_priced_with_the_list_they_are_compared_with() {
+    let mut triples = Vec::new();
+    for f in 0..24_000usize {
+        let film = iri(&format!("f{f}"));
+        triples.push((film.clone(), "year", int(1900 + f % 100)));
+        triples.push((film, "votes", int(f % 199)));
+    }
+    let data = Data::new(triples);
+    let q = |n: usize| {
+        let list: Vec<String> = (0..n).map(|i| (i * 7).to_string()).collect();
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v FILTER(?v IN ({}, 1/0)) }}",
+            list.join(", ")
+        )
+    };
+    compare(&data, &q(2), |_, on| {
+        assert!(on.work >= 199 * 128, "every value is tested: {on:?}");
+    });
+    compare(&data, &q(60), |_, on| {
+        assert!(on.work < 199 * 128, "{on:?}");
+    });
+}
