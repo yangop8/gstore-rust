@@ -1806,7 +1806,7 @@ impl TripleSource for DiskTriples {
         self.lend_pairs(pred, |_| true, f)
     }
     /// The same, but the lists in the `ListCache` make room for this one once
-    /// only ([`ListCache::has_place`]).
+    /// only (`ListCache::has_place`).
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         let keep = |pairs| self.list_cache().has_place(self.epoch(), pred, pairs);
         self.lend_pairs(pred, keep, f)
