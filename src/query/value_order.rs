@@ -14,8 +14,8 @@
 //!    otherwise stand before or behind those that do.
 //! 2. The records are sorted. Where heads differ, the order is found.
 //! 3. A long run of texts with equal heads, or one of long texts, has a longer
-//!    beginning in common: it goes back to step 1 by itself. Other runs are put in order by their
-//!    whole keys, a batch of them at a time.
+//!    beginning in common: it goes back to step 1 by itself. Other runs are put
+//!    in order by their whole keys, a batch of them at a time.
 //!
 //! # What it takes
 //!
