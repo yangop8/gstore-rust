@@ -130,7 +130,11 @@
 //! here the default [`DpbMode::Auto`] estimates the matches (root values
 //! times each tree edge's average fan-out, from the store's per-predicate
 //! statistics) and runs DP-B only when they outnumber the values it reads
-//! at least twice; [`DpbMode::Always`] skips the estimate.
+//! at least twice. That is decided before any value is listed, and so is,
+//! where a list would be long, whether the key can be an integer at all: the
+//! first few values of its variables are looked at (`ORDER BY` of a text,
+//! the most frequent case, reads eight of them, not all).
+//! [`DpbMode::Always`] skips the estimate and the look.
 //!
 //! Upstream's entry point (`Optimizer::ChooseStrategy` / `ExecutionTopK`)
 //! takes DP-B for a LIMIT with exactly one `ORDER BY` expression that is not
@@ -1926,7 +1930,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Build the DP-B search tree: candidate values per variable (top down
     /// from the root, through the tree edges), the semi-join reduction
     /// bottom up, then the scores of the values a match can use. `None` when
-    /// a scored variable can take a non-integer value.
+    /// a scored variable can take a non-integer value, and under
+    /// [`DpbMode::Auto`] when DP-B is not expected to pay: the estimate, and
+    /// before a long list is read a look at the first values of the key
+    /// ([`dpb_key_may_be_integer`](Self::dpb_key_may_be_integer)), read no
+    /// more than a few triples.
     fn dpb_build(
         &self,
         plans: &[PatPlan],
@@ -1935,6 +1943,25 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         sign: i128,
         width: usize,
     ) -> Option<DpbTree> {
+        // A long list of a restriction's subjects is worth a look at the key
+        // first (see below).
+        let auto = self.topk.dpb == DpbMode::Auto;
+        let long = |plan: &PatPlan| match (plan.s, plan.p, plan.o) {
+            (Slot::Var(_), Slot::Const(p), Slot::Const(o)) => {
+                let most = DPB_SHORT_LIST as u64;
+                let n = self.store.count_s_by_po_within(p, o, most);
+                n.is_some_and(|n| n > most)
+            }
+            _ => false,
+        };
+        let mut look = auto;
+        if look && shape.unary.values().flatten().any(|&pi| long(&plans[pi])) {
+            if !self.dpb_key_may_be_integer(plans, lin) {
+                return None;
+            }
+            look = false;
+        }
+
         // Unary restrictions.
         let mut unary: HashMap<usize, Vec<u32>> = HashMap::new();
         for (&v, pats) in &shape.unary {
@@ -1989,29 +2016,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 best = Some((est, v));
             }
         }
-        let (_, root) = best?;
-        let mut root_vals: Vec<u32> = match unary.get(&root) {
-            Some(vals) => vals.clone(),
-            None => {
-                let (pi, subject) =
-                    shape
-                        .incident(root, plans)
-                        .min_by_key(|&(pi, subject)| match plans[pi].p {
-                            Slot::Const(p) if subject => self.store.pred_distinct_subj(p),
-                            Slot::Const(p) => self.store.pred_distinct_obj(p),
-                            Slot::Var(_) if subject => self.store.distinct_subjects(),
-                            Slot::Var(_) => self.store.distinct_objects(),
-                        })?;
-                match plans[pi].p {
-                    Slot::Const(p) if subject => self.store.subs_by_p(p),
-                    Slot::Const(p) => self.store.objs_by_p(p),
-                    Slot::Var(_) if subject => self.store.subject_keys(),
-                    Slot::Var(_) => self.store.object_keys(),
-                }
-            }
-        };
-        root_vals.sort_unstable();
-        root_vals.dedup();
+        let (roots, root) = best?;
 
         // Orient the tree from the root (breadth first).
         let mut children: Vec<Vec<usize>> = vec![Vec::new(); width];
@@ -2052,10 +2057,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         // Worth it? Estimate the matches (root values times each tree
         // edge's average fan-out) against the values DP-B reads.
-        if self.topk.dpb == DpbMode::Auto {
+        if auto {
             let mut fanout_cache = HashMap::new();
-            let mut values: HashMap<usize, f64> = HashMap::from([(root, root_vals.len() as f64)]);
-            let (mut matches, mut input) = (root_vals.len() as f64, root_vals.len() as f64);
+            let mut values: HashMap<usize, f64> = HashMap::from([(root, roots as f64)]);
+            let (mut matches, mut input) = (roots as f64, roots as f64);
             for &p in &bfs {
                 for &c in &children[p] {
                     let f = self.dpb_fanout(&edge_pats[c], plans, unary.get(&c), &mut fanout_cache);
@@ -2068,7 +2073,37 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if matches < DPB_MIN_GAIN * input {
                 return None;
             }
+            // All of a text's values would be read, sorted and joined before
+            // the first of them says that DP-B cannot rank them.
+            let look = look && roots > DPB_SHORT_LIST;
+            if look && !self.dpb_key_may_be_integer(plans, lin) {
+                return None;
+            }
         }
+
+        // The root's values.
+        let mut root_vals: Vec<u32> = match unary.get(&root) {
+            Some(vals) => vals.clone(),
+            None => {
+                let (pi, subject) =
+                    shape
+                        .incident(root, plans)
+                        .min_by_key(|&(pi, subject)| match plans[pi].p {
+                            Slot::Const(p) if subject => self.store.pred_distinct_subj(p),
+                            Slot::Const(p) => self.store.pred_distinct_obj(p),
+                            Slot::Var(_) if subject => self.store.distinct_subjects(),
+                            Slot::Var(_) => self.store.distinct_objects(),
+                        })?;
+                match plans[pi].p {
+                    Slot::Const(p) if subject => self.store.subs_by_p(p),
+                    Slot::Const(p) => self.store.objs_by_p(p),
+                    Slot::Var(_) if subject => self.store.subject_keys(),
+                    Slot::Var(_) => self.store.object_keys(),
+                }
+            }
+        };
+        root_vals.sort_unstable();
+        root_vals.dedup();
 
         // Top down: each parent value's children along each tree edge.
         let mut cand: HashMap<usize, Vec<u32>> = HashMap::from([(root, root_vals)]);
@@ -2177,6 +2212,74 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             score,
             best,
         })
+    }
+
+    /// Whether each variable of the key `lin` may have the integers DP-B
+    /// ranks: `false` when of the first few values a pattern gives one none is
+    /// an integer. Those need not be values of a match, so `false` may be
+    /// wrong — for a predicate with integers and other values, where only
+    /// the integers match — and then the heap answers. A store over shards is
+    /// not asked: it would gather a whole list for its first entry.
+    fn dpb_key_may_be_integer(&self, plans: &[PatPlan], lin: &LinearKey) -> bool {
+        lin.vars.iter().all(|&v| {
+            let binds = |p: &&PatPlan| {
+                matches!(p.p, Slot::Const(_)) && (p.s.var() == Some(v) || p.o.var() == Some(v))
+            };
+            let Some(plan) = plans.iter().find(binds) else {
+                return true;
+            };
+            let (mut seen, mut integer) = (0, false);
+            let _ = self.dpb_first_values(plan, v, &mut |id| {
+                seen += 1;
+                integer = matches!(self.id_to_value(id, false), Some(Value::Int(_)));
+                if integer || seen == DPB_SAMPLE {
+                    return STOP;
+                }
+                GO
+            });
+            integer || seen == 0
+        })
+    }
+
+    /// Some of the values the variable of slot `v` has in the triples of
+    /// `plan`, which has a constant predicate, until `f` breaks; none from a
+    /// store that would read a long list for them.
+    fn dpb_first_values(&self, plan: &PatPlan, v: usize, f: &mut IdVisitor<'_>) -> Flow {
+        let Slot::Const(p) = plan.p else {
+            return GO;
+        };
+        // (How a store over shards is told, see `TripleSource`.)
+        if self.store.count_s_by_po_within(p, 0, 0).is_none() {
+            return GO;
+        }
+        let object = plan.o.var() == Some(v);
+        match (plan.s, plan.o) {
+            (Slot::Var(_), Slot::Const(o)) => self.store.for_each_s_by_po(p, o, f),
+            (Slot::Const(s), Slot::Var(_)) => self.store.for_each_o_by_sp(s, p, f),
+            (Slot::Var(_), Slot::Var(_)) => {
+                if let Some(mut triples) = self.store.by_object(p) {
+                    // Literals first: only they can be integers, so one other
+                    // object is enough where there are none.
+                    let mut next = triples.seek((LITERAL_FIRST_ID, 0));
+                    if next.is_none() {
+                        next = self.store.by_object(p).and_then(|mut t| t.seek((0, 0)));
+                    }
+                    while let Some((o, s)) = next {
+                        f(if object { o } else { s })?;
+                        let Some(after) = o.checked_add(1) else { break };
+                        next = triples.seek((after, 0));
+                    }
+                    return GO;
+                }
+                let reader = EarlyReader {
+                    after: DPB_SAMPLE,
+                    cancelled: &|| self.cancelled(),
+                };
+                let visit: &mut PairVisitor<'_> = &mut |s, o| f(if object { o } else { s });
+                self.store.for_each_so_by_p_early(p, &reader, visit)
+            }
+            _ => GO,
+        }
     }
 
     /// The average number of children a parent value has along one tree
@@ -2559,6 +2662,12 @@ const MAX_CONST: i128 = 1 << 62;
 /// [`DpbMode::Auto`] runs DP-B when it expects at least this many matches
 /// per value it reads.
 const DPB_MIN_GAIN: f64 = 2.0;
+
+/// How many values of a key variable DP-B looks at before it lists them all.
+const DPB_SAMPLE: usize = 8;
+
+/// A list of at most so many values is read without that look.
+const DPB_SHORT_LIST: usize = 1024;
 
 /// `Σ coef[v]·?v + constant` with integer coefficients; `vars` are all the
 /// variables it reads (a zero coefficient still needs an integer value, or

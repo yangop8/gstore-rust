@@ -8,7 +8,9 @@
 //! everything on. The other tests show the work actually shrinks, through
 //! the evaluator's counters ([`EvalStats`]).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -17,7 +19,7 @@ use gstore::model::{IdTriple, Term};
 use gstore::parser::sparql::parse;
 use gstore::query::engine::{DpbMode, EvalStats, TopKOptions};
 use gstore::query::{Evaluator, FunctionRegistry, QueryResult, Value};
-use gstore::store::TripleStore;
+use gstore::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore};
 use gstore::GStoreError;
 
 const EX: &str = "http://ex/";
@@ -790,6 +792,190 @@ fn dpb_auto_mode_skips_one_to_one_chains() {
     assert_eq!(forced_rows, full_rows);
     assert_eq!((auto.dpb_topk, auto.heap_topk), (0, 1), "{auto:?}");
     assert_eq!((forced.dpb_topk, forced.heap_topk), (1, 0), "{forced:?}");
+}
+
+/// The store `inner`, adding up the entries of the lists read from it. As a
+/// store over shards (`shards`) it declines the bounded counts.
+struct Lists<'a> {
+    inner: &'a TripleStore,
+    shards: bool,
+    /// Lists of a predicate's subjects or objects, or of an object's subjects.
+    listed: Cell<usize>,
+    /// Scans of a predicate by a reader that stops early.
+    early: Cell<usize>,
+}
+
+impl<'a> Lists<'a> {
+    fn new(inner: &'a TripleStore, shards: bool) -> Lists<'a> {
+        Lists {
+            inner,
+            shards,
+            listed: Cell::new(0),
+            early: Cell::new(0),
+        }
+    }
+
+    fn list(&self, ids: Vec<u32>) -> Vec<u32> {
+        self.listed.set(self.listed.get() + ids.len());
+        ids
+    }
+}
+
+impl TripleSource for Lists<'_> {
+    fn exists(&self, s: u32, p: u32, o: u32) -> bool {
+        TripleSource::exists(self.inner, s, p, o)
+    }
+    fn po_by_s(&self, s: u32) -> Vec<(u32, u32)> {
+        TripleSource::po_by_s(self.inner, s)
+    }
+    fn o_by_sp(&self, s: u32, p: u32) -> Vec<u32> {
+        TripleSource::o_by_sp(self.inner, s, p)
+    }
+    fn p_by_so(&self, s: u32, o: u32) -> Vec<u32> {
+        TripleSource::p_by_so(self.inner, s, o)
+    }
+    fn ps_by_o(&self, o: u32) -> Vec<(u32, u32)> {
+        TripleSource::ps_by_o(self.inner, o)
+    }
+    fn s_by_po(&self, p: u32, o: u32) -> Vec<u32> {
+        self.list(TripleSource::s_by_po(self.inner, p, o))
+    }
+    fn so_by_p(&self, p: u32) -> Vec<(u32, u32)> {
+        TripleSource::so_by_p(self.inner, p)
+    }
+    fn subs_by_p(&self, p: u32) -> Vec<u32> {
+        self.list(TripleSource::subs_by_p(self.inner, p))
+    }
+    fn objs_by_p(&self, p: u32) -> Vec<u32> {
+        self.list(TripleSource::objs_by_p(self.inner, p))
+    }
+    fn subject_keys(&self) -> Vec<u32> {
+        self.list(TripleSource::subject_keys(self.inner))
+    }
+    fn object_keys(&self) -> Vec<u32> {
+        self.list(TripleSource::object_keys(self.inner))
+    }
+    fn triple_count(&self) -> u64 {
+        TripleSource::triple_count(self.inner)
+    }
+    fn distinct_subjects(&self) -> usize {
+        TripleSource::distinct_subjects(self.inner)
+    }
+    fn distinct_objects(&self) -> usize {
+        TripleSource::distinct_objects(self.inner)
+    }
+    fn num_predicates(&self) -> usize {
+        TripleSource::num_predicates(self.inner)
+    }
+    fn pred_card(&self, p: u32) -> usize {
+        TripleSource::pred_card(self.inner, p)
+    }
+    fn pred_distinct_subj(&self, p: u32) -> usize {
+        TripleSource::pred_distinct_subj(self.inner, p)
+    }
+    fn pred_distinct_obj(&self, p: u32) -> usize {
+        TripleSource::pred_distinct_obj(self.inner, p)
+    }
+    fn iter_all(&self) -> Vec<IdTriple> {
+        TripleSource::iter_all(self.inner)
+    }
+    fn count_s_by_po_within(&self, p: u32, o: u32, limit: u64) -> Option<u64> {
+        let n = self.inner.count_s_by_po_within(p, o, limit);
+        n.filter(|_| !self.shards)
+    }
+    fn for_each_s_by_po(&self, p: u32, o: u32, f: &mut IdVisitor<'_>) -> ControlFlow<()> {
+        TripleSource::for_each_s_by_po(self.inner, p, o, f)
+    }
+    fn for_each_so_by_p_early(
+        &self,
+        p: u32,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.early.set(self.early.get() + 1);
+        TripleSource::for_each_so_by_p_early(self.inner, p, reader, f)
+    }
+}
+
+#[test]
+fn dpb_looks_at_a_key_before_it_lists_the_values() {
+    // 1,100 hubs of one type with nine items each; an item has a name, a number
+    // and a code (an integer, but for one in three).
+    let mut t = Vec::new();
+    for i in 0..1_100usize {
+        let hub = iri(&format!("h{i}"));
+        t.push((hub.clone(), iri("type"), iri("Hub")));
+        for j in 0..9 {
+            let item = iri(&format!("i{i}_{j}"));
+            let n = (i * 9 + j) * 7919 % 9_900;
+            let name = Term::plain_literal(format!("n{n}"));
+            let num = int(n as i64);
+            let code = if j % 3 == 0 { &name } else { &num };
+            t.push((item.clone(), iri("code"), code.clone()));
+            t.push((item.clone(), iri("name"), name));
+            t.push((item.clone(), iri("num"), num));
+            t.push((hub.clone(), iri("item"), item));
+        }
+    }
+    let data = Data::new(&t, &[]);
+    // What a query does, how many entries of lists it reads besides those the
+    // heap reads without DP-B, and how often it reads the first pairs of a
+    // predicate.
+    let run = |q: &str, shards: bool| {
+        let q = format!("{PREFIX}{q}");
+        let (full, _) = data.run(&q, TopKOptions::NONE);
+        let [(_, heap), (stats, all)] = [HEAP_ONLY, TopKOptions::ALL].map(|opts| {
+            let lists = Lists::new(&data.store, shards);
+            let ev = Evaluator::new(&data.dict, &lists).with_topk_options(opts);
+            let rows = ev.evaluate(&parse(&q).unwrap()).map_err(|e| e.to_string());
+            assert_eq!(rows, full, "{q}");
+            (ev.stats(), lists)
+        });
+        let listed = all.listed.get().saturating_sub(heap.listed.get());
+        (stats, listed, all.early.get())
+    };
+
+    // Two items of a hub: nine times as many matches as items, so the estimate
+    // is for DP-B. But the key is a text: nothing is listed for it (at one time
+    // all hubs and items were, sorted and joined, before the first text was
+    // read), however the hubs are cut.
+    let pairs = |p: &str| format!("?h :item ?i , ?j . ?i :{p} ?v . ?j :num ?w");
+    for hubs in ["", "?h :type :Hub . "] {
+        let q = format!(
+            "SELECT ?h ?v WHERE {{ {hubs}{} }} ORDER BY DESC(?v) ?h LIMIT 5",
+            pairs("name")
+        );
+        let (s, listed, _) = run(&q, false);
+        assert_eq!((s.dpb_topk, s.heap_topk), (0, 1), "{q}: {s:?}");
+        assert_eq!(listed, 0, "{q}");
+    }
+    // As many matches as values: not worth it whatever the values are, and
+    // that is known without listing them.
+    let q = "SELECT ?i WHERE { ?i :num ?v ; :name ?n } ORDER BY DESC(?v) ?n LIMIT 5";
+    let (s, listed, _) = run(q, false);
+    assert_eq!((s.dpb_topk, s.heap_topk), (0, 1), "{s:?}");
+    assert_eq!(listed, 0);
+
+    // Integers are ranked as before; so are the values of a predicate with
+    // some integers, until one that is none turns up.
+    for (p, dpb) in [("num", 1), ("code", 0)] {
+        let q = format!(
+            "SELECT ?h WHERE {{ {} }} ORDER BY DESC(?v + ?w) LIMIT 5",
+            pairs(p)
+        );
+        let (s, listed, looks) = run(&q, false);
+        assert_eq!((s.dpb_topk, looks), (dpb, 2), "{q}: {s:?}");
+        assert!(listed >= 1_100, "{q}: {listed}");
+    }
+
+    // A store over shards is not asked for a predicate's first values (it
+    // would gather all of them): the values are listed as before.
+    let q = format!(
+        "SELECT ?h WHERE {{ {} }} ORDER BY DESC(?v) LIMIT 5",
+        pairs("num")
+    );
+    let (s, _, looks) = run(&q, true);
+    assert_eq!((s.dpb_topk, looks), (1, 0), "{s:?}");
 }
 
 // ---- the heap's bound --------------------------------------------------------
