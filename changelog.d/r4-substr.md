@@ -20,7 +20,9 @@
     dictionary that way. A variable whose candidates cannot influence the plan
     gets no list where the FILTER has few values to test: its predicate has at
     most 4,096 triples, or the other end of the pattern is one of a handful of
-    ids with no more of them.
+    ids with no more of them. Such questions add up over the queries: when they
+    tested a third of the dictionary's terms, the next one gets a list after
+    all, so that one asked for ever ends up with a list, or an index.
   - A reader that finds another one building the index, or extending it after an
     update, reads the dictionary instead of going on without candidates.
   - After an update that adds or frees terms: an index is extended, as before.
@@ -108,8 +110,17 @@ queries in ms: 2971 (1742, then 124 to 145 each) → 857 (74 to 97 each); with
 constants in turns 3279 → 1061. The memory at the end is 3425 → 2544 MiB.
 
 One pass over 1.5 million synthetic literals, CPU ms, by what they are, for a
-constant of letters / of digits (a build takes 190 to 490): plain 20 / 20–30,
-integers 30 / 50, integers with leading zeros 30 / 110–120, doubles 30 / 250.
+constant of letters / of digits; the range of eight runs on the loaded machine,
+where one kind differs by up to a factor of two from run to run:
+
+| literals | letters | digits | build (three runs) |
+|---|---|---|---|
+| plain | 20–40 | 20–50 | 120–200 |
+| integers (also with leading zeros), decimals, doubles, in plain digits | 30–70 | 60–140 | 210–680 |
+| floats of more than six digits | 30–50 | 340–550 | 470–610 |
+| doubles with an exponent | 40–70 | 360–620 | 520–550 |
+
+The last two are parsed for their canonical form.
 
 **Where it is slower:**
 
@@ -117,9 +128,17 @@ integers 30 / 50, integers with leading zeros 30 / 110–120, doubles 30 / 250.
   passes and a build**, 0.1 to 0.9 s more CPU than for the build alone, once
   per process (or per dictionary that is loaded anew). The wait moves from the
   first query to the fourth.
-- Constants of digits over doubles: each is parsed for its canonical form, so a
-  pass takes ten times one over plain literals of the same length, and about
-  half of the time of the build it replaces.
+- **A predicate of at most 4,096 triples is tested**, also when the same
+  constant comes again, until that has cost as much as a pass: 0.9 to 1.6 ms for
+  4,000 values of a synthetic database of 1 million terms, for some 80 queries,
+  where the index, once built, takes 0.02 to 1.1 ms for a constant that few or
+  none of them have (for a frequent one the test is about as fast or faster). It
+  is the price for not reading the dictionary for so small a question.
+- Constants of digits over numbers written with an exponent, and floats of more
+  than six digits: each is parsed for its canonical form, so a pass takes about
+  ten times one over plain literals, and most of the time of the build it
+  replaces. A process that asks for four such constants pays for nearly three
+  builds more than before.
 - Several clients whose first questions come together each read the dictionary,
   also for the same constant. The seven that went on without candidates before
   now take about 1.3 times as long with eight constants and about twice as long
@@ -137,6 +156,12 @@ integers 30 / 50, integers with leading zeros 30 / 110–120, doubles 30 / 250.
   design. A build costs what ten to twenty-five passes do, so about ten would
   waste less on processes that ask for five or six constants, and give those with
   many more of them more passes to wait for.
+- What the index lists is not kept for the query, as the design has it (it was
+  about memory without a bound). An `EXISTS` with one constant, prepared once per
+  outer row, therefore looks its list up for every row once there is an index,
+  as before: 4,000 rows over 1 million synthetic terms take 1.5 s, and 15 to
+  20 ms with a list found by a pass. The query's own bound (eight lists, 2 Mi
+  ids) would hold for the lists of the index too.
 - `filter_push.rs`, `sip.rs` and `topk.rs` changed in the type of an argument
   only (`SubstringConstraints`).
 - The test of a text for a trigram (`has_trigram`, `Trigrams` in

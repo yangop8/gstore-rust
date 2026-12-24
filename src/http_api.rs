@@ -1109,8 +1109,9 @@ pub(crate) struct ReadSnapshot {
     /// server passes the user per read, see [`read_as`](Self::read_as)).
     settings: crate::query::engine::EvalSettings,
     /// The snapshot's dictionary substring index: the database's cached one
-    /// when there was one at `/begin`, else built on the first substring
-    /// query and kept for the next (review design#9: rebuilt per query).
+    /// when there was one at `/begin`, else built when the substring queries
+    /// ask for it and kept for the next (review design#9: rebuilt per query);
+    /// over a large dictionary, what they found without it.
     string_index: crate::query::engine::StringIndexCell,
 }
 
