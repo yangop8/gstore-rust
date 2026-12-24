@@ -230,11 +230,10 @@ fn a_scan_lists_what_an_index_lists() {
             let needles = needles(&texts);
             let want = index_list(&index, &needles);
             let key = ListKey::new(&needles, false);
-            assert_eq!(
-                scan_dictionary(&dict, &key, None).unwrap(),
-                want,
-                "{texts:?}"
-            );
+            let got = scan_dictionary(&dict, &key, None).unwrap();
+            assert_eq!(got, want, "{texts:?}");
+            // What is kept is bounded in ids.
+            assert_eq!(got.capacity(), got.len(), "{texts:?}");
             let literals: Vec<u32> = want.iter().copied().filter(|&i| !is_entity_id(i)).collect();
             let of_literals = ListKey::new(&needles, true);
             assert_eq!(

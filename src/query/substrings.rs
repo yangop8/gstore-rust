@@ -72,6 +72,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
+use memchr::memmem::Finder;
+
 use super::candidates::{sorted_intersect, Needles, SubstringConstraints};
 use super::*;
 use crate::model::term::KeyParts;
@@ -652,6 +654,8 @@ fn scan_dictionary(
         }
     }
     string_index::poll(cancel)?;
+    // (It may be kept: [`KEPT_IDS`] counts ids, not the room left for more.)
+    out.shrink_to_fit();
     Ok(out)
 }
 
@@ -660,6 +664,8 @@ fn scan_dictionary(
 struct Trigrams {
     /// Never empty.
     grams: Vec<[u8; 3]>,
+    /// The first [`PASSES`](Self::PASSES) of them, ready to be looked for.
+    finders: Vec<Finder<'static>>,
     /// The place of each in `grams`, when they are more than
     /// [`PASSES`](Self::PASSES).
     places: HashMap<[u8; 3], usize, FxBuildHasher>,
@@ -680,8 +686,10 @@ impl Trigrams {
         } else {
             HashMap::default()
         };
+        let looked_for = grams.iter().take(Self::PASSES);
         Trigrams {
             numeric: grams.iter().any(in_number),
+            finders: looked_for.map(|g| Finder::new(g).into_owned()).collect(),
             places,
             grams,
         }
@@ -692,6 +700,8 @@ impl Trigrams {
     fn rarest_first(mut grams: Vec<[u8; 3]>, dict: &Dictionary, space: Space) -> Trigrams {
         // (Of a very long constant only the first ones are compared.)
         let mut seen: Vec<(u32, [u8; 3])> = grams.iter().take(64).map(|&gram| (0, gram)).collect();
+        let compared: Vec<[u8; 3]> = seen.iter().map(|&(_, gram)| gram).collect();
+        let finders: Vec<Finder> = compared.iter().map(Finder::new).collect();
         let (first, limit) = (space.first_id(), dict.id_limit(space));
         let step = limit.saturating_sub(first).div_ceil(Self::SAMPLE).max(1);
         for id in (first..limit).step_by(step as usize) {
@@ -700,8 +710,8 @@ impl Trigrams {
             };
             let (text, _) = substring_forms(&term);
             let text = &text.as_bytes()[..text.len().min(SAMPLE_TEXT)];
-            for (n, gram) in &mut seen {
-                *n += u32::from(has_trigram(text, *gram));
+            for ((n, _), finder) in seen.iter_mut().zip(&finders) {
+                *n += u32::from(finder.find(text).is_some());
             }
         }
         seen.sort_unstable();
@@ -714,8 +724,7 @@ impl Trigrams {
     /// Whether the term of dictionary key `key` has each trigram in one of its
     /// [`substring_forms`], read in the key itself wherever it can be.
     fn hold_for(&self, key: &str) -> bool {
-        let first = self.grams[0];
-        if !has_trigram(key.as_bytes(), first) && !self.can_hide(key) {
+        if self.finders[0].find(key.as_bytes()).is_none() && !self.can_hide(key) {
             return false;
         }
         match KeyParts::of(key) {
@@ -728,12 +737,13 @@ impl Trigrams {
                 }
                 // Only a number and a boolean have a canonical form apart from
                 // their own; it is worth making if all it could lack are there.
-                let elsewhere =
-                    |gram: &[u8; 3]| in_number(gram) || has_trigram(value.as_bytes(), *gram);
+                let elsewhere = |(gram, finder): (&[u8; 3], &Finder)| {
+                    in_number(gram) || finder.find(value.as_bytes()).is_some()
+                };
                 let Some(datatype) = datatype.filter(|_| self.numeric) else {
                     return false;
                 };
-                self.grams.iter().take(Self::PASSES).all(elsewhere)
+                self.grams.iter().zip(&self.finders).all(elsewhere)
                     && may_differ(value, datatype)
                     && self.in_texts(&[value, &Value::from_typed(value, datatype).lexical()])
             }
@@ -756,14 +766,13 @@ impl Trigrams {
 
     /// Whether every trigram is in one of `texts`.
     fn in_texts(&self, texts: &[&str]) -> bool {
-        let in_one = |gram: &[u8; 3]| texts.iter().any(|t| has_trigram(t.as_bytes(), *gram));
+        let in_one = |f: &Finder| texts.iter().any(|t| f.find(t.as_bytes()).is_some());
+        let first_ones = || self.finders.iter().all(in_one);
         if self.places.is_empty() {
-            return self.grams.iter().all(in_one);
+            return first_ones();
         }
         // (A text has fewer trigrams than bytes.)
-        if texts.iter().map(|t| t.len()).sum::<usize>() < self.grams.len()
-            || !self.grams[..Self::PASSES].iter().all(in_one)
-        {
+        if texts.iter().map(|t| t.len()).sum::<usize>() < self.grams.len() || !first_ones() {
             return false;
         }
         let mut missing = self.grams.len();
@@ -822,25 +831,6 @@ fn in_plain_digits(value: &str, most: usize) -> bool {
 fn in_number(gram: &[u8; 3]) -> bool {
     gram.iter()
         .all(|b| b.is_ascii_digit() || b"+-.eEINFNatrufls".contains(b))
-}
-
-/// Whether `text` has the 3-byte window `gram`. Without a branch in the loop,
-/// so that it compiles to vector instructions.
-#[inline]
-fn has_trigram(text: &[u8], gram: [u8; 3]) -> bool {
-    let Some(windows) = text.len().checked_sub(2) else {
-        return false;
-    };
-    let (a, b, c) = (
-        &text[..windows],
-        &text[1..windows + 1],
-        &text[2..windows + 2],
-    );
-    let mut found = false;
-    for i in 0..windows {
-        found |= (a[i] == gram[0]) & (b[i] == gram[1]) & (c[i] == gram[2]);
-    }
-    found
 }
 
 #[cfg(test)]
