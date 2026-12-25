@@ -140,6 +140,17 @@ on RocksDB: 13 µs). The third row varied most: 1.07x, 1.12x and 1.14x on
 Materialize, 1.05x to 1.09x elsewhere. Four other series were above 1.15x, by
 their medians, that were at 1.01x to 1.09x when repeated: the machine.
 
+- **What a failed attempt costs, looked for once more** on synthetic data
+  (400,000 subjects in memory and on Materialize, 200,000 and 400,000 on
+  Stream, 150,000 on RocksDB; some 50 shapes; the rule off and on in turn in one
+  process, CPU time, medians), after two estimates of what an attempt may cost
+  had been lowered. With the old ones the worst were 1.19x (a ninth of the
+  subjects by a class, no row in the end) and 1.45x (some thousand subjects by a
+  range of the key: 19 µs). Now those are at 1.00x to 1.07x and none is above
+  1.08x, but for single series that were at 1.03x and less when repeated. The
+  tables above were measured before that; q14 has the same gain since, and a
+  hundred or ten rows below a bound, a key with 200 values, take 11 to 14 → 0.3
+  to 0.7 ms in memory and 31 to 32 → 0.5 to 1.3 ms on RocksDB.
 - **The request that makes the order**, against the one before it, wall time in
   ms (what it had allocated at most, and what stays, on the snapshot): the
   integer key of q14 21 → 16 (0.9 MB, 0.2 MB), with the second request; 0.8
