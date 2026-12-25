@@ -30,7 +30,8 @@ pub(crate) const LIST_CACHE_BYTES: usize = 64 << 20;
 
 /// The byte budget of the sets of entities, beside that of the lists: a query
 /// whose lists just fit must not read one of them again each time for the
-/// sake of the sets it also uses.
+/// sake of the sets it also uses. (What the sets leave of it can hold one list
+/// more, a [`Guest`].)
 pub(crate) const SET_CACHE_BYTES: usize = 16 << 20;
 
 /// Bytes charged per kept list on top of its entries: its key, twice, and
@@ -140,7 +141,7 @@ pub struct KeptListCounts {
     /// Long lists read, because they were not held; of those of a full scan
     /// and of merges with a transaction's changes nothing is known.
     pub read: u64,
-    /// Lists and sets taken in, since the store was opened.
+    /// Lists and sets that came to stay, since the store was opened.
     pub kept: u64,
     /// Lists and sets held now, and the bytes they are charged.
     pub held: usize,
@@ -331,10 +332,6 @@ impl Shelf {
     /// was let in.
     fn put(&mut self, key: ListKey, list: CachedList, price: u64) -> bool {
         let bytes = list.bytes();
-        if self.lists.contains_key(&key) {
-            // (Another reader has read it at the same time.)
-            return false;
-        }
         let is_let_in = self.bytes + bytes <= self.budget
             || (self.due(key, price).is_some() && self.has_place(key, bytes).0);
         if !is_let_in {
@@ -454,15 +451,28 @@ impl Shelf {
 /// the sets; which of them stay, says [`Shelf`]. (Not the ones that are the
 /// dearest to read again: once a set is kept, the dear lists it was made of
 /// are out of use, and would hold their places against the pair lists its
-/// query goes on to read.)
+/// query goes on to read.) Where both leave room, the last list read that was
+/// not let in is their [`Guest`].
 struct ListCache {
     epoch: u64,
     lists: Shelf,
     sets: Shelf,
+    guest: Option<Guest>,
     accounts: ListAccounts,
     /// See [`KeptLists::counts`].
     read: u64,
     kept: u64,
+}
+
+/// The last list that was read and not [let in](Shelf), or asked for again
+/// since. It takes nobody's place, but goes when another one comes, or when the
+/// lists and sets leave it no room in what both may hold together: queries that
+/// ask for a list a few times in a row, and then for the next one, would else
+/// read each of them every time that does not come to stay.
+struct Guest {
+    key: ListKey,
+    list: CachedList,
+    price: u64,
 }
 
 impl ListCache {
@@ -472,6 +482,7 @@ impl ListCache {
             epoch: 0,
             lists: Shelf::new(budget),
             sets: Shelf::new(SET_CACHE_BYTES.min(budget)),
+            guest: None,
             accounts: ListAccounts::default(),
             read: 0,
             kept: 0,
@@ -486,6 +497,7 @@ impl ListCache {
             self.epoch = epoch;
             self.lists.clear();
             self.sets.clear();
+            self.guest = None;
         }
         self.epoch == epoch
     }
@@ -498,15 +510,46 @@ impl ListCache {
         }
     }
 
-    /// Keep `list`, which was just read at a cost of `price`, if it is let in.
-    fn put(&mut self, epoch: u64, key: ListKey, list: CachedList, price: u64) -> bool {
+    /// Whether the list of `key` is here, be it as a guest.
+    fn holds(&mut self, key: ListKey) -> bool {
+        self.shelf(&key).lists.contains_key(&key)
+            || self.guest.as_ref().is_some_and(|guest| guest.key == key)
+    }
+
+    /// The list of `key` if it is here, for a reader that uses it now. A guest
+    /// may come to stay.
+    fn get(&mut self, key: ListKey) -> Option<CachedList> {
+        if let Some(list) = self.shelf(&key).get(key) {
+            return Some(list);
+        }
+        let guest = self.guest.take_if(|guest| guest.key == key)?;
+        self.put(key, guest.list.clone(), guest.price);
+        Some(guest.list)
+    }
+
+    /// Keep `list`, which was just read at a cost of `price`.
+    fn read(&mut self, epoch: u64, key: ListKey, list: CachedList, price: u64) {
         if let (CachedList::Pairs(pairs), ListKey::SoByP(pred)) = (&list, key) {
             let first = pairs.first().map_or(0, |x| x.0);
             self.accounts.read(epoch, pred, first);
         }
-        let kept = self.shelf(&key).put(key, list, price);
-        self.kept += u64::from(kept);
-        kept
+        if !self.holds(key) {
+            // (Else another reader has read it at the same time.)
+            self.put(key, list, price);
+        }
+    }
+
+    /// Keep `list`, which is not here and cost `price` when it was read: on its
+    /// shelf if it is let in, else as a guest if there is room.
+    fn put(&mut self, key: ListKey, list: CachedList, price: u64) {
+        let is_let_in = self.shelf(&key).put(key, list.clone(), price);
+        self.kept += u64::from(is_let_in);
+        if !is_let_in && !matches!(key, ListKey::Entities(_)) {
+            self.guest = Some(Guest { key, list, price });
+        }
+        let room = self.lists.budget + self.sets.budget;
+        let left = room - (self.lists.bytes + self.sets.bytes);
+        self.guest.take_if(|guest| guest.list.bytes() > left);
     }
 }
 
@@ -597,17 +640,18 @@ impl KeptLists {
         if !cache.is_of(epoch) {
             return None;
         }
-        cache.shelf(&key).get(key).and_then(T::lent)
+        cache.get(key).and_then(T::lent)
     }
 
     /// Whether the list of `key` is here. Asking does not count as using it.
     pub(crate) fn holds(&self, epoch: u64, key: ListKey) -> bool {
         let mut cache = self.cache();
-        cache.is_of(epoch) && cache.shelf(&key).lists.contains_key(&key)
+        cache.is_of(epoch) && cache.holds(key)
     }
 
     /// The list of `key`: from the cache, or `read` — and then kept if it is
-    /// long and [let in](Shelf), unless a read failed (it may be cut short).
+    /// long and there is a [place](Shelf) for it, or [room](Guest), unless a read
+    /// failed (it may be cut short).
     pub(crate) fn list<T: Entry>(
         &self,
         epoch: u64,
@@ -631,9 +675,7 @@ impl KeptLists {
         // so they are paid for by reading them only.)
         let price = (list.len() as u64).saturating_mul(self.per_pair);
         let list = Arc::new(list);
-        if cache.put(epoch, key, T::cached(Arc::clone(&list)), price) {
-            return Listed::Cached(list);
-        }
+        cache.read(epoch, key, T::cached(Arc::clone(&list)), price);
         Arc::try_unwrap(list).map_or_else(Listed::Cached, Listed::Read)
     }
 
@@ -656,7 +698,7 @@ impl KeptLists {
         let mut cache = self.cache();
         if !failed && cache.is_of(epoch) {
             let price = set.len() as u64 + 1;
-            cache.put(epoch, key, CachedList::Ids(Arc::clone(&set)), price);
+            cache.read(epoch, key, CachedList::Ids(Arc::clone(&set)), price);
         }
         set
     }
@@ -696,11 +738,12 @@ impl KeptLists {
     /// What there is and what was done so far.
     pub(crate) fn counts(&self) -> KeptListCounts {
         let cache = self.cache();
+        let guest = cache.guest.as_ref().map_or(0, |guest| guest.list.bytes());
         KeptListCounts {
             read: cache.read,
             kept: cache.kept,
-            held: cache.lists.lists.len() + cache.sets.lists.len(),
-            bytes: cache.lists.bytes + cache.sets.bytes,
+            held: cache.lists.lists.len() + cache.sets.lists.len() + usize::from(guest > 0),
+            bytes: cache.lists.bytes + cache.sets.bytes + guest,
         }
     }
 
@@ -717,6 +760,8 @@ mod tests {
     use crate::signature::EdgeDir;
 
     const THIRD: usize = LIST_CACHE_BYTES / 4 / 8;
+    /// A set of so many ids takes all the room of the sets.
+    const FULL_SET: usize = (SET_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 4;
 
     fn lists() -> KeptLists {
         KeptLists::new(20, 0)
@@ -764,6 +809,16 @@ mod tests {
             assert!(shelf.wanted.len() <= MOST_WANTED);
             assert!(!shelf.wanted.keys().any(|key| shelf.lists.contains_key(key)));
         }
+        if let Some(guest) = &cache.guest {
+            assert!(!cache.lists.lists.contains_key(&guest.key));
+            let bytes = cache.lists.bytes + cache.sets.bytes + guest.list.bytes();
+            assert!(bytes <= cache.lists.budget + cache.sets.budget);
+        }
+    }
+
+    /// Whether the list of `key` is here to stay.
+    fn stays(lists: &KeptLists, key: ListKey) -> bool {
+        lists.cache().shelf(&key).lists.contains_key(&key)
     }
 
     fn set_key(pred: PredId) -> ListKey {
@@ -808,8 +863,9 @@ mod tests {
                 assert_eq!(held, round > 0 && i < 3, "round {round}, list {i}");
             }
         }
+        // (The fourth held is the last one read, a guest.)
         let counts = lists.counts();
-        assert_eq!((counts.kept, counts.held, counts.read), (3, 3, 3 + 2 * 50));
+        assert_eq!((counts.kept, counts.held, counts.read), (3, 4, 3 + 2 * 50));
     }
 
     /// Lists that are out of use make room for others the second time those
@@ -821,33 +877,67 @@ mod tests {
         ask(&lists, used, THIRD);
         for pred in 0..20 {
             for time in 0..4 {
-                let held = ask(&lists, ListKey::SoByP(pred), THIRD);
-                let let_in = if pred < 2 { 1 } else { 2 };
-                assert_eq!(held, time >= let_in, "list {pred}, time {time}");
+                let key = ListKey::SoByP(pred);
+                let held = ask(&lists, key, THIRD);
+                assert_eq!(held, time > 0, "list {pred}, time {time}");
+                let first = if pred < 2 { 0 } else { 1 };
+                assert_eq!(stays(&lists, key), time >= first, "list {pred}");
                 assert!(ask(&lists, used, THIRD), "after {pred}");
+                assert!(stays(&lists, used), "after {pred}");
             }
         }
     }
 
-    /// Two lists, one of which fits in, each asked for twice in a row: they
-    /// do not go on pushing each other out. Nor does that keep the one out for
-    /// good that is asked for more often than the other from some time on.
+    /// Lists of which three fit in, each asked for a few times in a row, and then
+    /// the next: the ones that do not stay are read once each time they are
+    /// asked for, not for every reader. So they are where the room of the sets
+    /// is free, and nobody loses a place for it; where it is not, they are read
+    /// each time, and the budgets hold.
+    #[test]
+    fn the_last_list_is_lent_again_while_there_is_room() {
+        for (sets, reads) in [(0, 8 + 5 * 9..=8 + 6 * 9), (1, 120..=180)] {
+            let lists = lists();
+            for i in 0..sets {
+                ask(&lists, set_key(i), FULL_SET);
+            }
+            for _ in 0..10 {
+                for pred in 0..8 {
+                    for _ in 0..3 {
+                        ask(&lists, ListKey::SoByP(pred), THIRD);
+                    }
+                }
+            }
+            let counts = lists.counts();
+            assert!(reads.contains(&counts.read), "{counts:?}");
+            assert_eq!(counts.held, 4, "{counts:?}");
+            // What is there for a reader costs nothing, and goes with the epoch.
+            let last = (0..8).filter(|&pred| lists.price(0, pred, THIRD as u64) == 0);
+            assert_eq!(last.count(), 4 - sets as usize);
+            assert!(!lists.holds(1, ListKey::SoByP(7)));
+            assert_eq!(lists.counts().bytes, 0);
+        }
+    }
+
+    /// Three lists, one of which fits in, each asked for twice in a row: they
+    /// do not go on pushing each other out. Nor does that keep one out for good
+    /// that is asked for more often than the others from some time on.
     #[test]
     fn neighbours_do_not_take_turns_in_the_cache() {
         let lists = lists();
         let half = LIST_CACHE_BYTES / 2 / 8 + 1;
-        let [a, b] = [ListKey::SoByP(1), ListKey::SoByP(2)];
+        let [a, b, c] = [1, 2, 3].map(ListKey::SoByP);
         for _ in 0..50 {
-            for key in [a, a, b, b] {
+            for key in [a, a, b, b, c, c] {
                 ask(&lists, key, half);
             }
         }
         let counts = lists.counts();
-        assert!(counts.kept <= 4, "{counts:?}");
+        assert!(counts.kept <= 6, "{counts:?}");
         assert!(counts.read <= 2 * 50 + 10, "{counts:?}");
         for key in [a, b, a] {
             let mut asked = 0;
-            while !ask(&lists, key, half) {
+            while !stays(&lists, key) {
+                ask(&lists, key, half);
                 asked += 1;
             }
             assert!(asked <= 10, "{asked}");
@@ -1107,6 +1197,8 @@ mod tests {
     #[test]
     fn a_list_is_not_bought_in_the_place_of_its_neighbours() {
         let lists = lists();
+        // (No room for a guest.)
+        ask(&lists, set_key(1), FULL_SET);
         let price = THIRD as u64 * 20;
         let mut reads = 0;
         for _ in 0..1000 {
@@ -1122,7 +1214,7 @@ mod tests {
             }
         }
         assert!((1..5).contains(&reads), "{reads}");
-        assert_eq!(lists.counts().kept, 3);
+        assert_eq!(lists.counts().kept, 1 + 3);
         // Once the neighbours are gone it is.
         let mut steps = 0;
         while step(&lists, 9, THIRD, price / 5 * 3) != "held" {
@@ -1206,7 +1298,8 @@ mod tests {
             ask(&lists, ListKey::SoByP(pred), THIRD);
         }
         ask(&lists, set_key(1), 0);
-        assert_eq!(lists.counts().held, 4);
+        // (Three of the lists, the last one as a guest, and the set.)
+        assert_eq!(lists.counts().held, 5);
         let key = ListKey::SoByP(1);
         assert!(lists.holds(0, key) && !lists.holds(1, key));
         assert_eq!((lists.counts().held, lists.counts().bytes), (0, 0));

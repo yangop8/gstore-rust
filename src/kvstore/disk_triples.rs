@@ -1920,7 +1920,7 @@ mod tests {
     use super::*;
     use crate::store::group_counts::Group;
     use crate::store::list_cache::{
-        LEAST_PART, LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD, LOOKUP_WEIGHT,
+        LEAST_PART, LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD, LOOKUP_WEIGHT, SET_CACHE_BYTES,
     };
     use crate::store::read_scope::ReadScope;
 
@@ -2485,6 +2485,10 @@ mod tests {
             dt.lists
                 .list(dt.epoch(), ListKey::SoByP(9), || vec![(0, 0); long]);
         };
+        // The sets leave no room for a guest beside the lists.
+        let ids = (SET_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 4;
+        dt.lists
+            .entities(dt.epoch(), &Signature::new(), &mut || vec![0; ids]);
         assert_eq!((step(1), step(1)), (PAIR_READ_COST, 0), "there is room");
         read(1);
         other();
