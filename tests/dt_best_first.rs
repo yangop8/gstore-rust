@@ -610,6 +610,11 @@ fn an_attempt_costs_little_beside_a_small_part_of_the_subjects() {
         assert!(work.best_first_work > 0, "{q}");
         assert!(work.best_first_work <= least / 8 + 2000, "{q}: {work:?}");
     }
+    // Where all subjects of a level are looked up, for the second key, they are
+    // not read if that costs more than is left.
+    let (work, _) = data.both(&q("?v > 96", "?v ?x"));
+    assert!(work.best_first_work > 0, "{work:?}");
+    assert_eq!(work.best_first_subjects, 0, "{work:?}");
     // Where the subjects in reach are enough, the first of them will do.
     for (test, order) in [
         ("?v < 95", "DESC(?v)"),

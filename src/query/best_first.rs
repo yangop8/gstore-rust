@@ -89,7 +89,7 @@ const ORDERED: u64 = 2 * DECODE;
 const FIRST_BATCH: usize = 64;
 /// How many values an attempt may count the subjects of to learn what it may
 /// cost ([`Rest`]), whatever that is.
-const FIRST_COUNTS: u64 = 2;
+const FIRST_COUNTS: u64 = 8;
 /// The most constants of a conjunct that are looked up to see whether it is an
 /// equality.
 const FEW_CONSTANTS: u64 = 8;
@@ -301,8 +301,8 @@ fn flipped(op: CompareOp) -> CompareOp {
 /// What the full evaluation costs at least when it does not have to read all of
 /// its first scan: conjuncts on `?v` may tell it the subjects beforehand. It
 /// tests every value then (`value_sets`), and looks up the subjects of those
-/// that pass. How many these are the values in reach tell, a few of them spread
-/// evenly over it, and more as an attempt needs to spend more.
+/// that pass. How many these are the values in reach tell, the best one and a
+/// few spread evenly over it, and more as an attempt needs to spend more.
 struct Rest<'o> {
     /// What is known of that cost, and the cost of the whole scan.
     least: u64,
@@ -699,7 +699,13 @@ impl<'t, S: TripleSource> Attempt<'t, '_, S> {
             let reach = &order.ids()[walk.left.clone()];
             let values = self.v.1.as_ref().map_or(order.ids().len(), |c| c.len());
             rest.least = (values as u64).saturating_mul(DECODE).min(rest.scan);
-            rest.uncounted = Box::new(spread(reach.len()).map(|i| reach[i]));
+            let best = match self.seek.descending {
+                true => reach.len().saturating_sub(1),
+                false => 0,
+            };
+            let others = spread(reach.len()).filter(move |&i| i != best);
+            let first = (!reach.is_empty()).then_some(best).into_iter();
+            rest.uncounted = Box::new(first.chain(others).map(|i| reach[i]));
             // (What it took to come here is little in any case.)
             let counts = FIRST_COUNTS * (cost + 2 * self.lookup);
             self.allowed = (rest.least / SHARE).max(self.spent + counts);
@@ -754,13 +760,20 @@ impl<'t, S: TripleSource> Attempt<'t, '_, S> {
                     waiting = Some(tie);
                     break;
                 }
-                if self
-                    .spend(tie.triples.saturating_mul(self.per_subject()))
-                    .is_err()
-                {
+                // Without candidates, and unless the first solutions will do, the
+                // plan looks up every subject of the batch.
+                let to_come = if self.x.1.is_some() || (self.seek.one_key && ties == 0) {
+                    0
+                } else {
+                    let all = tie.triples.saturating_add(subjects.len() as u64);
+                    all.saturating_mul(self.lookup)
+                };
+                let units = tie.triples.saturating_mul(self.per_subject());
+                if units.saturating_add(to_come) > self.left() {
                     dear = true;
                     break;
                 }
+                self.spend(units)?;
                 let before = subjects.len();
                 self.read_subjects(&tie, &mut subjects)?;
                 if subjects.len() > before {
