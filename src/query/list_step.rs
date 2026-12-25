@@ -20,7 +20,7 @@
 //! * [`TripleSource::pair_list_cost`] is above 0: the list has to be read (an
 //!   on-disk store, RocksDB, a transaction that changed the predicate). It is
 //!   where the look-ups of these rows ([`Evaluator::seeks_cost`]) cost more,
-//!   and it is not longer than [`LIST_LIMIT`] allows. Look-ups that cost less
+//!   and it costs [`LIST_LIMIT`] at most. Look-ups that cost less
 //!   are reported ([`TripleSource::note_lookups`]): a store that keeps lists
 //!   may name less for this one then, until the steps of one query after the
 //!   other have paid for it.
@@ -94,7 +94,8 @@ const PER_ID: u64 = 32;
 pub(super) const FAR: u64 = 512;
 
 /// The most a list read for one step may cost. (From an on-disk store about 7
-/// million pairs, or 54 MiB.)
+/// million pairs, or 54 MiB. One that others have paid for costs less, but the
+/// store has room to keep it then, which is 64 MiB.)
 const LIST_LIMIT: u64 = 1 << 27;
 
 /// The fewest rows for which a store over shards is asked how long the list

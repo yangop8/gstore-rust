@@ -22,6 +22,8 @@ const PREFIX: &str = "PREFIX : <http://ex/> ";
 struct Priced<'c> {
     store: TripleStore,
     cost: Box<dyn Fn(PredId) -> Option<u64> + 'c>,
+    /// How many triples it says a predicate has for each one that is there.
+    times: u64,
     /// Called with the number of each lookup.
     on_lookup: Box<dyn Fn(u64) + 'c>,
     lists: RefCell<Vec<PredId>>,
@@ -91,6 +93,7 @@ impl<'c> Priced<'c> {
         Priced {
             store,
             cost: Box::new(cost),
+            times: 1,
             on_lookup: Box::new(|_| ()),
             lists: RefCell::default(),
             lookups: Cell::new(0),
@@ -138,7 +141,9 @@ impl TripleSource for Priced<'_> {
         pred_distinct_subj(p: u32) -> usize;
         pred_distinct_obj(p: u32) -> usize;
         iter_all() -> Vec<IdTriple>;
-        count_so_by_p(p: u32) -> u64;
+    }
+    fn count_so_by_p(&self, p: u32) -> u64 {
+        self.times * TripleSource::count_so_by_p(&self.store, p)
     }
     fn exists(&self, s: u32, p: u32, o: u32) -> bool {
         self.looked_up();
@@ -506,6 +511,32 @@ fn an_index_of_the_subjects_is_walked() {
     let (got, stats) = eval(&dict, &priced, q, TopKOptions::ALL);
     assert_eq!(got, eval(&dict, &priced.store, q, TopKOptions::NONE).0);
     assert_eq!((stats.star_lists, stats.star_lookups), (1, 800));
+}
+
+/// Lists for which the store names next to nothing, because their readers have
+/// paid for them, are memory all the same: one count holds no more of them than
+/// [`LIST_LIMIT`] is in bytes, and makes look-ups for the rest.
+#[test]
+fn lists_paid_for_take_their_room() {
+    const SUBJECTS: usize = 1000;
+    let (dict, store) = data(SUBJECTS, &["p", "q", "r", "s"], |_, _| 0..1);
+    let mut priced = Priced::new(store, |_| Some(LOOKUP_COST));
+    let q = "SELECT (COUNT(*) AS ?n) { ?c :p ?a ; :q ?b ; :r ?d ; :s ?e }";
+    // How large a part of the limit each of them takes.
+    for (part, lists) in [(100, 4), (3, 4), (2, 3), (1, 2)] {
+        priced.times = LIST_LIMIT / PAIR_ROOM / SUBJECTS as u64 / part;
+        let ev = Evaluator::new(&dict, &priced);
+        assert_eq!(counted(&ev, q), Some(vec![SUBJECTS as u64]));
+        // The first is the one that the walk follows.
+        assert_eq!(priced.lists.take().len(), lists, "{part}");
+        // (A few come before a list.)
+        let (looked_up, rest) = (priced.lookups.take(), (4 - lists) * SUBJECTS);
+        let most = rest as u64 + 10;
+        assert!(
+            (rest as u64..most).contains(&looked_up),
+            "{part}: {looked_up}"
+        );
+    }
 }
 
 /// A list that turns out to be worth reading in the middle of the walk leaves

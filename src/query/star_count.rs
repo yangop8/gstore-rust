@@ -72,9 +72,10 @@
 //! a cache drops lists for the ones read since. It is priced once more then.
 //!
 //! The lists read this way for one count cost [`LIST_LIMIT`] at most: they
-//! are memory, and reads nothing can cancel. (The list the walk follows is
-//! read in any case, when there is no candidate set: evaluating the star
-//! starts with it too.)
+//! are memory, and reads nothing can cancel. One that others have paid for
+//! counts at least [`PAIR_ROOM`] a pair. (The list the walk follows is read in
+//! any case, when there is no candidate set: evaluating the star starts with it
+//! too.)
 //!
 //! A store that offers neither (a store over shards, which would have to
 //! gather the lists) counts the streamed solutions as before.
@@ -149,6 +150,12 @@ type Walks<'a> = Vec<Box<dyn ByObject + 'a>>;
 /// The most the lists read in place of lookups may cost together. (From an
 /// on-disk store about 7 million pairs, or 54 MiB.)
 const LIST_LIMIT: u64 = 1 << 27;
+
+/// The least that a pair of a list that has to be read counts against
+/// [`LIST_LIMIT`]: its bytes. What the store names for a list may be next to
+/// nothing ([`TripleSource::note_lookups`]), and each of several such lists would
+/// fit in where the store keeps them, but not all.
+const PAIR_ROOM: u64 = 8;
 
 /// The most patterns of a star this counts: a list is lent inside a call of
 /// the store, so each one is a level of the stack.
@@ -1026,7 +1033,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         continue;
                     }
                 }
-                let Some(room) = tally.room.checked_sub(arm.cost) else {
+                let takes = match arm.cost {
+                    0 => 0,
+                    cost => {
+                        let pairs = self.store.count_so_by_p(pred);
+                        cost.max(pairs.saturating_mul(PAIR_ROOM))
+                    }
+                };
+                let Some(room) = tally.room.checked_sub(takes) else {
                     if let Access::Lookup { budget, .. } = &mut arm.access {
                         *budget = u64::MAX;
                     }
