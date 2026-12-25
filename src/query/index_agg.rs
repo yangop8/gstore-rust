@@ -454,7 +454,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Whether the store answers the distinct-value statistics `stats` from
     /// few enough keys ([`STAT_PROBE_LIMIT`]).
-    pub(super) fn stats_are_cheap(&self, stats: &[DistinctStat]) -> bool {
+    fn stats_are_cheap(&self, stats: &[DistinctStat]) -> bool {
         let probes = stats
             .iter()
             .map(|&s| self.store.distinct_stat_probes(s))
@@ -462,7 +462,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         probes <= STAT_PROBE_LIMIT
     }
 
-    pub(super) fn distinct_stat(&self, stat: DistinctStat) -> u64 {
+    fn distinct_stat(&self, stat: DistinctStat) -> u64 {
         (match stat {
             DistinctStat::Subjects => self.store.distinct_subjects(),
             DistinctStat::Objects => self.store.distinct_objects(),

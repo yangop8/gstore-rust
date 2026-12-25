@@ -34,11 +34,11 @@
 //! Costs are counted in entries of a posting list handed out (a store lookup
 //! is [`LOOKUP_COST`] of them). What sets can save is the scans the plan
 //! starts with ([`Starts::cost`]): their rows, and for a variable bound later
-//! a lookup for each row — for each that the conjuncts of the scan's own object
-//! are likely to keep, as the optimizer estimates it. Preparing the sets of a
-//! query may cost half of that, and one step of it a part of what is still to
-//! save then, less the share of the rows that the step lets pass. A plan that
-//! starts with few rows is left alone. Before the neighbours of a set are read
+//! a lookup for each row. Preparing the sets of a query may cost half of that,
+//! and one step of it a part of what is still to save then, less the share of
+//! the rows that the step lets pass. A plan that starts with few rows is left
+//! alone, and so are the values of variables bound later when a set of the
+//! scan's own values leaves it few. Before the neighbours of a set are read
 //! they are counted with a limit ([`TripleSource::count_s_by_po_within`]): a
 //! value most subjects have costs no more than one few have. Stores over shards
 //! decline these counts, and list no objects: there only an equality with one
@@ -92,7 +92,6 @@ use super::term_test::TermTests;
 use super::topk::{BgpPlan, PreparedBgp, Sink};
 use super::*;
 use crate::kvstore::ivarray::SLOTS_PER_DIR;
-use crate::store::DistinctStat;
 
 /// Whether FILTERs are turned into value sets on this thread
 /// ([`value_sets_on_this_thread`]). A test and benchmark hook, not an API.
@@ -147,6 +146,11 @@ fn mode() -> ValueSets {
 
 /// The cost of a row of the plan's first scan: read, bound, checked.
 const ROW: u64 = 8;
+/// What a row of the first scan costs that a set of a variable bound later
+/// spares: it is looked up in the next pattern as well. (Or a conjunct of the
+/// scan's own object drops it before that; but one whose values were too many to
+/// test beforehand reads the value of every row, which takes about as long.)
+const LATE_ROW: u64 = ROW + LOOKUP_COST;
 /// The cost of one distinct value read from the dictionary and tested.
 const DECODE: u64 = 128;
 /// The cost of comparing it with one of the members of a list that is not
@@ -280,7 +284,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // (The store is asked last, and only for the size of the start: an
         // `EXISTS` comes here for each solution, a `GRAPH ?g` for each graph,
         // and a store over shards asks all of them.)
-        let mut starts = Starts::of(&plan.plans, &plan.exec, self.store);
+        let starts = Starts::of(&plan.plans, &plan.exec, self.store);
         let cost = starts.cost(false, &plan.cands);
         if cost < LEAST_START && !always {
             return PreparedBgp::Plan(plan);
@@ -293,11 +297,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return PreparedBgp::Empty;
             }
         }
-        starts.estimate(&bf.estimates, |p| {
-            let stat = DistinctStat::ObjectsOf(p);
-            let cheap = self.stats_are_cheap(&[stat]);
-            cheap.then(|| self.distinct_stat(stat) as f64)
-        });
         let whole = [false, true].map(|late| starts.cost(late, &plan.cands));
         let left_deep = plan.exec.tree.is_none();
         let mut r = Reduction {
@@ -417,38 +416,29 @@ struct StartScan<'p> {
     card: Option<u64>,
     /// The triples that have a candidate as their object, once counted.
     counted: Option<u64>,
-    /// About which part of its rows the conjuncts of its object variable keep:
-    /// only those are looked up in the next pattern.
-    kept: f64,
+    /// Which part of the values of its object variable pass the conjuncts of
+    /// that, once they were tested: about that part of its rows is left to look
+    /// up in the next pattern.
+    passing: f64,
 }
 
 impl StartScan<'_> {
-    /// What a row of the scan costs: read, bound, checked. With `late` for one
-    /// that a conjunct of a variable bound later drops: it is looked up in the
-    /// next pattern first, if those of its own variable keep it.
-    fn row(&self, late: bool, cands: &Candidates) -> u64 {
-        // (With a set of its values the rows are fewer already.)
-        let kept = match slot_candidates(&self.pattern.o, cands) {
-            None => self.kept,
-            Some(_) => 1.0,
-        };
-        if late {
-            ROW + (LOOKUP_COST as f64 * kept).ceil() as u64
-        } else {
-            ROW
-        }
-    }
-
     /// What the scan costs at least under the candidates `cands`, for a conjunct
-    /// of its own variables or a `late` one: a [`row`](Self::row) per triple, or
-    /// a lookup and a row per candidate where that is less. A pattern with a
-    /// constant end hands out the candidates of its variable; one without a
-    /// variable end is not counted.
+    /// of its own variables ([`ROW`]) or a `late` one ([`LATE_ROW`]): a row per
+    /// triple, or a lookup and a row per candidate where that is less. A pattern
+    /// with a constant end hands out the candidates of its variable; one without
+    /// a variable end is not counted.
     fn cost(&self, late: bool, cands: &Candidates) -> u64 {
-        let row = self.row(late, cands);
+        let row = if late { LATE_ROW } else { ROW };
         let members = |slot: &Slot| slot_candidates(slot, cands).map(|c| c.len() as u64);
         let (s, o) = (members(&self.pattern.s), members(&self.pattern.o));
-        let rows = |n: u64| n.saturating_mul(row);
+        // (With candidates of its object the rows are fewer already.)
+        let part = if late && o.is_none() {
+            self.passing
+        } else {
+            1.0
+        };
+        let rows = |n: u64| (n.saturating_mul(row) as f64 * part).ceil() as u64;
         let Some(card) = self.card else {
             return rows(s.or(o).unwrap_or(0));
         };
@@ -503,7 +493,7 @@ impl<'p> Starts<'p> {
                 pattern,
                 card,
                 counted: None,
-                kept: 1.0,
+                passing: 1.0,
             }
         };
         Starts {
@@ -511,13 +501,12 @@ impl<'p> Starts<'p> {
         }
     }
 
-    /// Take into account what the conjuncts of the scans' object variables keep,
-    /// by the optimizer's `estimates`; `objects` tells how many distinct ones a
-    /// predicate has, if the store can.
-    fn estimate(&mut self, estimates: &FilterEstimates, objects: impl Fn(u32) -> Option<f64>) {
+    /// Of `all` values of the variable of slot `v`, `passing` pass its
+    /// conjuncts.
+    fn note_passing(&mut self, v: usize, passing: usize, all: usize) {
         for scan in &mut self.scans {
-            if let (Slot::Const(p), Slot::Var(o)) = (scan.pattern.p, scan.pattern.o) {
-                scan.kept = estimates.kept(o, || objects(p)).unwrap_or(1.0);
+            if matches!(scan.pattern.o, Slot::Var(o) if o == v) {
+                scan.passing = passing as f64 / all.max(1) as f64;
             }
         }
     }
@@ -689,6 +678,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             }
         }
         self.carry(sets)?;
+        // The values that the first scans bind themselves come first: where few
+        // of them pass, few rows are looked up for the others.
+        others.sort_by_key(|&(v, _)| self.distance[v] != 0);
         let (mut sets, mut many) = (Vec::new(), Vec::new());
         for (v, tests) in others {
             if !self.always && self.starts.cost(false, self.cands) < LEAST_START {
@@ -825,6 +817,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         };
         let all = ids.len();
         let ids = self.keep_passing(v, ids, tests)?;
+        self.starts.note_passing(v, ids.len(), all);
         let enough = self.early_reads(all as u64, ids.len() as u64);
         self.most = self.most.min(self.spent.saturating_add(enough));
         Ok(Some(ids))
