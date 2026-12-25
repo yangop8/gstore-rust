@@ -1120,14 +1120,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut below = below_rest(bound, bf);
         // Where the heap may get what it needs from the best values, which are
         // tested one by one, no set of all that pass is made before.
-        if self.seeks_tested_values(bf, below, layout) {
-            if let PreparedBgp::Plan(plan) = &mut prepared {
+        if let PreparedBgp::Plan(plan) = &mut prepared {
+            if self.seeks_tested_values(plan, bf, below, layout) {
                 let tried = self.best_first(plan, layout, Some(bf), None, below, sink);
                 if let ControlFlow::Break(flow) = tried {
                     return flow;
                 }
+                below = below.map(Bound::in_full);
             }
-            below = below.map(Bound::in_full);
         }
         let key = bound.map(|b| b.var());
         let prepared = self.cut_to_values(prepared, bf, layout, self.wanted(), key);

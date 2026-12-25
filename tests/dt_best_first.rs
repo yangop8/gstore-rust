@@ -642,28 +642,42 @@ fn an_attempt_costs_little_beside_a_small_part_of_the_subjects() {
         let q = q(test, order);
         let (work, _) = data.both(&q);
         // (All levels are tested, and each is one of 200 subjects.)
-        let least = 100 * 128 + levels * 200 * 72;
+        let least = 100 * 16 + levels * 200 * 16;
         assert_eq!(work.best_first_runs, 0, "{q}: {work:?}");
         assert!(work.best_first_work > 0, "{q}");
-        assert!(work.best_first_work <= least / 8 + 2000, "{q}: {work:?}");
+        // (The rest is for finding the reach, and the first values counted.)
+        assert!(work.best_first_work <= least / 8 + 4000, "{q}: {work:?}");
     }
+    // The triples of subjects that are not asked for are passed over: half the
+    // subjects are little more than half the work of all.
+    let q_half = "SELECT * WHERE { ?x :few 1 . ?x :val ?v . ?x :level ?w FILTER(?v + ?w < 0) }
+         ORDER BY DESC(?v) LIMIT 10";
+    data.warm("SELECT * WHERE { ?x :val ?v } ORDER BY ?v LIMIT 10");
+    let (work, _) = data.both(q_half);
+    assert_eq!(work.best_first_runs, 0, "{work:?}");
+    assert!(work.best_first_work > 0, "{work:?}");
+    let least = 10_000 * 8 + 20_000 / 2;
+    assert!(work.best_first_work <= least / 8, "{work:?}");
     // Where all subjects of a level are looked up, for the second key, they are
     // not read if that costs more than is left.
     let (work, _) = data.both(&q("?v > 96", "?v ?x"));
     assert!(work.best_first_work > 0, "{work:?}");
     assert_eq!(work.best_first_subjects, 0, "{work:?}");
-    // Where the subjects in reach are enough, the first of them will do.
+    // Where the subjects in reach are enough, the first of them will do. (With
+    // 600 to a level that outweighs counting them.)
+    let data = items(60_000);
+    data.warm(&q("?v < 95", "DESC(?v)"));
     for (test, order) in [
         ("?v < 95", "DESC(?v)"),
         ("?v < 95", "?v"),
-        ("?v > 90", "?v"),
+        ("?v > 80", "?v"),
         ("20 < ?v && ?v < 40", "DESC(?v)"),
         ("?v < 50 && ?v + ?w > 3000", "DESC(?v)"),
     ] {
         let q = q(test, order);
         let (work, _) = data.both(&q);
         assert_eq!(work.best_first_runs, 1, "{q}: {work:?}");
-        assert!(work.best_first_subjects <= 220, "{q}: {work:?}");
+        assert!(work.best_first_subjects <= 620, "{q}: {work:?}");
     }
     // An equality that names the value needs no other.
     data.warm("SELECT * WHERE { ?x :name ?v } ORDER BY ?v LIMIT 10");
@@ -828,9 +842,17 @@ fn a_plan_that_starts_in_the_order_of_predicates_is_run_as_it_is() {
     ] {
         let q = q(body);
         let full = data.full(&q);
-        for mode in [BestFirst::Always, BestFirst::Within(100_000), BestFirst::Auto] {
+        for mode in [
+            BestFirst::Always,
+            BestFirst::Within(100_000),
+            BestFirst::Auto,
+        ] {
             let (rows, work) = data.run(&q, mode);
-            assert_eq!((rows, work.best_first_work), (full.clone(), 0), "{mode:?}: {q}");
+            assert_eq!(
+                (rows, work.best_first_work),
+                (full.clone(), 0),
+                "{mode:?}: {q}"
+            );
         }
     }
     // With one predicate the order is that of the subjects.

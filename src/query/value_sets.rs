@@ -159,11 +159,11 @@ const EARLY_ROW: u64 = 32;
 /// those of more are sorted ([`Reduction::per_neighbour`]).
 const NEIGHBOUR: u64 = 3;
 /// How many pairs of a list at hand are passed over at the cost of one entry.
-const PASSED: u64 = 2;
+pub(super) const PASSED: u64 = 2;
 /// The most neighbours, or values, read for one set (64 MiB of ids).
 const MOST_NEIGHBOURS: u64 = 1 << 24;
 /// The cost of testing one of many values in the order of the dictionary.
-const VISIT: u64 = 16;
+pub(super) const VISIT: u64 = 16;
 /// How many objects are looked at to see whether the rows of the first scan
 /// lead to most of them, and how many objects or subjects of each at most.
 const REACH_SAMPLE: usize = 32;
