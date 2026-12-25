@@ -164,10 +164,12 @@ struct Held {
 }
 
 impl Held {
-    /// Whether its uses so far have spared its readers what it cost them, also
-    /// if the look-ups they would have made are priced right and not low.
+    /// Whether it has spared its readers so far what it cost them, also if the
+    /// look-ups they would have made are priced right and not low. The one that
+    /// read it is one of them.
     fn has_paid_off(&self) -> bool {
-        let spared = u64::from(self.uses).saturating_mul(self.rent) / LOOKUP_WEIGHT;
+        let readers = u64::from(self.uses) + 1;
+        let spared = readers.saturating_mul(self.rent) / LOOKUP_WEIGHT;
         spared >= self.price
     }
 }
@@ -951,6 +953,25 @@ mod tests {
             }
             assert!(steps <= most, "{pred}: {steps}");
         }
+        // Where the store changes after so many of them, it is bought if two
+        // use it after the one that read it, and not for a single one.
+        for (steps, least, most) in [(3, 0, 5), (4, 100, 100)] {
+            lists.start_with(LIST_CACHE_BYTES);
+            for epoch in 0..100 {
+                for _ in 0..steps {
+                    let price = lists.price(epoch, 1, 10_000);
+                    if price > left {
+                        lists.pay(epoch, 1, 10_000, left);
+                    } else {
+                        let read = || vec![(1, 1); 10_000];
+                        lists.list(epoch, ListKey::SoByP(1), read);
+                    }
+                }
+            }
+            let reads = lists.counts().read;
+            assert!((least..=most).contains(&reads), "{steps}: {reads}");
+        }
+        lists.start_with(LIST_CACHE_BYTES);
         let list = lists.pair_list(0, 3, 10_000);
         lists.ended(
             0,
@@ -1087,7 +1108,7 @@ mod tests {
         let price = 10_000 * 20;
         // What a step costs, or is worth (see [`LOOKUP_WEIGHT`]).
         let (cost, worth) = (price / 8, price / 4);
-        let steps = [(1, 0), (5, 5), (6, 5), (12, 5), (13, 400), (20, 400)];
+        let steps = [(1, 0), (5, 5), (6, 5), (11, 5), (12, 400), (20, 400)];
         for ((steps, most), tries) in steps.iter().flat_map(|&s| [(s, false), (s, true)]) {
             let lists = lists();
             let (mut reads, mut spent) = (0, 0);

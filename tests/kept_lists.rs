@@ -252,7 +252,7 @@ fn stores_that_keep_lists_answer_like_ones_that_do_not() {
 /// Twelve thousand things, more than enough for a list to be kept, with ids far
 /// apart: a label each, something they are made of and something they are seen
 /// with (the same for one in four), and a note, which is a literal. One in a
-/// hundred is picked, and one in fifty is liked.
+/// hundred is picked, and one in sixty is liked.
 fn things() -> String {
     let mut t = String::from("@prefix : <http://ex/> .\n");
     for x in 0..3000 {
@@ -270,7 +270,7 @@ fn things() -> String {
         if i % 100 == 0 {
             writeln!(t, ":i{i} :pick :yes .").unwrap();
         }
-        if i % 50 == 1 {
+        if i % 60 == 1 {
             writeln!(t, ":i{i} :like :yes .").unwrap();
         }
     }
@@ -281,7 +281,7 @@ fn things() -> String {
 /// of them costs is spent on looking them up.
 const LABELS: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :label ?l }";
 const NOTES: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :note ?l }";
-/// The labels of the liked: half of what the list costs.
+/// The labels of the liked: a little more than two fifths of what the list costs.
 const LIKED: &str = "SELECT ?i ?l WHERE { ?i :like :yes ; :label ?l }";
 /// Counted in a walk through the two predicates in the order of their objects:
 /// that is sooner done than reading both lists, but not than going through them.
@@ -308,8 +308,8 @@ fn with_things(layout: &str, dir: &Path) -> Database {
 /// A query that does without a list pays for it: asked again and again it reads
 /// each list once, before long, and none from then on. One that costs little
 /// without them never reads any; on the on-disk store, whose look-ups are quick,
-/// only one that costs about half of what the list does reads it, but that one
-/// the second or third time.
+/// only one that costs two fifths of what the list does or more reads it, but
+/// that one the second or third time.
 #[test]
 fn queries_that_come_again_buy_their_lists_once() {
     for layout in LAYOUTS {
@@ -364,7 +364,8 @@ fn queries_in_turn_come_to_rest() {
 
 /// Where the store changes before each query, none buys a list that is gone
 /// before it is of use; where it changes after every few, which would each time
-/// just have paid for one, they soon stop to.
+/// just have paid for one, they soon stop to. But a list that is worth it each
+/// time is bought each time.
 #[test]
 fn no_list_is_bought_for_the_next_write() {
     for layout in LAYOUTS {
@@ -373,7 +374,12 @@ fn no_list_is_bought_for_the_next_write() {
         // (The walk of the count, dearer on RocksDB, has paid for its two lists
         // there when it is made a second time, and else a fifth time.)
         let walks = if *layout == "rocksdb" { 3 } else { 6 };
-        for (q, every, most) in [(LABELS, 1, 0), (LABELS, 3, 4), (SHARED, walks, 6)] {
+        for (q, every, least, most) in [
+            (LABELS, 1, 0, 0),
+            (LABELS, 3, 0, 4),
+            (SHARED, walks, 0, 6),
+            (LIKED, 4, 40, 40),
+        ] {
             room(&db, 64 << 20);
             let mut bought = 0;
             for write in 0..40 {
@@ -390,7 +396,11 @@ fn no_list_is_bought_for_the_next_write() {
                     bought += reads(&mut db, [q])[0];
                 }
             }
-            assert!(bought <= most, "{layout}, {q}, every {every}: {bought}");
+            let range = least..=most;
+            assert!(
+                range.contains(&bought),
+                "{layout}, {q}, every {every}: {bought}"
+            );
         }
     }
 }
