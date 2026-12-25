@@ -318,7 +318,7 @@ impl BgpFilter<'_> {
     }
 
     /// Whether a conjunct is left for the complete solutions.
-    fn has_rest(&self) -> bool {
+    pub(super) fn has_rest(&self) -> bool {
         match &self.rest {
             Rest::Whole(filters) => !filters.is_empty(),
             Rest::Groups(groups) => !groups.is_empty(),
@@ -1104,18 +1104,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// [`prepare_filtered_bgp`](Self::prepare_filtered_bgp) for the reader of
-    /// the streamed solutions: one that may stop early
-    /// ([`wanted`](Self::wanted)), or drops solutions by `bound`.
-    fn prepare_streamed_bgp(
+    /// the streamed solutions, one that may stop early
+    /// ([`wanted`](Self::wanted)) or drops solutions by `bound`, and stream
+    /// them; what `bf` leaves for the complete ones is `sink`'s to check.
+    fn stream_filtered_bgp(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
         str_constraints: &SubstringConstraints,
         bf: &BgpFilter<'_>,
         bound: Option<Bound<'_>>,
-    ) -> PreparedBgp {
-        let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
-        self.cut_to_values(prepared, bf, layout, self.wanted(), bound.map(|b| b.var()))
+        sink: &mut Sink<'_>,
+    ) -> Flow {
+        let mut prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
+        let mut below = below_rest(bound, bf);
+        // Where the heap may get what it needs from the best values, which are
+        // tested one by one, no set of all that pass is made before.
+        if let PreparedBgp::Plan(plan) = &mut prepared {
+            if self.seeks_tested_values(plan, bf, below, layout) {
+                let tried = self.best_first(plan, layout, Some(bf), None, below, sink);
+                if let ControlFlow::Break(flow) = tried {
+                    return flow;
+                }
+                below = below.map(Bound::in_full);
+            }
+        }
+        let key = bound.map(|b| b.var());
+        let prepared = self.cut_to_values(prepared, bf, layout, self.wanted(), key);
+        self.stream_prepared_bgp(prepared, layout, Some(bf), below, sink)
     }
 
     /// The pushdown of the FILTER expressions `filters` directly over the
@@ -1229,9 +1245,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
-                let prepared = self.prepare_streamed_bgp(tps, layout, &cons, &bf, bound);
-                let bound = below_rest(bound, &bf);
-                self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
+                self.stream_filtered_bgp(tps, layout, &cons, &bf, bound, &mut |b| {
                     if self.cancelled() {
                         return ControlFlow::Break(());
                     }
@@ -1332,9 +1346,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match inner {
             GraphPattern::Bgp(tps) => {
                 let bf = self.bgp_filter(None, groups, tps, layout);
-                let prepared = self.prepare_streamed_bgp(tps, layout, &HashMap::new(), &bf, bound);
-                let bound = below_rest(bound, &bf);
-                self.stream_prepared_bgp(prepared, layout, Some(&bf), bound, &mut |b| {
+                self.stream_filtered_bgp(tps, layout, &HashMap::new(), &bf, bound, &mut |b| {
                     if self.cancelled() {
                         return ControlFlow::Break(());
                     }

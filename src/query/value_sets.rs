@@ -140,16 +140,16 @@ fn mode() -> ValueSets {
 }
 
 /// The cost of a row of the plan's first scan: read, bound, checked.
-const ROW: u64 = 8;
+pub(super) const ROW: u64 = 8;
 /// What a row of the first scan costs that a conjunct of the variables bound
 /// there drops, and one that is looked up in the next pattern first.
 const ROWS: [u64; 2] = [ROW, ROW + LOOKUP_COST];
 /// The cost of one distinct value read from the dictionary and tested.
-const DECODE: u64 = 128;
+pub(super) const DECODE: u64 = 128;
 /// The cost of using one member of a set: its neighbours counted, then read.
 const MEMBER: u64 = 2 * LOOKUP_COST;
 /// A plan whose first scans cost less is left alone.
-const LEAST_START: u64 = 1024 * ROW;
+pub(super) const LEAST_START: u64 = 1024 * ROW;
 /// What preparing sets may cost for all the readers of a query together that
 /// may stop early.
 const EARLY_WORK: u64 = 65_536;
@@ -161,11 +161,11 @@ const EARLY_ROW: u64 = 32;
 /// those of more are sorted ([`Reduction::per_neighbour`]).
 const NEIGHBOUR: u64 = 3;
 /// How many pairs of a list at hand are passed over at the cost of one entry.
-const PASSED: u64 = 2;
+pub(super) const PASSED: u64 = 2;
 /// The most neighbours, or values, read for one set (64 MiB of ids).
 const MOST_NEIGHBOURS: u64 = 1 << 24;
 /// The cost of testing one of many values in the order of the dictionary.
-const VISIT: u64 = 16;
+pub(super) const VISIT: u64 = 16;
 /// How many objects are looked at to see whether the rows of the first scan
 /// lead to most of them, and how many objects or subjects of each at most.
 const REACH_SAMPLE: usize = 32;
@@ -343,7 +343,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
 /// The scans a plan starts with: its first pattern, or every leaf of a bushy
 /// plan.
-struct Starts<'p> {
+pub(super) struct Starts<'p> {
     scans: Vec<StartScan<'p>>,
 }
 
@@ -403,7 +403,11 @@ impl StartScan<'_> {
 }
 
 impl<'p> Starts<'p> {
-    fn of<S: TripleSource>(plans: &'p [PatPlan], exec: &ExecPlan, store: &S) -> Starts<'p> {
+    pub(super) fn of<S: TripleSource>(
+        plans: &'p [PatPlan],
+        exec: &ExecPlan,
+        store: &S,
+    ) -> Starts<'p> {
         let mut leaves = Vec::new();
         match &exec.tree {
             Some(tree) => filter_push::tree_leaf_list(tree, &mut leaves),
@@ -430,7 +434,7 @@ impl<'p> Starts<'p> {
 
     /// What the scans cost at least under the candidates `cands`, at `row` a
     /// row ([`StartScan::cost`]).
-    fn cost(&self, row: u64, cands: &Candidates) -> u64 {
+    pub(super) fn cost(&self, row: u64, cands: &Candidates) -> u64 {
         self.cost_of(|_| true, row, cands)
     }
 
@@ -1267,7 +1271,7 @@ fn pass_is_quicker(ids: &[u32], pairs: u64) -> bool {
 }
 
 /// How many constants `e` holds where [`Evaluator::equal_ids`] looks them up.
-fn constants(e: &Expr) -> u64 {
+pub(super) fn constants(e: &Expr) -> u64 {
     match e {
         Expr::Const(_) => 1,
         Expr::Compare(_, a, b) | Expr::Or(a, b) => constants(a) + constants(b),

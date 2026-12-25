@@ -286,8 +286,9 @@ use crate::signature::Signature;
 use crate::store::group_counts::KeptGroups;
 use crate::store::list_cache::{KeptListCounts, KeptLists, ListKey, Listed};
 use crate::store::read_scope::note_read_error;
+use crate::store::value_order::ValueOrders;
 use crate::store::{
-    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdVisitor, MutableStore,
+    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, MutableStore,
     ObjectCounts, ObjectRun, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
     TripleVisitor,
 };
@@ -734,6 +735,9 @@ pub struct RocksStore {
     /// The predicates' groups by size, as counted for queries; its epoch is
     /// the same.
     groups: KeptGroups,
+    /// The predicates' distinct objects in `ORDER BY` order, as made for
+    /// queries; its epoch is the same.
+    orders: ValueOrders,
     // In-memory caches of the four global counters (reloaded from the `stats` CF
     // on open) so the hot read path never touches disk for them.
     triple_count: u64,
@@ -1025,6 +1029,10 @@ const WALK_POLL: u64 = 1024;
 /// look-ups of the subjects of a short predicate in a long one.
 const OBJECT_STEP_COST: u64 = 12;
 const OBJECT_SEEK_COST: u64 = 256;
+
+/// The cost of finding the triples of a subject or an object, for
+/// [`KeptOrder`].
+const ORDER_LOOKUP: u64 = 128;
 
 /// `so_by_p` walks a predicate's subjects with SPO seeks when it has at
 /// least this many triples per distinct subject (see the module docs).
@@ -1331,6 +1339,7 @@ impl RocksStore {
             pool: IterPool::default(),
             lists: KeptLists::new(PAIR_READ_COST, 0),
             groups: KeptGroups::default(),
+            orders: ValueOrders::default(),
             db,
             triple_count: 0,
             num_predicates: 0,
@@ -2985,6 +2994,13 @@ impl TripleSource for RocksStore {
         let triples = self.pred_counts(pred).card;
         self.groups
             .kept_or_made(self.epoch(), triples, (pred, side), firsts, make)
+    }
+
+    /// Kept until the store changes, as the group sizes.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        let objects = move || self.objs_by_p(pred);
+        let (orders, epoch) = (&self.orders, self.epoch());
+        Some(KeptOrder::new(orders, epoch, pred, ORDER_LOOKUP, objects))
     }
 
     /// The runs of predicates in the subject's SPO keys, seeking past a

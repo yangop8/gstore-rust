@@ -237,6 +237,17 @@ mod topk;
 #[path = "key_bound.rs"]
 mod key_bound;
 
+// A top-k query evaluated from the best values of its first ORDER BY key on,
+// where the store keeps them in order. A child module for the same reason.
+#[path = "best_first.rs"]
+mod best_first;
+#[doc(hidden)]
+pub use best_first::{best_first_on_this_thread, BestFirst, BestFirstGuard};
+
+// The making of such an order. A child module for the same reason.
+#[path = "value_order.rs"]
+mod value_order;
+
 // Aggregation and sorting without full-materialization costs: counts from
 // the store or streamed, COUNT(?v) on ids, cheap GROUP BY keys, the best
 // group rows in a heap, ORDER BY keys computed once. A child module for the
@@ -1082,6 +1093,9 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// What turning FILTERs into value sets has cost this query (module
     /// `value_sets`). Shared with `GRAPH` sub-evaluators.
     value_sets: Rc<value_sets::ValueSetAccount>,
+    /// What the attempt to answer a top-k query from its best values has left
+    /// to spend, while there is one (module `best_first`).
+    meter: best_first::Meter,
 }
 
 /// A BGP and the layout of its query (see [`Evaluator`]'s `unplanned`).
@@ -1442,6 +1456,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_sets: Rc::default(),
             wanted: Rc::default(),
             value_sets: Rc::default(),
+            meter: Default::default(),
         }
     }
 
@@ -4044,6 +4059,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_sets: Rc::clone(&self.path_sets),
             wanted: Rc::clone(&self.wanted),
             value_sets: Rc::clone(&self.value_sets),
+            meter: Default::default(),
         }
     }
 
@@ -5586,7 +5602,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let looked_at = std::cell::Cell::new(0usize);
         let step = || {
             looked_at.set(looked_at.get() + 1);
-            if looked_at.get().is_multiple_of(SCAN_POLL) && self.cancelled() {
+            if looked_at.get().is_multiple_of(SCAN_POLL)
+                && (self.cancelled() || self.overspent(SCAN_POLL as u64))
+            {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())

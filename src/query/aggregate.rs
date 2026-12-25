@@ -453,6 +453,12 @@ impl TopRows<'_> {
             .map(|(Dir::Asc(k) | Dir::Desc(Reverse(k)))| k)
     }
 
+    /// Forget the rows.
+    pub(super) fn clear(&mut self) {
+        self.heap.clear();
+        self.seq = 0;
+    }
+
     /// The rows kept, best first.
     pub(super) fn into_rows(self) -> Vec<Binding> {
         self.heap

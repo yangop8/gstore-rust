@@ -31,6 +31,7 @@ pub(crate) mod list_account;
 pub(crate) mod list_cache;
 pub mod overlay;
 pub mod read_scope;
+pub(crate) mod value_order;
 
 pub use backend::Backend;
 #[doc(hidden)]
@@ -39,8 +40,10 @@ pub use group_counts::{GroupCounts, GroupSide, SizeClass};
 #[doc(hidden)]
 pub use list_cache::KeptListCounts;
 pub use overlay::{Overlay, OverlayChanges, OverlayView};
+pub use value_order::{KeptOrder, ValueOrder};
 
 use group_counts::KeptGroups;
+use value_order::ValueOrders;
 
 std::thread_local! {
     /// See [`bulk_load_sorted`].
@@ -511,6 +514,13 @@ pub trait TripleSource {
         let _ = (pred, side, firsts);
         make().map(Arc::new)
     }
+    /// Where the store keeps the distinct objects of `pred` in `ORDER BY` order
+    /// for the queries that make and use it; `None` (the default) for a store
+    /// that keeps nothing, or while it cannot tell when those objects change.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        let _ = pred;
+        None
+    }
 
     // ---- provided lazy scans (see the trait docs) --------------------------
 
@@ -880,6 +890,11 @@ impl TripleSource for TripleStore {
         let kept = &self.data.group_counts;
         kept.kept_or_made(0, triples, (pred, side), firsts, make)
     }
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        let objects = move || TripleStore::objs_by_p(self, pred);
+        let kept = &self.data.value_orders;
+        Some(KeptOrder::new(kept, 0, pred, ORDER_LOOKUP, objects))
+    }
     fn has_subject(&self, sub: EntityLiteralId) -> bool {
         !TripleStore::po_by_s(self, sub).is_empty()
     }
@@ -1001,7 +1016,22 @@ struct StoreData {
     /// those of its predicate; a copy of the indexes takes them along.
     #[serde(skip)]
     group_counts: KeptGroups,
+    /// The distinct objects of predicates in `ORDER BY` order. A change of
+    /// those objects drops the order; a copy of the indexes takes the others
+    /// along.
+    #[serde(skip)]
+    value_orders: ValueOrders,
 }
+
+/// The distinct objects of `pred` change: what was made of them goes.
+fn forget_objects(lists: &mut ObjectLists, orders: &mut ValueOrders, pred: PredId) {
+    lists.forget(pred);
+    orders.forget(pred);
+}
+
+/// The cost of finding the triples of a subject or an object, for
+/// [`KeptOrder`].
+const ORDER_LOOKUP: u64 = 96;
 
 /// The distinct objects of the predicates with few of them for their
 /// triples (a year, a type, a country), as asked for: the indexes have no
@@ -1196,6 +1226,7 @@ impl From<TripleStoreData> for StoreData {
             object_lists: ObjectLists::default(),
             entity_sets: EntitySets::default(),
             group_counts: KeptGroups::default(),
+            value_orders: ValueOrders::default(),
         };
         store.recompute_pred_stats();
         store
@@ -1574,7 +1605,7 @@ impl StoreData {
         stat.0 += usize::from(new_subject);
         stat.1 += usize::from(new_object);
         if new_object {
-            self.object_lists.forget(pred);
+            forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
         }
         self.group_counts.forget(pred);
         self.entity_sets.clear();
@@ -1607,7 +1638,7 @@ impl StoreData {
             stat.1 -= usize::from(last_object);
         }
         if last_object {
-            self.object_lists.forget(pred);
+            forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
         }
         self.group_counts.forget(pred);
         self.entity_sets.clear();
@@ -1642,7 +1673,8 @@ impl StoreData {
             for same in group.chunk_by(|a, b| a.pred == b.pred) {
                 if range_by_first(list, same[0].pred).is_empty() {
                     self.pred_stats.entry(same[0].pred).or_default().1 += 1;
-                    self.object_lists.forget(same[0].pred);
+                    let pred = same[0].pred;
+                    forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
                 }
             }
             run.clear();
@@ -1701,7 +1733,8 @@ impl StoreData {
                     if let Some(stat) = self.pred_stats.get_mut(&same[0].pred) {
                         stat.1 -= 1;
                     }
-                    self.object_lists.forget(same[0].pred);
+                    let pred = same[0].pred;
+                    forget_objects(&mut self.object_lists, &mut self.value_orders, pred);
                 }
             }
             if list.is_empty() {
@@ -1766,6 +1799,7 @@ impl StoreData {
         self.object_lists = ObjectLists::default();
         self.entity_sets = EntitySets::default();
         self.group_counts = KeptGroups::default();
+        self.value_orders = ValueOrders::default();
     }
 
     /// See [`TripleStore::bulk_load`].
@@ -1924,6 +1958,9 @@ impl TripleStore {
                 // No clone reads the spare any more: bring it up to date.
                 mine.replay(&journal);
                 journal.clear();
+                // It has the triples of the shared indexes now: the orders
+                // that were made of those, and paid for there, are its own.
+                mine.value_orders = self.data.value_orders.clone();
                 let shared = std::mem::replace(&mut self.data, old);
                 slot.spare = Some(Spare {
                     old: shared,
@@ -2682,6 +2719,84 @@ mod tests {
         // Neither written nor read.
         let read: TripleStore = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
         assert_eq!(both(&read, 1), [true; 2]);
+    }
+
+    /// An order of values goes with the first change of the distinct objects of
+    /// its predicate, whichever way they change, in this store alone: the ids
+    /// of new values are not in it, and one that is may stand for another value
+    /// later. Other changes leave it.
+    #[test]
+    fn kept_value_orders_follow_every_change() {
+        let put = |s: &TripleStore, p: PredId| {
+            let kept = s.value_order(p).unwrap();
+            let ids = kept.objects();
+            let tied = vec![0; ids.len().div_ceil(64)];
+            kept.put(&Arc::new(ValueOrder::new(ids, tied)), 1);
+        };
+        // Whether there is one, which must have the objects of `p`.
+        let kept = |s: &TripleStore, p: PredId| {
+            let order = s.value_order(p).unwrap().get();
+            if let Some(order) = &order {
+                assert_eq!(order.ids(), s.objs_by_p(p));
+            }
+            order.is_some()
+        };
+        let mut s = TripleStore::new();
+        s.bulk_load((0..90).map(|i| IdTriple::new(i, 1 + i % 2, i % 10)));
+        for p in [1, 2] {
+            assert!(!kept(&s, p));
+            put(&s, p);
+            assert!(kept(&s, p));
+        }
+        let before = s.clone();
+        type Change<'a> = &'a dyn Fn(&mut TripleStore);
+        let t = |sub: u32, obj: u32| IdTriple::new(sub, 1, obj);
+        let changes: [(&str, bool, Change<'_>); 9] = [
+            ("insert, old value", true, &|s| assert!(s.insert(t(500, 2)))),
+            ("remove, value left", true, &|s| {
+                assert!(s.remove(t(500, 2)));
+            }),
+            ("insert, new value", false, &|s| {
+                assert!(s.insert(t(500, 77)));
+            }),
+            ("remove, last one", false, &|s| {
+                assert!(s.remove(t(500, 77)));
+            }),
+            ("insert many, old values", true, &|s| {
+                assert_eq!(s.insert_many(&[t(501, 2), t(501, 4)]), [true; 2]);
+            }),
+            ("remove many, values left", true, &|s| {
+                assert_eq!(s.remove_many(&[t(501, 2), t(501, 4)]), [true; 2]);
+            }),
+            ("insert many, a new value", false, &|s| {
+                assert_eq!(s.insert_many(&[t(502, 2), t(502, 78)]), [true; 2]);
+            }),
+            ("remove many, a last one", false, &|s| {
+                assert_eq!(s.remove_many(&[t(502, 2), t(502, 78)]), [true; 2]);
+            }),
+            ("bulk load", false, &|s| s.bulk_load([t(503, 2)])),
+        ];
+        // The first eight in the store itself; then in a copy, as another one is
+        // published before each, and in a spare one they are replayed in.
+        for (n, i) in (0..8).chain(0..9).enumerate() {
+            if n == 8 {
+                s.keep_spare_copies();
+            }
+            let published = (n >= 8).then(|| s.clone());
+            let (what, stays, change) = changes[i];
+            change(&mut s);
+            assert_eq!(kept(&s, 1), stays, "{what}");
+            assert_eq!(kept(&s, 2), what != "bulk load", "{what}: the other's");
+            put(&s, 1);
+            assert!(kept(&s, 1));
+            if let Some(published) = published {
+                assert!(kept(&published, 1), "{what}: the copy's");
+            }
+        }
+        assert!(kept(&before, 1) && kept(&before, 2));
+        // Neither written nor read.
+        let read: TripleStore = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+        assert!(!kept(&read, 1));
     }
 
     #[test]
