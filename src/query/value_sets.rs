@@ -309,12 +309,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             layout,
             distance: starts.distances(&plan.plans, layout.len()),
             plans: &plan.plans,
+            given: plan.cands.keys().copied().collect(),
             cands: &mut plan.cands,
             known: &mut plan.known,
             whole,
             most,
             spent: 0,
             visited: 0,
+            weighed: Vec::new(),
             starts,
             wanted: wanted.filter(|_| !always),
             bound,
@@ -424,6 +426,10 @@ enum Of {
     /// so where few are of the scan's own, too, the plan starts with those rows
     /// that have both.
     LaterEqual,
+    /// One that is bound later and has candidates before any set is made: how
+    /// few these are is known, so a set may cost twice the part of what the rows
+    /// left are worth — but no more than it may where all are left.
+    LaterGiven,
 }
 
 struct StartScan<'p> {
@@ -435,9 +441,11 @@ struct StartScan<'p> {
     card: Option<u64>,
     /// The triples that have a candidate as their object, once counted.
     counted: Option<u64>,
-    /// Which part of the values of its object variable pass the conjuncts of
-    /// that, once they were tested: about that part of its rows is left to look
-    /// up in the next pattern.
+    /// Which part of its rows is left to look up in the next pattern, about,
+    /// once the values of its object variable were tested on the conjuncts of
+    /// that: the part of the rows that have one that passes, if these were
+    /// counted, else the part of the values that pass; all of the rows if those
+    /// are too many to start from.
     passing: f64,
     /// What a row costs that a set of a variable bound later spares
     /// ([`LATE_ROW`]), less where an equality of the object drops it before it
@@ -460,6 +468,7 @@ impl StartScan<'_> {
             (_, Some(_)) => (LATE_ROW, 1.0),
             (Of::Later, None) => (self.late_row, self.passing),
             (Of::LaterEqual, None) => (self.late_row, 1.0),
+            (Of::LaterGiven, None) => (self.late_row, (2.0 * self.passing).min(1.0)),
         };
         let rows = |n: u64| (n.saturating_mul(row) as f64 * part).ceil() as u64;
         let Some(card) = self.card else {
@@ -563,6 +572,14 @@ impl<'p> Starts<'p> {
         }
     }
 
+    /// Of the `all` rows of the scan of pattern `at`, `rows` have a value that
+    /// passes.
+    fn note_rows(&mut self, at: usize, rows: u64, all: u64) {
+        for scan in self.scans.iter_mut().filter(|s| s.at == at) {
+            scan.passing = rows as f64 / all.max(1) as f64;
+        }
+    }
+
     /// What the scans cost at least under the candidates `cands`
     /// ([`StartScan::cost`]).
     fn cost(&self, of: Of, cands: &Candidates) -> u64 {
@@ -642,6 +659,8 @@ struct Reduction<'r, 'a, S: TripleSource> {
     starts: Starts<'r>,
     /// Per slot, its distance from the start ([`Starts::distances`]).
     distance: Vec<usize>,
+    /// The variables that had candidates before.
+    given: Vec<usize>,
     /// The plan's candidate sets: only finished sets are put there.
     cands: &'r mut Candidates,
     known: &'r mut KnownValues,
@@ -653,6 +672,9 @@ struct Reduction<'r, 'a, S: TripleSource> {
     spent: u64,
     /// The values tested in place of the rows ([`Self::objects_passing`]).
     visited: u64,
+    /// The sets that were weighed before they are carried, each with its
+    /// variable and the pattern ([`Self::count_rows`]).
+    weighed: Vec<(usize, usize, Weighed)>,
     /// After how many solutions the reader may stop, if it may
     /// (`None` in [`ValueSets::Always`]).
     wanted: Option<usize>,
@@ -709,6 +731,17 @@ struct Weight {
     by_pass: bool,
 }
 
+/// What [`Reduction::weigh`] finds.
+#[derive(Clone, Copy)]
+enum Weighed {
+    /// The neighbours may be worth reading.
+    Few(Weight),
+    /// They are not: they were counted past what that is worth.
+    Many,
+    /// They were not counted: the members are too many for that.
+    Uncounted,
+}
+
 impl<S: TripleSource> Reduction<'_, '_, S> {
     /// Make the sets of the variables `tested` (each with its conjuncts) and
     /// carry them towards the start of the plan.
@@ -733,6 +766,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             if !self.always && self.starts.cost(Of::Start, self.cands) < LEAST_START {
                 return Ok(());
             }
+            if self.distance[v] != 0 {
+                self.count_rows(&sets)?;
+            }
             match self.tested_values(v, tests)? {
                 Some(ids) => sets.push((v, ids)),
                 None => many.push((v, tests)),
@@ -743,6 +779,33 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         for (v, tests) in many {
             if let Some(ids) = self.objects_passing(v, tests)? {
                 self.carry(vec![(v, ids)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Count the rows of the first scans that have one of the values `sets`
+    /// leaves their objects: a few values may be those of most rows. What a set
+    /// of a later variable is worth goes by the rows ([`StartScan::passing`]).
+    fn count_rows(&mut self, sets: &[(usize, Vec<u32>)]) -> Made<()> {
+        if self.always || !self.weighed.is_empty() {
+            return Ok(());
+        }
+        let plans = self.plans;
+        for (v, ids) in sets {
+            for (at, pattern) in plans.iter().enumerate() {
+                let link = Link::from(*v, pattern).filter(|link| link.from_object);
+                let Some(link) = link.filter(|_| self.starts_at(at)) else {
+                    continue;
+                };
+                let weighed = self.weigh(ids, at, link)?;
+                self.weighed.push((*v, at, weighed));
+                match weighed {
+                    Weighed::Few(w) if !w.by_pass => self.starts.note_rows(at, w.found, w.all),
+                    // (The first values may be those of the fewest rows.)
+                    Weighed::Many => self.starts.note_rows(at, 1, 1),
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -766,7 +829,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                     if to != 0 && to >= self.distance[*v] {
                         continue;
                     }
-                    if let Some(weight) = self.weigh(ids, at, link)? {
+                    let before = self.weighed.iter().position(|w| (w.0, w.1) == (*v, at));
+                    let weighed = match before {
+                        Some(i) => self.weighed.swap_remove(i).2,
+                        None => self.weigh(ids, at, link)?,
+                    };
+                    if let Weighed::Few(weight) = weighed {
                         steps.push((weight, at, link, ids.as_slice()));
                     }
                 }
@@ -808,21 +876,34 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if self.always {
             return NO_LIMIT;
         }
-        let of = if self.distance[v] == 0 {
-            Of::Start
-        } else if self.filter.estimates.has_equality(v) {
-            Of::LaterEqual
-        } else {
-            Of::Later
-        };
+        let of = self.kind(v);
         let save = if self.distance[to] == 0 {
             let binds = |s: &StartScan<'_>| s.binds(to);
             self.starts.cost_of(binds, of, self.cands)
         } else {
             self.starts.cost(of, self.cands)
         };
+        (save / part).min(self.left(of))
+    }
+
+    /// What the variable of slot `v` is to the first scans.
+    fn kind(&self, v: usize) -> Of {
+        if self.distance[v] == 0 {
+            Of::Start
+        } else if self.filter.estimates.has_equality(v) {
+            Of::LaterEqual
+        } else if self.given.contains(&v) {
+            Of::LaterGiven
+        } else {
+            Of::Later
+        }
+    }
+
+    /// What all further steps for sets of a variable that is `of` this kind may
+    /// cost together.
+    fn left(&self, of: Of) -> u64 {
         let most = (self.whole[usize::from(of != Of::Start)] / 2).min(self.most);
-        (save / part).min(most.saturating_sub(self.spent))
+        most.saturating_sub(self.spent)
     }
 
     /// The values of the variable of slot `v` that all of `tests`, its
@@ -863,8 +944,14 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// known.
     fn tested_values(&mut self, v: usize, tests: &[&Expr]) -> Made<Option<Vec<u32>>> {
         let Some(ids) = self.values_to_test(v, test_cost(tests)) else {
-            // (Candidates of a substring index, or of other patterns.)
-            let most = self.step(v, v, 4) / MEMBER;
+            // (Candidates of a substring index, or of other patterns. Those of a
+            // later variable are weighed against the rows left, or against one
+            // pass over all pairs, before their neighbours are read.)
+            let most = match self.kind(v) {
+                Of::Start => self.step(v, v, 4),
+                of => self.left(of),
+            };
+            let most = most / MEMBER;
             let few = self.cands.get(&v).filter(|c| c.len() as u64 <= most);
             return Ok(few.map(|c| c.to_vec()));
         };
@@ -1136,9 +1223,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     }
 
     /// How many neighbours `ids` have along `link`, pattern `at`, with
-    /// duplicates: counted no further than reading them is worth, and `None`
-    /// past that.
-    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Option<Weight>> {
+    /// duplicates: counted no further than reading them is worth.
+    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Weighed> {
         let store = self.ev.store;
         let members = (ids.len() as u64).saturating_mul(MEMBER);
         let worth = self.worth(at, link);
@@ -1146,14 +1232,17 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             all / PASSED < members && members::are_quick(ids, usize::try_from(all).unwrap_or(0))
         };
         if let Some(all) = self.pairs_at_hand(link).filter(passes) {
-            return Ok((all / PASSED <= worth).then_some(Weight {
+            if all / PASSED > worth {
+                return Ok(Weighed::Uncounted);
+            }
+            return Ok(Weighed::Few(Weight {
                 found: (ids.len() as u64).min(all / 2),
                 all,
                 by_pass: true,
             }));
         }
         if members > worth {
-            return Ok(None);
+            return Ok(Weighed::Uncounted);
         }
         let start = self.starts.scans.iter().find(|s| s.at == at);
         let all = start.and_then(|s| s.card);
@@ -1185,15 +1274,15 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 if let (true, true, &[_]) = (link.from_object, self.starts_at(at), ids) {
                     self.cut(link.from, ids)?;
                 }
-                return Ok(None);
+                return Ok(Weighed::Uncounted);
             };
             self.charge(n);
             if n > limit {
-                return Ok(None);
+                return Ok(Weighed::Many);
             }
             total += n;
         }
-        Ok(Some(Weight {
+        Ok(Weighed::Few(Weight {
             found: total,
             all,
             by_pass: false,

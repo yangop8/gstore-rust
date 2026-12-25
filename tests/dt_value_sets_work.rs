@@ -1145,6 +1145,86 @@ fn an_empty_operand_is_seen_before_sets_are_made() {
     assert!(bushy() > before, "a bushy plan");
 }
 
+/// Two years of a hundred may be those of many films: what a set of a later
+/// variable spares goes by the films, not by the years.
+#[test]
+fn sets_of_later_variables_are_priced_by_rows_not_values() {
+    const FILMS: usize = 12_000;
+    // Of so many films in twelve the years are the last two.
+    let films = |popular: usize| {
+        Data::new((0..FILMS).flat_map(|f| {
+            let film = iri(&format!("f{f}"));
+            let year = if f / 199 % 12 < popular {
+                1998 + f % 2
+            } else {
+                1900 + f % 98
+            };
+            [
+                (film.clone(), "year", int(year)),
+                (film, "votes", int(f % 199)),
+            ]
+        }))
+    };
+    let q = |years: &str| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v \
+             FILTER({years} && ?v != 3 && ?v != 5) }}"
+        )
+    };
+    // Testing the votes pays from about 1,400 films on. (The most films there
+    // are of two years are not counted to the end.)
+    let both = (100 + 199) * 128;
+    for (popular, tested) in [(1, false), (3, true), (9, true)] {
+        let data = films(popular);
+        compare(&data, &q("?y > 1997"), |_, on| {
+            assert_eq!(on.work >= both, tested, "{popular}: {on:?}");
+        });
+        compare(&data, &q("?y < 1902"), |_, on| {
+            assert_eq!(on.value_sets, 1, "{popular}: {on:?}");
+            assert!(on.work < both, "{popular}: {on:?}");
+        });
+    }
+}
+
+/// How many titles have a needle is known before any set is made: the films
+/// that have one are looked up where this spares looking up most films of the
+/// years, and not where these are few.
+#[test]
+fn titles_with_a_needle_are_used_beside_a_set_of_years() {
+    let data = films();
+    let q = |year: usize, needle: &str| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :title ?t \
+             FILTER(?y > {year} && CONTAINS(?t, \"{needle}\")) }}"
+        )
+    };
+    for (year, needle, used) in [
+        // Too many years: as if all films were left.
+        (1910, "T12", true),
+        // The films of three years are five times as many as these titles.
+        (1996, "T77", true),
+        // Those of five years are fewer.
+        (1994, "T12", false),
+    ] {
+        let titles = (0..FILMS).filter(|f| format!("T{f}").contains(needle));
+        let titles = titles.count() as u64;
+        compare(&data, &q(year, needle), |_, on| {
+            assert_eq!(on.asked.counts >= titles, used, "{year}: {on:?}");
+        });
+    }
+    // One pass over a pair list at hand finds the films of any number of titles.
+    let on = go(
+        &data,
+        &q(1996, "T12"),
+        ValueSets::Auto,
+        false,
+        Like::Lending,
+    );
+    let off = go(&data, &q(1996, "T12"), ValueSets::Off, false, Like::Lending);
+    assert_eq!(on.rows, off.rows);
+    assert_eq!(on.passes, 1, "{on:?}");
+}
+
 /// Sets for a variable of the second pattern spare the lookups of the rows that
 /// the first scan's own conjunct keeps. Where its values were tested, that is
 /// known; else it is estimated, but where they are many the conjunct reads the
