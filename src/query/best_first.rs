@@ -450,6 +450,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             allowed: budget,
             spent: 0,
             need,
+            triples: self.store.pred_card(pred) as u64 / values.max(1) as u64,
             // (Without a schedule, the sets of the values that pass are still to
             // be made.)
             rest: (!at_any_cost && sched.is_none() && !tests.is_empty()).then(|| Rest {
@@ -618,6 +619,8 @@ struct Attempt<'t, 'a, S: TripleSource> {
     spent: u64,
     /// What it takes at least ([`Evaluator::least_need`]).
     need: u64,
+    /// How many triples a value has on average: they are read all or none.
+    triples: u64,
     /// While more may be allowed, by what the values tell.
     rest: Option<Rest<'t>>,
     /// The conjuncts on `?v` alone.
@@ -779,7 +782,9 @@ impl<'t, S: TripleSource> Attempt<'t, '_, S> {
         // (What it takes at least, for a batch; it often takes more.)
         let each = self.need.div_ceil(self.seek.k.max(1) as u64);
         loop {
-            self.allow(each.saturating_mul(2 * target as u64), passes)?;
+            let value = self.triples.saturating_mul(self.per_subject());
+            let batch = each.saturating_mul(2 * target as u64);
+            self.allow(batch.saturating_add(value), passes)?;
             let (mut values, mut subjects) = (Vec::new(), Vec::new());
             let (mut ties, mut dear) = (0, false);
             while subjects.len() < target {

@@ -673,6 +673,8 @@ fn an_attempt_costs_little_beside_a_small_part_of_the_subjects() {
         ("?v > 80", "?v"),
         ("20 < ?v && ?v < 40", "DESC(?v)"),
         ("?v < 50 && ?v + ?w > 3000", "DESC(?v)"),
+        // (All subjects of the first level are read, before ten are looked up.)
+        ("?v < 95 && ?v > 9", "DESC(?v)"),
     ] {
         let q = q(test, order);
         let (work, _) = data.both(&q);
