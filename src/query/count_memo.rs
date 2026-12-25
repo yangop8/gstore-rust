@@ -251,6 +251,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         self.inner.pair_list_cost(pred)
     }
+    fn note_lookups(&self, pred: PredId, cost: u64) {
+        self.inner.note_lookups(pred, cost)
+    }
     fn listed_entities(
         &self,
         bits: &Signature,
@@ -330,6 +333,8 @@ mod tests {
     struct Counting {
         store: TripleStore,
         asked: Cell<u32>,
+        /// The predicate and the cost of the last look-ups it was told of.
+        heard: Cell<(u32, u64)>,
     }
 
     impl TripleSource for Counting {
@@ -412,6 +417,9 @@ mod tests {
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
+        fn note_lookups(&self, p: u32, cost: u64) {
+            self.heard.set((p, cost));
+        }
         fn listed_entities(&self, _: &Signature, _: &mut dyn FnMut() -> Vec<u32>) -> Arc<Vec<u32>> {
             Arc::new(vec![99])
         }
@@ -481,6 +489,7 @@ mod tests {
         let src = Counting {
             store,
             asked: Cell::new(0),
+            heard: Cell::default(),
         };
         let check = |wrapper: &dyn TripleSource| {
             assert_eq!(wrapper.distinct_stat_probes(DistinctStat::Subjects), 71);
@@ -491,6 +500,9 @@ mod tests {
             assert!(!wrapper.with_pairs_at_hand(4, &mut |l| lent.push(l.to_vec())));
             assert_eq!(lent, [[(7, 7)], [(7, 8)], [(7, 9)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
+            src.heard.set((0, 0));
+            wrapper.note_lookups(3, 70);
+            assert_eq!(src.heard.get(), (3, 70));
             let list = &mut || vec![1];
             assert_eq!(*wrapper.listed_entities(&Signature::new(), list), [99]);
             assert_eq!(wrapper.subject_runs(3).unwrap().seek(1), Some((1, 3)));
@@ -551,6 +563,9 @@ mod tests {
         assert!(asked && counts.is_some(), "made of the changed triples");
         // (The base's list, which is empty but costs 43, and the change.)
         assert_eq!(view.pair_list_cost(3), Some(44));
+        src.heard.set((0, 0));
+        view.note_lookups(3, 70);
+        assert_eq!(src.heard.get(), (0, 0));
         assert!(view.subject_runs(3).is_none());
         assert!(view.by_object(3).is_none());
         let mut lent = Vec::new();
@@ -572,6 +587,7 @@ mod tests {
         let src = Counting {
             store,
             asked: Cell::new(0),
+            heard: Cell::default(),
         };
         let memo = CountMemo::new(&src);
         for _ in 0..3 {

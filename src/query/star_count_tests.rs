@@ -22,10 +22,14 @@ const PREFIX: &str = "PREFIX : <http://ex/> ";
 struct Priced<'c> {
     store: TripleStore,
     cost: Box<dyn Fn(PredId) -> Option<u64> + 'c>,
+    /// How many triples it says a predicate has for each one that is there.
+    times: u64,
     /// Called with the number of each lookup.
     on_lookup: Box<dyn Fn(u64) + 'c>,
     lists: RefCell<Vec<PredId>>,
     lookups: Cell<u64>,
+    /// What it heard was spent for want of the list of a predicate.
+    rent: RefCell<Vec<(PredId, u64)>>,
     /// How many keys a statistic of distinct values takes to look at.
     probes: u64,
     /// Whether it has an index of subjects, and how often one was moved.
@@ -89,9 +93,11 @@ impl<'c> Priced<'c> {
         Priced {
             store,
             cost: Box::new(cost),
+            times: 1,
             on_lookup: Box::new(|_| ()),
             lists: RefCell::default(),
             lookups: Cell::new(0),
+            rent: RefCell::default(),
             probes: 0,
             index: false,
             seeks: Rc::default(),
@@ -135,7 +141,9 @@ impl TripleSource for Priced<'_> {
         pred_distinct_subj(p: u32) -> usize;
         pred_distinct_obj(p: u32) -> usize;
         iter_all() -> Vec<IdTriple>;
-        count_so_by_p(p: u32) -> u64;
+    }
+    fn count_so_by_p(&self, p: u32) -> u64 {
+        self.times * TripleSource::count_so_by_p(&self.store, p)
     }
     fn exists(&self, s: u32, p: u32, o: u32) -> bool {
         self.looked_up();
@@ -158,6 +166,9 @@ impl TripleSource for Priced<'_> {
     }
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         (self.cost)(p)
+    }
+    fn note_lookups(&self, p: u32, cost: u64) {
+        self.rent.borrow_mut().push((p, cost));
     }
     fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {
         self.probes
@@ -500,6 +511,32 @@ fn an_index_of_the_subjects_is_walked() {
     let (got, stats) = eval(&dict, &priced, q, TopKOptions::ALL);
     assert_eq!(got, eval(&dict, &priced.store, q, TopKOptions::NONE).0);
     assert_eq!((stats.star_lists, stats.star_lookups), (1, 800));
+}
+
+/// Lists for which the store names next to nothing, because their readers have
+/// paid for them, are memory all the same: one count holds no more of them than
+/// [`LIST_LIMIT`] is in bytes, and makes look-ups for the rest.
+#[test]
+fn lists_paid_for_take_their_room() {
+    const SUBJECTS: usize = 1000;
+    let (dict, store) = data(SUBJECTS, &["p", "q", "r", "s"], |_, _| 0..1);
+    let mut priced = Priced::new(store, |_| Some(LOOKUP_COST));
+    let q = "SELECT (COUNT(*) AS ?n) { ?c :p ?a ; :q ?b ; :r ?d ; :s ?e }";
+    // How large a part of the limit each of them takes.
+    for (part, lists) in [(100, 4), (3, 4), (2, 3), (1, 2)] {
+        priced.times = LIST_LIMIT / PAIR_ROOM / SUBJECTS as u64 / part;
+        let ev = Evaluator::new(&dict, &priced);
+        assert_eq!(counted(&ev, q), Some(vec![SUBJECTS as u64]));
+        // The first is the one that the walk follows.
+        assert_eq!(priced.lists.take().len(), lists, "{part}");
+        // (A few come before a list.)
+        let (looked_up, rest) = (priced.lookups.take(), (4 - lists) * SUBJECTS);
+        let most = rest as u64 + 10;
+        assert!(
+            (rest as u64..most).contains(&looked_up),
+            "{part}: {looked_up}"
+        );
+    }
 }
 
 /// A list that turns out to be worth reading in the middle of the walk leaves
@@ -1048,9 +1085,21 @@ fn one_shared_object_is_walked_in_its_order() {
             "{pattern}: {}",
             priced.moves.get()
         );
+        let rent = priced.rent.take();
+        assert_eq!(stats.list_rent, rent.iter().map(|x| x.1).sum::<u64>());
         if walked {
             let (lists, lookups) = (priced.lists.take(), priced.lookups.take());
             assert!(lists.is_empty() && lookups <= 2, "{pattern}: {lists:?}");
+            // The store hears what the walk cost, for each of the predicates:
+            // no more than going through all its triples.
+            assert_eq!(rent.len(), pattern.split(';').count(), "{pattern}");
+            let moves = priced.moves.get() / rent.len() as u64;
+            for (p, cost) in rent {
+                let whole = 8 * TripleSource::count_so_by_p(&store, p);
+                let cost_of = |moves: u64| whole.min(moves * LOOKUP_COST);
+                let range = cost_of(moves.saturating_sub(1))..=cost_of(moves + 1);
+                assert!(range.contains(&cost), "{pattern}: {cost}, {range:?}");
+            }
         }
         priced.lists.take();
         priced.lookups.take();
@@ -1064,6 +1113,33 @@ fn one_shared_object_is_walked_in_its_order() {
     assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);
     assert_eq!(stats.star_walks, 1);
     assert!(priced.moves.get() < more / 100, "{}", priced.moves.get());
+}
+
+/// The store hears what the lookups in place of a list have cost, once the count
+/// is made; of a list it lent it hears nothing.
+#[test]
+fn lookups_in_place_of_a_list_are_reported() {
+    let (dict, store) = data(6400, &["few", "all"], |p, i| match p {
+        0 => 0..usize::from(i % 64 == 0),
+        _ => i % 5..i % 5 + 3,
+    });
+    let mut priced = Priced::new(store, |_| None);
+    let all = dict.predicate_id("<http://ex/all>").unwrap();
+    // The hundred subjects of `:few` are looked up while that costs less than
+    // the list of `:all` does.
+    let lookups = 100 * LOOKUP_COST;
+    for (list, lists, rent) in [
+        (lookups + 1, 1, vec![(all, lookups)]),
+        (lookups, 2, vec![]),
+        (0, 2, vec![]),
+    ] {
+        priced.cost = Box::new(move |p| Some(if p == all { list } else { 1 }));
+        let q = "SELECT (COUNT(*) AS ?n) { ?c :few ?a ; :all ?b }";
+        let (_, stats) = eval(&dict, &priced, q, TopKOptions::ALL);
+        assert_eq!(priced.lists.take().len(), lists, "{list}");
+        assert_eq!(stats.list_rent, rent.iter().map(|x| x.1).sum::<u64>());
+        assert_eq!(priced.rent.take(), rent, "{list}");
+    }
 }
 
 /// Predicates whose subjects are not the same are not walked by object, however

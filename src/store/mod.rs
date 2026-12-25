@@ -28,6 +28,7 @@ use crate::signature::Signature;
 mod backend;
 pub(crate) mod group_counts;
 pub(crate) mod list_account;
+pub(crate) mod list_cache;
 pub mod overlay;
 pub mod read_scope;
 
@@ -35,6 +36,8 @@ pub use backend::Backend;
 #[doc(hidden)]
 pub use group_counts::keep_group_counts_from;
 pub use group_counts::{GroupCounts, GroupSide, SizeClass};
+#[doc(hidden)]
+pub use list_cache::KeptListCounts;
 pub use overlay::{Overlay, OverlayChanges, OverlayView};
 
 use group_counts::KeptGroups;
@@ -237,6 +240,7 @@ pub enum DistinctStat {
 /// [`pair_list_cost`](Self::pair_list_cost), which says what lending the list
 /// takes — the engine asks for the list of a predicate it could also look up
 /// subject by subject only where that says it may — for
+/// [`note_lookups`](Self::note_lookups), which hears of the others, for
 /// [`with_so_by_p_for_lookups`](Self::with_so_by_p_for_lookups), which such
 /// a reader may take the list with, for
 /// [`with_pairs_at_hand`](Self::with_pairs_at_hand), which lends the list
@@ -401,9 +405,9 @@ pub trait TripleSource {
     }
     /// [`with_so_by_p`](Self::with_so_by_p) for a reader that takes the list
     /// in place of lookups about as dear as
-    /// [`pair_list_cost`](Self::pair_list_cost): a store that caches lists
-    /// should not drop one others use for it time and again, which would cost
-    /// them more than this reader saves.
+    /// [`pair_list_cost`](Self::pair_list_cost), which a store that keeps
+    /// lists may treat in another way. (None in this crate does: whether a
+    /// list pushes out others does not depend on what it is read for.)
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.with_so_by_p(pred, f)
     }
@@ -430,12 +434,21 @@ pub trait TripleSource {
     /// has no list of its own to price: one over shards gathers it from all
     /// of them. A reader that has the choice should look subjects up then,
     /// unless they are so many that their lookups, each of which asks the
-    /// shards too, come dearer still. A store that keeps lists may name less
-    /// for one it is asked about again: the reader may want it once more. A
-    /// hint, itself cheap to give: it never changes an answer.
+    /// shards too, come dearer still. A store that keeps lists may name less,
+    /// the more its readers have [spent](Self::note_lookups) on doing without
+    /// this one. A hint, itself cheap to give: it never changes an answer.
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         let _ = pred;
         None
+    }
+    /// A reader that could have used the list of `pred` found
+    /// [`pair_list_cost`](Self::pair_list_cost) too high and has done without
+    /// it: that took it `cost`, in the same unit. A store that keeps lists adds
+    /// that up, for readers that come back to a list again and again have paid
+    /// for it in the end; the default does nothing. A hint: it never changes an
+    /// answer.
+    fn note_lookups(&self, pred: PredId, cost: u64) {
+        let _ = (pred, cost);
     }
     /// The entities with every predicate bit of `bits` — a query's seed, see
     /// [`vs_policy`](crate::query::vs_policy) — which `list` makes from the

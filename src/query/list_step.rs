@@ -19,8 +19,11 @@
 //!
 //! * [`TripleSource::pair_list_cost`] is above 0: the list has to be read (an
 //!   on-disk store, RocksDB, a transaction that changed the predicate). It is
-//!   where the look-ups of these rows ([`Evaluator::lookups_cost`]) cost more,
-//!   and it is not longer than [`LIST_LIMIT`] allows.
+//!   where the look-ups of these rows ([`Evaluator::seeks_cost`]) cost more,
+//!   and it costs [`LIST_LIMIT`] at most. Look-ups that cost less
+//!   are reported ([`TripleSource::note_lookups`]): a store that keeps lists
+//!   may name less for this one then, until the steps of one query after the
+//!   other have paid for it.
 //! * It is 0 and the store reads the predicate's index
 //!   ([`TripleSource::by_object`]): an on-disk store has the list in its cache.
 //!   It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
@@ -39,9 +42,8 @@
 //!
 //! The list is held for the time of the step, in place of any pairs of its
 //! own: nothing is collected from it, so what a step holds besides its rows is
-//! known before it reads. A store that caches lists is told that this one
-//! only saves look-ups ([`TripleSource::with_so_by_p_for_lookups`]): it is
-//! not to push out the lists of others again and again.
+//! known before it reads. A store that keeps lists decides whether this one is
+//! worth the place of others.
 //!
 //! What a look-up costs depends on the one before it. A subject next to the
 //! last one is found a few keys further on in the same page, while one far
@@ -89,10 +91,11 @@ const PER_ID: u64 = 32;
 /// one took as long as 50 to 100 pairs of a list (at 20 each) on an on-disk
 /// store, and several hundred where its page was not in memory; on RocksDB as
 /// long as 24 to 56 (at 24).
-const FAR: u64 = 512;
+pub(super) const FAR: u64 = 512;
 
 /// The most a list read for one step may cost. (From an on-disk store about 7
-/// million pairs, or 54 MiB.)
+/// million pairs, or 54 MiB. One that others have paid for costs less, but the
+/// store has room to keep it then, which is 64 MiB.)
 const LIST_LIMIT: u64 = 1 << 27;
 
 /// The fewest rows for which a store over shards is asked how long the list
@@ -445,7 +448,27 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
-        (cost <= LIST_LIMIT && self.lookups_cost(rows, *s, cost) >= cost).then_some(p)
+        let subjects = rows.iter().map(|row| row[*s]);
+        self.reads_list(p, cost, self.seeks_cost(subjects, cost))
+            .then_some(p)
+    }
+
+    /// Whether the pair list of `p`, which costs `cost`, is read rather than
+    /// looked up in for `lookups`; if not, the store hears of those.
+    pub(super) fn reads_list(&self, p: PredId, cost: u64, lookups: u64) -> bool {
+        if cost <= lookups.min(LIST_LIMIT) {
+            return true;
+        }
+        self.pay_rent(p, lookups);
+        false
+    }
+
+    /// The store hears that `cost` was spent on `pred` for want of its list.
+    pub(super) fn pay_rent(&self, pred: PredId, cost: u64) {
+        if cost > 0 {
+            self.bump(|s| s.list_rent = s.list_rent.saturating_add(cost));
+            self.store.note_lookups(pred, cost);
+        }
     }
 
     /// Whether `subjects` subjects are found faster by going from one to the
@@ -456,22 +479,26 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         pairs <= subjects.saturating_mul(IN_REACH) || self.store.by_object(p).is_some()
     }
 
-    /// About what looking up the subjects of `rows`, in column `s`, costs in
-    /// the unit of [`TripleSource::pair_list_cost`]; counted up to `enough`
-    /// (and no further once the query is cancelled).
-    fn lookups_cost(&self, rows: &[Binding], s: usize, enough: u64) -> u64 {
+    /// About what looking up `subjects` one after the other costs in the unit
+    /// of [`TripleSource::pair_list_cost`]; counted up to `enough` (and no
+    /// further once the query is cancelled).
+    pub(super) fn seeks_cost(
+        &self,
+        subjects: impl Iterator<Item = Option<u32>>,
+        enough: u64,
+    ) -> u64 {
         let mut cost = 0u64;
         let mut last = None;
-        for (i, row) in rows.iter().enumerate() {
+        for (i, subject) in subjects.enumerate() {
             if cost >= enough || (i % POLL == POLL - 1 && self.cancelled()) {
                 break;
             }
-            let ids = match (last, row[s]) {
+            let ids = match (last, subject) {
                 (Some(last), Some(s)) if s >= last => u64::from(s - last),
                 _ => u64::from(u32::MAX),
             };
             cost += (NEAR + PER_ID * ids.saturating_sub(1)).min(FAR);
-            last = row[s];
+            last = subject;
         }
         cost
     }

@@ -64,13 +64,18 @@
 //!   much again: at most about twice the cheaper way whatever the data, and
 //!   over evenly spread subjects no more than its lookups would cost.
 //!
+//! What lookups have cost at the end the store hears
+//! ([`TripleSource::note_lookups`]), and may name less for the list the next
+//! time if it will keep it: counts that come again and again pay for it once.
+//!
 //! A list at hand when the star is looked at may be gone when its turn comes:
 //! a cache drops lists for the ones read since. It is priced once more then.
 //!
 //! The lists read this way for one count cost [`LIST_LIMIT`] at most: they
-//! are memory, and reads nothing can cancel. (The list the walk follows is
-//! read in any case, when there is no candidate set: evaluating the star
-//! starts with it too.)
+//! are memory, and reads nothing can cancel. One that others have paid for
+//! counts at least [`PAIR_ROOM`] a pair. (The list the walk follows is read in
+//! any case, when there is no candidate set: evaluating the star starts with it
+//! too.)
 //!
 //! A store that offers neither (a store over shards, which would have to
 //! gather the lists) counts the streamed solutions as before.
@@ -145,6 +150,12 @@ type Walks<'a> = Vec<Box<dyn ByObject + 'a>>;
 /// The most the lists read in place of lookups may cost together. (From an
 /// on-disk store about 7 million pairs, or 54 MiB.)
 const LIST_LIMIT: u64 = 1 << 27;
+
+/// The least that a pair of a list that has to be read counts against
+/// [`LIST_LIMIT`]: its bytes. What the store names for a list may be next to
+/// nothing ([`TripleSource::note_lookups`]), and each of several such lists would
+/// fit in where the store keeps them, but not all.
+const PAIR_ROOM: u64 = 8;
 
 /// The most patterns of a star this counts: a list is lent inside a call of
 /// the store, so each one is a level of the stack.
@@ -680,13 +691,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     // They only go forward.
                     (*preds, *walks) = self.by_shared_object(shared)?;
                 }
-                return self.count_shared(star, walks, usize::MAX);
+                return self.count_shared(star, (preds, walks), usize::MAX);
             }
             if std::mem::replace(&mut probed, true) {
                 return None;
             }
             let steps = probe_steps(preds, by_subject(preds, candidates));
-            self.count_shared(star, walks, steps)
+            self.count_shared(star, (preds, walks), steps)
         };
         if !seeded {
             if let Some(counts) = walk(None) {
@@ -819,7 +830,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let probe = &|| {
                     let (preds, mut walks) = self.by_shared_object([a, b])?;
                     let steps = probe_steps(&preds, (x.len() + y.len()) as u64);
-                    self.count_shared(star, &mut walks, steps)
+                    self.count_shared(star, (&preds, &mut walks), steps)
                 };
                 counts = Some(self.count_common(star, x, y, probe));
             });
@@ -929,12 +940,34 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The counts of a `star` whose patterns, one for each of `walks` (the
     /// shortest first), have one object variable in common and nothing else,
     /// from the triples the predicates share: each walk skips to the triple
-    /// another one is at. `None` when that takes more than `most` steps.
+    /// another one is at. `None` when that takes more than `most` steps. (The
+    /// store hears what they cost.)
     fn count_shared(
+        &self,
+        star: &Star<'_>,
+        (preds, walks): (&[Walked], &mut Walks<'_>),
+        most: usize,
+    ) -> Option<Vec<u64>> {
+        let mut steps = 0;
+        let counts = self.count_in_step(star, walks, most, &mut steps);
+        let each = (steps / walks.len().max(1)) as u64;
+        for p in preds.iter().filter(|p| p.list > 0) {
+            // They all went to about the same objects: by searches, or, where
+            // these are close to each other, from one triple to the next.
+            let walked = p.triples.saturating_mul(p.step);
+            self.pay_rent(p.pred, walked.min(each.saturating_mul(p.seek)));
+        }
+        counts
+    }
+
+    /// The walk of [`count_shared`](Self::count_shared); how far it went is
+    /// left in `steps`.
+    fn count_in_step(
         &self,
         star: &Star<'_>,
         walks: &mut Walks<'_>,
         most: usize,
+        steps: &mut usize,
     ) -> Option<Vec<u64>> {
         let counted = |of: fn(&StarCount) -> bool| star.counts.iter().any(of);
         // Whether one triple of an object is as good as all.
@@ -943,16 +976,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (mut solutions, mut objects, mut subjects) = (0u64, 0u64, 0u64);
         let (mut seen, mut last) = (IdSet::default(), None);
         let (mut from, mut at, mut agree) = ((0, 0), 0, 0);
-        let mut steps = 0usize;
         // `agree`: how many walks, those before `at`, have the triple `from`.
         loop {
-            if steps == most {
+            if *steps == most {
                 return None;
             }
+            *steps += 1;
             let Some(next) = walks[at].seek(from) else {
                 break;
             };
-            steps += 1;
             if steps.is_multiple_of(POLL) && self.cancelled() {
                 break;
             }
@@ -1001,7 +1033,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         continue;
                     }
                 }
-                let Some(room) = tally.room.checked_sub(arm.cost) else {
+                let takes = match arm.cost {
+                    0 => 0,
+                    cost => {
+                        let pairs = self.store.count_so_by_p(pred);
+                        cost.max(pairs.saturating_mul(PAIR_ROOM))
+                    }
+                };
+                let Some(room) = tally.room.checked_sub(takes) else {
                     if let Access::Lookup { budget, .. } = &mut arm.access {
                         *budget = u64::MAX;
                     }
@@ -1025,6 +1064,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 self.walk_star(tally, arms);
             });
+        }
+        for arm in &arms {
+            if let Access::Lookup { spent, .. } = arm.access {
+                self.pay_rent(arm.pred, spent);
+            }
         }
     }
 

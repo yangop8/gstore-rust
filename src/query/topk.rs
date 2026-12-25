@@ -377,6 +377,11 @@ pub struct EvalStats {
     /// Steps of left-deep plans that found their rows' subjects in a walk
     /// through the predicate in the order of its objects.
     pub step_walks: u64,
+    /// What look-ups and walks cost that could have been spared by a pair list
+    /// the store has not at hand, in the unit of
+    /// [`TripleSource::pair_list_cost`]: what it was told
+    /// ([`TripleSource::note_lookups`]).
+    pub list_rent: u64,
     /// BGPs under a FILTER whose first scans were cut to the values the
     /// FILTER admits, found beforehand.
     pub value_sets: u64,
