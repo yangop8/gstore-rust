@@ -13,18 +13,20 @@
   alone are tested before anything is read for the value.
 - **When it applies.** The first key is a variable `?v`, the object of
   `?x <p> ?v`; the `WHERE` clause is one basic graph pattern whose plan begins
-  with a pattern of the subject `?x` (a star around `?x`, and what hangs on
-  it), with pure `FILTER`s, `BIND`s of other variables, inside `GRAPH <g>` or
-  not; `SELECT` without `DISTINCT`, aggregates or `GROUP BY`; any number of
-  further keys, `OFFSET`. Not: `CONSTRUCT`, `OPTIONAL`, `UNION`, `MINUS`,
-  sub-`SELECT`s, `GRAPH ?g`, a `FILTER` with `RAND()` or the like, plans that
-  are not left-deep. A `FILTER` that names the value (`?v = "text"`, `IN`,
-  `SAMETERM`) finds it in the dictionary as before.
+  with a pattern of the subject `?x` and a constant predicate (a star around
+  `?x`, and what hangs on it), with pure `FILTER`s, `BIND`s of other variables,
+  inside `GRAPH <g>` or not; `SELECT` without `DISTINCT`, aggregates or `GROUP
+  BY`; any number of further keys, `OFFSET`. Not: `CONSTRUCT`, `OPTIONAL`,
+  `UNION`, `MINUS`, sub-`SELECT`s, `GRAPH ?g`, a `FILTER` with `RAND()` or the
+  like, plans that are not left-deep or begin with `?x ?p <C>`. A `FILTER` that
+  names the value (`?v = "text"`, `IN`, `SAMETERM`) finds it in the dictionary
+  as before.
 - **What it may cost when it does not work out.** No statistic tells whether a
   `FILTER` on something else drops just the solutions with the best values. So
   an attempt may spend an eighth of what the full evaluation costs at least,
   counted beforehand in the store's own unit (a look-up costs more on disk than
-  in memory): of its first scan, or, where conditions on `?v` leave few
+  in memory): of its first scan, where triples of other subjects than those
+  asked for count as next to nothing, or, where conditions on `?v` leave few
   subjects, of testing the values and looking those subjects up. Where already
   the least it needs is more, there is none — about one row asked for in 500
   triples of the predicate in memory, in 650 on RocksDB, in 1,200 on disk. It
@@ -62,9 +64,11 @@
   `query::best_first` (the evaluation).
 - Tests: random data and queries with ties of every kind (`7`, `07`, `7.0`,
   NaN, language tags, one instant in two time zones) against the evaluation
-  without the rule, at any budget, with counters for the work; the same between
-  random writes, commits, rollbacks and reused ids on all layouts; cancellation;
-  the accounts.
+  without the rule, at any budget, with counters for the work; `?v` in a bound
+  and inside an expression that is compared (`10 < ?v + 3`); a plan that begins
+  with a variable predicate; the same between random writes, commits, rollbacks
+  and reused ids on all layouts; cancellation; a read error while an order is
+  made; the accounts.
 
 ## GAP_PLAN status line
 
