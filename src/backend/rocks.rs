@@ -1329,7 +1329,7 @@ impl RocksStore {
 
         let mut store = RocksStore {
             pool: IterPool::default(),
-            lists: KeptLists::new(PAIR_READ_COST),
+            lists: KeptLists::new(PAIR_READ_COST, 0),
             groups: KeptGroups::default(),
             db,
             triple_count: 0,

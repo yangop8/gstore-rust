@@ -175,14 +175,14 @@ impl Held {
 /// What a [`Shelf`] knows of a list that was asked for and is not here.
 #[derive(Clone, Copy)]
 struct Wanted {
-    /// What its readers have spent on reading it or on doing without it, since
-    /// it was last here or bought.
+    /// What of that which its readers have spent on reading it or on doing
+    /// without it, since it was last here or bought, counts as paid for it.
     paid: u64,
     /// From when on they have spent half of what is [needed](Shelf::needed), or
     /// more: a list nobody has asked for since is worth less than this one.
     since: u64,
-    /// A later time, and what they had spent until then. It is the next
-    /// `since`, once they have spent as much again.
+    /// A later time, and what they had [spent](Self::spent) until then. It is
+    /// the next `since`, once they have spent as much again.
     mark: (u64, u64),
     /// How many of them there were since the store changed, and what they have
     /// spent together.
@@ -339,9 +339,9 @@ impl Shelf {
                 self.learn(key, true);
                 let clock = self.clock;
                 let wanted = self.wanted_mut(key);
-                (wanted.paid, wanted.mark) = (0, (clock, 0));
+                (wanted.paid, wanted.mark) = (0, (clock, wanted.spent));
             }
-            self.pay(key, bytes, price, price);
+            self.pay(key, bytes, price, price, 0);
             return false;
         }
         while self.bytes + bytes > self.budget {
@@ -371,23 +371,26 @@ impl Shelf {
     }
 
     /// The readers of the list of `key`, which would cost `price`, have spent
-    /// `paid` more: on doing without it, or reading it though it was not let
-    /// in.
-    fn pay(&mut self, key: ListKey, bytes: usize, paid: u64, price: u64) {
+    /// so much more: on doing without it, or reading it though it was not let
+    /// in. That pays for the list, but for the last `left` of what is
+    /// [needed](Self::needed).
+    fn pay(&mut self, key: ListKey, bytes: usize, spent: u64, price: u64, left: u64) {
         if bytes > self.budget || self.lists.contains_key(&key) {
             return;
         }
         self.clock += 1;
         let now = self.clock;
-        let half = self.needed(key, price) / 2;
+        let needed = self.needed(key, price);
+        let half = needed / 2;
         let wanted = self.wanted_mut(key);
         wanted.offered = false;
         wanted.readers = wanted.readers.saturating_add(1);
-        wanted.spent = wanted.spent.saturating_add(paid);
-        let before = wanted.paid;
-        wanted.paid = before.saturating_add(paid);
-        if wanted.paid - wanted.mark.1 >= half {
-            let since = if paid >= half { now } else { wanted.mark.0 };
+        let paid = wanted.paid.saturating_add(spent);
+        wanted.paid = wanted.paid.max(paid.min(needed.saturating_sub(left)));
+        let before = wanted.spent;
+        wanted.spent = before.saturating_add(spent);
+        if wanted.spent - wanted.mark.1 >= half {
+            let since = if spent >= half { now } else { wanted.mark.0 };
             (wanted.since, wanted.mark) = (since, (now, before));
             wanted.place.1 = 0;
         }
@@ -518,14 +521,20 @@ pub(crate) struct KeptLists {
     /// What reading and sorting a pair costs, see
     /// [`TripleSource::pair_list_cost`](super::TripleSource::pair_list_cost).
     per_pair: u64,
+    /// What of that is left to the reader that reads the list, however much was
+    /// spent on look-ups in its place.
+    left_per_pair: u64,
     cache: Mutex<ListCache>,
 }
 
 impl KeptLists {
-    /// No lists yet, of a store that reads a pair for `per_pair`.
-    pub(crate) fn new(per_pair: u64) -> KeptLists {
+    /// No lists yet, of a store that reads a pair for `per_pair`. Look-ups pay
+    /// for a list, but for `left_per_pair` a pair: a reader whose own cost less
+    /// than that never reads it on their account.
+    pub(crate) fn new(per_pair: u64, left_per_pair: u64) -> KeptLists {
         KeptLists {
             per_pair,
+            left_per_pair,
             cache: Mutex::new(ListCache::new(LIST_CACHE_BYTES)),
         }
     }
@@ -555,16 +564,24 @@ impl KeptLists {
     }
 
     /// The readers of the pair list of `pred`, `pairs` long and not here, have
-    /// spent `cost` on doing without it: that counts [`LOOKUP_WEIGHT`] times.
+    /// spent `cost` on looking up what they needed of it.
     pub(crate) fn pay(&self, epoch: u64, pred: PredId, pairs: u64, cost: u64) {
+        let left = pairs.saturating_mul(self.left_per_pair);
+        self.spent(epoch, pred, pairs, cost, left);
+    }
+
+    /// They have spent `cost` on doing without it: that counts
+    /// [`LOOKUP_WEIGHT`] times, and pays for it but for the last `left`.
+    fn spent(&self, epoch: u64, pred: PredId, pairs: u64, cost: u64, left: u64) {
         let Some(bytes) = kept_bytes(pred, pairs) else {
             return;
         };
         let mut cache = self.cache();
         if cache.is_of(epoch) {
             let price = pairs.saturating_mul(self.per_pair);
-            let paid = cost.saturating_mul(LOOKUP_WEIGHT);
-            cache.lists.pay(ListKey::SoByP(pred), bytes, paid, price);
+            let cost = cost.saturating_mul(LOOKUP_WEIGHT);
+            let key = ListKey::SoByP(pred);
+            cache.lists.pay(key, bytes, cost, price, left);
         }
     }
 
@@ -660,14 +677,14 @@ impl KeptLists {
     /// The reader of `walk`, over the subjects of `list`, ended it.
     pub(crate) fn ended(&self, epoch: u64, list: &PairList, walk: &Walk) {
         self.cache().accounts.ended(epoch, list, walk);
-        self.pay(epoch, list.pred, list.pairs, walk.spent);
+        self.spent(epoch, list.pred, list.pairs, walk.spent, 0);
     }
 
     /// `list` is read for the reader of `walk`, which was cut, or never made a
     /// step.
     pub(crate) fn cut(&self, epoch: u64, list: &PairList, walk: &Walk) {
         self.cache().accounts.cut(epoch, list, walk);
-        self.pay(epoch, list.pred, list.pairs, walk.spent);
+        self.spent(epoch, list.pred, list.pairs, walk.spent, 0);
     }
 
     /// What there is and what was done so far.
@@ -696,7 +713,7 @@ mod tests {
     const THIRD: usize = LIST_CACHE_BYTES / 4 / 8;
 
     fn lists() -> KeptLists {
-        KeptLists::new(20)
+        KeptLists::new(20, 0)
     }
 
     /// Asks for `key`, and has a list of `len` ids or pairs read when it is
@@ -905,6 +922,54 @@ mod tests {
         // (A list of all triples, which stands for no predicate.)
         lists.pay(1, INVALID_PRED_ID, 10_000, 1 << 40);
         assert_eq!(lists.price(1, INVALID_PRED_ID, 10_000), 4 * quarter);
+    }
+
+    /// On a store with quick look-ups these pay for a part of a list only: one
+    /// that costs less than the rest never has it read, however often it comes,
+    /// and one that costs more the second time. Nor is the list out of reach for
+    /// good after it was bought in vain; and scans pay for all of it.
+    #[test]
+    fn quick_look_ups_leave_a_part_of_the_price() {
+        let lists = KeptLists::new(20, 8);
+        let price = 10_000 * 20;
+        let left = price / 5 * 2;
+        for _ in 0..100 {
+            assert_eq!(step(&lists, 1, 10_000, left - 1), "none");
+        }
+        assert_eq!(lists.price(0, 1, 10_000), left);
+        assert_eq!(step(&lists, 1, 10_000, left), "read");
+        for want in ["none", "read", "held"] {
+            assert_eq!(step(&lists, 2, 10_000, left), want);
+        }
+        // Another one that is wanted as much takes the place of one that is not
+        // used any more, though neither is paid for in full.
+        lists.start_with(90_000);
+        for (pred, most) in [(1, 1), (2, 2), (1, 5), (2, 5), (1, 12)] {
+            let mut steps = 0;
+            while step(&lists, pred, 10_000, left) != "read" {
+                steps += 1;
+            }
+            assert!(steps <= most, "{pred}: {steps}");
+        }
+        let list = lists.pair_list(0, 3, 10_000);
+        lists.ended(
+            0,
+            &list,
+            &Walk {
+                spent: price,
+                ..Walk::within(price)
+            },
+        );
+        lists.start_with(LIST_CACHE_BYTES);
+        lists.ended(
+            0,
+            &list,
+            &Walk {
+                spent: price,
+                ..Walk::within(price)
+            },
+        );
+        assert_eq!(lists.price(0, 3, 10_000), price / LEAST_PART);
     }
 
     /// The price of a long list, asked for again and again beside thousands of

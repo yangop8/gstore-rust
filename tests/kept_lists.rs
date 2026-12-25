@@ -252,7 +252,7 @@ fn stores_that_keep_lists_answer_like_ones_that_do_not() {
 /// Twelve thousand things, more than enough for a list to be kept, with ids far
 /// apart: a label each, something they are made of and something they are seen
 /// with (the same for one in four), and a note, which is a literal. One in a
-/// hundred is picked.
+/// hundred is picked, and one in fifty is liked.
 fn things() -> String {
     let mut t = String::from("@prefix : <http://ex/> .\n");
     for x in 0..3000 {
@@ -270,6 +270,9 @@ fn things() -> String {
         if i % 100 == 0 {
             writeln!(t, ":i{i} :pick :yes .").unwrap();
         }
+        if i % 50 == 1 {
+            writeln!(t, ":i{i} :like :yes .").unwrap();
+        }
     }
     t
 }
@@ -278,6 +281,8 @@ fn things() -> String {
 /// of them costs is spent on looking them up.
 const LABELS: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :label ?l }";
 const NOTES: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :note ?l }";
+/// The labels of the liked: half of what the list costs.
+const LIKED: &str = "SELECT ?i ?l WHERE { ?i :like :yes ; :label ?l }";
 /// Counted in a walk through the two predicates in the order of their objects:
 /// that is sooner done than reading both lists, but not than going through them.
 const SHARED: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?i :made ?x ; :seen ?x }";
@@ -300,18 +305,25 @@ fn with_things(layout: &str, dir: &Path) -> Database {
     open(layout, &data, dir)
 }
 
-/// On RocksDB a query that does without a list pays for it: asked again and
-/// again it reads each list once, before long, and none from then on. One that
-/// costs little without them never reads any; nor does any on the on-disk store,
-/// where they all cost less.
+/// A query that does without a list pays for it: asked again and again it reads
+/// each list once, before long, and none from then on. One that costs little
+/// without them never reads any; on the on-disk store, whose look-ups are quick,
+/// only one that costs about half of what the list does reads it, but that one
+/// the second or third time.
 #[test]
 fn queries_that_come_again_buy_their_lists_once() {
     for layout in LAYOUTS {
         let dir = TempDir::new("kept_lists_rent");
         let mut db = with_things(layout, dir.path());
-        for (q, lists) in [(LABELS, 1), (NOTES, 1), (SHARED, 2), (APART, 0)] {
+        for (q, lists, on_disk) in [
+            (LABELS, 1, 0),
+            (NOTES, 1, 0),
+            (LIKED, 1, 1),
+            (SHARED, 2, 0),
+            (APART, 0, 0),
+        ] {
             room(&db, 64 << 20);
-            let lists = if *layout == "rocksdb" { lists } else { 0 };
+            let lists = if *layout == "rocksdb" { lists } else { on_disk };
             // (The first one reads what its seeds are made of.)
             reads(&mut db, [q]);
             let read = reads(&mut db, [q; 12]);

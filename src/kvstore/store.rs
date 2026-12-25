@@ -328,6 +328,13 @@ const SPO_WALK_SCORE_ON: u32 = 48;
 /// of its own.
 pub(crate) const PAIR_READ_COST: u64 = 20;
 
+/// What of that a list costs its reader at least while look-ups alone have paid
+/// for it. One takes about a microsecond when its page is in memory: a query
+/// that needs few of them would pay for a list of millions of pairs by its
+/// fourth to sixth run, and that run would take several times as long as the
+/// others to spare the ones after it little.
+pub(crate) const PAIR_LEFT_COST: u64 = 8;
+
 /// What [`DiskStore::try_walk_so_by_p`] spends, in the same unit (measured
 /// against the read of a list whose pages are cached): a search of the tree
 /// for a subject; a step to one in the leaf at hand; and a pair.
