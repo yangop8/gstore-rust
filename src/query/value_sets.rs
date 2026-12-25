@@ -759,8 +759,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         }
         self.carry(sets)?;
         // The values that the first scans bind themselves come first: where few
-        // of them pass, few rows are looked up for the others.
-        others.sort_by_key(|&(v, _)| self.distance[v] != 0);
+        // of them pass, few rows are looked up for the others. (Not for a reader
+        // that may stop early: once many values of one variable pass, the others
+        // are not tested for it, though none of theirs may.)
+        if self.wanted.is_none() {
+            others.sort_by_key(|&(v, _)| self.distance[v] != 0);
+        }
         let (mut sets, mut many) = (Vec::new(), Vec::new());
         for (v, tests) in others {
             if !self.always && self.starts.cost(Of::Start, self.cands) < LEAST_START {

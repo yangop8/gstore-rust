@@ -1145,6 +1145,27 @@ fn an_empty_operand_is_seen_before_sets_are_made() {
     assert!(bushy() > before, "a bushy plan");
 }
 
+/// A reader of ten rows: that most marks pass, those of the scan the plan
+/// starts with, does not keep the years from being tested, none of which does.
+#[test]
+fn a_reader_that_may_stop_early_learns_that_nothing_passes() {
+    let data = Data::new((0..12_000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        // (One mark of twenty is that of nineteen films in twenty.)
+        let mark = if f % 20 == 7 { f / 20 % 19 + 1 } else { 0 };
+        [
+            (film.clone(), "year", int(1900 + f % 100)),
+            (film, "mark", int(mark)),
+        ]
+    }));
+    let q = "SELECT * WHERE { ?f :year ?y . ?f :mark ?m \
+             FILTER(REGEX(STR(?y), \"^3\") && ?m IN (0, 1)) } LIMIT 10";
+    compare(&data, q, |off, on| {
+        assert!(off.scanned >= 20_000, "{off:?}");
+        assert_eq!(on.scanned, 0, "{on:?}");
+    });
+}
+
 /// Two years of a hundred may be those of many films: what a set of a later
 /// variable spares goes by the films, not by the years.
 #[test]
