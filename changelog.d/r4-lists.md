@@ -21,7 +21,9 @@
   while there is room, and after that only in the place of lists nobody has
   asked for since it was last asked for itself; else it is read, used and
   dropped. Lists in use stay, and one that is out of use makes room for another
-  the second time that one is asked for.
+  the second time that one is asked for. The last list read that did not come to
+  stay is lent again as long as lists and sets together leave room for it in
+  their 80 MiB: a query that is asked a few times in a row reads its lists once.
 - **Look-ups pay for the list that would have spared them.** A step of a plan, a
   star count, a scan for a few subjects or the values of a `FILTER` does without
   a list as long as look-ups, or a walk through the predicate in the order of
@@ -45,6 +47,8 @@
     it among them, twice its price costs three times as much the next time, then
     nine times, so that a store that is written to all the time soon buys none
     in vain.
+  - What one star count reads in place of look-ups is limited by the size of the
+    lists, too (128 MiB together), now that a price may be next to nothing.
 - Answers, and the order of rows without `ORDER BY`, are the same.
 - API: `TripleSource::note_lookups(pred, cost)`, new, with a default that does
   nothing: what a reader has spent on doing without the pair list of a
@@ -71,10 +75,10 @@ none
 
 - `docs/STORAGE_BACKEND.md`, "Stream 模式常驻内存的东西": the cache of long
   lists is 64 MiB now (it says 32), plus 16 MiB for sets of entities, **per open
-  database**. The same holds for a RocksDB store, whose memory was the block
-  cache (256 MiB, shared) and what RocksDB itself needs. A server with several
-  databases open has up to 80 MiB for each. There is no configuration key. A
-  write to a database empties its lists.
+  database**; what both leave free may hold one more list. The same holds for a
+  RocksDB store, whose memory was the block cache (256 MiB, shared) and what
+  RocksDB itself needs. A server with several databases open has up to 80 MiB for
+  each. There is no configuration key. A write to a database empties its lists.
 - `docs/DEPLOY.md`, where it says what memory a server needs: the same.
 - `docs/DESIGN.md` §10, where it lists the ways a step or a count can take:
   which list is read is decided by its price against that of the look-ups, and
@@ -132,15 +136,22 @@ RocksDB, three series on each side:
   its two lists find no place, the others are as fast as in the table, and the
   sum is about half of the base's.
 - A write before each query: as in the base (a round 1.01 times).
+- Where lists do not pay: queries that ask at random for one of 16 lists, with
+  room for four (synthetic data, 6,000 queries). They take 0.95 times as long as
+  in the base; the first 500 of them, in which each list is bought once, execute
+  1.45 times as many instructions.
 
 Stream, ten series on each side: **no change**. The sum is 0.97 times the base's
 by the median and 1.04 times by the tenth percentile, 0.96 and 1.01 times with
 27 MiB, two thirds of what the lists take. No query of 1 ms or more is above 1.0
 times by the median or above 1.08 times by the tenth percentile, and no list is
-read from round 4 on. Instructions of a warm run: 0.92 to 1.01 times those of
-the base (q02, q04 to q10, q14, q16 to q18). Look-ups that pay in full take about
-a third off the sum, once the lists are there (q07 from about 50 to 12 ms), but
-for the two late runs described above.
+read from round 4 on. One order of queries favours the base, which let every list
+in: the twelve longest lists, more than fit in, each asked for three times in a
+row, one after the other. That takes 0.97 times as long as in the base (1.11 to
+1.18 times without lending the last list again). Instructions of a warm run:
+0.92 to 1.01 times those of the base (q02, q04 to q10, q14, q16 to q18). Look-ups
+that pay in full take about a third off the sum, once the lists are there (q07
+from about 50 to 12 ms), but for the two late runs described above.
 
 Synthetic data (2 million triples), a write after every so many of 48 queries,
 mean CPU time, median of three runs. The table is coarse: runs of one side differ
