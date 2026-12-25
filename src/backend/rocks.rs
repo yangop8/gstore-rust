@@ -3066,7 +3066,7 @@ impl TripleSource for RocksStore {
     /// Every triple in `(p, s, o)` order: every predicate's subjects walked
     /// as [`for_each_so_by_p`](TripleSource::for_each_so_by_p) walks one's
     /// (the `x|p|s` keys are in `(p, s)` order), for at most
-    /// [`lazy_seeks`] seeks, then the rest as `iter_all` reads it, past the
+    /// `lazy_seeks` seeks, then the rest as `iter_all` reads it, past the
     /// last triple visited (the walk stops between two subjects' runs): a
     /// scan that runs on costs — and answers, over a damaged store — what
     /// `iter_all` does, plus those seeks.
