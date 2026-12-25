@@ -35,14 +35,16 @@
   - *In Stream mode* they pay for three fifths of it, so only a query whose own
     look-ups cost two fifths of the price or more reads the list, the second or
     third time it comes. That is where the on-disk store drew the line before,
-    too, so the Stream mode gains little here. Paying in full was built and
-    measured there, and is not taken: a look-up takes about a microsecond, so
-    that a list of millions of pairs was paid for only by the fourth to sixth
-    run of a query, and that run took up to 6 times as long as the ones before.
+    too, so the Stream mode gains nothing here in the kit. Paying in full was
+    built and measured there, and is not taken: a look-up takes about a
+    microsecond, so that a list of millions of pairs was paid for only by the
+    fourth to sixth run of a query, and that run took up to 6 times as long as
+    the ones before.
   - A write empties the sums together with the lists. A list that was gone (by a
-    write, or for another) before it had spared its readers twice its price
-    costs three times as much the next time, then nine times, so that a store
-    that is written to all the time soon buys none in vain.
+    write, or for another) before it had spared its readers, the one that read
+    it among them, twice its price costs three times as much the next time, then
+    nine times, so that a store that is written to all the time soon buys none
+    in vain.
 - Answers, and the order of rows without `ORDER BY`, are the same.
 - API: `TripleSource::note_lookups(pred, cost)`, new, with a default that does
   nothing: what a reader has spent on doing without the pair list of a
@@ -91,57 +93,79 @@ IMDb kit, some 28 million triples, all 38 queries in turn in one process, 12
 rounds (scratch harness), query result cache off as always in the kit (the
 product has it on, and then answers a text it has seen, with nothing written
 since, from there). CPU time of the query's thread in ms. Base: the commit this
-branch starts from, same compiler. The machine was shared and ran at two speeds:
-runs of the two sides in turn, and the least of the series' medians. The answers
-were the expected ones on all four layouts (`devcheck.py --all`).
+branch starts from, same compiler. The answers were the expected ones on all
+four layouts (`devcheck.py --all`), and the same rows in the same order as the
+base's in every series.
 
-RocksDB, rounds 4 to 12, two pairs of series:
+The machine was shared and changed its speed by a quarter to a third for minutes
+at a time. So the two sides ran in turn, and a figure is the median of rounds 4
+to 12 of *all* series of a side; no series was left out. Differences below some
+5 % say nothing. (The least of the series' medians, used at first, had Stream 5 %
+faster in one set of series and 12 % slower in the next, by which side had met
+the fast hours.)
+
+RocksDB, three series on each side:
 
 | query | base | branch | |
 |---|---|---|---|
-| q07 | 195 | 8.0 | 24x |
-| q18 | 104 | 9.6 | 11x |
-| q14 | 77 | 20 | 3.9x |
-| q08 | 55 | 3.6 | 15x |
-| q17 | 47 | 24 | 2.0x |
-| q06 | 13.8 | 2.1 | 6.5x |
-| all 38 | 512 | 82 | 6.2x |
+| q07 | 279 | 11.1 | 25x |
+| q18 | 105 | 12.6 | 8x |
+| q14 | 79 | 21 | 3.7x |
+| q08 | 59 | 4.9 | 12x |
+| q17 | 58 | 31 | 1.9x |
+| q06 | 18 | 2.7 | 6.7x |
+| all 38 | 621 | 103 | 6.1x |
 
 - What that costs first: the lists are read in rounds 1 to 3 (seven of them),
-  and round 2 takes 1.6 times as long as in the base; three rounds together
-  1.0 times. By itself, q07 takes as long as before the first time (350 ms),
-  2.3 times the 290 ms of the base the second time, and 12 ms from then on. q18 has
-  its lists after the second and third run, q08 after the second, q17 after the
-  fifth, eighth and ninth; such a run takes up to 3 times as long as one of the
-  base.
-- From round 4 on no list is read, and no query of 1 ms or more takes more than
-  1.1 times its time in the base, in any round of the series during which the
-  machine kept its speed. The same holds with room for two thirds of what the kit
-  wants (35 MiB in place of 64): q07 is as slow as in the base then, as its two
-  lists find no place, the others are as fast as in the table, and the sum is
-  half of the base's.
-- A write before each query: as in the base (all queries 599 → 601 ms a round,
-  the slowest single ones within 5 %).
+  and round 2 takes 1.5 times as long as in the base. By itself, q07 takes as
+  long as before the first time (350 ms), about twice the 290 ms of the base the
+  second time, and 11 ms from then on. q18 has its lists after the second and
+  third run, q08 after the second, q17 after the fifth, eighth and ninth; such a
+  run takes up to 3 times as long as one of the base.
+- From round 4 on no list is read, and no query of 0.1 ms or more takes more
+  than 1.09 times its time in the base. One below that does: a04 (the first of
+  all triples), 0.027 → 0.040 ms in every series. It is as fast as before by
+  itself, runs no more instructions and does not ask for lists; but the queries
+  before it no longer go through RocksDB, whose code and blocks it finds cold.
+- With room for two thirds of what the kit wants (35 MiB in place of 64) no list
+  is read from round 4 on either. q07 is about as slow as in the base then, as
+  its two lists find no place, the others are as fast as in the table, and the
+  sum is about half of the base's.
+- A write before each query: as in the base (a round 1.01 times).
 
-Stream, rounds 4 to 12, six series on each side: no gain in the kit (sum 197 →
-187 ms, single queries 0.87 to 1.04 times, with 64 MiB and with 27 MiB, which is
-two thirds of what its lists take). No list is read from round 4 on; in the base
-one still was now and then. Instructions of a warm run: q04, q05, q07, q08, q10,
-q14, q17 and q18 take 0.92 to 1.0 times those of the base. Look-ups that pay in
-full take about a third off the sum, once the lists are there (q07 from 47 to
-11 ms), but for the two late runs described above.
+Stream, ten series on each side: **no change**. The sum is 0.97 times the base's
+by the median and 1.04 times by the tenth percentile, 0.96 and 1.01 times with
+27 MiB, two thirds of what the lists take. No query of 1 ms or more is above 1.0
+times by the median or above 1.08 times by the tenth percentile, and no list is
+read from round 4 on. Instructions of a warm run: 0.92 to 1.01 times those of
+the base (q02, q04 to q10, q14, q16 to q18). Look-ups that pay in full take about
+a third off the sum, once the lists are there (q07 from about 50 to 12 ms), but
+for the two late runs described above.
 
-Synthetic data (2 million triples), a write after every 1, 2, 3, 4, 6, 12 and 24
-queries, 48 of them, mean CPU time: a query that pays for one list, on RocksDB,
-as in the base up to 4 (0.7 to 1.26 times, spread of the machine included), then
-0.92, 0.79 and 0.54 times; a count that pays for two, 0.96 to 1.01 times up to 4,
-then 0.44, 0.22 and 0.12 times. Stream: no list is bought, equal within the
-spread.
+Synthetic data (2 million triples), a write after every so many of 48 queries,
+mean CPU time, median of three runs. The table is coarse: runs of one side differ
+by up to 1.6 times.
 
-Memory (server after the whole kit, `VmRSS`): RocksDB 1,214 → 1,253 MiB, Stream
-141 → 135 MiB, the other layouts as before. The lists held are 51 MiB on either
-store. The most that can be new is 80 MiB for each open RocksDB database and
-32 MiB for each in Stream mode. An on-disk and a RocksDB database open in one
+| | 1 | 3 | 4 | 6 | 12 |
+|---|---|---|---|---|---|
+| RocksDB, labels of 8,000 of 400,000 entities | 0.94x | 1.32x | 0.83x | 0.70x | 0.55x |
+| RocksDB, labels of 4,000 of them | 1.07x | 0.99x | 1.18x | 0.91x | 0.73x |
+| RocksDB, a count over two predicates of 400,000 | 1.17x | 1.16x | 1.14x | 0.57x | 0.20x |
+| Stream, the first of these | 1.04x | 1.10x | 0.98x | 0.89x | 0.93x |
+
+Instructions do not depend on the speed of the machine. RocksDB, for a write
+after every 3, 4 and 12 queries: labels of 8,000 entities 1.03, 1.22 and 0.75
+times those of the base, of 4,000 0.99, 1.07 and 1.01 times; the count, with a
+write after each query, 1.00 times. So where a list is of use to two or three
+queries before it is gone, the branch gains no time worth the name and executes
+up to a fifth more.
+
+Memory (server after the whole kit, `VmRSS`): RocksDB 1,215 → 1,253 MiB, Stream
+141 → 135 MiB, Materialize as before. Memory has 2,543 → 2,556 MiB, and that much
+more already when the database is open, in both runs; it keeps none of these
+lists, and why this is so was not looked into. The lists held are 51 MiB on
+either store. The most that can be new is 80 MiB for each open RocksDB database
+and 32 MiB for each in Stream mode. An on-disk and a RocksDB database open in one
 process keep their lists apart, 51 MiB each, and neither reads one after the
 third round.
 
