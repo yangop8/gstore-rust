@@ -260,6 +260,13 @@ impl FilterEstimates {
         self.get(v).is_some_and(|f| f.eq.is_some())
     }
 
+    /// The fraction of the rows binding variable `v`, of which it has `ndv`
+    /// distinct values there, that its conjuncts are assumed to keep, if there
+    /// are any.
+    pub(crate) fn kept(&self, v: usize, ndv: f64) -> Option<f64> {
+        Some(self.get(v)?.selectivity(ndv))
+    }
+
     fn get(&self, v: usize) -> Option<VarFilter> {
         self.vars
             .binary_search_by_key(&v, |e| e.0)

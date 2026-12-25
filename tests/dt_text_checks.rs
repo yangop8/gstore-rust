@@ -458,9 +458,10 @@ fn a_list_of_constants_is_a_look_up() {
     }
 }
 
-/// A long list is sorted for a look-up only once as many values were compared
-/// with it as pay for that: a pattern may be matched many times, each time with
-/// a few of them (once for each named graph).
+/// A long list is sorted for a look-up only where there are as many values to
+/// compare with it as pay for that: a pattern may be matched many times, each
+/// time with a few of them (once for each named graph). They are at hand here,
+/// so the first is looked up already.
 #[test]
 fn a_long_list_is_not_sorted_for_few_values() {
     let mut dict = Dictionary::new();
@@ -477,10 +478,11 @@ fn a_long_list_is_not_sorted_for_few_values() {
     store.bulk_load(triples);
     let list = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     for (p, listed, checks) in [
-        ("few", 3, 52..=52),
-        ("few", 64, 28..=28),
-        ("few", 1000, 0..=0),
-        ("many", 1000, 1800..=1900),
+        ("few", 3, 60),
+        ("few", 64, 60),
+        ("few", 300, 0),
+        ("few", 1000, 0),
+        ("many", 1000, 2000),
     ] {
         for (not, rows) in [("", listed.min(60)), ("NOT ", 60 - listed.min(60))] {
             let list = list(listed);
@@ -491,7 +493,7 @@ fn a_long_list_is_not_sorted_for_few_values() {
                 panic!("a SELECT");
             };
             let checked = ev.stats().term_checks;
-            assert!(checks.contains(&checked), "{p}, {listed}: {checked}");
+            assert_eq!(checked, checks, "{p}, {listed}");
             if p == "few" {
                 assert_eq!(got.rows.len(), rows, "{p}, {not}{listed}");
             }

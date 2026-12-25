@@ -1147,19 +1147,25 @@ fn an_empty_operand_is_seen_before_sets_are_made() {
 
 /// Sets for a variable of the second pattern spare the lookups of the rows that
 /// the first scan's own conjunct keeps. Where its values were tested, that is
-/// known; where they are too many for that, the conjunct reads the value of
-/// every row, which a set spares, too.
+/// known; else it is estimated, but where they are many the conjunct reads the
+/// value of every row, which a set spares, too.
 #[test]
 fn sets_of_later_variables_are_priced_by_the_rows_left() {
     const FILMS: usize = 12_000;
-    let mut triples = Vec::new();
-    for f in 0..FILMS {
-        let film = iri(&format!("f{f}"));
-        triples.push((film.clone(), "year", int(1900 + f % 100)));
-        triples.push((film.clone(), "votes", int(f % 199)));
-        triples.push((film, "code", int(f / 2)));
-    }
-    let data = Data::new(triples);
+    let films = |n: usize| {
+        let mut triples = Vec::new();
+        for f in 0..n {
+            let film = iri(&format!("f{f}"));
+            triples.push((film.clone(), "year", int(1900 + f % 100)));
+            triples.push((film.clone(), "votes", int(f % 199)));
+            triples.push((film.clone(), "code", int(f / 2)));
+            if f % 2 == 0 {
+                triples.push((film, "score", int(f / 2 % 60)));
+            }
+        }
+        Data::new(triples)
+    };
+    let data = films(FILMS);
     let q = |years: &str| {
         format!(
             "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v \
@@ -1171,9 +1177,23 @@ fn sets_of_later_variables_are_priced_by_the_rows_left() {
         assert_eq!(on.value_sets, 1, "{on:?}");
         assert!((100 * 128..199 * 128).contains(&on.work), "{on:?}");
     });
+    // The years are too many beside the scan, but it reads each only once and
+    // hardly a row is looked up: nothing is worth testing.
+    compare(&films(FILMS / 4), &q("?y = 1912"), |_, on| {
+        assert_eq!(on.work, 0, "{on:?}");
+    });
     // Most of them: the votes are tested once each, not for each row.
     compare(&data, &q("?y > 1912"), |_, on| {
         assert!(on.work >= 299 * 128, "{on:?}");
+    });
+    // Two scores of 60 are left and two years of 100: the plan starts with the
+    // few films that have both, not with all that have the score, each of which
+    // is looked up.
+    let both =
+        "SELECT * WHERE { ?f :score ?v . ?f :year ?y FILTER(?v > 57 && ?y IN (1912, 1914)) }";
+    compare(&data, both, |off, on| {
+        assert!(on.work > 160 * 128, "{on:?}");
+        assert!(off.asked.calls >= 200 && on.asked.calls < 20, "{on:?}");
     });
     // Too many codes to test each, and few pass; one film in twenty is of the
     // years. Their set spares the tests of the codes of all others.
