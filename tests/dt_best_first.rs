@@ -204,8 +204,10 @@ fn random_triples(rng: &mut Rng, n: usize) -> Vec<T3> {
                 Term::plain_literal(format!("n{}", rng.below(9))),
             ));
         }
-        if rng.chance(30) {
-            out.push((x(), iri("type"), iri("T")));
+        for kind in ["type", "kind"] {
+            if rng.chance(30) {
+                out.push((x(), iri(kind), iri("T")));
+            }
         }
         if rng.chance(20) {
             let v = any_value(rng);
@@ -227,7 +229,12 @@ fn constant(rng: &mut Rng) -> String {
 fn value_test(rng: &mut Rng) -> String {
     let op = rng.pick(&["<", "<=", ">", ">=", "=", "!="]);
     let c = constant(rng);
-    match rng.below(10) {
+    match rng.below(12) {
+        10 => format!("{} {op} ?v + {}", rng.below(20), rng.below(9)),
+        11 => {
+            let of = rng.pick(&["STRLEN(?v)", "-?v", "ABS(?v)", "STR(?v)", "?v * 2"]);
+            format!("{c} {op} {of}")
+        }
         0..=4 => format!("?v {op} {c}"),
         5 => format!("{c} {op} ?v"),
         6 => format!("?v > {c} && ?v <= {}", constant(rng)),
@@ -249,6 +256,7 @@ fn random_query(rng: &mut Rng) -> String {
         ("?x :other ?v", 5),
         ("?w ?q ?x", 5),
         ("?x ?p ?o", 8),
+        ("?x ?q :T", 12),
         ("?l :val ?v", 5),
     ] {
         if rng.chance(percent) {
@@ -505,6 +513,35 @@ fn values_that_fail_a_test_cost_no_look_up() {
     assert_eq!((work.best_first_runs, work.best_first_subjects), (1, 0));
     let (work, _) = data.both(&page("?v < \"n\"", "?v"));
     assert_eq!((work.best_first_runs, work.best_first_subjects), (1, 0));
+}
+
+/// A constant is a bound for `?v` only where `?v` itself is compared with it, on
+/// whichever side it stands.
+#[test]
+fn a_constant_compared_with_an_expression_is_no_bound() {
+    let data = items(20_000);
+    let q = |test: &str, key: &str| {
+        format!("SELECT * WHERE {{ ?x :val ?v FILTER({test}) }} ORDER BY {key} LIMIT 3")
+    };
+    data.warm(&q("?v < 9000", "DESC(?v)"));
+    for (test, key, first) in [
+        ("9000 < ?v", "?v", 9001),
+        ("9000 < ?v + 1000", "?v", 8001),
+        ("9000 > ?v + 1000", "DESC(?v)", 7999),
+        ("9000 >= ?v * 2", "DESC(?v)", 4500),
+        ("-9000 <= -?v", "DESC(?v)", 9000),
+        ("3 = STRLEN(STR(?v))", "?v", 100),
+    ] {
+        let q = q(test, key);
+        let (work, _) = data.both(&q);
+        assert!(work.best_first_work > 0, "{q}");
+        let QueryResult::Select(rows) = data.run(&q, BestFirst::Always).0 else {
+            panic!("{q}");
+        };
+        let at = rows.vars.iter().position(|v| v == "v").unwrap();
+        let best = rows.rows[0][at].clone();
+        assert_eq!(best, Some(int(first).to_ntriples()), "{q}");
+    }
 }
 
 /// What an attempt may cost that finds nothing: an eighth of the first scan
@@ -765,6 +802,41 @@ fn ties_across_the_cut_are_those_of_the_full_sort() {
             }
         }
     }
+}
+
+/// `?x ?q :T` gives its solutions predicate by predicate. The first solutions of
+/// the best value are then not those of its first subjects.
+#[test]
+fn a_plan_that_starts_in_the_order_of_predicates_is_run_as_it_is() {
+    let mut t = vec![(iri("none"), iri("early"), iri("T"))];
+    for i in 0..10_000i64 {
+        // Every sixtieth item has the best value, every second one a kind.
+        let v = if i % 60 == 0 { 0 } else { i };
+        let kind = if i >= 9000 { "early" } else { "late" };
+        if i % 2 == 0 {
+            t.push((iri(&format!("x{i}")), iri(kind), iri("T")));
+        }
+        t.push((iri(&format!("x{i}")), iri("val"), int(v)));
+        t.push((iri(&format!("x{i}")), iri("name"), int(i)));
+    }
+    let data = Data::new(&t, &[]);
+    let q = |body: &str| format!("SELECT * WHERE {{ {body} }} ORDER BY ?v LIMIT 4");
+    data.warm(&q("?x :val ?v"));
+    for body in [
+        "?x ?q :T . ?x :val ?v",
+        "?x ?q :T . ?x :val ?v . ?x :name ?n",
+    ] {
+        let q = q(body);
+        let full = data.full(&q);
+        for mode in [BestFirst::Always, BestFirst::Within(100_000), BestFirst::Auto] {
+            let (rows, work) = data.run(&q, mode);
+            assert_eq!((rows, work.best_first_work), (full.clone(), 0), "{mode:?}: {q}");
+        }
+    }
+    // With one predicate the order is that of the subjects.
+    let q = q("?x :late :T . ?x :val ?v");
+    let (rows, work) = data.run(&q, BestFirst::Within(100_000));
+    assert_eq!((rows, work.best_first_runs), (data.full(&q), 1), "{work:?}");
 }
 
 // ---- cancellation ----------------------------------------------------------

@@ -27,8 +27,9 @@
 //! clause one BGP under FILTERs whose conjuncts are all pushed into it
 //! (`filter_push`), BINDs of other variables and `GRAPH <g>`: operators that
 //! hand on each solution, or drop it, at a small cost ([`Bound::seek`]). The
-//! BGP has `?x <p> ?v`, and its left-deep plan starts with a pattern whose
-//! subject is `?x`, so that the candidates of `?x` are all it reads.
+//! BGP has `?x <p> ?v`, and its left-deep plan starts with a pattern of the
+//! subject `?x` and a constant predicate, so that the candidates of `?x` are
+//! all it reads, and its solutions come in their order.
 //!
 //! # What it may cost
 //!
@@ -943,9 +944,12 @@ impl<'t, S: TripleSource> Attempt<'t, '_, S> {
             let Expr::Compare(op, a, b) = self.tests[i] else {
                 continue;
             };
-            let (op, value) = match term_test::term_slot(a, self.layout) {
-                Some(_) => (*op, b),
-                None => (flipped(*op), a),
+            // (`10 < ?v + 3` compares another value than `?v`.)
+            let is_key = |e| term_test::term_slot(e, self.layout) == Some(self.v.0);
+            let (op, value) = match (is_key(a), is_key(b)) {
+                (true, _) => (*op, b),
+                (_, true) => (flipped(*op), a),
+                _ => continue,
             };
             let value = ev.constant(value, self.layout);
             let Some(reach) = value.and_then(|value| Reach::of(op, &value)) else {
@@ -963,17 +967,71 @@ impl<'t, S: TripleSource> Attempt<'t, '_, S> {
 }
 
 /// The variable `?x` of a pattern `?x <p> ?v` of `plan`, `v` being the slot of
-/// `?v`, and `<p>` — when the plan is left-deep and starts with a pattern whose
-/// subject is `?x`.
+/// `?v`, and `<p>` — when the plan is left-deep and starts with a pattern of
+/// the subject `?x` and one predicate. (`?x ?q <C>` and `?x ?q ?o` come in the
+/// order of `?q`: the solutions of the first subjects are not the first ones.)
 fn start_of(plan: &BgpPlan, v: usize, layout: &VarLayout) -> Option<(usize, PredId)> {
     if plan.exec.tree.is_some() || !mixed_slots(&plan.plans, layout).is_empty() {
         return None;
     }
-    let x = plan.plans[*plan.exec.order.first()?].s.var()?;
+    let first = &plan.plans[*plan.exec.order.first()?];
+    let (Slot::Var(x), Slot::Const(_)) = (first.s, first.p) else {
+        return None;
+    };
     let binds = |p: &PatPlan| match (p.s, p.p, p.o) {
         (Slot::Var(s), Slot::Const(pred), Slot::Var(o)) => (s == x && o == v).then_some(pred),
         _ => None,
     };
     let pred = plan.plans.iter().find_map(binds)?;
     (x != v).then_some((x, pred))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::value_order::ValueOrders;
+
+    /// A read that fails while the values are listed makes no order, neither
+    /// for this query nor for the next ones; and the statement learns of it.
+    #[test]
+    fn an_order_of_values_that_were_not_all_read_is_not_kept() {
+        let mut dict = Dictionary::new();
+        let mut ids: Vec<u32> = ["b", "c", "a"]
+            .iter()
+            .map(|v| dict.intern_term(&Term::plain_literal(*v)))
+            .collect();
+        ids.sort_unstable();
+        let (store, orders) = (TripleStore::new(), ValueOrders::default());
+        let ev = Evaluator::new(&dict, &store);
+        let fails = Cell::new(true);
+        let kept = || {
+            KeptOrder::new(&orders, 0, 1, 1, || {
+                if fails.get() {
+                    note_read_error("no page 7");
+                    return ids[..2].to_vec();
+                }
+                ids.clone()
+            })
+        };
+        let scope = ReadScope::enter();
+        assert!(ev.order_for(&kept(), 3, 1000, 0, true).is_none());
+        assert_eq!(scope.take_error().as_deref(), Some("no page 7"));
+        assert!(kept().get().is_none());
+        fails.set(false);
+        let made = ev.order_for(&kept(), 3, 1000, 0, true).unwrap();
+        assert_eq!(made.ids().len(), 3);
+        assert!(kept().get().is_some() && !scope.has_error());
+        assert_eq!(ev.stats().value_orders_made, 1);
+    }
+
+    #[test]
+    fn places_are_spread_and_each_is_there_once() {
+        for n in 0..70 {
+            let places: Vec<usize> = spread(n).collect();
+            let mut each = places.clone();
+            each.sort_unstable();
+            assert_eq!(each, (0..n).collect::<Vec<_>>());
+        }
+        assert_eq!(spread(100).take(3).collect::<Vec<_>>(), [64, 32, 96]);
+    }
 }
