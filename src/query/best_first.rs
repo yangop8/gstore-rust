@@ -37,16 +37,17 @@
 //! attempt that fails is paid on top of the full evaluation. So there is none
 //! where the values it needs *at least* cost more than a [`SHARE`]th of the
 //! plan's first scan, which the full evaluation cannot do without; and one
-//! ends as soon as it has cost that much. (Where conjuncts on `?v` may spare
-//! the full evaluation a part of that scan, the share is one of what is left:
-//! [`Rest`].) Everything is counted before it is
-//! done: the values tested, the subjects of a run of ties (which are not
-//! begun when there are too many), the look-ups of the plan
-//! ([`Evaluator::overspent`]), the solutions that go to the heap. The first
-//! batch is a small one: when the other solutions cost more than is left, if
-//! they cost as much as the first ones, the attempt ends there. A failed
-//! attempt leaves nothing behind: the heap starts over, the candidate sets are
-//! put back, and the full evaluation runs as if there had been none.
+//! ends as soon as it has cost that much. Conjuncts on `?v` may spare the full
+//! evaluation most of that scan, where few values are to be tested and few
+//! subjects have one that passes: the share is one of that then ([`Rest`]).
+//!
+//! Everything is counted before it is done: the values tested, the subjects of
+//! a run of ties (which are not begun when there are too many), the look-ups
+//! of the plan ([`Evaluator::overspent`]), the solutions that go to the heap.
+//! The first batch is a small one: when the other solutions cost more than is
+//! left, if they cost as much as the first ones, the attempt ends there. A
+//! failed attempt leaves nothing behind: the heap starts over, the candidate
+//! sets are put back, and the full evaluation runs as if there had been none.
 //!
 //! What makes an attempt fail is a FILTER, or a join, that drops the solutions
 //! with the best values, which no statistic tells beforehand. The conjuncts on
