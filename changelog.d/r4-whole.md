@@ -11,14 +11,19 @@
   long as without the sets.
 - **Sets of values are weighed against the look-ups that would take place.** A
   FILTER on a variable that is bound by the second pattern saves a look-up only
-  for the rows that a FILTER on the first pattern's object lets through; the
-  optimizer's estimate of that share now counts. With one year of a hundred
-  selected, the other variable's values are no longer tested one by one for
-  nothing. A list that is walked for each value, for it has more than constants
-  (`?x IN (1, 2, 1/0)`) or a `!` before it, is priced by its length.
+  for the rows that a FILTER on the first pattern's object lets through. The
+  values of that object are tested first now, and the share that passes prices
+  the other's set; where there are too many to test, the share that an equality
+  is expected to keep does. A range is no such promise, and a conjunct that
+  reads another value for nearly each row costs what the look-up does: there a
+  set is worth what it was. With one year of a hundred selected, the other
+  variable's values are no longer tested one by one for nothing. A list that is
+  walked for each value, for it has more than constants (`?x IN (1, 2, 1/0)`) or
+  a `!` before it, is priced by its length.
 - **Long `IN` lists are compiled when they have been evaluated often enough**
   for it to pay: after about 4 x the square root of the list's length where the
-  values are found in it, after 32 evaluations where they are not. Before, the
+  values are found in it, after 32 evaluations where they are not — and before
+  the first where the solutions at hand have more values than that. Before, the
   constants were looked up in the dictionary at the eighth evaluation however
   many there were, and those of a text test's companion before it was known
   whether any text passes.
@@ -83,11 +88,12 @@ or instruction counts.
   the round (922de03) in one process: in memory, snapshot, Materialize, Stream,
   RocksDB and stores over shards. 170,000 queries on the merged code, 240,000
   while the changes above were made (35,000 of them in a build with debug
-  assertions and overflow checks) and 50,000 on their last state: no difference
-  in the rows or in their order.
+  assertions and overflow checks), and on their last state 21,000 against the
+  start of the round and 21,000 against the merged code: no difference in the
+  rows or in their order.
 - Reading and writing at once: three readers beside a writer, every answer
-  compared with the state the reader saw: 41,000 checks over five layouts and
-  no stale answer. (The same check finds hundreds when it is told to compare
+  compared with the state the reader saw: 82,000 checks over five layouts,
+  half of them on the last state, and no stale answer. (The same check finds hundreds when it is told to compare
   with the state before.)
 - The shapes repaired, start of the round / merged / now, in ms:
 
@@ -96,7 +102,8 @@ or instruction counts.
   | bushy plan, first operand empty, `CONTAINS` on another | Stream | 0.041 | 0.35 to 0.6 | 0.043 |
   | bushy plan, left part of the second operand empty | Stream | 0.026 | 0.11 | 0.026 |
   | `IN` with 40 to 900 constants, few solutions | all | 1 | 1.4x to 2x | 0.97x to 1.08x |
-  | one year of many, `NOT IN` of a rating | Materialize | 0.124 | 0.21 | 0.123 |
+  | one year of many, `NOT IN` of a rating | Materialize | 0.126 | 0.21 | 0.13 to 0.14 |
+  | one year of many, a range of the director's year of birth, 3,000 films | RocksDB | 1 | 1.5x | 0.85x |
   | `LIMIT 1`, a long list with an expression in it | Stream | 0.036 | 0.65 | 0.041 |
   | star count, one shared object | RocksDB | 1.66 | 2.8 | 1.06 |
   | star counts | RocksDB | 1 | 1.5x to 2.5x | 0.9x to 1.2x |
@@ -108,6 +115,15 @@ or instruction counts.
   `GRAPH ?g` with a `NOT IN` of a few hundred constants, Materialize and Stream:
   0.96, 1.6, 1.0 ms.
 
+- The price of a set and the time a long list is compiled at were settled last,
+  on a grid of 39 shapes (a year, a choice or a range of years with ranges and
+  lists of votes, ratings, titles and years of birth) with 3,000, 12,000 and
+  40,000 films, and on 25 `IN` lists of 20 to 1,000 constants, five layouts
+  each: none is slower than in the merged code by more than the noise (one in
+  ten), and against the start of the round they take 0.02 to 1.2 times as long.
+  Faster than merged: one year and `NOT IN` of a rating 0.2x to 0.9x (up to
+  12,000 films), a range of years and a high rating 0.35x to 0.9x (40,000
+  films), `IN` with 150 to 1,000 IRIs 0.67x to 0.87x (3,000 films).
 - A write to one of the query's predicates before every run, 35,000 runs on
   five layouts: 195 s at the start of the round, 129 s now; no query took 1.5
   times as long in the median.
@@ -122,8 +138,8 @@ or instruction counts.
   q09 on the snapshot (+2 % over the wave before) looks the bit of a candidate
   set up for each row, 10 us in all; a05 on Materialize (+2 %) allocates the
   cells of its plan, 2 us.
-- With the changes above (but for the last two, the lists behind a `!` and the
-  polls of a join) the kit takes as many instructions as before them, in 76
+- With the changes above (but for the lists behind a `!`, the polls of a join
+  and the last form of the price of sets and of the compiled lists) the kit takes as many instructions as before them, in 76
   pairs of query and layout: within 1.1 % of the merged code but for a01 and a02
   on Stream (-2 and -4 %), q05 on Stream and x01 on the snapshot (+3 and +2 %,
   buffers that are copied more often as they grow) and a01 on RocksDB, whose
@@ -140,6 +156,11 @@ round, all below about 2 ms:
   may cost a reader that will stop early up to 65,536 units of work before
   their use is known. A limit that no such query notices would not find the
   rare values the sets are for.
+- `LIMIT` or `ORDER BY … LIMIT` over a long `IN` list, not all of whose values
+  are found: no slower than at the start of the round (but for the next but one),
+  up to 1.7 times the time of the merged code with some 800 constants (0.7 -> 1.2
+  ms). These rows come one by one, so how many there will be is not known, and
+  the list is compiled after 32 of them in place of eight.
 - `ORDER BY` with a small `LIMIT` and few solutions (0.58 -> 0.71 ms): the
   bound of the full heap is checked a thousand times before it is given up.
 - Stream, `IN` with some 200 texts that are not all found (1.2 -> 1.6 ms):
