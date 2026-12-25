@@ -216,8 +216,10 @@ const MOST_VAIN: u32 = 2;
 /// other out all the time, and a query could buy a list in the place of one
 /// that it uses itself; or the store changes each time before a list has been
 /// of use that its readers have paid for. A list that was here, or was read, in
-/// vain costs three times as much the next time, and nine times if that was in
-/// vain, too: so in the long run such lists add a ninth to what is spent anyway.
+/// vain — for fewer than two others than the one that let it in, or for less than
+/// its readers had [paid](Held::has_paid_off) — costs three times as much the next
+/// time, and nine times if that was in vain, too: so in the long run such lists
+/// add a ninth to what is spent anyway.
 struct Shelf {
     budget: usize,
     bytes: usize,
@@ -401,10 +403,11 @@ impl Shelf {
     /// What is known of the list of `key`; wanted from now on, if nothing is.
     fn wanted_mut(&mut self, key: ListKey) -> &mut Wanted {
         if self.wanted.len() >= MOST_WANTED && !self.wanted.contains_key(&key) {
-            let oldest = self.wanted.iter().min_by_key(|(_, w)| w.since);
-            if let Some(oldest) = oldest.map(|(&key, _)| key) {
-                self.wanted.remove(&oldest);
-            }
+            // Half of them go at once: a long list may push out thousands of
+            // short ones, and each of those is wanted from then on.
+            let mut since: Vec<u64> = self.wanted.values().map(|w| w.since).collect();
+            let (_, &mut middle, _) = since.select_nth_unstable(MOST_WANTED / 2);
+            self.wanted.retain(|_, w| w.since > middle);
         }
         self.wanted.entry(key).or_insert(Wanted {
             paid: 0,
@@ -424,7 +427,8 @@ impl Shelf {
             let wanted = self.wanted_mut(key);
             (wanted.since, wanted.mark) = (old.asked, (old.asked, 0));
             wanted.place.1 = 0;
-            self.learn(key, old.uses < 2);
+            let is_bought = old.rent > 0;
+            self.learn(key, old.uses < 2 || (is_bought && !old.has_paid_off()));
         }
     }
 
@@ -1040,6 +1044,34 @@ mod tests {
         }
         assert_eq!(step(&lists, 1, 10_000, price / LEAST_PART), "read");
         assert_eq!(step(&lists, 1, 10_000, 1), "held");
+    }
+
+    /// A list that was bought by readers that would have spent little without it,
+    /// and has to go again before it has spared as many of them what it cost, is
+    /// not bought again as soon.
+    #[test]
+    fn a_list_that_has_not_paid_off_costs_more_the_next_time() {
+        const LEN: usize = 10_000;
+        let sixteenth = LEN as u64 * 20 / 16;
+        // How many readers of `pred` it takes until its list is read.
+        let steps = |lists: &KeptLists, pred| {
+            let mut steps = 1;
+            while step(lists, pred, LEN, sixteenth) != "read" {
+                steps += 1;
+            }
+            steps
+        };
+        for (uses, again) in [(5, 25), (20, 9)] {
+            let lists = lists();
+            lists.start_with(LEN * 8 + 1000);
+            assert_eq!(steps(&lists, 1), 9);
+            for _ in 0..uses {
+                assert_eq!(step(&lists, 1, LEN, sixteenth), "held");
+            }
+            // It goes for another one.
+            assert_eq!(steps(&lists, 2), 9);
+            assert_eq!(steps(&lists, 1), again, "{uses} uses");
+        }
     }
 
     /// A list that is paid for by readers who did without it has no better claim
