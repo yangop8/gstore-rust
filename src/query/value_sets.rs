@@ -1212,7 +1212,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
 }
 
 /// How many constants `e` holds where [`Evaluator::equal_ids`] looks them up.
-fn constants(e: &Expr) -> u64 {
+pub(super) fn constants(e: &Expr) -> u64 {
     match e {
         Expr::Const(_) => 1,
         Expr::Compare(_, a, b) | Expr::Or(a, b) => constants(a) + constants(b),

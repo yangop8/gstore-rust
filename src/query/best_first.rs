@@ -37,7 +37,9 @@
 //! attempt that fails is paid on top of the full evaluation. So there is none
 //! where the values it needs *at least* cost more than a [`SHARE`]th of the
 //! plan's first scan, which the full evaluation cannot do without; and one
-//! ends as soon as it has cost that much. Everything is counted before it is
+//! ends as soon as it has cost that much. (Where conjuncts on `?v` may spare
+//! the full evaluation a part of that scan, the share is one of what is left:
+//! [`Rest`].) Everything is counted before it is
 //! done: the values tested, the subjects of a run of ties (which are not
 //! begun when there are too many), the look-ups of the plan
 //! ([`Evaluator::overspent`]), the solutions that go to the heap. The first
@@ -62,7 +64,7 @@ use std::ops::Range;
 
 use super::key_bound::{Bound, StepBound};
 use super::topk::{BgpPlan, Flow, Sink};
-use super::value_sets::{Starts, DECODE, LEAST_START, ROW};
+use super::value_sets::{constants, Starts, DECODE, LEAST_START, ROW};
 use super::*;
 use crate::query::value::{datetime_instant, order_key_tuple, OrdF64, OrderKey};
 use crate::store::read_scope::{note_read_error, ReadScope};
@@ -84,6 +86,12 @@ const KNOWN: u64 = 16;
 const ORDERED: u64 = 2 * DECODE;
 /// The most subjects in the first batch: enough to see what a solution costs.
 const FIRST_BATCH: usize = 64;
+/// How many values an attempt may count the subjects of to learn what it may
+/// cost ([`Rest`]), whatever that is.
+const FIRST_COUNTS: u64 = 2;
+/// The most constants of a conjunct that are looked up to see whether it is an
+/// equality.
+const FEW_CONSTANTS: u64 = 8;
 /// An order that costs more than this many times what the query costs without
 /// it is not made during that query, whoever has paid for it.
 const MOST_PRICE: u64 = 4;
@@ -289,6 +297,28 @@ fn flipped(op: CompareOp) -> CompareOp {
     }
 }
 
+/// What the full evaluation costs at least when it does not have to read all of
+/// its first scan: conjuncts on `?v` may tell it the subjects beforehand. It
+/// tests every value then (`value_sets`), and looks up the subjects of those
+/// that pass. How many these are the values in reach tell, a few of them spread
+/// evenly over it, and more as an attempt needs to spend more.
+struct Rest<'o> {
+    /// What is known of that cost, and the cost of the whole scan.
+    least: u64,
+    scan: u64,
+    /// The values in reach that were not counted yet.
+    uncounted: Box<dyn Iterator<Item = u32> + 'o>,
+}
+
+/// The numbers below `n`, each once: the first of them are spread evenly, and
+/// so are the first two, the first four, ….
+fn spread(n: usize) -> impl Iterator<Item = usize> {
+    let halves = |step: &usize| (*step > 1).then_some(step / 2);
+    let steps = std::iter::successors(Some(n.next_power_of_two()), halves);
+    let places = steps.flat_map(move |step| (step..n).step_by(2 * step));
+    places.chain((n > 0).then_some(0))
+}
+
 /// Why an attempt ended without an answer.
 enum Failed {
     /// It has cost what it may.
@@ -317,8 +347,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Whether every conjunct `filter` pushes that mentions one variable
-    /// mentions that of `bound`, and there is one: an attempt needs no sets of
-    /// the values they admit.
+    /// mentions that of `bound`, there is one, and none is an equality that
+    /// leads to its values at once: an attempt needs no sets of the values they
+    /// admit, and may do better without.
     pub(super) fn seeks_tested_values(
         &self,
         filter: &BgpFilter<'_>,
@@ -329,7 +360,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return false;
         };
         let tests = filter.tests_of_one_variable(layout);
-        !tests.is_empty() && tests.iter().all(|(v, _)| *v == bound.var())
+        let is_equality = |test: &&Expr| match constants(test) {
+            0 => false,
+            n => n > FEW_CONSTANTS || self.equal_ids(test, layout).is_some(),
+        };
+        let [(v, tests)] = tests.as_slice() else {
+            return false;
+        };
+        *v == bound.var() && !tests.iter().any(is_equality)
     }
 
     /// Evaluate the BGP `plan` for the best values of the first `ORDER BY` key
@@ -372,14 +410,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let tests = tests.into_iter().find(|(w, _)| *w == v);
         let tests = tests.map_or_else(Vec::new, |(_, tests)| tests);
         let values = self.store.pred_distinct_obj(pred);
-        let need = self.least_need(plan, (x, pred), values, seek.k, tests.len(), kept.lookup());
-        if !at_any_cost && (full < LEAST_START || need > budget) {
+        let searches = tests.len() as u64 * probes(values) * DECODE;
+        let need = self.least_need(plan, (x, pred), values, seek.k, kept.lookup());
+        if !at_any_cost && (full < LEAST_START || need.saturating_add(searches) > budget) {
             return FULL;
         }
         // What the evaluation costs without an order: the first scan, and a look
         // at each value.
-        let looks = (full / ROW).min(values as u64).saturating_mul(DECODE);
-        let without = full.saturating_add(looks);
+        let looks = |full: u64| (full / ROW).min(values as u64).saturating_mul(DECODE);
+        let without = full.saturating_add(looks(full));
         let Some(order) = self.order_for(&kept, values, without, need, at_any_cost) else {
             return FULL;
         };
@@ -392,7 +431,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             layout,
             pred,
             lookup: kept.lookup(),
-            left: budget,
+            allowed: budget,
+            spent: 0,
+            need,
+            // (Without a schedule, the sets of the values that pass are still to
+            // be made.)
+            rest: (!at_any_cost && sched.is_none() && !tests.is_empty()).then(|| Rest {
+                least: 0,
+                scan: full,
+                uncounted: Box::new(std::iter::empty()),
+            }),
             tests,
             x: (x, plan.cands.remove(&x)),
             v: (v, plan.cands.remove(&v)),
@@ -402,7 +450,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             bound,
             seek,
             looked: 0,
-            begun: budget,
+            before: 0,
             found: 0,
         };
         let members = std::mem::take(&mut plan.members);
@@ -415,7 +463,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 None => plan.cands.remove(slot),
             };
         }
-        let spent = budget - attempt.left;
+        let spent = attempt.spent;
+        let full = attempt.rest.as_ref().map_or(full, |rest| rest.least);
         drop(attempt);
         drop(made);
 
@@ -435,7 +484,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         });
         match end {
             Ok(()) => {
-                kept.credit(without.saturating_sub(spent));
+                kept.credit(full.saturating_add(looks(full)).saturating_sub(spent));
                 ControlFlow::Break(GO)
             }
             Err(Failed::Stopped) => ControlFlow::Break(STOP),
@@ -443,15 +492,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// The least an attempt has to cost: `k` solutions, one of each subject,
-    /// with the candidates of `?x` spread evenly over the values.
+    /// The least an attempt has to cost once it is known where to begin: `k`
+    /// solutions, one of each subject, with the candidates of `?x` spread evenly
+    /// over the values.
     fn least_need(
         &self,
         plan: &BgpPlan,
         (x, pred): (usize, PredId),
         values: usize,
         k: usize,
-        tests: usize,
         lookup: u64,
     ) -> u64 {
         let card = (self.store.pred_card(pred) as u64).max(1);
@@ -463,11 +512,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let read = subjects.div_ceil(card.div_ceil(values)).min(values);
         let each = SUBJECT + candidates.map_or(0, |_| CANDIDATE);
         let steps = plan.exec.order.len() as u64;
-        let searches = tests as u64 * probes(values as usize);
         read.saturating_mul(2 * lookup)
             .saturating_add(subjects.saturating_mul(each))
             .saturating_add(k.saturating_mul(steps * lookup + DECODE))
-            .saturating_add(searches.saturating_mul(DECODE))
     }
 
     /// The order of the values of `kept`'s predicate: the one kept, or one made
@@ -520,9 +567,14 @@ struct Attempt<'t, 'a, S: TripleSource> {
     layout: &'t VarLayout,
     /// `<p>`.
     pred: PredId,
-    /// The cost of a look-up, and what may still be spent.
+    /// The cost of a look-up, what may be spent, and what was.
     lookup: u64,
-    left: u64,
+    allowed: u64,
+    spent: u64,
+    /// What it takes at least ([`Evaluator::least_need`]).
+    need: u64,
+    /// While more may be allowed, by what the values tell.
+    rest: Option<Rest<'t>>,
     /// The conjuncts on `?v` alone.
     tests: Vec<&'t Expr>,
     /// The slots of `?x` and `?v`, and the candidates the plan has for them.
@@ -535,20 +587,59 @@ struct Attempt<'t, 'a, S: TripleSource> {
     seek: &'t Seek,
     /// How many values and subjects were looked at, for the polls.
     looked: usize,
-    /// What was left when the first batch began, and how many solutions were
-    /// handed on to the heap since.
-    begun: u64,
+    /// What was spent before the first batch, and how many solutions were handed
+    /// on to the heap since.
+    before: u64,
     found: usize,
 }
 
 type Tried<T> = std::result::Result<T, Failed>;
 
-impl<S: TripleSource> Attempt<'_, '_, S> {
+/// Whether a value passes the conjuncts on `?v`, and what it cost to see that.
+type Passes<'p> = dyn FnMut(u32) -> (u64, bool) + 'p;
+
+impl<'t, S: TripleSource> Attempt<'t, '_, S> {
+    fn left(&self) -> u64 {
+        self.allowed.saturating_sub(self.spent)
+    }
+
     /// Spend `units`, if they are left.
     fn spend(&mut self, units: u64) -> Tried<()> {
-        let left = self.left.checked_sub(units);
-        self.left = left.unwrap_or(0);
-        left.map(|_| ()).ok_or(Failed::TooDear)
+        let enough = units <= self.left();
+        self.spent = self.spent.saturating_add(units.min(self.left()));
+        enough.then_some(()).ok_or(Failed::TooDear)
+    }
+
+    /// See that `units` are left to spend, or all there is to allow
+    /// ([`Rest`]).
+    fn allow(&mut self, units: u64, passes: &mut Passes<'_>) -> Tried<()> {
+        let subject = LOOKUP_COST + ROW;
+        while self.left() < units {
+            let Some(rest) = self.rest.as_mut().filter(|r| r.least < r.scan) else {
+                break;
+            };
+            let Some(id) = rest.uncounted.next() else {
+                break;
+            };
+            // (Counted for four times as much as is missing: more will be soon, and
+            // there may be no other value.)
+            let wanted = self.spent.saturating_add(units).saturating_mul(SHARE);
+            let missing = wanted.saturating_sub(rest.least).saturating_mul(4);
+            let most = missing.min(rest.scan - rest.least).div_ceil(subject);
+            self.poll()?;
+            let (cost, passes) = passes(id);
+            self.spend(cost)?;
+            if passes {
+                self.spend(2 * self.lookup)?;
+                let n = self.ev.store.count_s_by_po_within(self.pred, id, most);
+                let cost = n.unwrap_or(0).min(most).saturating_mul(subject);
+                if let Some(rest) = &mut self.rest {
+                    rest.least = rest.least.saturating_add(cost);
+                    self.allowed = self.allowed.max(rest.least / SHARE);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Look at one more value or subject.
@@ -562,15 +653,20 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
 
     /// Whether the solutions still missing cost more than is left, if they cost
     /// as much each as those there are.
-    fn is_hopeless(&self) -> bool {
-        let spent = (self.begun - self.left).checked_div(self.found as u64);
+    fn is_hopeless(&mut self, passes: &mut Passes<'_>) -> Tried<bool> {
+        let spent = self.spent - self.before;
+        let Some(each) = spent.checked_div(self.found as u64) else {
+            return Ok(false);
+        };
         let missing = self.seek.k.saturating_sub(self.found) as u64;
-        spent.is_some_and(|each| each.saturating_mul(missing) > self.left)
+        let units = each.saturating_mul(missing);
+        self.allow(units, passes)?;
+        Ok(units > self.left())
     }
 
     /// Run `plan` for one batch of values after the other, from the best end of
     /// `order`, until the heap is full or no value is left.
-    fn run(&mut self, plan: &mut BgpPlan, order: &ValueOrder, sink: &mut Sink<'_>) -> Tried<()> {
+    fn run(&mut self, plan: &mut BgpPlan, order: &'t ValueOrder, sink: &mut Sink<'_>) -> Tried<()> {
         let (ev, v) = (self.ev, self.v.0);
         let mut walk = Walk {
             order,
@@ -583,7 +679,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
         let passing = known.iter().find(|(w, _)| *w == v);
         let passing = passing.map(|(_, ids)| ids.as_slice());
         let tests = std::mem::take(&mut self.tests);
-        let many = usize::try_from(self.left / DECODE).unwrap_or(usize::MAX);
+        let many = usize::try_from(self.left() / DECODE).unwrap_or(usize::MAX);
         let test = ev.test_of_values(&tests, many.min(walk.left.len()), self.layout);
         let cost = match (passing, tests.as_slice(), &self.v.1) {
             (None, [_, ..], _) => DECODE,
@@ -598,6 +694,15 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             in_candidates(candidates, id)
                 && passing.map_or_else(|| test(&row), |ids| ids.binary_search(&id).is_ok())
         };
+        if let Some(rest) = &mut self.rest {
+            let reach = &order.ids()[walk.left.clone()];
+            let values = self.v.1.as_ref().map_or(order.ids().len(), |c| c.len());
+            rest.least = (values as u64).saturating_mul(DECODE).min(rest.scan);
+            rest.uncounted = Box::new(spread(reach.len()).map(|i| reach[i]));
+            // (What it took to come here is little in any case.)
+            let counts = FIRST_COUNTS * (cost + 2 * self.lookup);
+            self.allowed = (rest.least / SHARE).max(self.spent + counts);
+        }
         let end = self.batches(plan, &mut walk, &mut |id| (cost, passes(id)), sink);
         self.known = known;
         end
@@ -609,15 +714,22 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
         &mut self,
         plan: &mut BgpPlan,
         walk: &mut Walk<'_>,
-        passes: &mut dyn FnMut(u32) -> (u64, bool),
+        passes: &mut Passes<'_>,
         sink: &mut Sink<'_>,
     ) -> Tried<()> {
         // At least so many subjects are taken at a time; those taken so far.
         let mut target = self.seek.k.clamp(1, FIRST_BATCH);
         let mut taken = 0;
-        self.begun = self.left;
+        self.allow(self.need.saturating_mul(2), passes)?;
+        if self.left() < self.need && !walk.left.is_empty() {
+            return Err(Failed::TooDear);
+        }
+        self.before = self.spent;
         let mut waiting: Option<Tie> = None;
+        // (What it takes at least, for a batch; it often takes more.)
+        let each = self.need.div_ceil(self.seek.k.max(1) as u64);
         loop {
+            self.allow(each.saturating_mul(2 * target as u64), passes)?;
             let (mut values, mut subjects) = (Vec::new(), Vec::new());
             let (mut ties, mut dear) = (0, false);
             while subjects.len() < target {
@@ -667,7 +779,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             // (Where no value is left, the solutions are few, but all there are.)
             let last = waiting.is_none() && walk.left.is_empty();
             let before = self.found;
-            self.run_batch(plan, &subjects, first, last, sink)?;
+            self.run_batch(plan, &subjects, first, last, passes, sink)?;
             if self.bound.key().is_full() {
                 return Ok(());
             }
@@ -677,7 +789,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             if last {
                 return Ok(());
             }
-            if self.is_hopeless() {
+            if self.is_hopeless(passes)? {
                 return Err(Failed::TooDear);
             }
             // What the solutions still missing take, going by those there are, and
@@ -702,11 +814,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
 
     /// The next values that tie, of which one passes, and have no more triples
     /// than can be paid for; `None` when no value is left.
-    fn next_tie(
-        &mut self,
-        walk: &mut Walk<'_>,
-        passes: &mut dyn FnMut(u32) -> (u64, bool),
-    ) -> Tried<Option<Tie>> {
+    fn next_tie(&mut self, walk: &mut Walk<'_>, passes: &mut Passes<'_>) -> Tried<Option<Tie>> {
         while let Some(places) = walk.next_tie() {
             let (mut values, mut triples) = (Vec::new(), 0u64);
             for &id in &walk.order.ids()[places] {
@@ -717,7 +825,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
                     continue;
                 }
                 self.spend(2 * self.lookup)?;
-                let most = (self.left / self.per_subject()).saturating_sub(triples);
+                let most = (self.left() / self.per_subject()).saturating_sub(triples);
                 let n = self.ev.store.count_s_by_po_within(self.pred, id, most);
                 triples += n.filter(|n| *n <= most).ok_or(Failed::TooDear)?;
                 values.push(id);
@@ -763,6 +871,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
         subjects: &[u32],
         first: Option<usize>,
         last: bool,
+        passes: &mut Passes<'_>,
         sink: &mut Sink<'_>,
     ) -> Tried<()> {
         let (ev, key) = (self.ev, self.bound.key());
@@ -776,7 +885,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
             plan.cands.insert(self.x.0, Arc::new(piece.to_vec()));
             // (They belong to the sets.)
             plan.members = Default::default();
-            ev.meter.left.set(self.left);
+            ev.meter.left.set(self.left());
             ev.meter.lookup.set(self.lookup);
             let start = Binding::unbound(self.layout.len());
             let step = Some(self.step);
@@ -793,7 +902,7 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
                 }
                 GO
             });
-            self.left = ev.meter.left.replace(u64::MAX);
+            self.spent = self.allowed - ev.meter.left.replace(u64::MAX);
             if ev.cancelled() {
                 return Err(Failed::Stopped);
             }
@@ -801,10 +910,9 @@ impl<S: TripleSource> Attempt<'_, '_, S> {
                 return Ok(());
             }
             if flow.is_break() {
-                self.left = 0;
                 return Err(Failed::TooDear);
             }
-            if !last && !rest.is_empty() && self.is_hopeless() {
+            if !last && !rest.is_empty() && self.is_hopeless(passes)? {
                 return Err(Failed::TooDear);
             }
         }

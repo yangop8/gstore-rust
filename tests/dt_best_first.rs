@@ -342,8 +342,9 @@ fn the_rows_are_those_of_the_full_evaluation() {
 // ---- when there is an attempt, and what it costs -------------------------
 
 /// `n` items, each with a `:val` of its own (0 to `n`, in no order), a `:few`
-/// of two values, a `:name` that has the value in it, a link to an item with
-/// an opposite value and, one in a hundred, the type `:Rare`.
+/// of two values, a `:level` of a hundred, a `:name` that has the value in it, a
+/// link to an item with an opposite value and, one in a hundred, the type
+/// `:Rare`.
 fn items(n: i64) -> Data {
     let mut t = Vec::new();
     // (A permutation, `n` being no multiple of 7919.)
@@ -356,6 +357,7 @@ fn items(n: i64) -> Data {
     for i in 0..n {
         t.push((item(i), iri("val"), int(val(i))));
         t.push((item(i), iri("few"), int(i % 2)));
+        t.push((item(i), iri("level"), int(i % 100)));
         t.push((
             item(i),
             iri("name"),
@@ -575,6 +577,61 @@ fn an_attempt_that_fails_costs_little_and_leaves_nothing_behind() {
             ..work
         };
         assert_eq!(rest, all, "{q}: the full evaluation is the same");
+    }
+}
+
+/// Conjuncts on the key lead the full evaluation to a part of the subjects,
+/// where few values are to be tested for that: an attempt may cost an eighth of
+/// what is left then, not of all.
+#[test]
+fn an_attempt_costs_little_beside_a_small_part_of_the_subjects() {
+    let data = items(20_000);
+    let q = |test: &str, order: &str| {
+        format!(
+            "SELECT * WHERE {{ ?x :level ?v ; :val ?w FILTER({test}) }} ORDER BY {order} LIMIT 10"
+        )
+    };
+    data.warm(&q("?v < 95", "DESC(?v)"));
+    // The attempt has to look at all subjects in reach, and finds nothing.
+    for (levels, test, order) in [
+        (1, "?v > 98 && ?v + ?w < 0", "DESC(?v)"),
+        (2, "?v > 97 && ?v + ?w < 0", "DESC(?v)"),
+        (2, "?v < 2 && ?v + ?w < 0", "?v"),
+        (5, "10 < ?v && ?v < 16 && ?v + ?w < 0", "?v"),
+        (20, "?v > 79 && ?v + ?w < 0", "DESC(?v)"),
+        // (Ten of the few are not much less work than all.)
+        (1, "?v = 7", "?v"),
+    ] {
+        let q = q(test, order);
+        let (work, _) = data.both(&q);
+        // (All levels are tested, and each is one of 200 subjects.)
+        let least = 100 * 128 + levels * 200 * 72;
+        assert_eq!(work.best_first_runs, 0, "{q}: {work:?}");
+        assert!(work.best_first_work > 0, "{q}");
+        assert!(work.best_first_work <= least / 8 + 2000, "{q}: {work:?}");
+    }
+    // Where the subjects in reach are enough, the first of them will do.
+    for (test, order) in [
+        ("?v < 95", "DESC(?v)"),
+        ("?v < 95", "?v"),
+        ("?v > 90", "?v"),
+        ("20 < ?v && ?v < 40", "DESC(?v)"),
+        ("?v < 50 && ?v + ?w > 3000", "DESC(?v)"),
+    ] {
+        let q = q(test, order);
+        let (work, _) = data.both(&q);
+        assert_eq!(work.best_first_runs, 1, "{q}: {work:?}");
+        assert!(work.best_first_subjects <= 220, "{q}: {work:?}");
+    }
+    // An equality that names the value needs no other.
+    data.warm("SELECT * WHERE { ?x :name ?v } ORDER BY ?v LIMIT 10");
+    for test in [
+        "?v = \"n77\"",
+        "?v IN (\"n77\", \"n78\")",
+        "SAMETERM(?v, \"n5\")",
+    ] {
+        let q = format!("SELECT * WHERE {{ ?x :name ?v FILTER({test}) }} ORDER BY ?v LIMIT 10");
+        assert_eq!(data.both(&q).0.best_first_work, 0, "{q}");
     }
 }
 
