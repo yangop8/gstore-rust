@@ -1170,6 +1170,7 @@ unloaded.
 | Dictionary strings and ids | Stream mode, per database | 80 MiB | `[storage] dict_cache_mb` | use of other terms; freeing a term |
 | RocksDB blocks | RocksDB, one cache for the process | 256 MiB | `[storage] rocksdb_block_cache_mb` | use of other blocks |
 | Lists of 2,048 entries or more: a predicate's pairs, subjects, objects | Stream mode and RocksDB, per database | 64 MiB | none | any write |
+| One such list in the making | Stream mode, per database | 64 MiB, for as long as it takes | none | any write |
 | Sets of entities with certain predicates | Stream mode, per database; Materialize mode, per copy of the indexes | 16 MiB; 32 MiB | none | any write |
 | Distinct objects of a predicate that has few for its triples | snapshot layout and Materialize mode, per copy of the indexes | 16 MiB | none | a write that gives the predicate a new object or takes one away |
 | Sizes of a predicate's groups | every layout | 8 MiB | none | a write to the predicate; Stream mode and RocksDB: any write |
@@ -1188,7 +1189,10 @@ together at most
   write has touched since;
 * **104 MiB** in Stream mode and on RocksDB (which has room for 16 MiB of
   entity sets, though no query makes them there today), for each loaded
-  database.
+  database. In Stream mode up to **64 MiB more** while the queries make a
+  long list; it takes up to twice the room of the finished one. A server
+  whose queries fill the lists of a large database has needed 40 to 60 MiB
+  more than before for that and the lists that came to stay.
 
 Before this version it was 32 MiB in Stream mode and nothing elsewhere. The
 bounds do not depend on the size of the database, but a small one never
@@ -1215,7 +1219,15 @@ after `load`, and in Stream mode and on RocksDB after every write, what is
 kept has to be made again, mostly by the second or third query that could use
 it; that one takes longer, up to five times where it puts values in order
 and up to three times where it reads a long list on RocksDB. A single slow
-run between fast ones is that, not a fault. The query result cache is
+run between fast ones is that, not a fault. In Stream mode queries share the
+work on a long list instead: one at a time is in the making, and until it is
+there every query that looks something up for want of a list, this one or
+another, makes a piece of it. Queries that do little else take 1.1 to 1.3
+times as long meanwhile (1.5 at worst); with the benchmark kit's 38 queries
+taking turns that took 17 rounds for the lists that matter and 26 for the
+last. A server that is asked each query a few times in a row and then the
+next one gains nothing from it, and with a write every 60 queries or more
+often no such list was begun. The query result cache is
 separate and does more for identical texts: it answers them in 0.1 to 0.2 ms
 from the second run on, until the next write. To have a server warm before
 its users arrive, send it the queries that matter two or three times with
@@ -1457,10 +1469,11 @@ Behaviour an upgraded server or script may notice (the
   tools](#command-line-tools).
 * **More memory for queries, and other first runs.** A loaded database
   keeps lists, group sizes and value orders between queries, up to 40 MiB
-  with the snapshot layout, 72 MiB in Materialize mode and 104 MiB in Stream
-  mode and on RocksDB, without a setting; the first runs after a start or a
-  write may take longer than the ones after them: see [Memory a database
-  keeps for its queries](#memory-a-database-keeps-for-its-queries). Large
+  with the snapshot layout, 72 MiB in Materialize mode, 104 MiB on RocksDB
+  and 168 MiB in Stream mode, without a setting; the first runs after a
+  start or a write may take longer than the ones after them: see [Memory a
+  database keeps for its
+  queries](#memory-a-database-keeps-for-its-queries). Large
   databases open with more than one thread: see [Opening a large
   database](#opening-a-large-database).
 * **The packaged systemd unit** creates files that are not
