@@ -519,7 +519,7 @@ What the packages of the round listed as not done and what is still so in the fi
 
 ### L.3 FILTERs and value sets
 
-- **The sets are priced alike for all stores.** In memory a look-up is cheaper than reckoned, so the gain is smaller near the limits. On RocksDB counting and reading members costs a seek each: with a small store (3,000 films, generated) nine of 84 shapes with a year or a range of years and a condition on another variable took 1.15 to 2.2 times as long as before the round (0.50 → 1.07 ms the most).
+- **The sets are priced alike for all stores.** In memory a look-up is cheaper than reckoned, so the gain is smaller near the limits. On RocksDB counting and reading members costs a seek each: with a small store (3,000 entities, generated) nine of 84 shapes with a year or a range of years and a condition on another variable took 1.15 to 2.2 times as long as before the round (0.50 → 1.07 ms the most).
 - **An `EXISTS` with an equality, asked for each outer row**, uses value sets only until the query's budget for early readers is spent (a few hundred probes).
 - **`LIMIT n` whose first rows are answers** (0.04 → 0.085 ms): sets may cost an early reader up to 65,536 units before their use is known. A limit no such query notices would not find the rare values they are for.
 - **`LIMIT` or `ASK` with an `IN` list of some 40 members or more, one of them an expression, that no row passes** is as slow as before the round, though a state in between was 2 to 22 times as fast: testing all values costs more than sets may for a reader that stops early. Likewise two conditions of which one is met by no value (up to 0.1 ms, 0.5 on RocksDB), and `LIMIT` over a long `IN` list of which some values are missing (up to 1.7 times that state).
