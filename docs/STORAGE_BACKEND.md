@@ -125,8 +125,9 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 | 方法 | 用途 |
 |---|---|
 | `count_s_by_po_within`、`count_o_by_sp_within`、`objs_by_p_within` | 有界读取:超过上限就回答 `None`,不把长列表读完 |
-| `with_so_by_p`、`with_so_by_p_for_lookups`、`with_pairs_at_hand` | 借出一个谓词的对列表而不复制;第二个用在以列表代替查找的读者;第三个只在列表已在内存时借出,不读任何东西,也不影响保留什么 |
-| `pair_list_cost`、`lookup_cost`、`exists_cost`、`scan_per_lookup`、`distinct_stat_probes` | 代价:单位是内存里复制一个列表项,一次查找是 64 |
+| `with_so_by_p`、`with_so_by_p_for_lookups`、`with_pairs_at_hand` | 借出一个谓词的对列表而不复制;第二个用在以列表代替查找的读者;第三个只在列表已在内存时借出,不读任何东西,只问一声不影响保留什么(借出则算用过一次) |
+| `pair_list_cost`、`lookup_cost`、`exists_cost` | 代价,单位是在内存里复制一个列表项:取得一个谓词的列表(已在内存时为 0)、查找一个主语的宾语(默认 64,RocksDB 240)、测试一个不存在的三元组(默认与查找相同,RocksDB 72) |
+| `scan_per_lookup`、`distinct_stat_probes` | 一次查找的时间里整谓词扫描能给出多少个三元组(默认 64,RocksDB 16);回答一个去重统计要看多少个键(由 store 维护时为 0) |
 | `note_lookups` | 不用列表的读者报告它花了多少([谁付列表的钱](#列表与集合的缓存stream-与-rocksdb)) |
 | `subject_runs`、`by_object` | 按主语给出"主语 → 对数",按宾语顺序走一个谓词 |
 | `object_counts`、`group_counts`、`value_order`、`listed_entities` | 查询之间保留的组大小、值的顺序、按谓词位列出的实体集合 |
@@ -170,7 +171,7 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 - `conf.ini` `[storage]`:`disk_query_mode=memory|stream`(默认 `memory`)、`disk_cache_mb`(16)、`dict_cache_mb`(80,五分之四给 id → 串,五分之一给串 → id;后者再按三比一分给找到的键与记作不存在的键)、`vstree_on_open`(off)、`default_layout`(见[批量构建](#批量构建));
 - 环境变量:`GSTORE_DISK_QUERY_MODE=stream|memory`、`GSTORE_DISK_CACHE_MB`、`GSTORE_VSTREE_ON_OPEN`。
 
-**Stream 模式常驻内存的东西**:命名图(D11)、O(P) 的谓词统计镜像、页缓存(`disk_cache_mb`,默认 16 MiB)、字典缓存(`dict_cache_mb`)、`DiskTriples` 的长列表缓存(64 MiB)与实体集合(16 MiB,[下节](#列表与集合的缓存stream-与-rocksdb))、组的大小(8 MiB)、值的顺序(16 MiB)、每个读线程一个 SPO 前向游标。后四项的上限**按打开的数据库计**,没有配置键,合计至多 104 MiB;它们只对 committed store 有效,按 epoch 失效,任何写入清空。其余一律按需经页缓存读取。各布局的总表见 `docs/DEPLOY.md` 的 "Memory a database keeps for its queries"。
+**Stream 模式常驻内存的东西**:命名图(D11)、O(P) 的谓词统计镜像、页缓存(`disk_cache_mb`,默认 16 MiB)、字典缓存(`dict_cache_mb`)、`DiskTriples` 的长列表缓存(64 MiB)与实体集合(16 MiB,[下节](#列表与集合的缓存stream-与-rocksdb))、组的大小(8 MiB)、值的顺序(16 MiB)、每个读线程一个 SPO 前向游标。列表、集合、组的大小与值的顺序这四项的上限**按打开的数据库计**,没有配置键,合计至多 104 MiB;它们只对 committed store 有效,按 epoch 失效,任何写入清空。其余一律按需经页缓存读取。各布局的总表见 `docs/DEPLOY.md` 的 "Memory a database keeps for its queries"。
 
 **惰性全扫描**:`DiskStore::try_for_each_triple` 按 `(p, s, o)` 顺序逐趟访问每个三元组,直到访问者停下:一次 POS seek 读一个谓词,或者统计表明合计至多 2048 个三元组的一串小谓词(这么大或更大的谓词单独读),每个谓词的范围排序为 `(s, o)`。流式的全扫描因此最多持有一个谓词(或一串小谓词)的对,而不是每个三元组的拷贝;代价是跑到底时比 `try_iter_all`(扫描一次 SPO 再分桶)慢一些(第一轮测得最多约 1.6×)。`DiskTriples` 在列表缓存持有一趟的第一个谓词时就地访问它;它的其它惰性扫描读长列表时仍像列表方法一样填充列表缓存,只有全扫描(`for_each_triple`)不碰它。
 
@@ -182,8 +183,8 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 
 - **留什么**:2048 项以上的列表(谓词的对、主语、宾语,某个 `(p, o)` 的主语,某个宾语的 `(p, s)`),上限 64 MiB;由它们求交得到的实体集合(`listed_entities`,out-of-core VS-tree 的种子)另有 16 MiB。实体集合只在 Stream 上出现:RocksDB 没有 out-of-core VS-tree。两者留下的空余还可以多放一个列表。
 - **去留按使用**:放得下就都留;放不下时,新列表只能顶替自它自己上次被要求以来没有人用过的列表,所以一轮放不下的查询不会轮流把彼此的列表赶走。
-- **谁付列表的钱**:能不用列表的读者(连接步骤、星形计数、提前停止的扫描)知道列表的价格,自己的查找更便宜时就查找,并用 `note_lookups` 报告花了多少(按两倍计),价格随之降低。RocksDB 上可以降到零;Stream 上查找只抵五分之三,剩下的五分之二要由一条查询自己的查找值得才会买。读者至少要自己花到价格的 1/32 才会去读列表,一毫秒的查询不会因为别人花过的而读一秒。
-- **失效**:每个列表属于一个 epoch,被写入超过的列表从不借出,新 epoch 的第一次读取清空列表、集合与累计。Stream 的 epoch 只随数据变化推进。RocksDB 用迭代器池的 generation:每次变更之后推进(事务内的写入、回滚、失败的写入也算),显式的 `flush()`(checkpoint、`gcompact`、备份、关闭)和 SST ingest 也算,单纯同步 WAL 不算。
+- **谁付列表的钱**:能不用列表的读者(连接步骤、星形计数、value sets、候选扫描)知道列表的价格,自己的查找更便宜时就查找,并用 `note_lookups` 报告花了多少(按两倍计),价格随之降低。RocksDB 上可以全部抵掉;Stream 上查找只抵五分之三,剩下的五分之二要由一条查询自己的查找值得才会买。提前停止的扫描不经 `note_lookups`,由 store 自己记账,在两种布局上都全额抵。无论抵了多少,store 报出的价格不低于原价的 1/32:一毫秒的查询不会因为别人花过的而读一秒。
+- **失效**:每个列表属于一个 epoch,被写入超过的列表从不借出,新 epoch 的第一次读取清空列表、集合与累计。Stream 的 epoch 只随数据变化推进。RocksDB 用迭代器池的 generation:每次变更之后推进(事务内的写入、回滚、失败的写入也算),显式的 `flush()`(`Database::checkpoint`、`gcompact`、关闭)和 SST ingest 也算,单纯同步 WAL 与备份(RocksDB 自己的 checkpoint)不算。
 - **白买**:还没有回本就被写入清掉或被顶替的列表,下次的价格是三倍,再下次九倍;这个记录不随写入清空。
 - 计数器:`kept_list_counts()`(`DiskTriples` 与 `RocksStore`)、`EvalStats::list_rent`。
 
