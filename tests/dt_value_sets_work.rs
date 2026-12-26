@@ -1093,11 +1093,19 @@ fn an_empty_operand_is_seen_before_sets_are_made() {
             let person = iri(&format!("p{}", (f * 7 + k * 31) % PERSONS));
             triples.push((film.clone(), "actor", person));
         }
-        triples.push((iri(&format!("p{}", f % PERSONS)), "wrote", film.clone()));
+        if matches!(f % 14, 4 | 5 | 11) {
+            triples.push((iri(&format!("p{}", f % PERSONS)), "wrote", film.clone()));
+        }
         if f % 2 == 1 {
             triples.push((film.clone(), "part", iri(&format!("t{}", f % 14))));
         }
-        triples.push((film, "label", lit(&format!("A{}", f % 500))));
+    }
+    for c in 0..4 * FILMS {
+        let series = iri(&format!("g{}", c % 500));
+        if c < 500 {
+            triples.push((series.clone(), "label", lit(&format!("A{c}"))));
+        }
+        triples.push((iri(&format!("c{c}")), "of", series));
     }
     for p in 0..PERSONS {
         let person = iri(&format!("p{p}"));
@@ -1130,13 +1138,19 @@ fn an_empty_operand_is_seen_before_sets_are_made() {
     compare(&data, &q(1903), |off, on| {
         assert!(!on.rows.is_empty() && on.work > 0, "{on:?}");
         assert_eq!(on.probes, 1, "{on:?}");
-        assert!(on.scanned <= off.scanned + off.scanned / 4, "{on:?}");
+        assert!(on.scanned <= off.scanned + off.scanned / 10, "{on:?}");
     });
+    // A left operand of one pattern is not asked: the plan reads it first.
+    let before = bushy();
+    let q = "SELECT * WHERE { ?f :actor ?p . ?p :name ?n . ?w :wrote ?f . ?w :born ?y . \
+             ?f :part :t5 FILTER(CONTAINS(?n, \"1\")) }";
+    compare(&data, q, |_, on| assert_eq!(on.probes, 0, "{on:?}"));
+    assert!(bushy() > before, "a bushy plan");
     // The first operand has a solution, and the second one is a join whose left
     // operand has none.
     let before = bushy();
     let q = "SELECT * WHERE { ?w :wrote ?f . ?w :born 1903 . ?f :part :t5 . ?w :alias ?n . \
-             ?g :label ?n . ?g :actor ?p FILTER(CONTAINS(?n, \"z\")) }";
+             ?g :label ?n . ?c :of ?g FILTER(CONTAINS(?n, \"z\")) }";
     compare(&data, q, |off, on| {
         assert!(on.rows.is_empty());
         assert_eq!((on.probes, on.work), (2, 0), "{on:?}");

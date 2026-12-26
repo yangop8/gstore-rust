@@ -189,8 +189,9 @@ const DENSE: usize = 4;
 /// About how many strings that cache holds at least (64 MiB as a default).
 const CACHED_STRINGS: usize = 1 << 18;
 /// Left operands in a bushy plan are asked for their first solution as long as
-/// their scans together cost at most one in so many of what all of the plan do.
-const OPERANDS_PART: u64 = 4;
+/// their scans together cost at most one in so many of what all of the plan do:
+/// one that has a solution is run twice, with the joins in it.
+const OPERANDS_PART: u64 = 10;
 /// "No limit" ([`ValueSets::Always`]), with room for sums.
 const NO_LIMIT: u64 = u64::MAX / 16;
 /// The most FILTERs remembered as not worth another try; past them nothing
@@ -353,8 +354,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// solution that passes the conjuncts pushed (`sched`), as a left operand in
     /// it has none. In the order the plan runs them, each one whose own scans
     /// cost no more than what is `left` to spend is asked for its first
-    /// solution, or else the left operands in it are. A join runs its right
-    /// operand after its left one has a solution, and as a whole.
+    /// solution, or else the left operands in it are. (Not one of a single
+    /// pattern: the scan of that is what the join does first.) A join runs its
+    /// right operand after its left one has a solution, and as a whole.
     fn has_empty_operand(
         &self,
         tree: &JoinTree,
@@ -370,7 +372,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut leaves = Vec::new();
         filter_push::tree_leaf_list(first, &mut leaves);
         let scans = starts.cost_of(|s| leaves.contains(&s.at), Of::Start, &plan.cands);
-        let empty = if let Some(rest) = left.checked_sub(scans) {
+        let empty = if leaves.len() == 1 {
+            false
+        } else if let Some(rest) = left.checked_sub(scans) {
             *left = rest;
             self.bump(|s| s.operand_probes += 1);
             let _first = self.wanting(Some(1));
