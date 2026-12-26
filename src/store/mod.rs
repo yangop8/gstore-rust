@@ -29,6 +29,7 @@ mod backend;
 pub(crate) mod group_counts;
 pub(crate) mod list_account;
 pub(crate) mod list_cache;
+pub(crate) mod list_making;
 pub mod overlay;
 pub mod read_scope;
 pub(crate) mod value_order;

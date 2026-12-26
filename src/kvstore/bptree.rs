@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use crate::error::{GStoreError, Result};
 
-use super::pager::{Page, PageId, Pager, PAGE_SIZE};
+use super::pager::{Page, PageId, Pager, Passing, PAGE_SIZE};
 
 /// Deepest descent a read accepts before declaring the tree corrupt (a cycle
 /// of child pointers would otherwise loop forever). A 4 KiB-page tree of
@@ -1356,6 +1356,102 @@ impl BTree {
         })
     }
 
+    /// Hand the keys from `from` (which is not before those that start with
+    /// `prefix`) on that start with `prefix` to `f`, for a
+    /// reader of many of them, of a tree of 12-byte keys without values: the
+    /// pages are read past the cache ([`Pager::read_passing`]). It ends with the
+    /// leaf in which the `most`th key was handed out. Whether there may be more.
+    ///
+    /// `f` gets the entries of a leaf together, as they lie in the page: a key
+    /// between the two bytes of its length and two of its value's. All of them
+    /// were looked at before, and an odd one is an error. Read-only.
+    pub(crate) fn pass_keys(
+        &self,
+        pager: &Pager,
+        from: &[u8],
+        prefix: &[u8],
+        most: usize,
+        mut f: impl FnMut(&[[u8; 16]]),
+    ) -> Result<bool> {
+        const K: usize = 12;
+        const STRIDE: usize = 2 + K + 2;
+        let upper = prefix_upper(prefix);
+        let mut pass = Passing::default();
+        let mut next = self.root(pager);
+        if next == 0 {
+            return Ok(false);
+        }
+        let mut depth = 0;
+        while let Some(child) = pager.read_passing(next, &mut pass, |page| {
+            let view = self.view(page)?;
+            if view.is_leaf() {
+                return Ok(None);
+            }
+            view.child_for(from).map(Some)
+        })? {
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                return Err(corrupt("tree deeper than the depth limit (a cycle?)"));
+            }
+            next = child;
+        }
+        let (mut seen, mut hops) = (0, 0u64);
+        loop {
+            let (n, link) = pager.read_passing(next, &mut pass, |page| {
+                let view = self.view(page)?;
+                if !view.is_leaf() {
+                    return Err(corrupt("leaf chain reaches an internal node"));
+                }
+                let start = match hops {
+                    0 => view.lower_bound(from)?,
+                    _ => Pos {
+                        idx: 0,
+                        off: NODE_HEADER,
+                    },
+                };
+                let to = match &upper {
+                    Some(u) if view.last_key_below(u)? == Some(true) => view.len(),
+                    Some(u) => view.lower_bound(u)?.idx,
+                    None => view.len(),
+                };
+                let n = to.saturating_sub(start.idx);
+                match view.layout {
+                    Layout::Uniform {
+                        klen: K, vlen: 0, ..
+                    } => {
+                        let run = &page[start.off..start.off + n * STRIDE];
+                        let (entries, _) = run.as_chunks::<STRIDE>();
+                        let odd = entries.iter().fold(0, |odd, e| {
+                            let klen = u16::from_le_bytes([e[0], e[1]]);
+                            let vlen = u16::from_le_bytes([e[STRIDE - 2], e[STRIDE - 1]]);
+                            odd | (klen ^ K as u16) | vlen
+                        });
+                        if odd != 0 {
+                            return Err(odd_entry());
+                        }
+                        f(entries);
+                    }
+                    _ if n == 0 => {}
+                    _ => return Err(odd_entry()),
+                }
+                let ends = to < view.len() || view.link() == 0;
+                Ok((n, (!ends).then_some(view.link())))
+            })?;
+            seen += n;
+            let Some(link) = link else {
+                return Ok(false);
+            };
+            if seen >= most {
+                return Ok(true);
+            }
+            hops += 1;
+            if hops > u64::from(pager.page_count()) {
+                return Err(corrupt("cyclic leaf chain"));
+            }
+            next = link;
+        }
+    }
+
     /// Visit the entries whose key starts with `prefix` as runs of keys that
     /// share their first `LEN` bytes, in key order: `f(key, n)` for `n`
     /// entries that follow each other, `key` the first of them. A run comes
@@ -2412,6 +2508,125 @@ mod tests {
         }
         assert_eq!(walked, all);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Passes over a prefix, each from the key behind the last one of the pass
+    /// before, hand out the keys of a plain scan, in runs that end with a leaf,
+    /// whatever is in the cache; and from any key on. Entries of another size,
+    /// a damaged page and a chain of leaves that does not end are errors.
+    #[test]
+    fn passes_give_the_keys_of_a_scan() {
+        let path = tmp("pass_keys");
+        let mut pg = Pager::open(&path, 32).unwrap();
+        let mut rng = Rng(5);
+        let t = BTree::with_fixed_shape(0, 12, 0);
+        let pass = |pg: &Pager, from: &[u8], prefix: &[u8], most| {
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            let more = t.pass_keys(pg, from, prefix, most, |entries| {
+                got.extend(entries.iter().map(|e| e[2..14].to_vec()));
+            });
+            more.map(|more| (got, more))
+        };
+        assert_eq!(pass(&pg, &[], &[], 9).unwrap(), (vec![], false));
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for a in 0..5u32 {
+            // (None of 1, and a few of 3.)
+            for _ in 0..[4000, 0, 9000, 3, 700][a as usize] {
+                keys.push(
+                    [
+                        be32(a),
+                        be32(rng.below(300) as u32),
+                        be32(rng.next() as u32),
+                    ]
+                    .concat(),
+                );
+            }
+        }
+        for k in &keys {
+            t.insert(&mut pg, k, &[]).unwrap();
+        }
+        // Whole leaves empty out, and some more keys here and there.
+        keys.sort();
+        for (i, k) in keys.iter().enumerate() {
+            if (6000..8000).contains(&i) || i % 7 == 0 {
+                assert!(t.delete(&mut pg, k).unwrap());
+            }
+        }
+        for on_disk in [false, true] {
+            if on_disk {
+                pg.flush().unwrap();
+                pg = Pager::open(&path, 32).unwrap();
+            }
+            for prefix in [
+                vec![],
+                be32(1).to_vec(),
+                be32(2).to_vec(),
+                be32(3).to_vec(),
+                be32(4).to_vec(),
+                be32(9).to_vec(),
+            ] {
+                let all = t.scan_prefix(&pg, &prefix).unwrap();
+                let want: Vec<Vec<u8>> = all.into_iter().map(|(k, _)| k).collect();
+                for most in [1, 100, 1000, usize::MAX] {
+                    let (mut got, mut from) = (Vec::new(), prefix.clone());
+                    loop {
+                        let (keys, more) = pass(&pg, &from, &prefix, most).unwrap();
+                        assert!(!more || keys.len() >= most && keys.len() - most < 256);
+                        got.extend(keys);
+                        if !more {
+                            break;
+                        }
+                        from = got.last().unwrap().clone();
+                        from.push(0);
+                    }
+                    assert!(got == want, "{prefix:?}, {most} at a time");
+                }
+                for _ in 0..20 {
+                    if !be32(2).starts_with(&prefix) {
+                        break;
+                    }
+                    let from = [be32(2), be32(rng.below(310) as u32), be32(0)].concat();
+                    let (got, _) = pass(&pg, &from, &prefix, usize::MAX).unwrap();
+                    let at = want.partition_point(|k| *k < from);
+                    assert!(got == want[at..], "{prefix:?} from {from:?}");
+                }
+            }
+        }
+        // Damage to a leaf: an entry in its middle, its kind, its link.
+        let mut leaf = t.root(&pg);
+        while let Some(child) = {
+            let page = pg.read_page(leaf).unwrap();
+            let view = t.view(&page).unwrap();
+            (!view.is_leaf()).then(|| view.child_for(&be32(2)).unwrap())
+        } {
+            leaf = child;
+        }
+        let sound = pg.read_page(leaf).unwrap();
+        let whole = |pg: &Pager| pass(pg, &[], &[], usize::MAX).map(|(keys, _)| keys.len());
+        let n = whole(&pg).unwrap();
+        for (at, byte) in [(7 + 16 * 5, 11), (7 + 16 * 5 + 14, 1), (0, 0)] {
+            let mut page = sound;
+            page[at] = byte;
+            pg.write_page(leaf, &page).unwrap();
+            assert!(whole(&pg).is_err(), "byte {at}");
+        }
+        let mut page = sound;
+        page[1..5].copy_from_slice(&leaf.to_le_bytes());
+        pg.write_page(leaf, &page).unwrap();
+        assert!(whole(&pg).unwrap_err().to_string().contains("cyclic"));
+        pg.write_page(leaf, &sound).unwrap();
+        assert_eq!(whole(&pg).unwrap(), n);
+        // Keys of another length, and values.
+        for (len, value) in [(11, &[][..]), (12, &[1])] {
+            let other = BTree::new(1);
+            pg.set_root(1, 0);
+            other.insert(&mut pg, &vec![1; len], value).unwrap();
+            let read = other.pass_keys(&pg, &[], &[], 9, |_| ());
+            assert!(read.is_err(), "{len}, {value:?}");
+        }
+        drop(pg);
+        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(path.with_extension("kv.wal"));
     }
 
     /// The pieces of `scan_runs_with`, added up, are the runs of the keys a
