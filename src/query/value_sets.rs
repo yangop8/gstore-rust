@@ -913,7 +913,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// it has, if they are few enough to look up. `None` when no such set is
     /// known.
     fn tested_values(&mut self, v: usize, tests: &[&Expr]) -> Made<Option<Vec<u32>>> {
-        let Some(ids) = self.values_to_test(v, test_cost(tests)) else {
+        let Some(ids) = self.values_to_test(v, tests) else {
             // (Candidates of a substring index, or of other patterns. Those of a
             // later variable are weighed against the rows left, or against one
             // pass over all pairs, before their neighbours are read.)
@@ -933,6 +933,19 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         Ok(Some(ids))
     }
 
+    /// What testing one of all values of the variable of slot `v` on `tests`,
+    /// conjuncts of it, costs: a list that has no compiled form is walked for
+    /// each. (It is walked no less often without a set where the reader takes all
+    /// rows and the first scan binds the variable: every value is one of some
+    /// row's, and its verdict is remembered there.)
+    fn test_cost(&self, v: usize, tests: &[&Expr]) -> u64 {
+        if self.wanted.is_none() && self.distance[v] == 0 {
+            return DECODE;
+        }
+        let walked = |test: &&Expr| if compiles(test) { 0 } else { listed(test) };
+        DECODE + COMPARED * tests.iter().map(walked).sum::<u64>()
+    }
+
     /// What a reader that may stop early is likely to pay without sets where
     /// one row in `all / passing` passes; no limit for one that reads all.
     fn early_reads(&self, all: u64, passing: u64) -> u64 {
@@ -948,7 +961,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let ids = if untested.is_empty() {
             ids
         } else {
-            self.charge(v, (ids.len() as u64).saturating_mul(test_cost(untested)));
+            let cost = self.test_cost(v, untested);
+            self.charge(v, (ids.len() as u64).saturating_mul(cost));
             self.ev.values_passing(ids, v, untested, self.layout)?
         };
         if ids.is_empty() {
@@ -958,13 +972,20 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         Ok(ids)
     }
 
-    /// Every value of the variable of slot `v`, if testing them all, at `each`,
-    /// is cheap: its candidates, or the objects of a predicate it is an object
-    /// of.
-    fn values_to_test(&mut self, v: usize, each: u64) -> Option<Vec<u32>> {
+    /// Every value of the variable of slot `v`, if testing them all on `tests`,
+    /// its conjuncts, is cheap: its candidates, or the objects of a predicate it
+    /// is an object of. (Walking a list for each is not cheap, but must fit into
+    /// what is left to spend.)
+    fn values_to_test(&mut self, v: usize, tests: &[&Expr]) -> Option<Vec<u32>> {
         let store = self.ev.store;
         let worth = self.step(v, v, 4);
-        let affordable = usize::try_from(worth / each).unwrap_or(usize::MAX);
+        let left = if self.always {
+            NO_LIMIT
+        } else {
+            self.left(self.kind(v))
+        };
+        let affordable = (worth / DECODE).min(left / self.test_cost(v, tests));
+        let affordable = usize::try_from(affordable).unwrap_or(usize::MAX);
         let candidates = self.cands.get(&v).map(|c| c.len());
         // (The statistic is not asked for: a store over shards would gather
         // the list for it, and list nothing.)
@@ -1416,12 +1437,6 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         }
         Ok(found)
     }
-}
-
-/// What testing a value of a variable on `tests`, conjuncts of it, costs.
-fn test_cost(tests: &[&Expr]) -> u64 {
-    let compared = |test: &&Expr| if compiles(test) { 0 } else { listed(test) };
-    DECODE + COMPARED * tests.iter().map(compared).sum::<u64>()
 }
 
 /// Whether a conjunct with lists in it has a compiled form (see

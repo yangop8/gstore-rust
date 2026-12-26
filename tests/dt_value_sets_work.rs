@@ -1364,30 +1364,62 @@ fn a_later_variable_leaves_the_first_scan_its_budget() {
     });
 }
 
-/// A list that has more than constants, or that a `!` stands before, is walked
-/// for each value: a long one is not worth that for all values where a short
-/// one is.
+/// A list that has more than constants is walked for each value. A long one is
+/// not worth that for all values where the reader may stop before most of them
+/// come, or where few rows ask for a variable bound later. A reader of all rows
+/// has it walked for each value of the first scan in any case.
 #[test]
 fn values_are_priced_with_the_list_they_are_compared_with() {
-    let mut triples = Vec::new();
-    for f in 0..24_000usize {
+    const FILMS: usize = 24_000;
+    let data = Data::new((0..FILMS).flat_map(|f| {
         let film = iri(&format!("f{f}"));
-        triples.push((film.clone(), "year", int(1900 + f % 100)));
-        triples.push((film, "votes", int(f % 199)));
+        [
+            (film.clone(), "year", int(1900 + f % 100)),
+            (film.clone(), "votes", int(f % 199)),
+            (film, "flag", int(f % 2)),
+        ]
+    }));
+    // (There are 29 such votes: some members are walked in vain.)
+    let list = |n: usize| {
+        let list: Vec<String> = (0..n).map(|i| (i * 7).to_string()).collect();
+        format!("?v IN ({}, 1/0)", list.join(", "))
+    };
+    let all = |n: usize| format!("SELECT * WHERE {{ ?f :votes ?v FILTER({}) }}", list(n));
+    let auto = |q: &str, streaming| go(&data, q, ValueSets::Auto, streaming, Like::Plain);
+    for n in [2, 60, 400] {
+        // (The streaming executor is told of a limit, however high.)
+        let on = auto(&all(n), false);
+        assert!(on.work >= 199 * 128, "every value is tested: {on:?}");
+        assert_eq!(
+            on.rows,
+            go(&data, &all(n), ValueSets::Off, false, Like::Plain).rows
+        );
     }
-    let data = Data::new(triples);
-    for test in ["?v IN (@, 1/0)", "!(?v NOT IN (@))"] {
-        let q = |n: usize| {
-            let list: Vec<String> = (0..n).map(|i| (i * 7).to_string()).collect();
-            let test = test.replace('@', &list.join(", "));
-            format!("SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v FILTER({test}) }}")
-        };
-        compare(&data, &q(2), |_, on| {
-            assert!(on.work >= 199 * 128, "every value is tested: {on:?}");
-        });
-        // (There are 29 such votes: some members are walked in vain.)
-        compare(&data, &q(60), |_, on| {
-            assert!(on.work < 199 * 128, "{on:?}");
+    for (n, tested) in [(2, true), (60, false)] {
+        let on = auto(&format!("{} LIMIT 3", all(n)), true);
+        assert_eq!(on.rows.len(), 3);
+        assert_eq!(on.work >= 199 * 128, tested, "{n}: {on:?}");
+    }
+    let late = |n: usize| {
+        format!(
+            "SELECT * WHERE {{ ?f :flag ?g . ?f :votes ?v FILTER(?g > 0 && {}) }}",
+            list(n)
+        )
+    };
+    for (n, tested) in [(2, true), (400, false)] {
+        compare(&data, &late(n), |_, on| {
+            assert_eq!(on.work >= 199 * 128, tested, "{n}: {on:?}");
         });
     }
+    // `IN` behind a `!` is `NOT IN`, and has a compiled form if its list is one of
+    // constants.
+    let q = |test: &str| format!("SELECT * WHERE {{ ?f :votes ?v FILTER({test}) }}");
+    let constants: Vec<String> = (0..60).map(|i| (i * 7).to_string()).collect();
+    let constants = constants.join(", ");
+    let not_in = auto(&q(&format!("?v NOT IN ({constants})")), true);
+    compare(&data, &q(&format!("!(?v IN ({constants}))")), |_, on| {
+        assert_eq!(on.rows, not_in.rows);
+        assert_eq!((on.work, on.checks), (not_in.work, not_in.checks));
+        assert!(on.checks >= 199, "{on:?}");
+    });
 }
