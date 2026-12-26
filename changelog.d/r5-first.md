@@ -17,8 +17,7 @@
     where that takes no more memory than the numbers did;
   - its objects, and how often each occurs, are taken from all entries of a page
     together, without a branch for each;
-  - the list is **lent** to the query, not copied, and two long lists that have
-    to be intersected meet by the bits of one of them.
+  - the list is **lent** to the query where the store keeps it, not copied.
 
   Most of this shows on a database whose signature index is in use, as it is
   after a build: only then do queries make sets of entities from whole
@@ -28,16 +27,16 @@
 - **A page that is not in the page cache is read into the buffer of the page it
   puts out**, unless somebody still reads that one. A miss of a full cache takes
   0.8 µs instead of 1.1, and the server asks the system for less memory.
-- The server needs less memory for its first queries: 117 MiB at most instead of
-  145 after every query of the benchmark kit was asked six times in a row, 183
+- The server needs less memory for its first queries: 116 MiB at most instead of
+  144 after every query of the benchmark kit was asked six times in a row, 183
   instead of 248 when they are asked in turn.
 - Queries that stop early or ask for one subject read the same pages as before.
   Later runs, which find the lists in memory, take the same time.
 - Answers, plans and the order of rows without `ORDER BY` are the same.
-- API: `TripleSource::with_ids_by_p(pred, side, f)`, new, with a default: lends
-  the list of `subs_by_p` or `objs_by_p`, as `with_so_by_p` lends the pairs. A
-  store that wraps another one should forward it. `IdListVisitor`, new: the type
-  of `f`.
+- API: `TripleSource::ids_by_p(pred, side)`, new, with a default: the list of
+  `subs_by_p` or `objs_by_p`, not copied if the store keeps it. A store that
+  wraps another one should forward it. `LentIds`, new: what it returns, a slice of
+  ids that is the caller's own or the store's.
 - Tests: `a_small_page_cache_changes_no_answer` (`tests/kept_lists.rs`): two
   stores of the same data, whose predicates are long for one page cache and short
   for the other, give the same rows in the same order between writes and in
@@ -53,8 +52,8 @@ none
 ## Docs notes
 
 - `docs/STORAGE_BACKEND.md`, table of the provided whole-predicate reads: a row
-  for `with_ids_by_p`: 借出一个谓词的主语或宾语列表而不复制(默认实现经 `subs_by_p` / `objs_by_p`);包装别的 store
-  的实现应当转发。
+  for `ids_by_p`: 一个谓词的主语或宾语列表(`LentIds`),store 保留着它时不复制(默认实现经 `subs_by_p` /
+  `objs_by_p`);包装别的 store 的实现应当转发。
 - `docs/STORAGE_BACKEND.md` / `docs/DESIGN.md`, the B+ tree and the pager:
   whole-predicate reads (`so_by_p`, `subs_by_p`, `objs_by_p`, `object_counts`)
   of more than an eighth of the page cache go past it, up to 16 pages in one
@@ -69,30 +68,34 @@ none
 ## Measured numbers
 
 One machine with 4 virtual CPUs, shared with other builds; the binaries take
-turns, the medians of three runs each. Stream mode, the database of the IMDb
-kit, the server's result cache off. None of the gains needs the same text or the
-same predicates to have been asked before: they are first runs.
+turns, medians. Stream mode, the database of the IMDb kit, the server's result
+cache off. None of the gains needs the same text or the same predicates to have
+been asked before: they are first runs.
 
 All queries of the kit in a row, six times each, on one server (the first run of
-a query finds what the queries before it left), ms:
+a query finds what the queries before it left), ms, five runs:
 
 | | before | after |
 |---|---|---|
-| first runs, all 38 | 1049 (least of three: 854) | 594 (530) |
-| q17 | 312 | 97 |
-| q18 | 248 | 217 |
-| q06 | 160 | 48 |
-| q11 | 61 | 31 |
-| q14 | 55 | 47 |
-| q07 | 53 | 41 |
-| q08 | 37 | 28 |
-| x06 | 22 | 12 |
-| q13 | 11 | 5 |
-| later runs, all 38 | 166 | 161 |
-| most memory of the server, MiB | 144–148 | 117 |
+| first runs, all 38 | 1065 (least of five: 800) | 542 (473) |
+| q17 | 312 | 94 |
+| q18 | 227 | 184 |
+| q06 | 147 | 46 |
+| q14 | 71 | 44 |
+| q11 | 63 | 28 |
+| q07 | 62 | 39 |
+| q08 | 49 | 29 |
+| x06 | 32 | 12 |
+| q13 | 12 | 5 |
+| most memory of the server, MiB | 144–148 | 113–116 |
+
+Later runs, which find the lists in memory, are the same work; their times
+differ by the noise of the machine only.
 
 A server of its own for each query, nothing in its memory; CPU time in ms, calls
-that read a file, page faults, and the memory it grew by in MiB:
+that read a file, page faults, and the memory it grew by in MiB (three runs; of
+the state of the branch before its last change, which made no difference to first
+runs in Stream mode):
 
 | | CPU | reads | faults | memory |
 |---|---|---|---|---|
@@ -114,9 +117,8 @@ the last within the noise).
 The queries in turn, twelve rounds, three times: the settled rounds are the same
 within the noise (165–178 ms, before 173–229).
 
-Snapshot layout, instructions of q02, q06, q08, q14, q17, x02, a02: within 0.2 %, but
-for q17 with 1.3 % more: bits instead of a merge, whose branches were guessed
-wrong.
+Materialize mode, instructions of the first and second runs of q06, q08, q14, q17
+and x02: within 0.1 %, but for the second of x02 (0.9 % fewer); q02 within 1 %.
 
 Synthetic data (400,000 subjects), the store written to since its build, so that its
 signature index is not used: grouping a predicate by its object 3.5 → 2.5 ms the
@@ -132,9 +134,7 @@ Synthetic worst shapes (400,000 subjects):
 - a predicate of between an eighth of the page cache and all of it, grouped by its
   object again and again **with a write before each query**, which drops what the
   store keeps: 1.96 ms instead of 1.83, as its 1,000 pages are read from the file
-  each time. The first time it takes 2.4 instead of 3.2;
-- two lists of 0.8 and 0.65 million ids that run in step: 1.9 ms to intersect
-  instead of 1.0 to 1.4; independent of each other: 1.9 instead of 6.7 to 7.9.
+  each time. The first time it takes 2.4 instead of 3.2.
 
 ## Requests/Not yet
 
@@ -144,5 +144,8 @@ Synthetic worst shapes (400,000 subjects):
 - Not done, as a simulation over the page reads of the kit's queries gave less
   than 3 % of a first run: reading neighbouring pages of the SPO tree and of the
   dictionary ahead into the page cache.
-- In-memory stores copy the list in `with_ids_by_p` (they have no such list to
-  lend).
+- Tried and taken out again: intersecting two long lists through the bits of one
+  of them. It is up to four times as fast as a merge where the lists have nothing
+  to do with each other, but the subjects of real predicates run in step, and
+  there a merge guesses right: first runs in Materialize mode took up to 18 % more
+  instructions (q08) and none in Stream mode got faster.

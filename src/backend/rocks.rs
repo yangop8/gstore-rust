@@ -288,9 +288,9 @@ use crate::store::list_cache::{KeptListCounts, KeptLists, ListKey, Listed};
 use crate::store::read_scope::note_read_error;
 use crate::store::value_order::ValueOrders;
 use crate::store::{
-    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdListVisitor, IdVisitor,
-    KeptOrder, MutableStore, ObjectCounts, ObjectRun, PairListVisitor, PairVisitor, SubjectRuns,
-    TripleSource, TripleVisitor,
+    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, LentIds,
+    MutableStore, ObjectCounts, ObjectRun, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
+    TripleVisitor,
 };
 
 pub(crate) const CF_SPO: &str = "spo";
@@ -2918,8 +2918,8 @@ impl TripleSource for RocksStore {
 
     /// The list of [`subs_by_p`](TripleSource::subs_by_p) or
     /// [`objs_by_p`](TripleSource::objs_by_p), lent where it is kept.
-    fn with_ids_by_p(&self, pred: PredId, side: GroupSide, f: &mut IdListVisitor<'_>) {
-        f(self.listed_ids(pred, side).as_slice())
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        self.listed_ids(pred, side).into()
     }
 
     /// A list that is kept.

@@ -123,9 +123,9 @@ fn check_same<A: TripleSource, B: TripleSource>(got: &A, want: &B, ctx: &str) {
             (GroupSide::Subject, want.subs_by_p(p)),
             (GroupSide::Object, want.objs_by_p(p)),
         ] {
-            let mut lent = Vec::new();
-            got.with_ids_by_p(p, side, &mut |list| lent.push(list.to_vec()));
-            assert_eq!(lent, [ids], "{ctx}: with_ids_by_p({p}, {side:?})");
+            let lent = got.ids_by_p(p, side);
+            assert_eq!(lent[..], ids, "{ctx}: ids_by_p({p}, {side:?})");
+            assert_eq!(lent.into_vec(), ids);
         }
         assert_eq!(got.pred_card(p), want.pred_card(p), "{ctx}: pred_card({p})");
         assert_eq!(

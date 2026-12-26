@@ -21,9 +21,8 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::signature::Signature;
 use crate::store::{
-    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdListVisitor, IdVisitor,
-    KeptOrder, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
-    TripleVisitor,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, LentIds,
+    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
 };
 
 use super::candidates::ConstEdge;
@@ -246,8 +245,8 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.inner.with_so_by_p_for_lookups(pred, f)
     }
-    fn with_ids_by_p(&self, pred: PredId, side: GroupSide, f: &mut IdListVisitor<'_>) {
-        self.inner.with_ids_by_p(pred, side, f)
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        self.inner.ids_by_p(pred, side)
     }
     fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
         self.inner.with_pairs_at_hand(pred, f)

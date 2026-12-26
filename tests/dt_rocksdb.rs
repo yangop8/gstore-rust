@@ -642,11 +642,8 @@ fn so_by_p_orders_long_and_short_runs_alike() {
         );
         assert_eq!(TripleSource::objs_by_p(&rocks, p), mem.objs_by_p(p));
         // The same, lent.
-        let mut lent = Vec::new();
-        for side in [GroupSide::Subject, GroupSide::Object] {
-            rocks.with_ids_by_p(p, side, &mut |list| lent.push(list.to_vec()));
-        }
-        assert_eq!(lent, [mem.subs_by_p(p), mem.objs_by_p(p)]);
+        assert_eq!(rocks.ids_by_p(p, GroupSide::Subject)[..], mem.subs_by_p(p));
+        assert_eq!(rocks.ids_by_p(p, GroupSide::Object)[..], mem.objs_by_p(p));
     }
     assert_eq!(
         TripleSource::iter_all(&rocks),
