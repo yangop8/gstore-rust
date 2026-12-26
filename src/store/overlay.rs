@@ -34,7 +34,10 @@
 //! * the distinct counts (`distinct_subjects`, `pred_distinct_subj`,
 //!   `num_predicates`, `distinct_p_of_*`, …) probe only the keys the overlay
 //!   touches; the global and per-predicate ones are memoized until the
-//!   overlay next changes;
+//!   overlay next changes (`distinct_stat_probes` says how many probes one
+//!   still takes);
+//! * `object_counts` answers only for a predicate no change concerns, from
+//!   the base;
 //! * `iter_all` merges in `(p, s, o)` order;
 //! * the lazy scans (`for_each_*`) visit the same merges, reading the base
 //!   through its own lazy scan as far as the visitor goes;
@@ -47,12 +50,17 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 
-use super::{read_scope, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
+use super::{
+    read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
+    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
+    TripleVisitor,
+};
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
 /// `(s, p, o)` order, without duplicates.
@@ -74,17 +82,6 @@ impl OverlayChanges {
     pub fn len(&self) -> usize {
         self.removed.len() + self.added.len()
     }
-}
-
-/// A memoized difference between a view statistic and the base's, valid until
-/// the overlay next changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum DeltaKey {
-    DistinctSubjects,
-    DistinctObjects,
-    NumPredicates,
-    PredDistinctSubj(PredId),
-    PredDistinctObj(PredId),
 }
 
 /// log2 of the bits of a [`KeyFilter`] (8 KiB).
@@ -142,8 +139,9 @@ pub struct Overlay {
     subjects: KeyFilter,
     objects: KeyFilter,
     predicates: KeyFilter,
-    /// Memoized statistic deltas (cleared by every change).
-    deltas: Mutex<HashMap<DeltaKey, i64>>,
+    /// Memoized differences between a view statistic and the base's (cleared
+    /// by every change).
+    deltas: Mutex<HashMap<DistinctStat, i64>>,
 }
 
 impl Clone for Overlay {
@@ -215,6 +213,41 @@ impl Overlay {
     #[inline]
     pub fn may_touch_predicate(&self, p: PredId) -> bool {
         self.predicates.may_contain(p)
+    }
+
+    /// Visit the `(s, o)` pairs of `pred` as seen through the overlay, in
+    /// order, where `base` visits the base's: the changes are merged in as
+    /// it goes, and it stops when `f` breaks.
+    pub(crate) fn visit_so_by_p(
+        &self,
+        pred: PredId,
+        base: impl FnOnce(&mut PairVisitor<'_>) -> ControlFlow<()>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.may_touch_predicate(pred) {
+            return base(f);
+        }
+        merge_visit_pairs(
+            base,
+            self.removed.so_by_p(pred),
+            self.added.so_by_p(pred),
+            f,
+        )
+    }
+
+    /// [`visit_so_by_p`](Self::visit_so_by_p) for every triple, in
+    /// `(p, s, o)` order.
+    pub(crate) fn visit_all(
+        &self,
+        base: impl FnOnce(&mut TripleVisitor<'_>) -> ControlFlow<()>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if self.is_empty() {
+            return base(f);
+        }
+        let removed: Vec<IdTriple> = self.removed.iter_all().collect();
+        let added: Vec<IdTriple> = self.added.iter_all().collect();
+        merge_visit(base, &removed, &added, |t| (t.pred, t.sub, t.obj), f)
     }
 
     /// Insert `t` as seen through the overlay over `base`. Returns `true`
@@ -310,6 +343,27 @@ impl Overlay {
         OverlayView::new(base, self)
     }
 
+    /// How many changed keys the delta under `key` still has to probe: 0 once
+    /// it is memoized.
+    fn delta_probes(&self, key: DistinctStat) -> u64 {
+        let known = self
+            .deltas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&key);
+        if known {
+            return 0;
+        }
+        let touched = |changes: &TripleStore| match key {
+            DistinctStat::Subjects => changes.distinct_subjects(),
+            DistinctStat::Objects => changes.distinct_objects(),
+            DistinctStat::Predicates => changes.num_predicates(),
+            DistinctStat::SubjectsOf(p) => changes.pred_distinct_subj(p),
+            DistinctStat::ObjectsOf(p) => changes.pred_distinct_obj(p),
+        };
+        (touched(&self.added) + touched(&self.removed)) as u64
+    }
+
     /// The memoized delta under `key`, computing it with `f` once.
     ///
     /// `f` probes the base, whose reads may fail: it runs in a read scope of
@@ -317,7 +371,7 @@ impl Overlay {
     /// 0) is reported to the enclosing statement and **not** memoized, so a
     /// later statement probes again instead of silently using a wrong value
     /// (C1 exactness, C2 isolation).
-    fn delta(&self, key: DeltaKey, f: impl FnOnce() -> i64) -> i64 {
+    fn delta(&self, key: DistinctStat, f: impl FnOnce() -> i64) -> i64 {
         if let Some(&d) = self
             .deltas
             .lock()
@@ -507,6 +561,24 @@ fn firsts(pairs: &[(u32, u32)]) -> Vec<u32> {
 #[inline]
 fn adjust(base: u64, removed: u64, added: u64) -> u64 {
     base.saturating_sub(removed) + added
+}
+
+/// [`adjust`] if it is at most `limit`, else `limit + 1`, from `base(most)`,
+/// the base's count bounded by `most` (`None`: the base does not count so).
+fn adjust_within(
+    base: impl FnOnce(u64) -> Option<u64>,
+    removed: u64,
+    added: u64,
+    limit: u64,
+) -> Option<u64> {
+    let over = limit.saturating_add(1);
+    let most = limit.saturating_add(removed);
+    let base = base(most)?;
+    Some(if base > most {
+        over
+    } else {
+        adjust(base, removed, added).min(over)
+    })
 }
 
 /// How a key's presence changes: `+1` if it appears, `-1` if it disappears.
@@ -766,7 +838,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if self.plain() {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::DistinctSubjects, || {
+        let delta = self.overlay.delta(DistinctStat::Subjects, || {
             let added: Vec<u32> = self.added().subject_keys().collect();
             let removed: Vec<u32> = self.removed().subject_keys().collect();
             union(&added, &removed)
@@ -782,7 +854,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if self.plain() {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::DistinctObjects, || {
+        let delta = self.overlay.delta(DistinctStat::Objects, || {
             let added: Vec<u32> = self.added().object_keys().collect();
             let removed: Vec<u32> = self.removed().object_keys().collect();
             union(&added, &removed)
@@ -798,7 +870,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if self.plain() {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::NumPredicates, || {
+        let delta = self.overlay.delta(DistinctStat::Predicates, || {
             let added: Vec<u32> = self.added().predicates().collect();
             let removed: Vec<u32> = self.removed().predicates().collect();
             union(&added, &removed)
@@ -826,7 +898,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if !self.touches_predicate(pred) {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::PredDistinctSubj(pred), || {
+        let delta = self.overlay.delta(DistinctStat::SubjectsOf(pred), || {
             union(
                 &firsts(self.added().so_by_p(pred)),
                 &firsts(self.removed().so_by_p(pred)),
@@ -843,7 +915,7 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         if !self.touches_predicate(pred) {
             return base;
         }
-        let delta = self.overlay.delta(DeltaKey::PredDistinctObj(pred), || {
+        let delta = self.overlay.delta(DistinctStat::ObjectsOf(pred), || {
             union(
                 &self.added().objs_by_p(pred),
                 &self.removed().objs_by_p(pred),
@@ -926,30 +998,32 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
     }
 
     fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
-        if !self.overlay.may_touch_predicate(pred) {
-            return self.base.for_each_so_by_p(pred, f);
-        }
-        merge_visit_pairs(
-            |g| self.base.for_each_so_by_p(pred, g),
-            self.removed().so_by_p(pred),
-            self.added().so_by_p(pred),
-            f,
-        )
+        self.overlay
+            .visit_so_by_p(pred, |g| self.base.for_each_so_by_p(pred, g), f)
     }
 
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
-        if self.plain() {
-            return self.base.for_each_triple(f);
-        }
-        let removed: Vec<IdTriple> = self.removed().iter_all().collect();
-        let added: Vec<IdTriple> = self.added().iter_all().collect();
-        merge_visit(
-            |g| self.base.for_each_triple(g),
-            &removed,
-            &added,
-            |t| (t.pred, t.sub, t.obj),
-            f,
-        )
+        self.overlay.visit_all(|g| self.base.for_each_triple(g), f)
+    }
+
+    // (The base's early scan, the changes merged into it as it goes.)
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let base = |g: &mut PairVisitor<'_>| self.base.for_each_so_by_p_early(pred, reader, g);
+        self.overlay.visit_so_by_p(pred, base, f)
+    }
+
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let base = |g: &mut TripleVisitor<'_>| self.base.for_each_triple_early(reader, g);
+        self.overlay.visit_all(base, f)
     }
 
     // ---- C1: exact arithmetic, probes over the touched keys only ---------
@@ -1024,6 +1098,179 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             self.removed().count_so_by_p(pred),
             self.added().count_so_by_p(pred),
         )
+    }
+
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        self.base
+            .distinct_stat_probes(stat)
+            .saturating_add(self.overlay.delta_probes(stat))
+    }
+
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.with_so_by_p(pred, f);
+        }
+        f(&self.so_by_p(pred))
+    }
+    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.with_so_by_p_for_lookups(pred, f);
+        }
+        f(&self.so_by_p(pred))
+    }
+
+    /// The base's for a predicate no change concerns; none for another one.
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        !self.overlay.may_touch_predicate(pred) && self.base.with_pairs_at_hand(pred, f)
+    }
+
+    /// The base's cost for a predicate no change concerns; for another one
+    /// the base's list is copied, whether the base holds it or not, and
+    /// merged with the changes.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        let base = self.base.pair_list_cost(pred)?;
+        if !self.overlay.may_touch_predicate(pred) {
+            return Some(base);
+        }
+        Some(
+            base.max(self.base.count_so_by_p(pred))
+                .saturating_add(self.removed().count_so_by_p(pred))
+                .saturating_add(self.added().count_so_by_p(pred)),
+        )
+    }
+
+    /// The base hears of a predicate no change concerns: the list of another
+    /// one would not serve this view again.
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
+        if !self.overlay.may_touch_predicate(pred) {
+            self.base.note_lookups(pred, cost, cancelled);
+        }
+    }
+
+    /// The base's while there are no changes.
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        if self.overlay.is_empty() {
+            return self.base.listed_entities(bits, list);
+        }
+        Arc::new(list())
+    }
+
+    /// The base's for a predicate no change concerns; none for another one.
+    fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.subject_runs(pred)
+    }
+
+    /// The base's for a predicate no change concerns; none for another one.
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.by_object(pred)
+    }
+
+    /// The base's answer for a predicate no change concerns; no answer for
+    /// another one.
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.object_counts(pred, first_subs)
+    }
+
+    /// The base's for a predicate no change concerns; what the changes make of
+    /// another one is counted each time.
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return make().map(Arc::new);
+        }
+        self.base.group_counts(pred, side, firsts, make)
+    }
+
+    /// The base's for a predicate no change concerns; none for another one.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        if self.overlay.may_touch_predicate(pred) {
+            return None;
+        }
+        self.base.value_order(pred)
+    }
+
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        if !self.overlay.may_touch_object(obj) {
+            return self.base.count_s_by_po_within(pred, obj, limit);
+        }
+        adjust_within(
+            |most| self.base.count_s_by_po_within(pred, obj, most),
+            self.removed().count_s_by_po(pred, obj),
+            self.added().count_s_by_po(pred, obj),
+            limit,
+        )
+    }
+
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        if !self.overlay.may_touch_subject(sub) {
+            return self.base.count_o_by_sp_within(sub, pred, limit);
+        }
+        adjust_within(
+            |most| self.base.count_o_by_sp_within(sub, pred, most),
+            self.removed().count_o_by_sp(sub, pred),
+            self.added().count_o_by_sp(sub, pred),
+            limit,
+        )
+    }
+
+    fn scan_per_lookup(&self) -> usize {
+        self.base.scan_per_lookup()
+    }
+
+    fn lookup_cost(&self) -> u64 {
+        self.base.lookup_cost()
+    }
+
+    fn exists_cost(&self) -> Option<u64> {
+        self.base.exists_cost()
+    }
+
+    /// The base's list with the changes merged in. A removed triple can take
+    /// its object off the list: whether a triple with that object is left is
+    /// a count of the base that stops after as many as were removed. All of
+    /// it is charged to `budget`.
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        if !self.touches_predicate(pred) {
+            return self.base.objs_by_p_within(pred, max_ids, budget);
+        }
+        let changed = self.added().pred_card(pred) + self.removed().pred_card(pred);
+        let maybe_gone = self.removed().pred_distinct_obj(pred);
+        let work = changed as u64 + maybe_gone as u64 * 64;
+        let budget = budget.checked_sub(work)?;
+        let base = self
+            .base
+            .objs_by_p_within(pred, max_ids.saturating_add(maybe_gone), budget)?;
+        let mut gone = Vec::new();
+        for o in self.removed().objs_by_p(pred) {
+            if self.count_s_by_po_within(pred, o, 0)? == 0 {
+                gone.push(o);
+            }
+        }
+        let objects = merge(base, &gone, &self.added().objs_by_p(pred));
+        (objects.len() <= max_ids).then_some(objects)
     }
 
     fn distinct_p_of_s(&self, sub: EntityLiteralId) -> u64 {

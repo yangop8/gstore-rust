@@ -144,11 +144,15 @@
 //! (module `aggregate`, source `src/query/aggregate.rs`) changes neither the
 //! rows nor their order: a SELECT whose only results are `COUNT(*)`,
 //! `COUNT(?v)` or `COUNT(DISTINCT ?v)` counts the streamed solutions
-//! without storing them (`COUNT(*)` alone over a single triple pattern
-//! takes the store's count); `COUNT(?v)` and `COUNT(DISTINCT ?v)` count the
-//! bound ids without decoding a term; `GROUP BY` keys on ids; `ORDER BY`
-//! computes each row's sort keys once; and `ORDER BY … LIMIT` after
-//! `GROUP BY` keeps only the best group rows in a bounded heap.
+//! without storing them, or over a single triple pattern reads the store's
+//! exact statistics (module `index_agg`); counts per value of one variable
+//! of a single triple pattern are read as the runs of an index, and sorted
+//! as far as `LIMIT` shows them (the same module); `COUNT(?v)` and
+//! `COUNT(DISTINCT ?v)` count the bound ids without decoding a term;
+//! `GROUP BY` keys on ids; `ORDER BY` computes each row's sort keys once —
+//! those of a sub-SELECT only if the query around it can see them; and
+//! `ORDER BY … LIMIT` after `GROUP BY` keeps only the best group rows in a
+//! bounded heap.
 //!
 //! # Arithmetic
 //!
@@ -201,38 +205,48 @@ use crate::kvstore::{string_index, StringIndex};
 use crate::model::id::is_entity_id;
 use crate::model::id::{PredId, LITERAL_FIRST_ID};
 use crate::model::{Term, Triple};
-use crate::parser::ntriples::parse_term;
 use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
-use crate::store::read_scope::note_read_error;
-use crate::store::{TripleSource, TripleStore};
+use crate::store::read_scope::{self, note_read_error};
+use crate::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
 
-use super::candidates::{self, Candidates};
+use super::candidates::{self, Candidates, MergeCursor, SubstringConstraints};
 use super::count_memo::CountMemo;
 use super::functions::FunctionRegistry;
 use super::hash;
+use super::members::{self, Members, Tests};
 use super::optimizer::{self, ExecPlan, FilterEstimates, JoinMethod, JoinTree};
 use super::results::{QueryResult, ResultSet};
 use super::value::{
-    format_xsd_datetime_utc, is_decimal_lexical, is_integer_lexical, order_key,
+    format_xsd_datetime_utc, is_decimal_lexical, is_integer_lexical, key_term, order_key,
     parse_datetime_parts, parse_xsd_double, to_f32_precision, xsd_float_lexical, DateTimeParts,
     IntegerDivision, NumericFn, Value, XSD_FLOAT,
 };
 use super::vs_policy::{self, VsPolicy};
-
-/// The term a dictionary key names ([`Term::from_dict_key`]: verbatim, so a
-/// term a lenient reader let in — an IRI holding `>` — is never lost on its
-/// way out of the store), else the N-Triples reading of `s`.
-fn key_term(s: &str) -> Option<Term> {
-    Term::from_dict_key(s).or_else(|| parse_term(s).ok())
-}
 
 // Top-K, bounded-heap ORDER BY and early termination for LIMIT / ASK /
 // EXISTS (docs/GAP_PLAN.md §3.4). A child module so it can drive the private
 // BGP/join machinery below.
 #[path = "topk.rs"]
 mod topk;
+
+// The bound a full top-k heap puts on the evaluation of its pattern: partial
+// solutions whose first ORDER BY key is already too bad are dropped where the
+// plan binds it. A child module for the same reason as `topk`.
+#[path = "key_bound.rs"]
+mod key_bound;
+
+// A top-k query evaluated from the best values of its first ORDER BY key on,
+// where the store keeps them in order. A child module for the same reason.
+#[path = "best_first.rs"]
+mod best_first;
+#[doc(hidden)]
+pub use best_first::{best_first_on_this_thread, BestFirst, BestFirstGuard};
+
+// The making of such an order. A child module for the same reason.
+#[path = "value_order.rs"]
+mod value_order;
 
 // Aggregation and sorting without full-materialization costs: counts from
 // the store or streamed, COUNT(?v) on ids, cheap GROUP BY keys, the best
@@ -242,6 +256,16 @@ mod topk;
 mod aggregate;
 use topk::PreparedBgp;
 pub use topk::{force_streaming_on_this_thread, DpbMode, EvalStats, TopKOptions};
+
+// Aggregates answered from the store's indexes and statistics, without
+// producing the solutions. A child module for the same reason.
+#[path = "index_agg.rs"]
+mod index_agg;
+
+// Rows ordered by several ORDER BY keys, one key at a time. A child module
+// for the same reason.
+#[path = "key_order.rs"]
+mod key_order;
 
 // The hash index of OPTIONAL, MINUS and the joins over maybe-unbound
 // variables, shared by both executors (review sparqlconf#2 / query#10).
@@ -274,6 +298,34 @@ mod filter_push;
 #[doc(hidden)]
 pub use filter_push::{filter_pushdown_on_this_thread, FilterPushdown, FilterPushdownGuard};
 use filter_push::{BgpFilter, Schedule};
+
+// Tests of a variable against constants, decided on the dictionary's string of
+// the term it is bound to. A child module for the same reason.
+#[path = "term_test.rs"]
+mod term_test;
+
+// Value sets: the values a pushed FILTER admits for a variable, found before
+// the BGP runs, cut the candidate sets its plan starts from. A child module so
+// it can drive the private BGP machinery.
+#[path = "value_sets.rs"]
+mod value_sets;
+#[doc(hidden)]
+pub use value_sets::{value_sets_on_this_thread, ValueSets, ValueSetsGuard};
+
+// The candidates of substring FILTERs: from an index of the dictionary, or
+// from reading it. A child module so it can drive the private BGP machinery.
+#[path = "substrings.rs"]
+mod substrings;
+#[doc(hidden)]
+pub use substrings::{substring_scans, substring_scans_on_this_thread, SubstringScansGuard};
+pub(crate) use substrings::{IdList, ListKey, ScannedLists, SubstringSource};
+
+// One step of a left-deep plan: a look-up per row, or the predicate's pair
+// list read once for all of them. A child module for the same reason.
+#[path = "list_step.rs"]
+mod list_step;
+#[doc(hidden)]
+pub use list_step::{step_lists_on_this_thread, StepLists, StepListsGuard};
 
 /// `xsd:dateTime`, the datatype produced by `NOW()`.
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -392,13 +444,29 @@ impl SeedOccurrences {
 }
 
 /// Keep the members of `set` that `members` holds (both sorted, distinct):
-/// a binary search per member of a set much smaller than `members`, else
-/// one merge pass over both.
+/// a binary search per member of the one that is much smaller than the other,
+/// else one merge pass over both.
 fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     let (n, m) = (set.len(), members.len());
-    let log_m = (usize::BITS - m.leading_zeros()) as usize;
-    if n.saturating_mul(log_m) < n + m {
+    let searches = |of: usize, among: usize| {
+        let depth = (usize::BITS - among.leading_zeros()) as usize;
+        of < among && of.saturating_mul(depth) < n + m
+    };
+    if searches(n, m) {
         set.retain(|x| members.binary_search(x).is_ok());
+        return;
+    }
+    if searches(m, n) {
+        // The members found so far take the places before `kept`; what may
+        // still be found lies behind them, in order.
+        let mut kept = 0;
+        for &x in members {
+            if set[kept..].binary_search(&x).is_ok() {
+                set[kept] = x;
+                kept += 1;
+            }
+        }
+        set.truncate(kept);
         return;
     }
     let mut j = 0;
@@ -408,6 +476,15 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
         }
         j < m && members[j] == x
     });
+}
+
+/// [`retain_sorted`] for a candidate set. One the store keeps is left as it
+/// is; the variable gets the members in both as a set of its own.
+fn narrow(set: &mut Arc<Vec<u32>>, members: &[u32]) {
+    match Arc::get_mut(set) {
+        Some(own) => retain_sorted(own, members),
+        None => *set = Arc::new(candidates::sorted_intersect(set, members)),
+    }
 }
 
 /// The cost, in posting-list entries, of testing `members` entities for
@@ -882,6 +959,11 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// instead of re-running plan enumeration. Keyed by the compiled patterns
     /// (a hash already, so the table's own hasher only needs to be fast).
     plan_cache: std::cell::RefCell<HashMap<u64, ExecPlan, FxBuildHasher>>,
+    /// The BGPs whose solutions were counted without preparing them, by
+    /// their plan-cache keys: planned when a BGP of the same patterns is
+    /// prepared, which then finds the plan the counted one's evaluation would
+    /// have left in the cache (see `index_agg`).
+    unplanned: std::cell::RefCell<HashMap<u64, UnplannedBgp, FxBuildHasher>>,
     /// Lazily-built full adjacency view (literal objects as nodes), shared
     /// across rows so the legacy graph built-ins that need it (`rs:WCC`,
     /// `rs:BFSCOUNT`, …) pay the O(E) build cost once per query rather than
@@ -904,19 +986,33 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// source node. Shared with `GRAPH` sub-evaluators is NOT desired (they run
     /// over a different store), so each evaluator gets its own.
     algo_cache: std::cell::RefCell<AlgoCache>,
-    /// Lazily-built substring/prefix index over the (in-memory) dictionary, used
-    /// to prune candidate sets for mandatory-substring `FILTER`s
-    /// (`CONTAINS`/`STRSTARTS`/`STRENDS`/plain `REGEX`). Built at most once per
-    /// query, the first time such a filter is seen. Stays `None` (disabled) for a
-    /// disk-backed dictionary (no in-memory strings) or a dictionary too small
-    /// for indexing to beat a scan; [`string_index_tried`](Self::string_index)
-    /// guards against rebuilding.
+    /// Substring index over the (in-memory) dictionary, used to prune candidate
+    /// sets for mandatory-substring `FILTER`s (`CONTAINS`/`STRSTARTS`/
+    /// `STRENDS`/plain `REGEX`): one the caller gave
+    /// ([`with_string_index`](Self::with_string_index)), or got the first time
+    /// such a filter is seen, from the provider or built. Stays `None`
+    /// (disabled) for a disk-backed dictionary (no in-memory strings) or a
+    /// dictionary too small for indexing to beat a scan;
+    /// [`string_index_tried`](Self::string_index) guards against rebuilding.
+    /// Over a large dictionary the lists come from
+    /// [`substrings`](Self::substrings) instead, unless the caller gave an
+    /// index or its own provider.
     string_index: std::cell::RefCell<Option<Arc<StringIndex>>>,
     string_index_tried: std::cell::Cell<bool>,
     /// Where the substring index comes from when the caller keeps one across
     /// queries ([`with_string_index_provider`](Self::with_string_index_provider));
     /// without one the evaluator builds its own on first use.
     string_index_provider: Option<&'a StringIndexProvider<'a>>,
+    /// Where the lists of substring filters over a large dictionary are kept
+    /// across queries (module `substrings`): the database, or the read
+    /// snapshot's cell.
+    substrings: Option<&'a dyn SubstringSource>,
+    /// The same for this query alone, where there is no such place. Shared with
+    /// `GRAPH` sub-evaluators (same dictionary).
+    own_substrings: Rc<StringIndexCell>,
+    /// The lists this query was given, and what it spent on doing without.
+    /// Shared with `GRAPH` sub-evaluators.
+    substring_memo: Rc<substrings::SubstringMemo>,
     /// Per-query memo of dictionary id → parsed term and → value, for an
     /// out-of-core dictionary only (see [`IdMemo`]): FILTER, BIND and ORDER BY
     /// see the same ids on many rows, and each look-up there costs a cache
@@ -981,9 +1077,29 @@ pub struct Evaluator<'a, S: TripleSource = TripleStore> {
     /// computed matters (`ASK`, `EXISTS`, a qualifying `SELECT DISTINCT`):
     /// then a property path hands each `(start, end)` pair out once,
     /// whatever its number of routes. Shared with `GRAPH` sub-evaluators;
-    /// a sub-`SELECT` decides for itself (see [`PathSetMode`]).
+    /// a sub-`SELECT` decides for itself (see [`ModeGuard`]).
     path_sets: Rc<std::cell::Cell<bool>>,
+    /// The caller of the streaming executor may stop early: after how many
+    /// solutions at the soonest (`ASK`, `EXISTS`: the first; `LIMIT` without
+    /// `ORDER BY`: the last it returns). `None`: it reads every solution.
+    /// Work that pays only when all of them are read — reading a whole list
+    /// where lookups would do, preparing a restriction — is kept small for
+    /// a caller that may stop. Set with [`wanting`](Self::wanting) by whoever
+    /// consumes the solutions; what is evaluated in full before the first
+    /// solution goes out (the materializing operators) does not look at it,
+    /// and a sub-`SELECT` decides for itself. Shared with `GRAPH`
+    /// sub-evaluators.
+    wanted: Rc<std::cell::Cell<Option<usize>>>,
+    /// What turning FILTERs into value sets has cost this query (module
+    /// `value_sets`). Shared with `GRAPH` sub-evaluators.
+    value_sets: Rc<value_sets::ValueSetAccount>,
+    /// What the attempt to answer a top-k query from its best values has left
+    /// to spend, while there is one (module `best_first`).
+    meter: best_first::Meter,
 }
+
+/// A BGP and the layout of its query (see [`Evaluator`]'s `unplanned`).
+type UnplannedBgp = (Vec<TriplePattern>, VarLayout);
 
 /// The default of [`Evaluator::with_path_max_duplicates`]: 4,194,304
 /// repeated property-path solutions per query.
@@ -1105,8 +1221,13 @@ impl EvalProviders<'_> {
 /// new terms) gets an index built for it and not kept (review design#9:
 /// transaction and `ConcurrentDb` reads rebuilt the index on every
 /// substring query). As the database's own cache does, a query that finds
-/// the first build still running goes on without the prefilter (exact all
-/// the same) instead of waiting for it.
+/// the first build still running goes on without the index (exact all the
+/// same) instead of waiting for it.
+///
+/// The first substring filters over a large dictionary read it instead of
+/// asking for the index (module `substrings`): what they found is kept here
+/// too, until the index is there, and a snapshot starts with what its
+/// database has.
 #[derive(Default)]
 pub struct StringIndexCell {
     slot: std::sync::Mutex<IndexSlot>,
@@ -1120,6 +1241,8 @@ struct IndexSlot {
     entry: Option<(u64, Option<Arc<StringIndex>>)>,
     /// A first build is running.
     building: bool,
+    /// What was found by reading the dictionary while there is no index.
+    scanned: ScannedLists,
 }
 
 impl StringIndexCell {
@@ -1133,7 +1256,17 @@ impl StringIndexCell {
         StringIndexCell {
             slot: std::sync::Mutex::new(IndexSlot {
                 entry: Some((generation, Some(index))),
-                building: false,
+                ..IndexSlot::default()
+            }),
+        }
+    }
+
+    /// A cell without an index, holding what was `scanned` of the dictionary.
+    pub(crate) fn with_scanned(scanned: ScannedLists) -> StringIndexCell {
+        StringIndexCell {
+            slot: std::sync::Mutex::new(IndexSlot {
+                scanned,
+                ..IndexSlot::default()
             }),
         }
     }
@@ -1165,7 +1298,10 @@ impl StringIndexCell {
                     }
                     let _building = Building(self);
                     let built = dictionary_string_index_cancellable(dict, cancel).ok()?;
-                    self.lock().entry = Some((generation, built.clone()));
+                    let mut slot = self.lock();
+                    slot.scanned.clear();
+                    slot.entry = Some((generation, built.clone()));
+                    drop(slot);
                     return built;
                 }
             }
@@ -1195,6 +1331,9 @@ pub struct SeenSettings {
     pub vs_policy: Option<VsPolicy>,
     pub csr_provider: bool,
     pub string_index_provider: bool,
+    /// It keeps the lists of its substring filters where that index is kept
+    /// (whoever provides the index does).
+    pub substring_lists: bool,
 }
 
 impl SeenSettings {
@@ -1212,6 +1351,7 @@ impl SeenSettings {
             vs_policy: settings.vs_policy,
             csr_provider: csr,
             string_index_provider: string_index,
+            substring_lists: string_index,
         }
     }
 }
@@ -1287,6 +1427,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             named: None,
             extras: Rc::new(std::cell::RefCell::new(Extras::default())),
             plan_cache: std::cell::RefCell::new(HashMap::default()),
+            unplanned: std::cell::RefCell::default(),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::new(FunctionRegistry::new()),
             cancel: None,
@@ -1294,6 +1435,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             string_index: std::cell::RefCell::new(None),
             string_index_tried: std::cell::Cell::new(false),
             string_index_provider: None,
+            substrings: None,
+            own_substrings: Rc::default(),
+            substring_memo: Rc::default(),
             memo: Rc::default(),
             service_policy: crate::db::ServicePolicy::AnyHost,
             service_denied: Rc::new(std::cell::Cell::new(false)),
@@ -1310,6 +1454,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: PATH_MAX_DUPLICATES,
             path_duplicates: Rc::default(),
             path_sets: Rc::default(),
+            wanted: Rc::default(),
+            value_sets: Rc::default(),
+            meter: Default::default(),
         }
     }
 
@@ -1391,6 +1538,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             vs_policy: self.vs_policy,
             csr_provider: self.csr_provider.is_some(),
             string_index_provider: self.string_index_provider.is_some(),
+            substring_lists: self.substrings.is_some(),
         };
         WATCHED.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
     }
@@ -1651,6 +1799,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.note_settings();
         let _probes = self.count_join_probes();
         self.ctx.begin_execution();
+        self.value_sets.begin_execution();
         self.check_cancel()?;
         self.check_calls(query)?;
         let result = match query {
@@ -1693,7 +1842,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // query cache). Mirrors eval_select_solutions / the ASK path.
         self.check_cancel()?;
         if !c.order_by.is_empty() && !sorted {
-            self.sort_solutions(&mut solutions, &c.order_by, &layout);
+            self.sort_solutions(&mut solutions, usize::MAX, &c.order_by, &layout)?;
         }
         let offset = c.offset.unwrap_or(0);
         if offset > 0 {
@@ -1849,6 +1998,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         self.note_settings();
         let _probes = self.count_join_probes();
         self.ctx.begin_execution();
+        self.value_sets.begin_execution();
         self.check_pattern_calls(pattern)?;
         let layout = VarLayout::build(pattern);
         let sols = self.eval_pattern(pattern, &layout);
@@ -2084,6 +2234,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // does; the guard restores the enclosing mode).
         let _path_sets =
             self.path_set_mode(self.select_wants_path_sets(q, has_agg, !gfns.is_empty()));
+        // Its solutions are read to the end unless a fast path below says
+        // otherwise, wherever a sub-SELECT stands.
+        let _all = self.wanting(None);
         // A trailing `VALUES` block joins the solutions before the SELECT
         // expressions, ORDER BY and projection (§18.2.4.3): without grouping
         // that is a join with the WHERE pattern; after grouping it joins the
@@ -2101,6 +2254,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             _ => &q.pattern,
         };
         let mut layout = VarLayout::build(pattern);
+        // ORDER BY keys of a sub-SELECT that is the whole WHERE clause and
+        // that change nothing this query reads are not computed (see
+        // `aggregate`).
+        let fewer_keys;
+        let pattern = match self.without_unseen_keys(q, pattern, &layout) {
+            Some(p) => {
+                fewer_keys = p;
+                &fewer_keys
+            }
+            None => pattern,
+        };
         let result_vars = q.result_vars();
         // A result column is predicate-typed only if it is a plain pattern
         // variable that occurs in predicate position.
@@ -2119,11 +2283,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         // A query whose only results are counts (`COUNT(*)`, `COUNT(?v)`,
-        // `COUNT(DISTINCT ?v)`) counts its solutions from the store or by
-        // streaming them, without storing one (see `aggregate`).
+        // `COUNT(DISTINCT ?v)`) takes them from the store's statistics or
+        // from the streamed solutions, without storing one (see `aggregate`).
         if gfns.is_empty() && has_agg {
+            // Aggregates over the counts of a sub-SELECT need how many groups
+            // there are of each size, not the groups (see `index_agg`).
+            if let Some(rows) = self.size_aggregate_rows(q, pattern, &layout)? {
+                return Ok((result_vars, is_pred, apply_row_modifiers(q, rows)));
+            }
             if let Some(row) = self.count_only_row(q, pattern, &layout)? {
                 return Ok((result_vars, is_pred, apply_row_modifiers(q, vec![row])));
+            }
+            // Counts per value of one variable of one triple pattern are the
+            // runs of an index (see `index_agg`).
+            if let Some(rows) = self.index_group_rows(q, pattern, &layout)? {
+                return Ok((result_vars, is_pred, apply_row_modifiers(q, rows)));
             }
         }
 
@@ -2191,7 +2365,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             } else if has_agg {
                 // Grouped, filtered by HAVING, joined with a trailing VALUES and
                 // ordered by ORDER BY there.
-                self.eval_aggregation(&solutions, &layout, &bind_only, q)?
+                self.eval_aggregation(&solutions, None, &layout, &bind_only, q)?
             } else {
                 // Graph functions next to other projections: one row per
                 // solution, each function's value on the *last* solution only
@@ -2266,7 +2440,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 // alias: sort the extended solutions, then project — a stable
                 // sort preserves the resulting order.
                 if !q.order_by.is_empty() {
-                    self.sort_solutions(&mut solutions, &q.order_by, &layout);
+                    self.sort_solutions(&mut solutions, usize::MAX, &q.order_by, &layout)?;
                 }
                 solutions
                     .iter()
@@ -2694,9 +2868,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// aggregate, is a query error (§11.4, review sparqlconf#15; HAVING and
     /// ORDER BY still see the first solution's value). `bind_only` is
     /// [`bind_only_vars`] of the pattern, for the projected graph functions.
+    /// With `weights`, each solution stands for as many equal ones as its
+    /// weight says; the aggregates must be ones
+    /// [`size_aggregate_rows`](Self::size_aggregate_rows) takes.
     fn eval_aggregation(
         &self,
         solutions: &[Binding],
+        weights: Option<&[u64]>,
         layout: &VarLayout,
         bind_only: &HashSet<String>,
         q: &SelectQuery,
@@ -2854,7 +3032,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         for g in 0..groups.len() {
             sols.clear();
             sols.extend(groups.members(g).iter().map(|&i| &solutions[i]));
-            let gb = self.group_row(&sols, layout, &glayout, &aggs);
+            let weights: Option<Vec<u64>> =
+                weights.map(|w| groups.members(g).iter().map(|&i| w[i]).collect());
+            let gb = self.group_row(&sols, weights.as_deref(), layout, &glayout, &aggs);
             // HAVING: drop groups failing any constraint.
             if !having
                 .iter()
@@ -2927,17 +3107,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 self.push_group_row(&mut grows, gb, &glayout);
             }
         }
-        let mut grows = self.finish_group_rows(grows, &order_by, &glayout);
         // In their final order, and without DISTINCT, only the first
         // OFFSET + LIMIT group rows can reach the result
         // (`apply_row_modifiers` skips OFFSET rows, then keeps LIMIT): the
-        // rest are not projected (K.9). With DISTINCT two group rows may
-        // project to the same row, so every one is.
-        if !q.distinct {
-            if let Some(limit) = q.limit {
-                grows.truncate(q.offset.unwrap_or(0).saturating_add(limit));
-            }
-        }
+        // rest are neither sorted nor projected (K.9). With DISTINCT two
+        // group rows may project to the same row, so every one is.
+        let cut = match q.limit {
+            Some(limit) if !q.distinct => q.offset.unwrap_or(0).saturating_add(limit),
+            _ => usize::MAX,
+        };
+        let mut grows = self.finish_group_rows(grows, cut, &order_by, &glayout)?;
+        grows.truncate(cut);
         Ok(grows
             .iter()
             .map(|gb| {
@@ -2961,6 +3141,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn group_row(
         &self,
         sols: &[&Binding],
+        weights: Option<&[u64]>,
         layout: &VarLayout,
         glayout: &VarLayout,
         aggs: &[Expr],
@@ -2978,6 +3159,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 sep,
             } = a
             {
+                // (How often a solution is there matters to these three only.)
+                let weights = weights.filter(|_| {
+                    !distinct && matches!(func, AggFunc::Count | AggFunc::Sum | AggFunc::Avg)
+                });
+                if let Some(weights) = weights {
+                    gb[layout.len() + i] =
+                        self.weighed_aggregate(*func, arg.as_deref(), sols, weights, layout);
+                    continue;
+                }
                 gb[layout.len() + i] = self.eval_aggregate(
                     *func,
                     *distinct,
@@ -3004,7 +3194,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .map(|h| lift_aggregates(h, &mut aggs))
             .collect();
         let glayout = group_layout(layout, aggs.len());
-        let gb = self.group_row(sols, layout, &glayout, &aggs);
+        let gb = self.group_row(sols, None, layout, &glayout, &aggs);
         having
             .iter()
             .all(|h| self.eval_ebv(h, &gb, &glayout) == Some(true))
@@ -3345,11 +3535,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// Make the solutions computed while the returned guard lives handed
     /// out by path pair (`sets`) or by route (see [`PathSetMode`]).
-    fn path_set_mode(&self, sets: bool) -> PathSetMode {
-        PathSetMode {
-            prev: self.path_sets.replace(sets),
-            cell: Rc::clone(&self.path_sets),
-        }
+    fn path_set_mode(&self, sets: bool) -> ModeGuard<bool> {
+        ModeGuard::set(&self.path_sets, sets)
+    }
+
+    /// Say how many of the solutions streamed while the returned guard lives
+    /// are wanted before their reader may stop, `None` for all of them (the
+    /// one flag "the caller may stop early", see the field `wanted`).
+    fn wanting(&self, solutions: Option<usize>) -> ModeGuard<Option<usize>> {
+        ModeGuard::set(&self.wanted, solutions)
+    }
+
+    /// After how many solutions the reader of the streamed solutions may
+    /// stop; `None`: it reads all of them ([`wanting`](Self::wanting)).
+    fn wanted(&self) -> Option<usize> {
+        self.wanted.get()
     }
 
     /// Whether the solutions of SELECT `q` only matter as distinct rows, so
@@ -3648,7 +3848,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 left
             }
             // Over a plain BGP, mandatory-substring constraints (CONTAINS/
-            // STRSTARTS/…) also prune candidates through the StringIndex
+            // STRSTARTS/…) also prune candidates by the dictionary's texts
             // before the join; the exact filters still run, so both are
             // purely accelerations.
             GraphPattern::Filter(filters, inner) => self.eval_filter(filters, inner, layout),
@@ -3826,6 +4026,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             named: Some(named),
             extras: Rc::clone(&self.extras),
             plan_cache: std::cell::RefCell::new(HashMap::default()),
+            unplanned: std::cell::RefCell::default(),
             graph_cache: std::cell::RefCell::new(None),
             functions: Rc::clone(&self.functions),
             cancel: self.cancel.clone(), // cancellation propagates into GRAPH blocks
@@ -3834,6 +4035,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             string_index: std::cell::RefCell::new(self.string_index.borrow().clone()),
             string_index_tried: std::cell::Cell::new(self.string_index_tried.get()),
             string_index_provider: self.string_index_provider,
+            substrings: self.substrings,
+            own_substrings: Rc::clone(&self.own_substrings),
+            substring_memo: Rc::clone(&self.substring_memo),
             memo: Rc::clone(&self.memo),
             service_policy: self.service_policy,
             service_denied: Rc::clone(&self.service_denied),
@@ -3853,6 +4057,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             path_max_duplicates: self.path_max_duplicates,
             path_duplicates: Rc::clone(&self.path_duplicates),
             path_sets: Rc::clone(&self.path_sets),
+            wanted: Rc::clone(&self.wanted),
+            value_sets: Rc::clone(&self.value_sets),
+            meter: Default::default(),
         }
     }
 
@@ -4363,13 +4570,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// [`eval_bgp`](Self::eval_bgp) with mandatory-substring `FILTER` constraints
     /// (variable index → substrings its value must contain) pushed down into
     /// candidate generation, so `FILTER(CONTAINS(?v, "…"))` prunes/seeds `?v`'s
-    /// candidates via the dictionary [`StringIndex`] before the join. The exact
-    /// filter still runs afterwards, so this only reduces work, never results.
+    /// candidates by the text of the dictionary's terms before the join (module
+    /// `substrings`). The exact filter still runs afterwards, so this only
+    /// reduces work, never results.
     fn eval_bgp_constrained(
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
     ) -> Vec<Binding> {
         self.run_bgp(self.prepare_bgp(tps, layout, str_constraints), layout)
     }
@@ -4390,7 +4598,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         filter: Option<&BgpFilter<'_>>,
     ) -> Vec<Binding> {
-        let (plans, candidates, plan) = match prepared {
+        let (plans, candidates, plan, known) = match prepared {
             PreparedBgp::Empty => return Vec::new(),
             PreparedBgp::Identity => {
                 let identity = Binding::unbound(layout.len());
@@ -4400,7 +4608,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 return vec![identity];
             }
-            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec),
+            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec, p.known),
         };
 
         // A mixed variable in predicate position (see `VarLayout::pred_alias`)
@@ -4420,7 +4628,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         let sched = filter
             .filter(|f| !f.is_inert())
-            .map(|f| f.schedule(&plans, &plan, layout));
+            .map(|f| f.schedule(&plans, &plan, &known, layout));
         if let Some(tree) = &plan.tree {
             // Bushy execution: build each side independently, then hash-join.
             let (sols, _vars) =
@@ -4436,32 +4644,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if self.cancelled() {
                 return Vec::new();
             }
-            let plan = &plans[pi];
-            // The pushed conjuncts this step binds the last variable of.
-            let checks = sched.as_ref().map_or(&[][..], |s| s.at_step(k));
-            let mut next = Vec::new();
-            // The first of the rows not yet checked against `checks`.
-            let mut unchecked = 0;
-            for (i, binding) in solutions.iter().enumerate() {
-                // ... and once per batch of bindings within one pattern, so
-                // one huge step (a cross product) stops too (review robust#5).
-                if i % 64 == 63 && self.cancelled() {
-                    return Vec::new();
-                }
-                self.extend(binding, plan, &candidates, &mut next);
-                if let Some(sched) = sched.as_ref().filter(|_| !checks.is_empty()) {
-                    if next.len() - unchecked >= filter_push::CHECK_BATCH {
-                        // A stable compaction of the new rows, a batch at a
-                        // time: few rows wait unchecked.
-                        self.retain_pushed(&mut next, unchecked, sched, checks);
-                        unchecked = next.len();
-                    }
-                }
+            // The pushed conjuncts this step binds the last variable of are
+            // checked on its rows.
+            let checks = sched.as_ref().map(|s| (s, s.at_step(k)));
+            match self.extend_rows(&solutions, &plans[pi], &candidates, checks) {
+                Some(next) => solutions = next,
+                None => return Vec::new(),
             }
-            if let Some(sched) = &sched {
-                self.retain_pushed(&mut next, unchecked, sched, checks);
-            }
-            solutions = next;
             if solutions.is_empty() {
                 break;
             }
@@ -4477,7 +4666,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
     ) -> PreparedBgp {
         self.prepare_bgp_for(tps, layout, str_constraints, false)
     }
@@ -4494,7 +4683,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         restricted: bool,
     ) -> PreparedBgp {
         self.prepare_bgp_est(
@@ -4516,7 +4705,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         estimates: &FilterEstimates,
         restricted: bool,
     ) -> PreparedBgp {
@@ -4537,6 +4726,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // search asks for. Any other plan is memoised (gStore `plan_cache`).
         let star = plans.len() <= 3 && constant_star(&plans) && !plain_plans();
         let plain_key = plans_key(&plans);
+        self.plan_unplanned(plain_key);
         let key = if estimates.is_empty() {
             plain_key
         } else {
@@ -4565,14 +4755,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 &counts,
             );
         }
-        // StringIndex: mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/
-        // plain REGEX) prune or seed candidate sets — a sound superset, so only
-        // the join shrinks (the exact FILTER still verifies each row).
-        if !str_constraints.is_empty() {
-            if let Some(idx) = self.string_index() {
-                candidates::refine_with_substrings(&mut candidates, str_constraints, &idx, &plans);
-            }
-        }
+        // Mandatory-substring filters (CONTAINS/STRSTARTS/STRENDS/plain REGEX)
+        // prune or seed candidate sets — a sound superset, so only the join
+        // shrinks (the exact FILTER still verifies each row).
+        self.refine_with_substring_filters(
+            &mut candidates,
+            str_constraints,
+            tps,
+            layout,
+            estimates,
+            &plans,
+            fixed_plan,
+        );
 
         // Cost-based plan: optimal left-deep order, plus a binary-join (bushy)
         // tree when one is strictly cheaper. Memoised so a structurally-identical
@@ -4628,7 +4822,35 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             plans,
             cands: candidates,
             exec: plan,
+            known: Vec::new(),
+            members: Default::default(),
         })
+    }
+
+    /// Note that `tps`, compiled to `plans`, were counted without preparing
+    /// them ([`unplanned`](Self::unplanned)).
+    fn note_unplanned(&self, tps: &[TriplePattern], plans: &[PatPlan], layout: &VarLayout) {
+        if plans.len() < 2 {
+            // One pattern has one plan.
+            return;
+        }
+        let key = plans_key(plans);
+        if !self.plan_cache.borrow().contains_key(&key) {
+            self.unplanned
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| (tps.to_vec(), topk::clone_layout(layout)));
+        }
+    }
+
+    /// Prepare the BGP noted under the plan-cache key `key`, if there is one:
+    /// the first BGP of a key decides the plan of all of them, although
+    /// their candidate sets, which steer the choice, can differ.
+    fn plan_unplanned(&self, key: u64) {
+        let noted = self.unplanned.borrow_mut().remove(&key);
+        if let Some((tps, layout)) = noted {
+            self.prepare_bgp(&tps, &layout, &HashMap::new());
+        }
     }
 
     /// The left-deep pipeline of a BGP in which a *mixed* variable `x` (bound
@@ -4662,13 +4884,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return Vec::new();
             }
             let plan = &plans[pi];
+            let members = Members::default();
             let mut next = Vec::new();
             for binding in &solutions {
                 let mut b = binding.clone();
                 if !self.mixed_enter(&mut b, plan, mixed, &mut caches) {
                     continue;
                 }
-                self.extend(&b, plan, cands, &mut fresh);
+                self.extend(&b, plan, cands, &members, &mut fresh);
                 for mut nb in fresh.drain(..) {
                     if self.mixed_leave(&mut nb, mixed, &mut caches) {
                         next.push(nb);
@@ -4767,7 +4990,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let plan = &plans[*i];
                 let empty = Binding::unbound(layout.len());
                 let mut out = Vec::new();
-                self.extend(&empty, plan, cands, &mut out);
+                self.extend(&empty, plan, cands, &Members::default(), &mut out);
                 if let Some(sched) = sched {
                     self.retain_at_node(&mut out, sched, filter_push::tree_mask(tree));
                 }
@@ -4818,7 +5041,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Extract mandatory-substring constraints (variable index → substrings) from
-    /// `FILTER` expressions, for [`StringIndex`]-accelerated candidate pruning.
+    /// `FILTER` expressions, for candidate pruning (module `substrings`).
     /// Only conjuncts whose truth *requires* the variable's string value to hold a
     /// fixed ≥3-byte substring are collected — `CONTAINS`/`STRSTARTS`/`STRENDS` of
     /// `?v` or `STR(?v)` against a literal, and metacharacter-free `REGEX(?v,
@@ -4827,8 +5050,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         filters: &[Expr],
         layout: &VarLayout,
-    ) -> HashMap<usize, Vec<String>> {
-        let mut out: HashMap<usize, Vec<String>> = HashMap::new();
+    ) -> SubstringConstraints {
+        let mut out = SubstringConstraints::new();
         for f in filters {
             collect_substr_constraints(f, layout, &mut out);
         }
@@ -4922,7 +5145,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // non-entity (a literal object) has no entry. An empty
                         // tree filters nothing (as a walk of it).
                         if !vstree.is_empty() {
-                            existing.retain(|&x| is_entity_id(x));
+                            Arc::make_mut(existing).retain(|&x| is_entity_id(x));
                         }
                         vs_policy::count(|s| s.skipped += 1);
                         continue;
@@ -4932,6 +5155,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         // every page whose union holds the query: test the
                         // predicate bits against the store instead.
                         if !vstree.is_empty() {
+                            let existing = Arc::make_mut(existing);
                             existing.retain(|&x| is_entity_id(x));
                             self.retain_with_predicate_bits(existing, &residual);
                         }
@@ -4970,9 +5194,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         }
                         if !vstree.can_probe() {
                             // An out-of-core tree: the entities with those
-                            // bits come from the posting lists.
+                            // bits come from the posting lists, or from the
+                            // store that kept them when a query listed them
+                            // before.
                             if !vstree.is_empty() {
-                                let set = self.entities_with_predicate_bits(&sig);
+                                let list = &mut || self.entities_with_predicate_bits(&sig);
+                                let set = self.store.listed_entities(&sig, list);
                                 candidates.insert(vidx, set);
                             }
                             vs_policy::count(|s| s.listed += 1);
@@ -4993,7 +5220,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if let Some(existing) = candidates.get_mut(&vidx) {
                 if vstree.can_probe() && existing.len() <= probe_limit {
                     if !vstree.is_empty() {
-                        existing.retain(|&x| vstree.probe(x, &sig));
+                        Arc::make_mut(existing).retain(|&x| vstree.probe(x, &sig));
                     }
                     vs_policy::count(|s| s.probed += 1);
                     continue;
@@ -5011,9 +5238,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 vs.sort_unstable();
                 vs.dedup();
                 match candidates.get_mut(&vidx) {
-                    Some(existing) => retain_sorted(existing, &vs),
+                    Some(existing) => narrow(existing, &vs),
                     None => {
-                        candidates.insert(vidx, vs);
+                        candidates.insert(vidx, Arc::new(vs));
                     }
                 }
             }
@@ -5289,172 +5516,447 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// Extend a partial binding by one pattern, appending results to `out`.
-    /// `cands` (possibly empty) restricts entity variables to VS-tree candidates.
+    /// `cands` (possibly empty) restricts entity variables to VS-tree
+    /// candidates; `members` is kept for all rows extended by the pattern.
     fn extend(
         &self,
         binding: &Binding,
         plan: &PatPlan,
         cands: &Candidates,
+        members: &Members,
         out: &mut Vec<Binding>,
     ) {
         let before = out.len();
         // The subject's / object's candidate sets, looked up once per call.
-        let s_cands = slot_candidates(&plan.s, cands);
-        let o_cands = slot_candidates(&plan.o, cands);
+        let sets = EndSets::of(plan, cands, || members);
         // The scan polls the cancel flag (review robust#5): the caller turns
-        // the cut-short output into Cancelled.
-        let _ = self.scan_candidates(binding, plan, s_cands, o_cands, &mut |s, p, o| {
-            // VS-tree filter: an entity variable's value must be a candidate.
-            if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
-                let mut nb = binding.clone();
-                if unify(&mut nb, &plan.s, s)
-                    && unify(&mut nb, &plan.p, p)
-                    && unify(&mut nb, &plan.o, o)
-                {
-                    out.push(nb);
-                }
+        // the cut-short output into Cancelled. It hands out candidates only,
+        // and is read to its end here.
+        let _ = self.scan_candidates(binding, plan, &sets, None, &mut |s, p, o| {
+            let mut nb = binding.clone();
+            if unify(&mut nb, &plan.s, s)
+                && unify(&mut nb, &plan.p, p)
+                && unify(&mut nb, &plan.o, o)
+            {
+                out.push(nb);
             }
             ControlFlow::Continue(())
         });
         self.note_bindings(out.len() - before);
     }
 
-    /// The triples of [`candidate_triples`](Self::candidate_triples), handed
-    /// to `f` one at a time until it breaks (`Break` then), for a caller
-    /// that keeps only triples whose subject is in `s_cands` and object in
-    /// `o_cands` (`None` = unconstrained): a predicate scan (`? p ?`) whose
-    /// subject or object variable has a candidate set much smaller than the
-    /// predicate is answered by looking each candidate up instead of
-    /// scanning the predicate, and so is the all-variable scan (`? ? ?`)
-    /// against the whole store. Exactly the scanned triples that pass the
-    /// candidate filter are handed out (possibly with others the caller then
-    /// drops), in the same order (`(s, o)` for a predicate scan, `(p, s, o)`
-    /// for the whole store), so solutions and their order are unchanged.
+    /// The triples of [`candidate_triples`](Self::candidate_triples) whose
+    /// subject and object are in their `sets` (`None` = unconstrained), in the
+    /// same order, handed to `f` one at a time until it breaks (`Break` then).
+    /// How they are found depends on the sets (ascending, as the store's lists
+    /// are); what is handed out does not:
+    ///
+    /// * The variable of a pattern whose other two positions are constants
+    ///   (`?v p o`, `s p ?v`) had its set cut by that very list
+    ///   (`candidates::generate_noting`; whatever refines a set afterwards
+    ///   only removes members), so the set's members are the matches: no
+    ///   list is read and no triple looked up. Only such a set may be passed
+    ///   with such a pattern.
+    /// * A predicate scan (`? p ?`) is answered by looking each candidate up
+    ///   when they are few against the predicate's triples, and so is an
+    ///   all-variable scan (`? ? ?`) against the whole store. For subjects of
+    ///   a predicate "few" depends on `wanted`: a caller that reads the scan
+    ///   to its end (`None`) looks up at most one subject per
+    ///   [`scan_per_lookup`](TripleSource::scan_per_lookup) triples (beyond
+    ///   that, merging the predicate's list with the set costs less), one that
+    ///   may stop after fewer solutions than the predicate has triples up to
+    ///   one per [`CANDIDATE_LOOKUP_FACTOR`]: a store may have to read a whole
+    ///   predicate before its first triple. Where few subjects and few objects
+    ///   are candidates, a caller of the first kind gets the objects' lists if
+    ///   these are short ([`lists_are_short`](Self::lists_are_short)): the
+    ///   subjects may well have been made of them (`query::value_sets`).
+    /// * A caller that reads a predicate scan to its end gets it from the
+    ///   predicate's pair list where the store has that at hand
+    ///   ([`TripleSource::with_pairs_at_hand`]): the runs of the candidate
+    ///   subjects, each found by galloping on from the one before, or else all
+    ///   of it ([`scan_pairs`](Self::scan_pairs)). That is so in place of a
+    ///   scan of the predicate through the store, and in place of the look-ups
+    ///   of few subjects ([`in_reach`](Self::in_reach)), or the lists of few
+    ///   objects ([`PAIRS_PER_LIST`]), where these take longer.
+    /// * A list ascending in a variable with a set is merged with the set,
+    ///   and left at the set's last member.
+    /// * Any other triple is tested against the sets.
     ///
     /// The store is read through its lazy scans
     /// ([`TripleSource::for_each_triple`] and the other `for_each_*`), so a
     /// caller that stops early (the streaming executor of `ASK`, `EXISTS`,
-    /// `LIMIT`) reads only as far as it went; and the cancel flag is polled
-    /// after every [`SCAN_POLL`]-th triple handed out (and every
-    /// [`SCAN_POLL`]-th candidate a restricted all-variable scan looks up),
-    /// so even one unbounded scan stops soon after a cancel (`Break`; the
-    /// caller reports it).
+    /// `LIMIT`) reads only as far as it went — and `wanted` tells the store
+    /// that it may, for a predicate it would read whole before the first
+    /// triple ([`TripleSource::for_each_so_by_p_early`]); and the cancel flag
+    /// is polled at every [`SCAN_POLL`]-th triple or candidate looked at,
+    /// handed out or not, so even one unbounded scan stops soon after a
+    /// cancel (`Break`; the caller reports it).
     pub(super) fn scan_candidates(
         &self,
         binding: &Binding,
         plan: &PatPlan,
-        s_cands: Option<&[u32]>,
-        o_cands: Option<&[u32]>,
+        sets: &EndSets<'_>,
+        wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let mut handed = 0usize;
-        let f = &mut |s: u32, p: PredId, o: u32| {
-            f(s, p, o)?;
-            handed += 1;
-            if handed.is_multiple_of(SCAN_POLL) && self.cancelled() {
+        let looked_at = std::cell::Cell::new(0usize);
+        let step = || {
+            looked_at.set(looked_at.get() + 1);
+            if looked_at.get().is_multiple_of(SCAN_POLL)
+                && (self.cancelled() || self.overspent(SCAN_POLL as u64))
+            {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         };
+        let flow = self.scan_candidates_with(binding, plan, sets, wanted, &step, f);
+        self.note_scanned(looked_at.get());
+        flow
+    }
+
+    /// Whether reading the subjects of `objects` under `p` costs less than
+    /// looking `subjects` subjects up: few lists, of few entries together. The
+    /// store counts no further than that; one that does not count within a
+    /// bound (over shards) says no. `Break`: `step` did.
+    fn lists_are_short(
+        &self,
+        p: PredId,
+        objects: &[u32],
+        subjects: usize,
+        step: &dyn Fn() -> ControlFlow<()>,
+    ) -> ControlFlow<(), bool> {
+        /// Entries read and sorted, or a fraction of a count and a list, in
+        /// the time of a lookup.
+        const PER_LOOKUP: usize = 4;
+        if objects.len().saturating_mul(PER_LOOKUP) > subjects {
+            return ControlFlow::Continue(false);
+        }
+        let mut left = subjects.saturating_mul(PER_LOOKUP) as u64;
+        for &o in objects {
+            step()?;
+            match self.store.count_s_by_po_within(p, o, left) {
+                Some(n) if n <= left => left -= n,
+                _ => return ControlFlow::Continue(false),
+            }
+        }
+        ControlFlow::Continue(true)
+    }
+
+    /// The triples `(s, p, o)` of `pairs`, the list of `p`, whose subject and
+    /// object are in their `sets`, handed to `f` until it breaks.
+    ///
+    /// (On its own, so the compiler makes one loop of it, and still inlines
+    /// the closures of [`scan_candidates_with`](Self::scan_candidates_with).)
+    #[inline(never)]
+    fn scan_pairs(
+        &self,
+        p: PredId,
+        pairs: &[(u32, u32)],
+        sets: &EndSets<'_>,
+        f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut scan = SliceScan::new(self, sets.objects);
+        let flow = match sets.subjects {
+            Some(subjects) => scan.runs(pairs, subjects, &mut |s, o| f(s, p, o)),
+            None => scan.pass(pairs, &mut |s, o| f(s, p, o)),
+        };
+        scan.note_tests();
+        self.note_scanned(scan.looked_at);
+        flow
+    }
+
+    /// [`scan_candidates`](Self::scan_candidates), calling `step` before each
+    /// triple and each candidate it looks at.
+    fn scan_candidates_with(
+        &self,
+        binding: &Binding,
+        plan: &PatPlan,
+        sets: &EndSets<'_>,
+        wanted: Option<usize>,
+        step: &dyn Fn() -> ControlFlow<()>,
+        f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        const DONE: ControlFlow<()> = ControlFlow::Continue(());
+        let (s_cands, o_cands) = (sets.subjects, sets.objects.map(|(set, _)| set));
+        if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
+            return self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
+                step()?;
+                if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
+                    f(s, p, o)?;
+                }
+                DONE
+            });
+        }
+        // The set's members are the matches of a constant edge.
+        let edge = |s: u32, p: PredId, o: u32| {
+            debug_assert!(
+                read_scope::true_on_read_error(|| self.store.exists(s, p, o)),
+                "a candidate that a constant edge of its variable does not allow"
+            );
+            (s, p, o)
+        };
+        match (&plan.s, &plan.p, &plan.o) {
+            (Slot::Var(v), &Slot::Const(p), &Slot::Const(o)) => {
+                if let Some(set) = s_cands {
+                    let Some(s) = binding[*v] else {
+                        for &s in set {
+                            step()?;
+                            let (s, p, o) = edge(s, p, o);
+                            f(s, p, o)?;
+                        }
+                        return DONE;
+                    };
+                    if !in_candidates(s_cands, s) {
+                        return DONE;
+                    }
+                    let (s, p, o) = edge(s, p, o);
+                    return f(s, p, o);
+                }
+            }
+            (&Slot::Const(s), &Slot::Const(p), Slot::Var(v)) => {
+                if let Some(set) = o_cands {
+                    let Some(o) = binding[*v] else {
+                        for &o in set {
+                            step()?;
+                            let (s, p, o) = edge(s, p, o);
+                            f(s, p, o)?;
+                        }
+                        return DONE;
+                    };
+                    if !in_candidates(o_cands, o) {
+                        return DONE;
+                    }
+                    let (s, p, o) = edge(s, p, o);
+                    return f(s, p, o);
+                }
+            }
+            _ => {}
+        }
         let known = (
             slot_known(&plan.s, binding),
             slot_known(&plan.p, binding),
             slot_known(&plan.o, binding),
         );
-        // One constant end and a variable end with few candidates: test each
-        // candidate (ascending) instead of reading the list — the same
-        // triples in the same (ascending) order, the list filtered by the
-        // candidates. "Few": a lookup per candidate (`LOOKUP_COST` list
-        // entries each) costs less than the predicate's average list. Only
-        // for an end that is a constant of the pattern: then the variable is
-        // unbound once per scan, not once per row of an outer binding.
-        match (known, &plan.s, &plan.o) {
-            _ if plain_plans() => {}
-            ((None, Some(p), Some(o)), _, Slot::Const(_)) if s_cands.is_some() => {
-                let avg = self.store.pred_card(p) / self.store.pred_distinct_obj(p).max(1);
-                if let Some(subjects) = s_cands.filter(|c| few_candidates(c.len(), avg)) {
+        match known {
+            // One end is known: the other's list, ascending. With a constant
+            // end (and a predicate the outer rows bind, else it was answered
+            // above) few candidates are looked up instead: they are the same
+            // for every row, and each row would read a list.
+            (None, Some(p), Some(o)) => {
+                // (The statistics are not asked for each outer row: a store over
+                // shards gathers the predicate's objects for them.)
+                let few = |c: &&[u32]| {
+                    matches!(plan.o, Slot::Const(_)) && {
+                        let avg = self.store.pred_card(p) / self.store.pred_distinct_obj(p).max(1);
+                        few_candidates(c.len(), avg)
+                    }
+                };
+                if let Some(subjects) = s_cands.filter(few) {
                     for &s in subjects {
+                        step()?;
                         if self.store.exists(s, p, o) {
                             f(s, p, o)?;
                         }
                     }
-                    return ControlFlow::Continue(());
+                    return DONE;
                 }
+                let list = |visit: &mut IdVisitor<'_>| self.store.for_each_s_by_po(p, o, visit);
+                merge_list((o, o_cands), s_cands, list, step, &mut |s| f(s, p, o))
             }
-            ((Some(s), Some(p), None), Slot::Const(_), _) if o_cands.is_some() => {
-                let avg = self.store.pred_card(p) / self.store.pred_distinct_subj(p).max(1);
-                if let Some(objects) = o_cands.filter(|c| few_candidates(c.len(), avg)) {
+            (Some(s), Some(p), None) => {
+                let few = |c: &&[u32]| {
+                    matches!(plan.s, Slot::Const(_)) && {
+                        let avg = self.store.pred_card(p) / self.store.pred_distinct_subj(p).max(1);
+                        few_candidates(c.len(), avg)
+                    }
+                };
+                if let Some(objects) = o_cands.filter(few) {
                     for &o in objects {
+                        step()?;
                         if self.store.exists(s, p, o) {
                             f(s, p, o)?;
                         }
                     }
-                    return ControlFlow::Continue(());
+                    return DONE;
+                }
+                let list = |visit: &mut IdVisitor<'_>| self.store.for_each_o_by_sp(s, p, visit);
+                merge_list((s, s_cands), o_cands, list, step, &mut |o| f(s, p, o))
+            }
+            (None, Some(p), None) => {
+                let card = self.store.pred_card(p);
+                let reads_all = !wanted.is_some_and(|n| n < card);
+                let per_subject = if reads_all {
+                    self.store.scan_per_lookup()
+                } else {
+                    CANDIDATE_LOOKUP_FACTOR
+                };
+                let few = |c: &[u32], factor: usize| c.len().saturating_mul(factor) < card;
+                let few_objects = o_cands.filter(|c| few(c, CANDIDATE_LOOKUP_FACTOR));
+                let mut few_subjects = s_cands.filter(|c| few(c, per_subject));
+                if let (true, Some(subjects), Some(objects)) =
+                    (reads_all, few_subjects, few_objects)
+                {
+                    if self.lists_are_short(p, objects, subjects.len(), step)? {
+                        few_subjects = None;
+                    }
+                }
+                // Whether the pair list is read if it is at hand: also in place of
+                // the look-ups of some subjects, if they are more than a handful
+                // and in its reach, and of the lists of some objects, if finding
+                // those takes longer than testing every pair's object, which must
+                // take no search then.
+                let asks = reads_all
+                    && match (few_subjects, few_objects) {
+                        (Some(subjects), _) => subjects.len() >= list_step::MIN_ROWS,
+                        (None, Some(objects)) => {
+                            card <= objects.len().saturating_mul(PAIRS_PER_LIST)
+                                && members::are_quick(objects, card)
+                        }
+                        (None, None) => true,
+                    };
+                if asks {
+                    let mut read = None;
+                    self.store.with_pairs_at_hand(p, &mut |pairs| {
+                        if few_subjects.is_none_or(|c| self.in_reach(p, pairs.len(), c.len())) {
+                            read = Some(self.scan_pairs(p, pairs, sets, f));
+                        }
+                    });
+                    if read.is_none() && self.buys_list(p, few_subjects, few_objects) {
+                        self.store.with_so_by_p(p, &mut |pairs| {
+                            read = Some(self.scan_pairs(p, pairs, sets, f));
+                        });
+                    }
+                    if let Some(flow) = read {
+                        return flow;
+                    }
+                }
+                if let Some(subjects) = few_subjects {
+                    // Ascending subjects, each with its ascending objects: the
+                    // `(s, o)` order of `so_by_p`.
+                    for &s in subjects {
+                        step()?;
+                        self.store.for_each_o_by_sp(s, p, &mut |o| {
+                            step()?;
+                            if in_candidates(o_cands, o) {
+                                f(s, p, o)?;
+                            }
+                            DONE
+                        })?;
+                    }
+                    return DONE;
+                }
+                if let Some(objects) = few_objects {
+                    let mut out = Vec::new();
+                    for &o in objects {
+                        step()?;
+                        let list =
+                            |visit: &mut IdVisitor<'_>| self.store.for_each_s_by_po(p, o, visit);
+                        merge_list((o, None), s_cands, list, step, &mut |s| {
+                            out.push((s, o));
+                            DONE
+                        })?;
+                    }
+                    // Back into `so_by_p`'s `(s, o)` order.
+                    out.sort_unstable();
+                    for (s, o) in out {
+                        step()?;
+                        f(s, p, o)?;
+                    }
+                    return DONE;
+                }
+                let mut subjects = s_cands.map(MergeCursor::new);
+                let mut past_last = false;
+                let flow = self.scan_predicate(p, wanted, &mut |s, o| {
+                    step()?;
+                    match subjects.as_mut().map_or(Some(true), |c| c.seek(s)) {
+                        Some(true) if in_candidates(o_cands, o) => f(s, p, o)?,
+                        Some(_) => {}
+                        None => {
+                            past_last = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    DONE
+                });
+                if past_last {
+                    DONE
+                } else {
+                    flow
                 }
             }
-            _ => {}
-        }
-        if let (None, Some(p), None) = known {
-            let card = self.store.pred_card(p);
-            let small = |c: &[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < card;
-            if let Some(subjects) = s_cands.filter(|c| small(c)) {
-                // Ascending subjects, each with its ascending objects: the
-                // `(s, o)` order of `so_by_p`.
-                for &s in subjects {
-                    self.store.for_each_o_by_sp(s, p, &mut |o| f(s, p, o))?;
-                }
-                return ControlFlow::Continue(());
-            }
-            if let Some(objects) = o_cands.filter(|c| small(c)) {
+            (None, None, None) => {
+                // `?s ?p ?o` with few subject (or object) candidates — a
+                // restricted all-variable pattern such as `OPTIONAL { ?m ?p ?o }`:
+                // each candidate's triples, sorted back into `iter_all`'s
+                // `(p, s, o)` order, instead of reading every triple of the store
+                // and filtering them (round-1 review of sip-join: 260 ms and
+                // 317 MiB for one candidate on 27.7 M triples). Without candidates
+                // the store's `triple_count` is not asked for: on a cluster it is
+                // a call to every shard.
+                let total = usize::try_from(self.store.triple_count()).unwrap_or(usize::MAX);
+                let few = |c: &&[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < total;
                 let mut out = Vec::new();
-                for &o in objects {
-                    out.extend(self.store.s_by_po(p, o).into_iter().map(|s| (s, o)));
+                if let Some(subjects) = s_cands.filter(few) {
+                    for &s in subjects {
+                        step()?;
+                        for (p, o) in self.store.po_by_s(s) {
+                            step()?;
+                            if in_candidates(o_cands, o) {
+                                out.push((s, p, o));
+                            }
+                        }
+                    }
+                } else if let Some(objects) = o_cands.filter(few) {
+                    for &o in objects {
+                        step()?;
+                        for (p, s) in self.store.ps_by_o(o) {
+                            step()?;
+                            if in_candidates(s_cands, s) {
+                                out.push((s, p, o));
+                            }
+                        }
+                    }
+                } else {
+                    return self.scan_store(wanted, &mut |t| {
+                        step()?;
+                        if in_candidates(s_cands, t.sub) && in_candidates(o_cands, t.obj) {
+                            f(t.sub, t.pred, t.obj)?;
+                        }
+                        DONE
+                    });
                 }
-                // Back into `so_by_p`'s `(s, o)` order.
-                out.sort_unstable();
-                for (s, o) in out {
+                out.sort_unstable_by_key(|&(s, p, o)| (p, s, o));
+                for (s, p, o) in out {
+                    step()?;
                     f(s, p, o)?;
                 }
-                return ControlFlow::Continue(());
+                DONE
             }
-        }
-        if matches!(known, (None, None, None)) && (s_cands.is_some() || o_cands.is_some()) {
-            // `?s ?p ?o` with few subject (or object) candidates — a
-            // restricted all-variable pattern such as `OPTIONAL { ?m ?p ?o }`:
-            // each candidate's triples, sorted back into `iter_all`'s
-            // `(p, s, o)` order, instead of reading every triple of the store
-            // and filtering them (round-1 review of sip-join: 260 ms and
-            // 317 MiB for one candidate on 27.7 M triples). Without candidates
-            // the store's `triple_count` is not asked for: on a cluster it is
-            // a call to every shard.
-            let total = usize::try_from(self.store.triple_count()).unwrap_or(usize::MAX);
-            let small = |c: &[u32]| c.len().saturating_mul(CANDIDATE_LOOKUP_FACTOR) < total;
-            let mut out = Vec::new();
-            if let Some(subjects) = s_cands.filter(|c| small(c)) {
-                for (i, &s) in subjects.iter().enumerate() {
-                    if (i + 1).is_multiple_of(SCAN_POLL) && self.cancelled() {
-                        // Reported by the caller's `check_cancel`.
-                        return ControlFlow::Break(());
-                    }
-                    out.extend(self.store.po_by_s(s).into_iter().map(|(p, o)| (s, p, o)));
+            _ => self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
+                step()?;
+                if in_candidates(s_cands, s) && in_candidates(o_cands, o) {
+                    f(s, p, o)?;
                 }
-            } else if let Some(objects) = o_cands.filter(|c| small(c)) {
-                for (i, &o) in objects.iter().enumerate() {
-                    if (i + 1).is_multiple_of(SCAN_POLL) && self.cancelled() {
-                        return ControlFlow::Break(());
-                    }
-                    out.extend(self.store.ps_by_o(o).into_iter().map(|(p, s)| (s, p, o)));
-                }
-            } else {
-                return self.scan_triples(binding, plan, f);
-            }
-            out.sort_unstable_by_key(|&(s, p, o)| (p, s, o));
-            for (s, p, o) in out {
-                f(s, p, o)?;
-            }
-            return ControlFlow::Continue(());
+                DONE
+            }),
         }
-        self.scan_triples(binding, plan, f)
+    }
+
+    /// Whether a scan of `p`, whose pair list is not at hand, reads it in place
+    /// of the look-ups of `subjects` or the lists of `objects`, the few that it
+    /// would read else: because these cost as much, or the scans before have
+    /// paid for it ([`reads_list`](Self::reads_list)).
+    fn buys_list(&self, p: PredId, subjects: Option<&[u32]>, objects: Option<&[u32]>) -> bool {
+        let Some(cost) = self.store.pair_list_cost(p).filter(|&cost| cost > 0) else {
+            return false;
+        };
+        let lookups = match (subjects, objects) {
+            (Some(subjects), _) => self.seeks_cost(subjects.iter().map(|&s| Some(s)), cost),
+            (None, Some(objects)) => (objects.len() as u64).saturating_mul(list_step::FAR),
+            // (It is read anyway, as the store thinks best.)
+            (None, None) => return false,
+        };
+        self.reads_list(p, cost, lookups)
     }
 
     /// The `(s, p, o)` triples that may extend `binding` by `plan`, in the
@@ -5463,7 +5965,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// (The executors read them lazily: [`scan_triples`](Self::scan_triples).)
     fn candidate_triples(&self, binding: &Binding, plan: &PatPlan) -> Vec<(u32, PredId, u32)> {
         let mut out = Vec::new();
-        let _ = self.scan_triples(binding, plan, &mut |s, p, o| {
+        let _ = self.scan_triples(binding, plan, None, &mut |s, p, o| {
             out.push((s, p, o));
             ControlFlow::Continue(())
         });
@@ -5472,11 +5974,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// [`candidate_triples`](Self::candidate_triples), handed to `f` one at a
     /// time from the tightest index's lazy scan until it breaks (`Break`
-    /// then).
+    /// then). `wanted`: after how many solutions the caller may stop (see the
+    /// field).
     fn scan_triples(
         &self,
         binding: &Binding,
         plan: &PatPlan,
+        wanted: Option<usize>,
         f: &mut dyn FnMut(u32, PredId, u32) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let ks = slot_known(&plan.s, binding);
@@ -5501,10 +6005,36 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             (None, Some(p), Some(o)) => self.store.for_each_s_by_po(p, o, &mut |s| f(s, p, o)),
             (Some(s), None, None) => self.store.for_each_po_by_s(s, &mut |p, o| f(s, p, o)),
-            (None, Some(p), None) => self.store.for_each_so_by_p(p, &mut |s, o| f(s, p, o)),
+            (None, Some(p), None) => self.scan_predicate(p, wanted, &mut |s, o| f(s, p, o)),
             (None, None, Some(o)) => self.store.for_each_ps_by_o(o, &mut |p, s| f(s, p, o)),
-            (None, None, None) => self.store.for_each_triple(&mut |t| f(t.sub, t.pred, t.obj)),
+            (None, None, None) => self.scan_store(wanted, &mut |t| f(t.sub, t.pred, t.obj)),
         }
+    }
+
+    /// The pairs of predicate `p`: as a store hands them out that expects its
+    /// reader to stop early, if `wanted` says that it may.
+    fn scan_predicate(
+        &self,
+        p: PredId,
+        wanted: Option<usize>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let Some(after) = wanted else {
+            return self.store.for_each_so_by_p(p, f);
+        };
+        let cancelled = &|| self.cancelled();
+        let reader = EarlyReader { after, cancelled };
+        self.store.for_each_so_by_p_early(p, &reader, f)
+    }
+
+    /// [`scan_predicate`](Self::scan_predicate) for every triple.
+    fn scan_store(&self, wanted: Option<usize>, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+        let Some(after) = wanted else {
+            return self.store.for_each_triple(f);
+        };
+        let cancelled = &|| self.cancelled();
+        let reader = EarlyReader { after, cancelled };
+        self.store.for_each_triple_early(&reader, f)
     }
 
     // ---- value resolution -------------------------------------------------
@@ -5541,8 +6071,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return v.clone();
             }
         }
-        let (t, len) = self.lookup_term(id, is_pred);
-        let v = t.map(|t| Value::from_term(&t));
+        let (v, len) = match self.lookup_key(id, is_pred) {
+            Some(s) => (Value::from_dict_key(&s), s.len()),
+            None => (None, 0),
+        };
         if memo {
             let mut m = self.memo.borrow_mut();
             if m.charge(len) {
@@ -5553,7 +6085,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     }
 
     /// [`id_to_value`](Self::id_to_value) for a one-off decode of many ids
-    /// (the keys of a big sort, see `aggregate`): the same value, but it
+    /// (computed terms among the keys of a big sort, see `key_order`, which
+    /// reads the dictionary's terms in one pass): the same value, but it
     /// only reads the query's [`IdMemo`], and an out-of-core dictionary
     /// does not cache the strings it reads for it
     /// ([`Dictionary::term_uncached`]). So such a decode keeps nothing per
@@ -5572,7 +6105,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         } else {
             self.dict.term_uncached(id)
         };
-        s.and_then(|s| key_term(&s)).map(|t| Value::from_term(&t))
+        s.and_then(|s| Value::from_dict_key(&s))
     }
 
     /// Evaluate an expression to the RDF term it denotes, for what sees
@@ -5817,7 +6350,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 return t.clone();
             }
         }
-        let (t, len) = self.lookup_term(id, is_pred);
+        let (t, len) = match self.lookup_key(id, is_pred) {
+            Some(s) => (key_term(&s), s.len()),
+            None => (None, 0),
+        };
         if memo {
             let mut m = self.memo.borrow_mut();
             if m.charge(len) {
@@ -5827,17 +6363,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         t
     }
 
-    /// A dictionary id parsed into its term, unmemoized, with the length of
-    /// its dictionary key (what [`IdMemo::charge`] charges for it).
-    fn lookup_term(&self, id: u32, is_pred: bool) -> (Option<Term>, usize) {
-        let s = if is_pred {
+    /// The dictionary key of a dictionary id (its length is what
+    /// [`IdMemo::charge`] charges for the parsed term or value).
+    fn lookup_key(&self, id: u32, is_pred: bool) -> Option<TermStr<'a>> {
+        if is_pred {
             self.dict.pred(id)
         } else {
             self.dict.term(id)
-        };
-        match s {
-            Some(s) => (key_term(&s), s.len()),
-            None => (None, 0),
         }
     }
 
@@ -8516,15 +9048,24 @@ type CountedPairs = Vec<((u32, u32), u64)>;
 /// [`CountedPairs`] shared by a memo's users.
 type PathPairs = Rc<CountedPairs>;
 
-/// While it lives, the solutions an evaluator computes hand each property
-/// path pair out once ([`Evaluator::path_set_mode`]); dropping it restores
-/// the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
-struct PathSetMode {
-    cell: Rc<std::cell::Cell<bool>>,
-    prev: bool,
+/// While it lives, an evaluator computes solutions in the mode it set
+/// ([`Evaluator::path_set_mode`], [`Evaluator::wanting`]); dropping it
+/// restores the previous mode (a sub-`SELECT` inside an `EXISTS`, say).
+struct ModeGuard<T: Copy> {
+    cell: Rc<std::cell::Cell<T>>,
+    prev: T,
 }
 
-impl Drop for PathSetMode {
+impl<T: Copy> ModeGuard<T> {
+    fn set(cell: &Rc<std::cell::Cell<T>>, mode: T) -> ModeGuard<T> {
+        ModeGuard {
+            prev: cell.replace(mode),
+            cell: Rc::clone(cell),
+        }
+    }
+}
+
+impl<T: Copy> Drop for ModeGuard<T> {
     fn drop(&mut self) {
         self.cell.set(self.prev);
     }
@@ -9018,8 +9559,34 @@ fn slot_known(slot: &Slot, binding: &Binding) -> Option<u32> {
 /// The candidate set of a variable slot, if it has one.
 fn slot_candidates<'c>(slot: &Slot, cands: &'c Candidates) -> Option<&'c [u32]> {
     match slot {
-        Slot::Var(v) => cands.get(v).map(Vec::as_slice),
+        Slot::Var(v) => cands.get(v).map(|set| set.as_slice()),
         Slot::Const(_) => None,
+    }
+}
+
+/// The candidate sets of a pattern's ends, looked up once for a scan (`None`:
+/// any value).
+#[derive(Clone, Copy)]
+pub(super) struct EndSets<'c> {
+    subjects: Option<&'c [u32]>,
+    /// The objects' set, with what the tests against it have in common in all
+    /// scans by the pattern.
+    objects: Option<(&'c [u32], &'c Members)>,
+}
+
+impl<'c> EndSets<'c> {
+    /// The sets for a scan by `plan`. (Once for each row of the steps before,
+    /// most of which have none: `members` is asked for only where it is used.)
+    #[inline(always)]
+    fn of(
+        plan: &PatPlan,
+        cands: &'c Candidates,
+        members: impl FnOnce() -> &'c Members,
+    ) -> EndSets<'c> {
+        EndSets {
+            subjects: slot_candidates(&plan.s, cands),
+            objects: slot_candidates(&plan.o, cands).map(|set| (set, members())),
+        }
     }
 }
 
@@ -9029,11 +9596,50 @@ fn in_candidates(set: Option<&[u32]>, value: u32) -> bool {
     set.is_none_or(|list| list.binary_search(&value).is_ok())
 }
 
+/// The members of an ascending `list` of a pattern with one end known that
+/// are in `set` (`None` = all), handed to `f` until it breaks (`Break`
+/// then). The list is left at the set's last member, and read not at all
+/// past its first entry when the known end, `end.0`, is not in its own set
+/// `end.1`. `step` is called for each entry (see
+/// [`Evaluator::scan_candidates`]).
+fn merge_list(
+    end: (u32, Option<&[u32]>),
+    set: Option<&[u32]>,
+    list: impl FnOnce(&mut IdVisitor<'_>) -> ControlFlow<()>,
+    step: &dyn Fn() -> ControlFlow<()>,
+    f: &mut dyn FnMut(u32) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut members = set.map(MergeCursor::new);
+    let mut first = true;
+    let mut left = false;
+    let flow = list(&mut |v| {
+        step()?;
+        if std::mem::take(&mut first) && !in_candidates(end.1, end.0) {
+            left = true;
+            return ControlFlow::Break(());
+        }
+        match members.as_mut().map_or(Some(true), |m| m.seek(v)) {
+            Some(true) => f(v)?,
+            Some(false) => {}
+            None => {
+                left = true;
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if left {
+        ControlFlow::Continue(())
+    } else {
+        flow
+    }
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Tests turn the constant-star plan and the candidate tests of
-    /// `scan_candidates` off on this thread, to compare with the plain
-    /// optimizer and scans.
+    /// Tests turn the constant-star plan and everything `scan_candidates`
+    /// does with candidate sets but testing each triple off on this thread,
+    /// to compare with the plain optimizer and scans.
     static PLAIN_PLANS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests make `scan_candidates` look every candidate up.
     static ALWAYS_LOOK_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -9097,11 +9703,139 @@ fn constant_star(plans: &[PatPlan]) -> bool {
 }
 
 /// A predicate scan is replaced by candidate lookups when the candidates
-/// number less than `1 / CANDIDATE_LOOKUP_FACTOR` of the predicate's triples.
+/// number less than `1 / CANDIDATE_LOOKUP_FACTOR` of the predicate's triples
+/// — for subject candidates and a caller that reads the whole scan, what the
+/// store says ([`TripleSource::scan_per_lookup`]; see
+/// [`Evaluator::scan_candidates`]).
 const CANDIDATE_LOOKUP_FACTOR: usize = 8;
 
+/// A scan of a slice of pairs: what it has looked at, and how it tests their
+/// objects.
+struct SliceScan<'e, 'a, 'c, S: TripleSource> {
+    of: &'e Evaluator<'a, S>,
+    objects: Option<(&'c [u32], &'c Members)>,
+    /// The tests in the set of `objects`, until the next poll.
+    tests: Option<Tests<'c>>,
+    /// The subjects and pairs looked at: until now, until the last poll of the
+    /// cancel flag, and when the next one is due.
+    looked_at: usize,
+    polled: usize,
+    due: usize,
+}
+
+impl<'e, 'a, 'c, S: TripleSource> SliceScan<'e, 'a, 'c, S> {
+    fn new(of: &'e Evaluator<'a, S>, objects: Option<(&'c [u32], &'c Members)>) -> Self {
+        SliceScan {
+            of,
+            objects,
+            tests: objects.map(|(set, members)| members.tests(set)),
+            looked_at: 0,
+            polled: 0,
+            due: SCAN_POLL,
+        }
+    }
+
+    /// Before `n` more are looked at, [`SCAN_POLL`] at most: `Break` once the
+    /// query is cancelled. (Fewer than that many are looked at from one poll to
+    /// the next.)
+    #[inline(always)]
+    fn before(&mut self, n: usize) -> ControlFlow<()> {
+        self.looked_at += n;
+        if self.looked_at < self.due {
+            return ControlFlow::Continue(());
+        }
+        self.poll(n)
+    }
+
+    #[cold]
+    fn poll(&mut self, n: usize) -> ControlFlow<()> {
+        self.due = self.looked_at - n + SCAN_POLL;
+        if self.of.cancelled() {
+            return ControlFlow::Break(());
+        }
+        // (The tests made since the last time may be worth a bitmap now.)
+        self.note_tests();
+        self.tests = self.objects.map(|(set, members)| members.tests(set));
+        ControlFlow::Continue(())
+    }
+
+    /// Count the tests since the last poll: one for each looked at, at most.
+    fn note_tests(&mut self) {
+        if let Some((_, members)) = self.objects {
+            members.note(self.looked_at - self.polled);
+        }
+        self.polled = self.looked_at;
+    }
+
+    /// All `pairs`, those with a candidate for their object handed to `f`.
+    #[inline(always)]
+    fn pass(
+        &mut self,
+        pairs: &[(u32, u32)],
+        f: &mut impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for part in pairs.chunks(SCAN_POLL) {
+            self.before(part.len())?;
+            match self.tests {
+                None => part.iter().try_for_each(|&(s, o)| f(s, o))?,
+                Some(Tests::Bitmap(bits)) => {
+                    let mut found = part.iter().filter(|q| bits.has(q.1));
+                    found.try_for_each(|&(s, o)| f(s, o))?;
+                }
+                Some(tests) => {
+                    let mut found = part.iter().filter(|q| tests.has(q.1));
+                    found.try_for_each(|&(s, o)| f(s, o))?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The same for the `pairs` of `subjects`, both ascending: from each of the
+    /// two on to the first one that is not before the other's, by galloping.
+    /// (Most often that is the next one, and a subject has one pair: so what
+    /// comes next is looked at before anything is searched.)
+    #[inline(always)]
+    fn runs(
+        &mut self,
+        pairs: &[(u32, u32)],
+        subjects: &[u32],
+        f: &mut impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let (mut next, mut at) = (0, 0);
+        while let (Some(&s), Some(&(mut found, _))) = (subjects.get(next), pairs.get(at)) {
+            self.before(1)?;
+            if found < s {
+                at = candidates::gallop(pairs, at + 1, |q| q.0 < s);
+                match pairs.get(at) {
+                    Some(q) => found = q.0,
+                    None => break,
+                }
+            }
+            next += 1;
+            if found > s {
+                next = candidates::gallop(subjects, next, |&s| s < found);
+                continue;
+            }
+            while let Some(&(_, o)) = pairs.get(at).filter(|q| q.0 == s) {
+                self.before(1)?;
+                if self.tests.is_none_or(|tests| tests.has(o)) {
+                    f(s, o)?;
+                }
+                at += 1;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// How many pairs of a list at hand are passed over, with a test of each
+/// object, in the time it takes to find the subjects of one object and to begin
+/// to read them; reading and sorting them comes on top.
+const PAIRS_PER_LIST: usize = 128;
+
 /// A pattern's scan ([`Evaluator::scan_candidates`]) polls the cancel flag
-/// after every `SCAN_POLL`-th triple it hands out.
+/// at every `SCAN_POLL`-th triple or candidate it looks at.
 const SCAN_POLL: usize = 1024;
 
 /// Result rows materialized per dictionary prefetch (see `eval_select`).
@@ -9211,9 +9945,10 @@ pub fn string_index_builds() -> u64 {
 }
 
 /// [`dictionary_string_index`] for a request with a cancel flag: a raised
-/// `cancel` stops the build — checked every 1,024 terms —
-/// with [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index
-/// would help (see there).
+/// `cancel` stops the build — checked every 1,024 terms, and every 1,024
+/// lists while the index is put together from them — with
+/// [`GStoreError::Cancelled`] (review conc#5). `Ok(None)` when no index would
+/// help (see there).
 pub fn dictionary_string_index_cancellable(
     dict: &Dictionary,
     cancel: Option<&AtomicBool>,
@@ -9225,10 +9960,11 @@ pub fn dictionary_string_index_cancellable(
     string_index::poll(cancel)?;
     // A candidates-only index (the FILTER checks every candidate): each form
     // is posted as it is computed, and no copy of it is kept.
-    let mut idx = StringIndex::candidates_only();
+    let mut postings = string_index::Postings::new();
     let mut ids: Vec<u32> = Vec::with_capacity(dict.entity_num() + dict.literal_num());
     let mut walked = 0usize;
     let mut stopped = None;
+    // Ascending ids over both spaces: the literals' follow the entities'.
     for space in [Space::Entity, Space::Literal] {
         // In memory: cannot fail.
         let _ = dict.for_each_term(space, space.first_id(), |id, s| {
@@ -9239,7 +9975,11 @@ pub fn dictionary_string_index_cancellable(
                     return ControlFlow::Break(());
                 }
             }
-            index_substring_forms(&mut idx, id, s);
+            let (canonical, raw) = substring_forms(s);
+            postings.post(id, &canonical);
+            if let Some(raw) = raw {
+                postings.post(id, &raw);
+            }
             ids.push(id);
             ControlFlow::Continue(())
         });
@@ -9247,9 +9987,8 @@ pub fn dictionary_string_index_cancellable(
             return Err(e);
         }
     }
+    let idx = postings.into_index(ids, || string_index::poll(cancel))?;
     string_index::poll(cancel)?;
-    idx.add_ids(ids);
-    idx.shrink();
     Ok(Some(Arc::new(idx)))
 }
 
@@ -9328,9 +10067,12 @@ fn index_substring_forms(idx: &mut StringIndex, id: u32, s: &str) {
 /// The strings a substring filter may compare for the term of dict key `s`:
 /// its value's canonical form (a bare `?v`), and — only when it differs —
 /// its own lexical form (`STR(?v)`; see [`dictionary_string_index`]).
-fn substring_forms(s: &str) -> (String, Option<String>) {
+fn substring_forms(s: &str) -> (Cow<'_, str>, Option<String>) {
+    if let Some(text) = written_out_text(s) {
+        return (Cow::Borrowed(text), None);
+    }
     let Some(t) = key_term(s) else {
-        return (s.to_string(), None);
+        return (Cow::Borrowed(s), None);
     };
     let canonical = Value::from_term(&t).lexical();
     let raw = match t {
@@ -9338,13 +10080,30 @@ fn substring_forms(s: &str) -> (String, Option<String>) {
         Term::Iri(v) | Term::Blank(v) => v,
     };
     let raw = (raw != canonical).then_some(raw);
-    (canonical, raw)
+    (Cow::Owned(canonical), raw)
+}
+
+/// The text of the term of dict key `s`, when the key holds it as it is and
+/// it is the canonical form too: an IRI, a blank node, a literal without a
+/// datatype and without escapes. That is nearly every term, and reading it
+/// takes no copy. `None` for the others.
+fn written_out_text(s: &str) -> Option<&str> {
+    if let Some(label) = s.strip_prefix("_:") {
+        return Some(label);
+    }
+    if let Some(iri) = s.strip_prefix('<') {
+        return iri.strip_suffix('>');
+    }
+    let body = s.strip_prefix('"')?;
+    let end = body.bytes().position(|b| matches!(b, b'"' | b'\\'))?;
+    let rest = &body[end..];
+    (rest == "\"" || rest.starts_with("\"@")).then(|| &body[..end])
 }
 
 /// Walk a `FILTER` expression collecting mandatory-substring constraints for
-/// StringIndex pruning (see [`Evaluator::filter_string_constraints`]). Recurses
+/// candidate pruning (see [`Evaluator::filter_string_constraints`]). Recurses
 /// through top-level `AND`; a disjunction (`OR`) is not mandatory, so skipped.
-fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut HashMap<usize, Vec<String>>) {
+fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut SubstringConstraints) {
     match e {
         Expr::And(a, b) => {
             collect_substr_constraints(a, layout, out);
@@ -9369,7 +10128,9 @@ fn collect_substr_constraints(e: &Expr, layout: &VarLayout, out: &mut HashMap<us
             };
             if let (Some(vi), Some(n)) = (substr_target_var(target, layout), needle) {
                 if n.len() >= 3 {
-                    out.entry(vi).or_default().push(n);
+                    let needles = out.entry(vi).or_default();
+                    needles.texts.push(n);
+                    needles.literal |= matches!(target, Expr::Var(_));
                 }
             }
         }
@@ -9541,7 +10302,11 @@ mod builtin_tests {
             &layout,
             &mut out,
         );
-        assert_eq!(out.get(&1), Some(&vec!["marker".to_string()]));
+        let needles = |text: &str, literal| candidates::Needles {
+            texts: vec![text.to_string()],
+            literal,
+        };
+        assert_eq!(out.get(&1), Some(&needles("marker", true)));
 
         // STR(?s) wrapper + STRSTARTS, and a metacharacter-free REGEX, both extract.
         let mut out2 = HashMap::new();
@@ -9562,8 +10327,8 @@ mod builtin_tests {
             &layout,
             &mut out2,
         );
-        assert_eq!(out2.get(&0), Some(&vec!["http://ex/".to_string()]));
-        assert_eq!(out2.get(&1), Some(&vec!["plain".to_string()]));
+        assert_eq!(out2.get(&0), Some(&needles("http://ex/", false)));
+        assert_eq!(out2.get(&1), Some(&needles("plain", true)));
 
         // Skipped: metachar REGEX, case-folding wrapper, <3B needle, disjunction.
         let mut out3 = HashMap::new();
@@ -9594,6 +10359,55 @@ mod builtin_tests {
             out3.is_empty(),
             "unsound/unhelpful filters extract nothing: {out3:?}"
         );
+    }
+
+    /// Reading a term's text in its dictionary key is a shortcut: the forms
+    /// are those of the parsed term, for keys that are damaged, too.
+    #[test]
+    fn the_strings_indexed_for_a_key_are_those_of_its_term() {
+        let keys = [
+            "<http://e/a>",
+            "<>",
+            "<a>b>",
+            "<http://e/a",
+            "<",
+            "_:b0",
+            "_:",
+            "\"\"",
+            "\"plain é\"",
+            "\"a \\\"quoted\\\" one\"",
+            "\"back\\\\slash\"",
+            "\"x\"@en",
+            "\"x\"@",
+            "\"0012\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "\"x\"^^<http://e/dt>",
+            "\"x\"^^",
+            "\"x\"y",
+            "\"open",
+            "\"",
+            "",
+            "bare",
+        ];
+        let mut read = 0;
+        for key in keys {
+            let want = match key_term(key) {
+                None => (key.to_string(), None),
+                Some(t) => {
+                    let own = match &t {
+                        Term::Literal { value, .. } => value.clone(),
+                        Term::Iri(v) | Term::Blank(v) => v.clone(),
+                    };
+                    let canonical = Value::from_term(&t).lexical();
+                    let own = (own != canonical).then_some(own);
+                    (canonical, own)
+                }
+            };
+            let (canonical, own) = substring_forms(key);
+            assert_eq!((canonical.to_string(), own), want, "{key}");
+            read += usize::from(matches!(canonical, Cow::Borrowed(_)));
+        }
+        assert!(read >= 10, "{read} keys read in place");
     }
 
     /// Regression: `FILTER(STR())` reached `collect_substr_constraints`, which
@@ -10281,8 +11095,8 @@ mod builtin_tests {
     /// is bounded by bytes, not entries: a FILTER and an ORDER BY … LIMIT 1
     /// (the bounded heap) that decode more large literals than the budget
     /// holds answer right while the memo stays within `MEMO_MAX_BYTES`; the
-    /// sort of all 6,000 rows (a bulk sort, see `aggregate`) only reads it,
-    /// empty or full; over an in-memory dictionary nothing is memoized (its
+    /// sort of all 6,000 rows (a bulk sort, see `aggregate`) leaves it as it
+    /// is, empty or full; over an in-memory dictionary nothing is memoized (its
     /// strings are borrowed).
     #[test]
     fn id_memo_is_byte_bounded_and_out_of_core_only() {
@@ -10320,7 +11134,7 @@ mod builtin_tests {
         assert_eq!(rows(&ev, order), 1);
         let filled = memo(&ev);
         assert_eq!(rows(&ev, sort), n);
-        assert_eq!(memo(&ev), filled, "a bulk sort only reads the memo");
+        assert_eq!(memo(&ev), filled, "a bulk sort leaves the memo alone");
         {
             let m = ev.memo.borrow();
             assert!(
@@ -10415,19 +11229,19 @@ mod join_method_tests {
             let mut cands = Candidates::default();
             match round % 3 {
                 0 => {
-                    cands.insert(0, set(20, 400));
+                    cands.insert(0, set(20, 400).into());
                 }
                 1 => {
-                    cands.insert(1, set(15, 500));
+                    cands.insert(1, set(15, 500).into());
                 }
                 _ => {
-                    cands.insert(0, set(30, 400));
-                    cands.insert(1, set(200, 500));
+                    cands.insert(0, set(30, 400).into());
+                    cands.insert(1, set(200, 500).into());
                 }
             }
             let binding = Binding::unbound(2);
             let mut fast = Vec::new();
-            ev.extend(&binding, &plan, &cands, &mut fast);
+            ev.extend(&binding, &plan, &cands, &Members::default(), &mut fast);
             let mut slow = Vec::new();
             for (s, pr, o) in ev.candidate_triples(&binding, &plan) {
                 if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {
@@ -10477,23 +11291,23 @@ mod join_method_tests {
             let mut cands = Candidates::default();
             match round % 4 {
                 0 => {
-                    cands.insert(0, set(12, 450));
+                    cands.insert(0, set(12, 450).into());
                 }
                 1 => {
-                    cands.insert(2, set(9, 450));
+                    cands.insert(2, set(9, 450).into());
                 }
                 2 => {
-                    cands.insert(0, set(30, 450));
-                    cands.insert(2, set(300, 450));
+                    cands.insert(0, set(30, 450).into());
+                    cands.insert(2, set(300, 450).into());
                 }
                 _ => {
                     // Too many candidates to look up: the scan.
-                    cands.insert(0, set(4000, 450));
+                    cands.insert(0, set(4000, 450).into());
                 }
             }
             let binding = Binding::unbound(3);
             let mut fast = Vec::new();
-            ev.extend(&binding, &plan, &cands, &mut fast);
+            ev.extend(&binding, &plan, &cands, &Members::default(), &mut fast);
             let mut slow = Vec::new();
             for (s, pr, o) in ev.candidate_triples(&binding, &plan) {
                 if !cand_ok(&plan.s, s, &cands) || !cand_ok(&plan.o, o, &cands) {
@@ -10938,7 +11752,7 @@ mod gfun_engine_tests {
             value,
             datatype: None,
             lang: None,
-        }) = parse_term(&cell)
+        }) = crate::parser::ntriples::parse_term(&cell)
         else {
             panic!("not a plain literal: {cell}")
         };
@@ -11064,6 +11878,10 @@ mod gfun_engine_tests {
         assert_eq!(XsdCast::from_iri(&format!("{XSD_NS}Integer")), None);
     }
 }
+
+#[cfg(test)]
+#[path = "candidate_scan_tests.rs"]
+mod candidate_scan_tests;
 
 #[cfg(test)]
 #[path = "vs_policy_tests.rs"]

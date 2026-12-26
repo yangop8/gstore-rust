@@ -12,8 +12,8 @@
 //! satisfy all the variable's constant-edge constraints — sound and precise.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use crate::kvstore::StringIndex;
 use crate::model::id::PredId;
 use crate::store::TripleSource;
 
@@ -21,8 +21,10 @@ use super::engine::{FxBuildHasher, PatPlan, Slot};
 
 /// Candidate id sets per variable index (sorted, de-duplicated). Keyed with
 /// the engine's fast deterministic hasher: the executor looks a variable's set
-/// up for every triple it tests.
-pub(crate) type Candidates = HashMap<usize, Vec<u32>, FxBuildHasher>;
+/// up for every triple it tests. A set may be one the store keeps for the
+/// queries to come ([`TripleSource::listed_entities`]), so whoever changes a
+/// set makes sure that it is the only one to have it ([`Arc::make_mut`]).
+pub(crate) type Candidates = HashMap<usize, Arc<Vec<u32>>, FxBuildHasher>;
 
 /// The cost of one membership test (a store lookup) in list entries read,
 /// for the choice between testing a candidate set's members and reading a
@@ -196,7 +198,7 @@ pub(crate) fn generate_noting(
                 set = sorted_intersect(&set, &edge.list(store, note));
             }
         }
-        cand.insert(var, set);
+        cand.insert(var, Arc::new(set));
     }
 
     // Pass 2 — propagation: for a variable that already has candidates, a
@@ -221,23 +223,37 @@ pub(crate) fn generate_noting(
     cand
 }
 
-/// Tighten (or seed) candidate sets using mandatory-substring FILTER constraints
-/// via the dictionary [`StringIndex`].
+/// The substrings (each of three bytes or more) that the text of a variable's
+/// value must contain for the conjuncts of a FILTER to hold: the constants of
+/// `CONTAINS`/`STRSTARTS`/`STRENDS`/plain `REGEX`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needles {
+    pub(crate) texts: Vec<String>,
+    /// One of the conjuncts reads the bare variable, not `STR(?v)`: it is an
+    /// error, so not true, for an IRI or a blank node.
+    pub(crate) literal: bool,
+}
+
+/// The [`Needles`] of the variables of a FILTER, by variable index.
+pub(crate) type SubstringConstraints = HashMap<usize, Needles>;
+
+/// Tighten (or seed) candidate sets using mandatory-substring FILTER
+/// constraints.
 ///
-/// `constraints` maps a variable index to the substrings its string value MUST
-/// contain (extracted from `CONTAINS`/`STRSTARTS`/`STRENDS`/plain-`REGEX`
-/// filters). For a variable bound only to entity/literal ids — one used only in
-/// subject/object positions — the ids whose dictionary string contains such a
-/// substring are a **sound superset** of its valid bindings (a lexical substring
-/// is also a substring of the serialized term), so intersecting them in (or
-/// seeding, when the variable had no candidates) only prunes. Predicate-position
-/// variables are skipped: they bind a separate id space the index doesn't cover.
-/// The exact FILTER still runs downstream, so results never change — only work.
+/// For a variable bound only to entity/literal ids — one used only in
+/// subject/object positions — the ids whose text (as the filter reads it)
+/// contains such a substring are all of its valid bindings, so a set `cut` to
+/// a superset of them (or seeded with it, when the variable had no candidates)
+/// only prunes. Predicate-position variables are skipped: they bind a separate
+/// id space. The exact FILTER still runs downstream, so results never change —
+/// only work. `cut` gets a variable, its needles and the sets so far, and
+/// gives the variable's new set, or `None` to leave things as they are; it is
+/// asked in the order of the variables.
 pub(crate) fn refine_with_substrings(
     cand: &mut Candidates,
-    constraints: &HashMap<usize, Vec<String>>,
-    idx: &StringIndex,
+    constraints: &SubstringConstraints,
     plans: &[PatPlan],
+    mut cut: impl FnMut(usize, &Needles, &Candidates) -> Option<Arc<Vec<u32>>>,
 ) {
     if constraints.is_empty() {
         return;
@@ -257,24 +273,15 @@ pub(crate) fn refine_with_substrings(
             pred_vars.insert(*v);
         }
     }
-    for (&v, needles) in constraints {
+    let mut vars: Vec<usize> = constraints.keys().copied().collect();
+    vars.sort_unstable();
+    for v in vars {
         if !so_vars.contains(&v) || pred_vars.contains(&v) {
             continue;
         }
-        // Intersect the per-needle candidate supersets (every needle is mandatory).
-        let mut set: Option<Vec<u32>> = None;
-        for n in needles {
-            let c = idx.contains_candidates(n);
-            set = Some(match set {
-                None => c,
-                Some(prev) => sorted_intersect(&prev, &c),
-            });
-            if set.as_deref().is_some_and(<[u32]>::is_empty) {
-                break;
-            }
-        }
-        if let Some(s) = set {
-            intersect_into(cand, v, s);
+        if let Some(set) = cut(v, &constraints[&v], cand) {
+            debug_assert!(set.windows(2).all(|w| w[0] < w[1]));
+            cand.insert(v, set);
         }
     }
 }
@@ -309,17 +316,17 @@ fn intersect_into(cand: &mut Candidates, var: usize, mut list: Vec<u32>) {
     }
     match cand.get_mut(&var) {
         None => {
-            cand.insert(var, list);
+            cand.insert(var, Arc::new(list));
         }
         Some(existing) => {
-            *existing = sorted_intersect(existing, &list);
+            *existing = Arc::new(sorted_intersect(existing, &list));
         }
     }
 }
 
 /// Intersection of two sorted, de-duplicated slices: a binary search of each
 /// member of the much shorter one in the other, else one merge pass.
-fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
+pub(super) fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let log = (usize::BITS - large.len().leading_zeros()) as usize;
     if small.len().saturating_mul(log) < small.len() + large.len() {
@@ -343,6 +350,97 @@ fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
         }
     }
     out
+}
+
+/// The first position from `at` on where `before` does not hold (it holds up
+/// to some position and nowhere after it): steps that double, then a binary
+/// search, so a near position is found at once and a far one in logarithmic
+/// time.
+#[inline]
+pub(crate) fn gallop<T>(list: &[T], at: usize, before: impl Fn(&T) -> bool) -> usize {
+    let mut from = at;
+    let mut step = 1;
+    while from + step <= list.len() && before(&list[from + step - 1]) {
+        from += step;
+        step *= 2;
+    }
+    // Beyond the list, or the first position a step found too far.
+    let to = (from + step - 1).min(list.len());
+    from + list[from..to].partition_point(before)
+}
+
+/// A position in an ascending, duplicate-free set that only moves forward:
+/// membership tests of ascending values, each a few comparisons when the
+/// members and the values lie close together, about a binary search of the
+/// set when they do not.
+pub(crate) struct MergeCursor<'c> {
+    set: &'c [u32],
+    /// The first member not yet passed.
+    at: usize,
+    /// The last step went further than [`NEAR`]: the next one starts with
+    /// the binary search.
+    far: bool,
+}
+
+/// How far ahead a [`MergeCursor`] looks by doubling steps before it
+/// searches the set.
+const NEAR: usize = 32;
+
+impl<'c> MergeCursor<'c> {
+    pub(crate) fn new(set: &'c [u32]) -> MergeCursor<'c> {
+        // (The first value can lie anywhere.)
+        MergeCursor {
+            set,
+            at: 0,
+            far: true,
+        }
+    }
+
+    /// Whether `v`, which must not be smaller than any value sought before,
+    /// is a member; `None` when neither it nor any larger value is.
+    #[inline]
+    pub(crate) fn seek(&mut self, v: u32) -> Option<bool> {
+        match self.set.get(self.at) {
+            None => None,
+            Some(&m) if m >= v => Some(m == v),
+            Some(_) => self.advance(v),
+        }
+    }
+
+    /// [`seek`](Self::seek) past the member at `at`, which is smaller than `v`.
+    fn advance(&mut self, v: u32) -> Option<bool> {
+        let near = if self.far { None } else { self.search_near(v) };
+        // The search of the whole set, not of what is left: its first probes
+        // are the same members each time, which stay in the CPU's caches. For
+        // the many short lists of an outer row each, spread over a large set,
+        // nothing else counts.
+        let next = near.unwrap_or_else(|| self.set.partition_point(|&m| m < v));
+        self.far = next - self.at > NEAR;
+        self.at = next;
+        self.set.get(next).map(|&m| m == v)
+    }
+
+    /// The place of the first member not smaller than `v`, if the doubling
+    /// steps come past it.
+    fn search_near(&self, v: u32) -> Option<usize> {
+        // Every member before `low` is smaller than `v`.
+        let mut low = self.at + 1;
+        let mut ahead = 1;
+        while ahead <= NEAR {
+            let probe = low + ahead - 1;
+            match self.set.get(probe) {
+                Some(&m) if m < v => {
+                    low = probe + 1;
+                    ahead *= 2;
+                }
+                _ => {
+                    let high = probe.min(self.set.len());
+                    return Some(low + self.set[low..high].partition_point(|&m| m < v));
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -380,7 +478,7 @@ mod tests {
         ];
         let c = generate(&plans, &s);
         // s_by_po(type,Grad) = {1,2,3}; s_by_po(takes,c0) = {2,5}; ∩ = {2}
-        assert_eq!(c.get(&0), Some(&vec![2]));
+        assert_eq!(*c[&0], [2]);
     }
 
     #[test]
@@ -388,7 +486,7 @@ mod tests {
         let s = store();
         let plans = vec![pp(Slot::Var(0), Slot::Const(0), Slot::Const(100))];
         let c = generate(&plans, &s);
-        assert_eq!(c.get(&0), Some(&vec![1, 2, 3]));
+        assert_eq!(*c[&0], [1, 2, 3]);
     }
 
     #[test]
@@ -397,38 +495,42 @@ mod tests {
         // <2> takesCourse ?o   → ?o = {200}
         let plans = vec![pp(Slot::Const(2), Slot::Const(1), Slot::Var(0))];
         let c = generate(&plans, &s);
-        assert_eq!(c.get(&0), Some(&vec![200]));
+        assert_eq!(*c[&0], [200]);
     }
 
     #[test]
-    fn substring_index_seeds_and_tightens_candidates() {
-        use crate::kvstore::StringIndex;
-        // Index over dictionary strings; ids 10 and 12 contain "MARK".
-        let idx = StringIndex::build([
-            (10u32, "\"alpha MARKER\""),
-            (11u32, "\"beta\""),
-            (12u32, "\"MARK gamma\""),
-            (13u32, "\"delta\""),
-        ]);
+    fn substring_constraints_seed_and_tighten_candidates() {
+        // The ids 10 and 12 contain "MARK".
+        let cut = |v, needles: &Needles, cand: &Candidates| {
+            assert_eq!(needles.texts, ["MARK"]);
+            Some(Arc::new(match cand.get(&v) {
+                Some(set) => sorted_intersect(set, &[10, 12]),
+                None => vec![10, 12],
+            }))
+        };
+        let mark = || Needles {
+            texts: vec!["MARK".to_string()],
+            literal: false,
+        };
         // BGP `?s ?p ?o`: ?s(0),?o(2) in subject/object slots, ?p(1) predicate.
         let plans = vec![pp(Slot::Var(0), Slot::Var(1), Slot::Var(2))];
 
         // Seeds ?o (had no candidates) with the "MARK" superset {10,12}.
-        let cons = HashMap::from([(2usize, vec!["MARK".to_string()])]);
+        let cons = HashMap::from([(2usize, mark())]);
         let mut cand = Candidates::default();
-        refine_with_substrings(&mut cand, &cons, &idx, &plans);
-        assert_eq!(cand.get(&2), Some(&vec![10, 12]));
+        refine_with_substrings(&mut cand, &cons, &plans, cut);
+        assert_eq!(*cand[&2], [10, 12]);
 
         // A predicate-position variable is skipped (separate id space).
-        let cons_p = HashMap::from([(1usize, vec!["MARK".to_string()])]);
+        let cons_p = HashMap::from([(1usize, mark())]);
         let mut cand_p = Candidates::default();
-        refine_with_substrings(&mut cand_p, &cons_p, &idx, &plans);
+        refine_with_substrings(&mut cand_p, &cons_p, &plans, cut);
         assert!(!cand_p.contains_key(&1));
 
         // Tightens an existing candidate set: {10,11} ∩ {10,12} = {10}.
-        let mut cand_t: Candidates = [(2usize, vec![10, 11])].into_iter().collect();
-        refine_with_substrings(&mut cand_t, &cons, &idx, &plans);
-        assert_eq!(cand_t.get(&2), Some(&vec![10]));
+        let mut cand_t: Candidates = [(2usize, vec![10, 11].into())].into_iter().collect();
+        refine_with_substrings(&mut cand_t, &cons, &plans, cut);
+        assert_eq!(*cand_t[&2], [10]);
     }
 
     /// The pass-1 algorithm before the shortest-first ordering and member
@@ -530,6 +632,42 @@ mod tests {
         assert_eq!(sorted_intersect(&small, &a), vec![0, 15, 990, 999]);
         assert_eq!(sorted_intersect(&a, &small), vec![0, 15, 990, 999]);
         assert!(sorted_intersect(&[], &a).is_empty());
+    }
+
+    #[test]
+    fn a_merge_cursor_agrees_with_a_binary_search() {
+        let mut state = 0xA5_u64;
+        let mut next = move |n: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % u64::from(n)) as u32
+        };
+        for round in 0..400 {
+            // Dense against sparse, both ways, with runs and long gaps.
+            let mut ids = |step: u32| -> Vec<u32> {
+                let mut at = 0;
+                let mut out = Vec::new();
+                for _ in 0..next(300) {
+                    at += 1 + next(step) + if next(40) == 0 { next(20_000) } else { 0 };
+                    out.push(at);
+                }
+                out
+            };
+            let set = ids([1, 3, 50, 4000][round % 4]);
+            let values = ids([1, 3, 50, 4000][round / 4 % 4]);
+            let mut cursor = MergeCursor::new(&set);
+            for &v in &values {
+                // (A value may come again: a subject with several objects.)
+                for _ in 0..=v % 3 {
+                    let want = match set.last() {
+                        Some(&last) if v <= last => Some(set.binary_search(&v).is_ok()),
+                        _ => None,
+                    };
+                    assert_eq!(cursor.seek(v), want, "{v} in {set:?}");
+                }
+            }
+        }
     }
 
     #[test]

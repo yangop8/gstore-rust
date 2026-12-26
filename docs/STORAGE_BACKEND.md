@@ -118,6 +118,22 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 
 **C1 计数方法**(provided methods):`count_po_by_s`、`count_o_by_sp`、`count_p_by_so`、`count_ps_by_o`、`count_s_by_po`、`count_so_by_p`(`u64`,恰为对应列表的长度)、`distinct_p_of_s`、`distinct_p_of_o`、`has_subject` / `has_object` / `has_predicate`。默认实现经列表方法定义,对任何实现都正确;后端可以覆盖它们以免物化列表(`TripleStore` 用切片算术,`DiskStore` / `DiskTriples` 用前缀计数,`RocksStore` 用维护式计数器,`OverlayView` 用精确算术),但**覆盖必须与默认值逐一相等**——代价模型、计划和解序因此不变。读出错时 `has_*` 回答 `true`:拿不准时绝不把一个 id 当作无人引用(id 回收依赖这一点)。
 
+**统计是精确的**(性能第三轮写进契约):`COUNT`、按单个模式的 `GROUP BY` 和星形计数直接用上面的计数、`pred_card`、`pred_distinct_*`、`distinct_*` 与 `num_predicates` 作答,不再枚举解,所以估计值会成为错误的答案。读出错的实现记入 read scope,语句失败。
+
+**可选的读法与代价提示**(同一轮;都是带默认值的 provided methods,不覆盖也正确,只是慢)。包装另一个 store 的实现应当逐个转发它们,否则查询只见到默认值:
+
+| 方法 | 用途 |
+|---|---|
+| `count_s_by_po_within`、`count_o_by_sp_within`、`objs_by_p_within` | 有界读取:超过上限就回答 `None`,不把长列表读完 |
+| `with_so_by_p`、`with_so_by_p_for_lookups`、`with_pairs_at_hand` | 借出一个谓词的对列表而不复制;第二个用在以列表代替查找的读者;第三个只在列表已在内存时借出,不读任何东西,只问一声不影响保留什么(借出则算用过一次) |
+| `pair_list_cost`、`lookup_cost`、`exists_cost` | 代价,单位是在内存里复制一个列表项:取得一个谓词的列表(已在内存时为 0)、查找一个主语的宾语(默认 64,RocksDB 240)、测试一个不存在的三元组(默认与查找相同,RocksDB 72) |
+| `scan_per_lookup`、`distinct_stat_probes` | 一次查找的时间里整谓词扫描能给出多少个三元组(默认 64,RocksDB 16);回答一个去重统计要看多少个键(由 store 维护时为 0) |
+| `note_lookups` | 不用列表的读者报告它花了多少,并附上一个回调,说明自己的查询是否已被取消:store 可以在返回之前做一段列表([谁付列表的钱](#列表与集合的缓存stream-与-rocksdb)) |
+| `subject_runs`、`by_object` | 按主语给出"主语 → 对数",按宾语顺序走一个谓词 |
+| `object_counts`、`group_counts`、`value_order`、`listed_entities` | 查询之间保留的组大小、值的顺序、按谓词位列出的实体集合 |
+| `for_each_so_by_p_early`、`for_each_triple_early` | 与同名惰性扫描访问相同的条目、相同的顺序,但读者很可能提前停止 |
+
+
 ### 每语句读错误(C2,`ReadScope`)
 
 `gstore::store::read_scope`:`ReadScope::enter()` 返回一个按线程、可嵌套、`!Send` 的守卫;`note_read_error(msg)` 记入当前线程最内层的 scope,没有 scope 时计入进程级计数 `unscoped_read_errors()` 并写日志;`take_error()` 取出。
@@ -131,7 +147,7 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 `kvstore.kv` 数据库按 `DiskQueryMode` 打开(`src/db/open_options.rs`):
 
 - **Stream**:查询直接在 B+ 树上求值(`Backend::Disk(DiskTriples)`,读错误按语句上报),字典是同一 pager 上的 out-of-core `DiskDict`(每个数据库打开一次,所有语句与快照视图共用;字典与 store 共用一个 id 空间)。打开时只读命名图(留在内存,D11)和 O(P) 的谓词统计,其余按需读。
-- **Materialize**:Phase 6 之前的路径。打开时把字典、默认图和命名图载入内存工作集(`Backend::Memory`)供查询,每次变更**按字典 key** 写穿到 `DiskStore`,工作集的 id 不必与 store 的 id 对齐。事务内的变更排队,`commit` 时才落到 store,`rollback` 丢弃。工作集保留 store 里的 id(被释放的 id 是空洞,同一个词存了两次则拒绝打开),所以 `vstree.kv` 与工作集对齐;`vstree.kv` 过期、缺失或无法证明对齐时,打开时就从刚载入的 store 重建它。
+- **Materialize**:Phase 6 之前的路径。打开时把字典、默认图和命名图载入内存工作集(`Backend::Memory`)供查询(三部分中最长的以外约有一百万个词与三元组起,各部分并排读入,多用一到两个线程:字典与命名图经只读的第二个句柄 `DiskStore::second_reader` 读,各有自己的 256 页缓存,读的是打开时已锁住的同一个文件;线程数的上限见 `docs/DEPLOY.md`),每次变更**按字典 key** 写穿到 `DiskStore`,工作集的 id 不必与 store 的 id 对齐。事务内的变更排队,`commit` 时才落到 store,`rollback` 丢弃。工作集保留 store 里的 id(被释放的 id 是空洞,同一个词存了两次则拒绝打开),所以 `vstree.kv` 与工作集对齐;`vstree.kv` 过期、缺失或无法证明对齐时,打开时就从刚载入的 store 重建它。
 
 两种模式读写同一个 `kvstore.kv`(格式与模式无关),同一目录可以轮流用两种模式打开;Phase 6 新建的 V2 文件老二进制不能打开,见[兼容矩阵](#兼容矩阵phase-6-结束时实际情况)。
 
@@ -155,9 +171,25 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 - `conf.ini` `[storage]`:`disk_query_mode=memory|stream`(默认 `memory`)、`disk_cache_mb`(16)、`dict_cache_mb`(80,五分之四给 id → 串,五分之一给串 → id;后者再按三比一分给找到的键与记作不存在的键)、`vstree_on_open`(off)、`default_layout`(见[批量构建](#批量构建));
 - 环境变量:`GSTORE_DISK_QUERY_MODE=stream|memory`、`GSTORE_DISK_CACHE_MB`、`GSTORE_VSTREE_ON_OPEN`。
 
-**Stream 模式常驻内存的东西**:命名图(D11)、O(P) 的谓词统计镜像、页缓存(`disk_cache_mb`,默认 16 MiB)、字典缓存(`dict_cache_mb`)、`DiskTriples` 的长 posting list 缓存(committed store 上 2048 项以上的列表,32 MiB,按 epoch 失效,任何写入清空)、每个读线程一个 SPO 前向游标。其余一律按需经页缓存读取。
+**Stream 模式常驻内存的东西**:命名图(D11)、O(P) 的谓词统计镜像、页缓存(`disk_cache_mb`,默认 16 MiB)、字典缓存(`dict_cache_mb`)、`DiskTriples` 的长列表缓存(64 MiB)与实体集合(16 MiB,[下节](#列表与集合的缓存stream-与-rocksdb))、组的大小(8 MiB)、值的顺序(16 MiB)、每个读线程一个 SPO 前向游标。列表、集合、组的大小与值的顺序这四项的上限**按打开的数据库计**,没有配置键,合计至多 104 MiB,查询分段制作一个长列表期间再加至多 64 MiB(每对 16 字节,约为成品的两倍);它们只对 committed store 有效,按 epoch 失效,任何写入清空。其余一律按需经页缓存读取。各布局的总表见 `docs/DEPLOY.md` 的 "Memory a database keeps for its queries"。
 
 **惰性全扫描**:`DiskStore::try_for_each_triple` 按 `(p, s, o)` 顺序逐趟访问每个三元组,直到访问者停下:一次 POS seek 读一个谓词,或者统计表明合计至多 2048 个三元组的一串小谓词(这么大或更大的谓词单独读),每个谓词的范围排序为 `(s, o)`。流式的全扫描因此最多持有一个谓词(或一串小谓词)的对,而不是每个三元组的拷贝;代价是跑到底时比 `try_iter_all`(扫描一次 SPO 再分桶)慢一些(第一轮测得最多约 1.6×)。`DiskTriples` 在列表缓存持有一趟的第一个谓词时就地访问它;它的其它惰性扫描读长列表时仍像列表方法一样填充列表缓存,只有全扫描(`for_each_triple`)不碰它。
+
+**可能提前停止的扫描**(`ASK`、`EXISTS`、`LIMIT` 等;`for_each_so_by_p_early` / `for_each_triple_early`,Stream 与 RocksDB):这两种布局没有按主语排的谓词索引,`so_by_p` 要先把整个谓词读出来排序。读者可能提前停止时,先逐个主语走(顺序与列表相同),走的代价达到列表的价格(或缓存列表还差的部分)时停下,再从列表的同一位置接着读,所以最坏约是列表的两倍。页缓存或 block cache 里没有的页按列表一页的价格计。`store::list_account` 记着哪些谓词白走过,那里的后续扫描直接读列表。`?s ?p ?o` 只对遇到的第一个长谓词这样走。
+
+#### 列表与集合的缓存(Stream 与 RocksDB)
+
+`src/store/list_cache.rs`(`KeptLists`),`DiskTriples` 与 `RocksStore` 各持有一个:
+
+- **留什么**:2048 项以上的列表(谓词的对、主语、宾语,某个 `(p, o)` 的主语,某个宾语的 `(p, s)`),上限 64 MiB;由它们求交得到的实体集合(`listed_entities`,out-of-core VS-tree 的种子)另有 16 MiB。实体集合只在 Stream 上出现:RocksDB 没有 out-of-core VS-tree。两者留下的空余还可以多放一个列表。
+- **去留按使用**:放得下就都留;放不下时,新列表只能顶替自它自己上次被要求以来没有人用过的列表,所以一轮放不下的查询不会轮流把彼此的列表赶走。
+- **谁付列表的钱**:能不用列表的读者(连接步骤、星形计数、value sets)知道列表的价格,自己的查找更便宜时就查找,并用 `note_lookups` 报告花了多少(按两倍计),价格随之降低。RocksDB 上可以全部抵掉;Stream 上查找只抵五分之三,剩下的五分之二要由一条查询自己的查找值得才会一次读完;查找花满整个价格之后改为分段制作(下一条),那时一次读完又要全价。提前停止的扫描不经 `note_lookups`,由 store 自己记账,在两种布局上都全额抵。无论抵了多少,store 报出的价格不低于原价的 1/32:一毫秒的查询不会因为别人花过的而读一秒。
+- **分段制作**(只有 Stream;`src/store/list_making.rs`,`KeptLists::in_pieces`):列表从按宾语的索引读出,再按主语做稳定的基数排序,可以在任何一对之后停下再接着做。此后每条不用某个列表而去查找的查询,不论缺的是不是这一个,都替它做一段,约为自己花费的四分之一到五分之二;每一百万步(约 4 ms)看一次取消标志,也看有没有别的查询在等这个列表。大家再花约两倍半的价格之后做完。每个 store 同时只做一个列表,只做放得下、又不必顶替在用列表的,而且制作时不能超过 64 MiB(`MOST_MAKING`,约 420 万对;更长的列表仍按上一条的五分之三处理)。需要整个列表的查询把剩下的做完。写入与回滚丢弃它(记作白买),关闭也丢弃它。做的时候读到坏页或对数不符就放弃,同样记作白买,计数并记一次日志,不影响正在回答的查询;需要列表的查询照旧报告错误。不起线程,空闲的 store 什么也不做。
+- **读一个长列表**(2048 对以上,一次或分段):相邻的页至多 16 页一起读,不进页缓存,也不挤掉其中的页;排序用计数而不用比较。时间比此前少三分之一到一半。
+- **失效**:每个列表属于一个 epoch,被写入超过的列表从不借出,新 epoch 的第一次读取清空列表、集合与累计。Stream 的 epoch 只随数据变化推进。RocksDB 用迭代器池的 generation:每次变更之后推进(事务内的写入、回滚、失败的写入也算),显式的 `flush()`(`Database::checkpoint`、`gcompact`、关闭)和 SST ingest 也算,单纯同步 WAL 与备份(RocksDB 自己的 checkpoint)不算。
+- **白买**:还没有回本就被写入清掉或被顶替的列表,下次的价格是三倍,再下次九倍;这个记录不随写入清空。
+- 计数器:`kept_list_counts()`(`DiskTriples` 与 `RocksStore`)、`EvalStats::list_rent`。
+
 
 **Stream 模式的写入**按 id 进行:
 
@@ -192,10 +224,10 @@ MyRocks = MySQL 套 RocksDB 存储引擎,**经 SQL 访问**。作为**热查询�
 - **API**(`gstore::dict`):`TermStr<'a>`(`Borrowed(&str)` 来自内存字典,`Shared(Arc<str>)` 来自后端;`Deref<Target = str>`,按文本比较与哈希);`Dictionary::term` / `pred`(`Option<TermStr>`,后端错误记入语句的 read scope)、`try_term` / `try_pred` / `try_*_id`、`prefetch`、`resolve_sorted` / `resolve_many`(排序批量)、`for_each_term`、`materialize()`、`id_limit`、`generation()`、`backing()`、`cache_stats()`。
 - **内存布局**:每个串只存一次(id → 串向量里的 `Arc<str>`),串 → id 一侧是开放寻址的 id 表(每槽 8 字节,经向量比较);三个 interner 是 `Arc<InternerData>`,克隆 `Dictionary` 是 O(1),对共享克隆的第一次写只复制它改动的那个 interner。
 - **`dict.bin`**:格式不变(正向表、带空洞的反向向量、空闲列表),由手写序列化器按 id 升序写正向表,同样的输入写出相同的字节(Phase 6 之前按 `HashMap` 的随机顺序);老二进制读新文件、新代码读老文件都得到相等的字典;正反两半不一致的文件被拒绝。空闲列表仍是同样的 `seq` of `u32`,现在升序。
-- **out-of-core 后端** `DiskTermSource`:可失败、`&self`、`Send + Sync`;`lookup`、`resolve -> Arc<str>`、`resolve_uncached`(与 `resolve` 同答,但有缓存的后端命中时用缓存、未命中不收进缓存;大排序的键用它,默认即 `resolve`;K.9)、`resolve_sorted`、`intern` / `free`(默认拒绝;只读后端拒绝新词)、`prefetch`、`for_each`、`count`、`id_limit`、`generation`、`sync`。`DiskDict` 用 `BTree::get_with` / `IvArray::get_with`(无逐次拷贝)实现它;批量与预取按 id 顺序逐 run 读取(`IvArray::for_each_key`,只解码请求的槽);`DiskDict::writable()` 能 intern(新词推进 generation,缓存原地更新),`DiskDict::free` 同时推进 generation 与缓存 epoch(清空缓存);`slot()` 以已分配上限而不是存活数为界(有空洞时)。
+- **out-of-core 后端** `DiskTermSource`:可失败、`&self`、`Send + Sync`;`lookup`、`resolve -> Arc<str>`、`resolve_uncached`(与 `resolve` 同答,但有缓存的后端命中时用缓存、未命中不收进缓存,默认即 `resolve`)、`visit_sorted`(一次递增 id 的读取,逐个借出串,不收进缓存;大排序的键用它,K.9)、`resolve_sorted`、`intern` / `free`(默认拒绝;只读后端拒绝新词)、`prefetch`、`for_each`、`count`、`id_limit`、`generation`、`sync`。`DiskDict` 用 `BTree::get_with` / `IvArray::get_with`(无逐次拷贝)实现它;批量与预取按 id 顺序逐 run 读取(`IvArray::for_each_key`,只解码请求的槽);`DiskDict::writable()` 能 intern(新词推进 generation,缓存原地更新),`DiskDict::free` 同时推进 generation 与缓存 epoch(清空缓存);`slot()` 以已分配上限而不是存活数为界(有空洞时)。
 - **有界缓存**(`gstore::dict::cache`):`TermCache`(`(space, id) → Arc<str>`,默认 64 MiB)与 `KeyCache`(`(space, key) → id`,默认 12 MiB),各 16 个分片、CLOCK 淘汰、按字节计费(串长 + 72);out-of-core 字典另有一个不存在键缓存(默认 4 MiB,按空间分:字面量四分之三,实体与谓词各八分之一),记住 `*2id` 树里没有的键(典型是查询每行算出来再转成 id 的值),条目只在读它时的 pager 写 generation 下有效(任何页写入、任何回滚都使其失效),`intern` 既不查也不填它;满了以后,一个不存在的键要在其空间的 doorkeeper(64 Ki 位的首见过滤器,半满时清空;每空间 8 KiB,在预算之外)上次清空以来第二次未命中才被收进。`DiskDict` 的缓存只在某个 id 或键可能改变含义时(释放了一个 id)整体清空;intern 只会新增,缓存原地更新。
 - **老 `&str` API**:`id_to_string` / `predicate_to_string` 只对内存字典回答;对 out-of-core 字典返回 `None` 并让语句失败(fail closed,不再 `Box::leak`)。生产代码已不再调用它们(图函数和 PFN 的 `GraphCtx` 经 `term()` / `pred()` 读标签)。
-- **查询侧**:SELECT 结果按 4096 行一块物化,字典在磁盘上时每块每个 id 空间一次排序批量解析;每查询的 id → term / id → value 备忘(`IdMemo`)只用于 out-of-core 字典,上限 8 MiB,超过 16 KiB 的键不进。子串索引(`CONTAINS` / `STRSTARTS` / `STRENDS` / 无元字符 `REGEX` 的候选剪枝)按字典 generation 缓存(`Database::string_index()`),只对内存字典构建,建好后常驻;R2-DICT 安静测量阶段(phase6 `0c9bdb6`)测得 univ 38 时它有 430,954,544 字节(D5)。更新(review-fix campaign,gap-accel-soundness#3、db#5):缓存的索引只存候选(不再另存一份词串和按串排序的 id 表),新增或释放词的写入之后由下一次子串查询增量扩展,而不是从整个字典重建(`docs/GAP_PLAN.md` §9.1 第 6c 行)。
+- **查询侧**:SELECT 结果按 4096 行一块物化,字典在磁盘上时每块每个 id 空间一次排序批量解析;每查询的 id → term / id → value 备忘(`IdMemo`)只用于 out-of-core 字典,上限 8 MiB,超过 16 KiB 的键不进。子串索引(`CONTAINS` / `STRSTARTS` / `STRENDS` / 无元字符 `REGEX` 的候选剪枝)按字典 generation 缓存(`Database::string_index()`),只对内存字典构建,建好后常驻;R2-DICT 安静测量阶段(phase6 `0c9bdb6`)测得 univ 38 时它有 430,954,544 字节(D5)。更新(review-fix campaign,gap-accel-soundness#3、db#5):缓存的索引只存候选(不再另存一份词串和按串排序的 id 表),新增或释放词的写入之后由下一次子串查询增量扩展,而不是从整个字典重建(`docs/GAP_PLAN.md` §9.1 第 6c 行)。更新(性能第三轮):字典有 65,536 个词或更多时,前三个不同的常量各读一遍字典而不建索引,第四个才建;读得的列表按字典 generation 保留至多 8 个、8 MiB,直到索引建成(`docs/DESIGN.md` §10)。
 
 ### 格式注册表与兼容矩阵
 
@@ -297,13 +329,15 @@ sources ─▶ 解析(每个源一个解析线程,按源顺序重放) ─▶ 编
 
 - **spare copy**(`keep_spare_copies`,`#[doc(hidden)]`,默认关,只有 `ConcurrentDb` 打开):store 必须复制共享索引时,把复制出的索引作为 spare 留着并记录之后的插入 / 删除日志;下次必须复制时,若没有克隆再持有那份 spare,就重放日志(O(变更))把它追上,而不是复制所有列表(O(三元组))。批量加载或日志长于 4096 + 三元组数/8 时丢弃 spare。代价是内存里多一份索引。
 - **批量排序归并**(`insert_many` / `remove_many`):批次(任意顺序,可有重复)按每种索引顺序排序一次,一趟归并进每个被触及的列表(只移动该列表第一个新项之后的尾部,且只移动一次);删除同样一趟压缩。结果第 `i` 项等于逐条执行到第 `i` 个三元组时的返回值,最终 store(三元组、统计、剪枝、序列化字节)与逐条执行完全相同;不改变任何东西的批次不复制共享索引。
+- **查询留下的东西**(性能第三轮):`StoreData` 还保存谓词的去重宾语(`ObjectLists`,16 MiB)、按谓词位列出的实体集合(`EntitySets`,32 MiB;只有带 out-of-core VS-tree 的 Materialize 用到)、组的大小(`KeptGroups`,8 MiB)与值的顺序(`ValueOrders`,16 MiB),不序列化。上限按索引的每一份拷贝计:快照布局 40 MiB,Materialize 72 MiB,没有配置键。克隆带走它们并共享;写入只丢弃所触及谓词的部分(实体集合整体丢弃,去重宾语只在谓词得失一个不同的宾语时丢弃)。`ConcurrentDb` 最多有三份拷贝(含 spare copy)。每个命名图是它自己的 `TripleStore`,各有这些上限。
 
 ### RocksDB
 
 - **布局**:CF `spo` / `pos` / `osp`(4 字节大端 id 的复合键)、`gspo`、`dict`(`tag ‖ be32(id) → key`,空洞即空闲 id)、`stats`(计数器:全局 `T`/`P`/`S`/`O`,逐谓词 `c|`/`u|`/`v|p`,逐 subject `s|s`、逐 object `o|o`,`x|p|s`、`y|p|o`)、`meta`(名字、`layout = "1"`)。事务的每个写在同一原子批里带 undo 记录,`commit()` 删除日志,`rollback()` 与崩溃后的打开重放它。更新(review-fix campaign):自动提交语句也走这个日志,提交点只 fsync WAL,打开时的恢复分块进行——见 [§RocksDB 语句日志](#rocksdb语句日志与崩溃恢复)。
-- **读**:`spo`、`pos`、`osp` 与 `stats` CF 的前缀扫描(查询路径)从每个 store 的池里租一个该 CF 的空闲 iterator,结束时归还,没有就新建:池里的 iterator 无上界,每步最多跳过 256 个已删除或被覆盖的键(`max_skippable_internal_keys`),超过就以 `Incomplete` 停下,扫描在最后访问的键之后(该键接 `0x00`)换一个以前缀后继为界的新 iterator 继续。每个写批、元数据写、`flush`(前后)、SST ingest 和关闭都推进池的 generation 并清空池;以旧 generation 归还的 iterator、读失败(坏块、I/O 错误)的扫描的 iterator 都被丢弃而不再出租;池最多留 64 个空闲 iterator,每次池化扫描先淘汰创建超过一秒的空闲 iterator。已知影响:两次写之间,空闲 iterator 钉住它创建时的 RocksDB 版本,被 compaction 替换的表文件留在磁盘上,直到池下次清空或一秒后的池化扫描淘汰它。整个 CF 的扫描(空前缀:`iter_all`)和其它 CF(字典、日志、命名图、元数据)的扫描仍各取一个新的有界 iterator。惰性扫描:`for_each_s_by_po` 边读 POS 范围边访问;`for_each_so_by_p` 对长 object run 的谓词逐 subject seek(与 `so_by_p` 相同),对超过 2048 个三元组的短 run 谓词至多每 256 个三元组 seek 一个 subject(最多 64 个),再从排好序的 POS 范围接着读;`for_each_triple` 经 `x|p|s` 计数键按 `(p, s)` 顺序 seek,同样至多每 256 个三元组一个 subject、最多 64 个,其余按 `iter_all` 读。一次惰性扫描的 SPO seek 共用一个租来的 iterator。新建的 iterator 是有界的 raw iterator 扫描(`iterate_upper_bound` = 前缀的后继,键原地解码);iterator 状态错误或失败的点读经 `note_read_error` 上报(C2),语句失败而不是从截短的列表作答;读不出来的写(存在性检查、计数器)直接失败。C1 计数各是一次计数器点读(`count_po_by_s` = `s|s`、`count_ps_by_o` = `o|o`、`count_o_by_sp` = `x|p|s`、`count_s_by_po` = `y|p|o`、`count_so_by_p` = `c|p`),与默认值逐一相等;`c|`/`u|`/`v|` 在内存中有镜像(打开、每次日志重放后重新加载,只在写批成功后更新),`pred_card` 等不再碰 RocksDB;`iter_all` 按契约 `(p, s, o)` 顺序返回;`subs_by_p` / `objs_by_p` 读 `x|p` / `y|p` 键,无需排序。
+- **读**:`spo`、`pos`、`osp` 与 `stats` CF 的前缀扫描(查询路径)从每个 store 的池里租一个该 CF 的空闲 iterator,结束时归还,没有就新建:池里的 iterator 无上界,每步最多跳过 256 个已删除或被覆盖的键(`max_skippable_internal_keys`),超过就以 `Incomplete` 停下,扫描在最后访问的键之后(该键接 `0x00`)换一个以前缀后继为界的新 iterator 继续。每个写批、元数据写、`flush`(前后)、SST ingest 和关闭都推进池的 generation 并清空池;以旧 generation 归还的 iterator、读失败(坏块、I/O 错误)的扫描的 iterator 都被丢弃而不再出租;池最多留 64 个空闲 iterator,每次池化扫描先淘汰创建超过一秒的空闲 iterator。已知影响:两次写之间,空闲 iterator 钉住它创建时的 RocksDB 版本,被 compaction 替换的表文件留在磁盘上,直到池下次清空或一秒后的池化扫描淘汰它。整个 CF 的扫描(空前缀:`iter_all`)和其它 CF(字典、日志、命名图、元数据)的扫描仍各取一个新的有界 iterator。惰性扫描:`for_each_s_by_po` 边读 POS 范围边访问;`for_each_so_by_p` 对长 object run 的谓词逐 subject seek(与 `so_by_p` 相同),对超过 2048 个三元组的短 run 谓词至多每 256 个三元组 seek 一个 subject(最多 64 个),再从排好序的 POS 范围接着读(读者可能提前停止时走得更远,上限由列表的价格定,见[Stream 一节](#磁盘布局的两种查询模式stream-与-materialize)的"可能提前停止的扫描");`for_each_triple` 经 `x|p|s` 计数键按 `(p, s)` 顺序 seek,同样至多每 256 个三元组一个 subject、最多 64 个,其余按 `iter_all` 读。一次惰性扫描的 SPO seek 共用一个租来的 iterator。新建的 iterator 是有界的 raw iterator 扫描(`iterate_upper_bound` = 前缀的后继,键原地解码);iterator 状态错误或失败的点读经 `note_read_error` 上报(C2),语句失败而不是从截短的列表作答;读不出来的写(存在性检查、计数器)直接失败。C1 计数各是一次计数器点读(`count_po_by_s` = `s|s`、`count_ps_by_o` = `o|o`、`count_o_by_sp` = `x|p|s`、`count_s_by_po` = `y|p|o`、`count_so_by_p` = `c|p`),与默认值逐一相等;`c|`/`u|`/`v|` 在内存中有镜像(打开、每次日志重放后重新加载,只在写批成功后更新),`pred_card` 等不再碰 RocksDB;`iter_all` 按契约 `(p, s, o)` 顺序返回;`subs_by_p` / `objs_by_p` 读 `x|p` / `y|p` 键,无需排序。
+- **保留的列表**(性能第三轮):2048 项以上的列表留在[列表缓存](#列表与集合的缓存stream-与-rocksdb)里(64 MiB,另有 16 MiB 给集合),组的大小 8 MiB、值的顺序 16 MiB,按打开的数据库计,在 block cache 之外。`subject_runs` 由 `x|p|s` 计数键作答:星形计数不必读三元组。
 - **打开**:不重建 VS-tree(打开时索引是 stale 的,`stats().index_valid == false`,`gshow` / `gmonitor` 显示 stale),查询不用 VS-tree,直到 `rebuild_index()`;`vstree_on_open`(或 `GSTORE_VSTREE_ON_OPEN=1`)恢复打开时构建。打开仍要把字典读进内存(D4)。`bench/results/phase6-final-lubm38.json`:univ 38 冷 / 热打开 738.9 / 678.0 ms(`bench/results/pre-phase6-lubm38.json`:60810.7 / 59389.4 ms)。
-- **调优键**(只是选项,不改格式,有无 bloom 写出的文件都能打开):`[storage] rocksdb_block_cache_mb`(默认 256;`0` = RocksDB 默认的每 CF 32 MiB 缓存)——一个 LRU block cache 由所有 CF、以及本进程所有同容量的 store 共享;`[storage] rocksdb_bloom`(每键位数,默认 10,`on` / `off`)——给点查 CF(`spo`、`stats`、`gspo`)的整键 bloom filter。gserver 启动时与 `refreshconf` 时、gbuild 启动时安装它们(`GStoreConfig::install_storage_defaults`、`set_default_rocks_tuning`);环境变量 `GSTORE_ROCKS_BLOCK_CACHE_MB`(纯 MiB 数字;其它写法记一次警告后用 256)覆盖 block cache。`RocksStore::open_with(path, &RocksTuning)` 供库直接使用。更新(review-fix campaign,H-12):`[storage] rocksdb_max_open_files`(默认 4096,`0` = 不限,即 RocksDB 默认)限制每个已载入 RocksDB 库打开的文件数;另外只保留 4 个旧 info 日志(`LOG.old.*`),WAL 总量上限 256 MiB(超出时 flush 仍持有最老日志的 CF)。同样只是选项,文件不变,任何取值都能打开。
+- **调优键**(只是选项,不改格式,有无 bloom 写出的文件都能打开):`[storage] rocksdb_block_cache_mb`(默认 256;`0` = RocksDB 默认的每 CF 32 MiB 缓存)——一个 LRU block cache 由所有 CF、以及本进程所有同容量的 store 共享;`[storage] rocksdb_bloom`(每键位数,默认 10,`on` / `off`)——给点查 CF(`spo`、`stats`、`gspo`)的整键 bloom filter。gserver 启动时与 `refreshconf` 时、gbuild 启动时安装它们(`GStoreConfig::install_storage_defaults`、`set_default_rocks_tuning`);环境变量 `GSTORE_ROCKS_BLOCK_CACHE_MB`(纯 MiB 数字;其它写法记一次警告后用 256)覆盖 block cache。`RocksStore::open_with(path, &RocksTuning)` 供库直接使用。更新(review-fix campaign,H-12):`[storage] rocksdb_max_open_files`(默认 4096,`0` = 不限,即 RocksDB 默认)限制每个已载入 RocksDB 库打开的文件数;另外只保留 4 个旧 info 日志(`LOG.old.*`),WAL 总量上限 256 MiB(超出时 flush 仍持有最老日志的 CF)。同样只是选项,文件不变,任何取值都能打开。表文件不再以 RocksDB 默认的 `advise_random_on_open` 打开(性能第三轮),内核按块设备的 `read_ahead_kb` 预读,冷启动后的首次查询快得多;没有配置键,影响见 `docs/DEPLOY.md`。
 - **批量构建**:见[批量构建](#批量构建)的 RocksDB 目标(SST ingest,`rocksdb.new` 交换)。
 - **目录锁**:`Database::open` / `open_rocksdb_with` 和逐条构建 `create_rocksdb`(`build_rocksdb_*`)为 RocksDB 布局也取 `<dir>/LOCK`(在 `rocksdb/` 旁边),库存活期间一直持有;RocksDB 自己仍取 `rocksdb/LOCK`。`build_rocksdb_*` 拒绝本进程正服务着的目录。
 - **仍未做**:out-of-core 字典与原生快照(D4);`/begin` 与 `ConcurrentDb` 快照仍物化整个 store(`bench/results/phase6-final-lubm38.json` 的 `/api begin` 点:univ 38 中位数 2132.55 ms、RSS 增长 269.3 MiB);不持久化 VS-tree(D6,`vstree_on_open` 时在内存中构建)。
@@ -394,6 +428,7 @@ r4-storage-format(disk#4、disk#5、disk#15、gap-accel-soundness#4、robust#11)
 - **`vstree.kv` 边读边校验**:种类字节、条目数 ≤ 32、子节点 id 在 `1..page` 且在父节点之下、每个节点的签名是其条目签名的并且等于父节点里它那一项、叶子深度一致、深度 ≤ 8、每个节点至多访问一次、头部的根与计数。损坏的文件不过滤任何东西;`open_disk` 拒绝缺失、为空或头部损坏的 `vstree.kv`("… (remove it to rebuild the index)")。没有页校验和,有些损坏仍看不出来(叶子里被改掉的实体 id,或某个叶子条目丢了一位而同一叶子的另一条目也置了这一位,仍可能藏住一个匹配)。`eaf5320` 夹具里的 `vstree.kv` 能通过新校验。
 - **`pred_stats` 计数饱和**:磁盘布局逐谓词的 `pred_stats` 计数是 `u32`,在 `u32::MAX` 处饱和(表示"未知,至少这么大"),删除不会让它回落,直到 `DiskStore::rebuild_stats` 重新计数;事务的 overlay 在饱和值上照常加减(结果可以低于 `u32::MAX`),所以查询引擎只把低于 2³¹ 的计数当作精确(`COUNT(*)` 由它作答、sip-join 按它给组内合取项排序,`store::EXACT_COUNT_LIMIT`);RocksDB 的 `c|p` 是精确的 `u64`(批量与增量构建都是)。
 - **溢出链的读取有界**:记录长度至多为文件各页的有效载荷,提前结束的链是错误。
+- **B+ 树的写入同样校验**(性能第三轮):单条插入与删除在叶子页的拷贝里移动那一项(`splice_entry`),只有分裂与合并才解析整个节点。两种写法留下相同的字节:一页总是它各项的序列化结果(按键序紧排,其后为零),文件看不出是哪种写的。要写入损坏的叶子,或叶子里的项与索引规定的长度不符时,写入以 "corrupt B+ tree page: …" 失败,文件不变(此前会 panic)。
 
 ### 持久性审计(fsync)
 

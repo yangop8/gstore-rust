@@ -1,8 +1,9 @@
 //! stream-scan: the lazy scans (`TripleSource::for_each_*`) and the
 //! executors that read through them.
 //!
-//! * Every store's lazy scans visit exactly the lists of its list methods,
-//!   in order, and stop exactly where the visitor breaks: the in-memory
+//! * Every store's lazy scans — the ones for a reader that will stop early
+//!   included — visit exactly the lists of its list methods, in order, and
+//!   stop exactly where the visitor breaks: the in-memory
 //!   store and backend, the transaction overlay (over memory, over the
 //!   on-disk store and over RocksDB), the on-disk store (`DiskStore`,
 //!   `DiskSource`, `DiskTriples` cold, warm and in a transaction) and
@@ -46,7 +47,7 @@ use gstore::query::engine::{
 use gstore::query::{DpbMode, Evaluator, QueryResult, TopKOptions};
 use gstore::store::read_scope::ReadScope;
 use gstore::store::{
-    Backend, IdVisitor, Overlay, PairVisitor, TripleSource, TripleStore, TripleVisitor,
+    Backend, EarlyReader, IdVisitor, Overlay, PairVisitor, TripleSource, TripleStore, TripleVisitor,
 };
 use gstore::{Database, DiskQueryMode, GStoreError, IdTriple, OpenOptions};
 
@@ -363,6 +364,34 @@ impl<S: TripleSource + ?Sized> TripleSource for Probe<'_, S> {
             f(t)
         })
     }
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.lazy {
+            return each(self.so_by_p(pred), |(s, o)| f(s, o));
+        }
+        self.inner
+            .for_each_so_by_p_early(pred, reader, &mut |s, o| {
+                self.hand(1);
+                f(s, o)
+            })
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.lazy {
+            return each(self.iter_all(), f);
+        }
+        self.inner.for_each_triple_early(reader, &mut |t| {
+            self.hand(1);
+            f(t)
+        })
+    }
 }
 
 // ---- the lazy scans of every store ---------------------------------------------
@@ -477,6 +506,12 @@ fn check_scan<T: PartialEq + Debug>(
     }
 }
 
+/// A reader that may stop after its first triple, and is not cancelled.
+const EARLY: EarlyReader<'static> = EarlyReader {
+    after: 1,
+    cancelled: &|| false,
+};
+
 /// Every lazy scan of `st` visits the list `want` holds for it.
 fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &str) {
     let scope = ReadScope::enter();
@@ -526,6 +561,12 @@ fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &st
             &|| format!("{ctx}: for_each_so_by_p({p})"),
             |f| st.for_each_so_by_p(p, &mut |s, o| f((s, o))),
         );
+        check_scan(
+            want,
+            &runs,
+            &|| format!("{ctx}: for_each_so_by_p_early({p})"),
+            |f| st.for_each_so_by_p_early(p, &EARLY, &mut |s, o| f((s, o))),
+        );
     }
     // Every predicate's first triples, and every stop among the first 300
     // (a RocksDB full scan seeks its first subjects — one per 256 triples,
@@ -549,6 +590,12 @@ fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &st
         &stops,
         &|| format!("{ctx}: for_each_triple"),
         |f| st.for_each_triple(&mut |t| f(t)),
+    );
+    check_scan(
+        &want.all,
+        &stops,
+        &|| format!("{ctx}: for_each_triple_early"),
+        |f| st.for_each_triple_early(&EARLY, &mut |t| f(t)),
     );
     assert_eq!(scope.take_error(), None, "{ctx}: a read error was noted");
 }
@@ -875,6 +922,11 @@ const FIXED: &[&str] = &[
     "SELECT * WHERE { ?s ?p ?o } OFFSET 2390 LIMIT 20",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o }",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o } LIMIT 70",
+    "ASK { ?s <http://ex/dense> ?o }",
+    "ASK { ?s <http://ex/dense> ?o FILTER(isLiteral(?o)) }",
+    "ASK { ?s <http://ex/long> \"w700\" . ?s <http://ex/long> ?o }",
+    "SELECT ?x ?y WHERE { ?x <http://ex/p1> ?y FILTER EXISTS { ?s <http://ex/dense> ?o FILTER(?o = ?y) } }",
+    "SELECT ?x ?y WHERE { ?x <http://ex/p1> ?y FILTER NOT EXISTS { ?s <http://ex/dense> ?o FILTER(?o = ?y) } } LIMIT 9",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o } OFFSET 60 LIMIT 30",
     "SELECT ?s ?o WHERE { ?s <http://ex/dense> ?o } OFFSET 2100 LIMIT 30",
     "SELECT ?s ?o WHERE { ?s <http://ex/long> ?o } LIMIT 900",

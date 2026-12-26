@@ -357,11 +357,7 @@ impl Snapshot {
             settings: db.eval_settings(),
             // The database's index serves the snapshot's dictionary (a
             // clone at the same generation) while it is current.
-            string_index: db
-                .cached_string_index()
-                .map_or_else(StringIndexCell::new, |index| {
-                    StringIndexCell::seeded(db.dict().generation(), index)
-                }),
+            string_index: db.snapshot_string_index(),
             capture_error,
         }
     }
@@ -430,6 +426,7 @@ impl Snapshot {
             },
             None,
         );
+        eval = eval.with_substrings(&self.string_index);
         if !self.named.is_empty() {
             eval = eval.with_named(&self.named);
         }
@@ -1475,20 +1472,19 @@ impl VersionView<'_> {
         let latest = self.db.snapshot();
         let base = &self.db.base;
         let csr = || base.csr.get_or_build(0, || CsrGraph::build(&base.store));
-        // The base's index when the dictionary is the base's (same
-        // generation), else one built for this query — and never put into
-        // the base's cell, which keeps the first index it is asked for: a
-        // view over another state asking first left base-state views and
-        // reads rebuilding the index on every substring query (round-4
+        // The base's index (and what is kept without one) when the
+        // dictionary is the base's (same generation), else a cell for this
+        // query — never the base's, which keeps the first index it is asked
+        // for: a view over another state asking first left base-state views
+        // and reads rebuilding the index on every substring query (round-4
         // review of design#9's fix).
-        let own_dict = dict.generation() == base.dict.generation();
-        let string_index = || {
-            if own_dict {
-                base.string_index.get(&dict, None)
-            } else {
-                crate::query::engine::dictionary_string_index(&dict)
-            }
+        let of_this_query = StringIndexCell::new();
+        let substrings = if dict.generation() == base.dict.generation() {
+            &base.string_index
+        } else {
+            &of_this_query
         };
+        let string_index = || substrings.get(&dict, None);
         let mut eval = Evaluator::new(&dict, &store).with_settings(
             latest.settings.clone(),
             EvalProviders {
@@ -1498,6 +1494,7 @@ impl VersionView<'_> {
             },
             None,
         );
+        eval = eval.with_substrings(substrings);
         if !base.named.is_empty() {
             eval = eval.with_named(&base.named);
         }

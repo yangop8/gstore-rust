@@ -1,10 +1,35 @@
 # changelog.d — change fragments
 
-**Status: folded.** The IMDb benchmark follow-up's fragments — one per
-package of its query-performance campaign (`perf-server-cli.md`,
-`perf-vs-seed.md`, `perf-agg.md`, `perf-stream-scan.md`,
-`perf-layout-scan.md`, `perf-sip-join.md`, `perf-filter-plan.md`) — were
-folded by its integration and removed:
+**Status: folded.** The fragments of performance round 3 — one per package
+of its waves 1 to 3 (`r3-agg1.md`, `r3-heap.md`, `r3-load.md`, `r3-open.md`,
+`r3-pass.md`, `r3-scan.md`, `r3-star.md`, `r3-values.md`, `r3-write.md`) and
+of wave 4 (`r4-bg.md`, `r4-groups.md`, `r4-join.md`, `r4-lists.md`,
+`r4-order.md`, `r4-substr.md`, `r4-text.md`, `r4-whole.md`) — were folded
+after its last integration and removed. Later packages replaced rules that earlier
+fragments describe (what the list cache keeps and what a list costs, for
+example); the documents describe the code as it ended up, the fragments in
+the git history the steps.
+
+- `CHANGELOG.md`: the "Performance round 3" section at the top of
+  "Unreleased" (what a user notices first, changes by topic, order of
+  solutions, API, accepted trade-offs, tests);
+- `docs/BENCHMARKS.md` §10.3: the method, the kit's queries on every layout
+  and the packages' measurements outside the kit;
+- `docs/DEPLOY.md`: "Memory a database keeps for its queries", "Opening a
+  large database", the damaged-page error and the upgrade note;
+- `docs/DESIGN.md` §3, §4 and §10, and `docs/STORAGE_BACKEND.md` (the
+  contract of `TripleSource`, the kept lists, early scans, opens, B+ tree
+  writes): the notes addressed to them;
+- `docs/REFACTOR_BACKLOG.md`: part L — what the round left open — and the
+  entries of parts I, J and K it settled;
+- `README.md`: a summary and pointers.
+
+Before that, the allocator stall fix (K.9) wrote its section of
+`CHANGELOG.md` directly, without fragments. The IMDb benchmark follow-up's
+fragments — one per package of its query-performance campaign
+(`perf-server-cli.md`, `perf-vs-seed.md`, `perf-agg.md`,
+`perf-stream-scan.md`, `perf-layout-scan.md`, `perf-sip-join.md`,
+`perf-filter-plan.md`) — were folded by its integration and removed:
 
 - `CHANGELOG.md`: the "Query performance (IMDb benchmark follow-up)"
   section at the top of "Unreleased" (behaviour changes with every order
@@ -63,7 +88,10 @@ closing package folded every fragment into those documents and removed the
 fragments. The review-fix campaign's packages did the same, naming each
 fragment after the package key (`changelog.d/r1-http-surface.md`); a round's
 integration wrote `changelog.d/r<N>-integration.md`. The IMDb follow-up's
-packages wrote `changelog.d/perf-<key>.md`.
+packages wrote `changelog.d/perf-<key>.md`, those of performance round 3
+`changelog.d/r3-<key>.md` and, in its fourth wave, `changelog.d/r4-<key>.md`
+(rounds 3 and 4 of the review-fix campaign had used the same prefixes; the
+git history tells them apart by date).
 
 A fragment has exactly these sections, in this order (contract C10):
 

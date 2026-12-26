@@ -2,7 +2,8 @@
 //!
 //! * [`CharSource`] decodes UTF-8 from any [`BufRead`] one character at a
 //!   time, keeping only the reader's own buffer (its *window*) plus a few
-//!   characters of lookahead in memory — never the whole document. A
+//!   characters of lookahead in memory — never the whole document. (A reader
+//!   that recognises a whole statement in the window can take it undecoded.) A
 //!   multi-byte character split across two buffer refills is reassembled; an
 //!   invalid byte sequence decodes to U+FFFD and is reported through
 //!   [`CharSource::take_bad_utf8`] so a reader can fail (strict) or skip
@@ -195,11 +196,15 @@ impl<R: BufRead> CharSource<R> {
         self.bad_utf8 = true;
     }
 
-    /// Decode one more character into the lookahead. `false` at the end of
-    /// the input (or after an I/O error, kept for [`take_io_error`]).
-    fn decode_one(&mut self) -> bool {
+    /// Show `f` the input that is read but not decoded yet (never empty),
+    /// reading more when there is none; `None` at the end of the input. This
+    /// is the only place that reads: whoever finds the end of the input or an
+    /// I/O error here leaves it recorded for everyone (`eof`, and
+    /// [`take_io_error`](Self::take_io_error)), so a reader that fails once
+    /// and then reports its end can never pass for a complete document.
+    fn with_input<T>(&mut self, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
         if self.eof {
-            return false;
+            return None;
         }
         let buf = loop {
             match self.inner.fill_buf() {
@@ -208,40 +213,54 @@ impl<R: BufRead> CharSource<R> {
                 Err(e) => {
                     self.io_error = Some(e);
                     self.eof = true;
-                    return false;
+                    return None;
                 }
             }
         };
-        let Some(&b0) = buf.first() else {
+        if buf.is_empty() {
             self.eof = true;
+            return None;
+        }
+        Some(f(buf))
+    }
+
+    /// Decode one more character into the lookahead. `false` at the end of
+    /// the input (or after an I/O error, kept for
+    /// [`take_io_error`](Self::take_io_error)).
+    fn decode_one(&mut self) -> bool {
+        let Some(b0) = self.with_input(|buf| buf[0]) else {
             return false;
         };
         if b0 < 0x80 {
             self.inner.consume(1);
             self.look.push_back((b0 as char, 1));
-            return true;
+        } else {
+            self.decode_multibyte(b0);
         }
+        true
+    }
+
+    /// [`decode_one`](Self::decode_one) for a character that starts with `b0`,
+    /// not an ASCII one. (Apart, so that decoding ASCII stays small enough to
+    /// be inlined where characters are read.)
+    fn decode_multibyte(&mut self, b0: u8) {
         let n = utf8_len(b0);
-        if n == 0 {
-            self.inner.consume(1);
-            self.look.push_back(('\u{FFFD}', 1 | BAD));
-            return true;
-        }
-        if buf.len() >= n {
-            let decoded = std::str::from_utf8(&buf[..n])
-                .ok()
-                .and_then(|s| s.chars().next());
-            match decoded {
-                Some(c) => {
-                    self.inner.consume(n);
-                    self.look.push_back((c, n as u8));
-                }
-                None => {
-                    self.inner.consume(1);
-                    self.look.push_back(('\u{FFFD}', 1 | BAD));
-                }
-            }
-            return true;
+        // The character the first `n` bytes make (`None` when they make none,
+        // or when `b0` starts nothing), if the buffer holds them.
+        let decoded = self
+            .with_input(|buf| {
+                let seq = std::str::from_utf8(buf.get(..n)?);
+                Some(seq.ok().and_then(|s| s.chars().next()))
+            })
+            .flatten();
+        if let Some(c) = decoded {
+            let (c, len, taken) = match c {
+                Some(c) => (c, n as u8, n),
+                None => ('\u{FFFD}', 1 | BAD, 1),
+            };
+            self.inner.consume(taken);
+            self.look.push_back((c, len));
+            return;
         }
         // The character straddles the end of the buffer: gather it, one
         // continuation byte at a time. A byte that is not one (an invalid
@@ -253,19 +272,8 @@ impl<R: BufRead> CharSource<R> {
         self.inner.consume(1);
         let mut have = 1usize;
         while have < n {
-            let buf = loop {
-                match self.inner.fill_buf() {
-                    Ok(b) => break b,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        self.io_error = Some(e);
-                        self.eof = true;
-                        break &[][..];
-                    }
-                }
-            };
-            match buf.first() {
-                Some(&b) if b & 0xC0 == 0x80 => {
+            match self.with_input(|buf| buf[0]) {
+                Some(b) if b & 0xC0 == 0x80 => {
                     tmp[have] = b;
                     have += 1;
                     self.inner.consume(1);
@@ -283,7 +291,66 @@ impl<R: BufRead> CharSource<R> {
                 self.look.push_back(('\u{FFFD}', have.max(1) as u8 | BAD));
             }
         }
-        true
+    }
+
+    /// Consume one unit of the input (a statement) without decoding it
+    /// character by character, if `scan` recognises it: past blanks, tabs
+    /// and line breaks, `scan` gets the undecoded input, takes from it what
+    /// it recognises and answers how many bytes that was. When it answers
+    /// `None`, only that white space is consumed — exactly as
+    /// [`bump`](Self::bump) would — and the caller goes on reading characters
+    /// at the same place.
+    ///
+    /// `scan` sees what the reader's buffer happens to hold, so it must
+    /// refuse a unit whose end (or whatever tells that it ended) is not in
+    /// it. What it accepts must be valid UTF-8 without a line break: the line
+    /// count is not looked at again. `scan` is not called when something
+    /// other than such white space was already decoded, while a
+    /// [recording](Self::record_from) runs, and at the end of the input.
+    /// Whether a unit was taken.
+    pub(crate) fn take_undecoded(&mut self, scan: impl FnOnce(&[u8]) -> Option<usize>) -> bool {
+        if self.record.is_some() {
+            return false;
+        }
+        while let Some(&(c, _)) = self.look.front() {
+            if !matches!(c, ' ' | '\t' | '\r' | '\n') {
+                return false;
+            }
+            self.bump();
+        }
+        let mut scan = Some(scan);
+        loop {
+            let read = self.with_input(|buf| {
+                let mut lines = 0;
+                let mut blanks = 0;
+                for &b in buf {
+                    match b {
+                        b' ' | b'\t' | b'\r' => {}
+                        b'\n' => lines += 1,
+                        _ => break,
+                    }
+                    blanks += 1;
+                }
+                let rest = &buf[blanks..];
+                // `None`: only white space, look at the next buffer.
+                let taken = if rest.is_empty() {
+                    None
+                } else {
+                    scan.take().map(|scan| scan(rest))
+                };
+                (blanks, lines, taken)
+            });
+            let Some((blanks, lines, taken)) = read else {
+                return false;
+            };
+            let n = blanks + taken.flatten().unwrap_or(0);
+            self.inner.consume(n);
+            self.consumed += n as u64;
+            self.line += lines;
+            if let Some(taken) = taken {
+                return taken.is_some();
+            }
+        }
     }
 
     /// The character `k` positions ahead (`0` = the next one).

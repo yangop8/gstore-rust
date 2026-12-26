@@ -205,5 +205,28 @@ jobs:
           shared-key: rocksdb
       - name: clippy
         run: cargo clippy -p gstore --all-targets --features rocksdb -- -D warnings
-      - name: test
-        run: cargo test -p gstore --features rocksdb
+      # What one `cargo test -p gstore --features rocksdb` runs, in parts:
+      # each of the more than 200 integration-test executables links RocksDB
+      # statically. Building all of them at once ended with the linker killed
+      # by SIGBUS (signal 7), as a full disk does it (see the debuginfo note
+      # at the top). So a part's executables are deleted before the next part
+      # is built, and the space left is printed.
+      - name: test (library, executables, examples, documentation)
+        run: |
+          cargo test -p gstore --features rocksdb --lib --bins --examples
+          cargo test -p gstore --features rocksdb --doc
+      - name: test (integration tests, in parts)
+        run: |
+          names=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "gstore") | .targets[] | select(.kind == ["test"]) | .name')
+          mapfile -t tests <<< "$names"
+          echo "${#tests[@]} integration tests"
+          [ "${#tests[@]}" -ge 200 ]
+          failed=0
+          for ((i = 0; i < ${#tests[@]}; i += 60)); do
+            part=("${tests[@]:i:60}")
+            cargo test -p gstore --features rocksdb --no-fail-fast "${part[@]/#/--test=}" || failed=1
+            for t in "${part[@]}"; do rm -f "target/debug/deps/${t//-/_}"-*; done
+            df -h --output=avail . | tail -1
+          done
+          exit "$failed"

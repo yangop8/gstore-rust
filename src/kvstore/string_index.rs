@@ -44,8 +44,10 @@
 //! caches it per dictionary state (extending it when terms are added), and
 //! the BGP planner intersects [`contains_candidates`](StringIndex::contains_candidates)
 //! of every mandatory needle into the variable's candidate set
-//! (`query::candidates`). An out-of-core dictionary has no index (its filters
-//! scan, still exactly).
+//! (`query::candidates`). Over a large dictionary the first few filters get
+//! the same lists by reading the dictionary once each, and only the next one
+//! builds the index (`query::engine::substrings`). An out-of-core dictionary
+//! has no index (its filters scan, still exactly).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,8 +60,9 @@ use crate::error::{GStoreError, Result};
 const GRAM: usize = 3;
 
 /// One cancellation check of a substring-index build or refresh over a
-/// dictionary (see `query::engine::dictionary_string_index_cancellable`):
-/// the [`build_hook`] (tests), then `cancel`.
+/// dictionary (see `query::engine::dictionary_string_index_cancellable`), or
+/// of a scan in its place (`query::engine::substrings`): the [`build_hook`]
+/// (tests), then `cancel`.
 pub(crate) fn poll(cancel: Option<&AtomicBool>) -> Result<()> {
     build_hook::poll(cancel);
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -70,9 +73,10 @@ pub(crate) fn poll(cancel: Option<&AtomicBool>) -> Result<()> {
 }
 
 /// A process-wide hook that runs at every cancellation check of a
-/// dictionary substring-index build or refresh with the request's cancel
-/// flag — so a test can park a build at a check and prove that a `/cancel`
-/// raised meanwhile is observed at the next one. Not for production use.
+/// dictionary substring-index build or refresh (or of a scan of the
+/// dictionary in its place) with the request's cancel flag — so a test can
+/// park a build at a check and prove that a `/cancel` raised meanwhile is
+/// observed at the next one. Not for production use.
 #[doc(hidden)]
 pub mod build_hook {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -385,6 +389,89 @@ impl StringIndex {
     }
 }
 
+/// Collects the postings of a [candidates-only](StringIndex::candidates_only)
+/// index while a whole dictionary is walked in ascending id order.
+///
+/// Almost all the work of such a build is finding the list of a trigram, for
+/// every byte of every string. A table indexed by the trigram's bytes finds
+/// it with two loads, where the index's own hash map hashes and probes: the
+/// map is filled once at the end. The table has a page of 256 entries for
+/// each pair of first two bytes that occurs, so a small dictionary pays for
+/// little more than what it uses. Because the ids ascend, "is it posted
+/// already" is a look at the end of the list.
+pub(crate) struct Postings {
+    /// The first two bytes of a trigram → its page in `slots`, counted from
+    /// 1 (0: the pair has not occurred).
+    pages: Vec<u32>,
+    /// Pages of 256 entries: a trigram's last byte → its list in `lists`,
+    /// counted from 1 (0: the trigram has not occurred).
+    slots: Vec<u32>,
+    /// Trigram and postings, in the order the trigrams first occurred.
+    lists: Vec<(u32, Vec<u32>)>,
+}
+
+impl Postings {
+    pub(crate) fn new() -> Postings {
+        Postings {
+            pages: vec![0; 1 << 16],
+            slots: Vec::new(),
+            lists: Vec::new(),
+        }
+    }
+
+    /// Post `id` under every trigram of `s`. No smaller id may follow.
+    pub(crate) fn post(&mut self, id: u32, s: &str) {
+        for w in s.as_bytes().windows(GRAM) {
+            let gram = pack(w);
+            let page = match self.pages[(gram >> 8) as usize] {
+                0 => {
+                    self.slots.resize(self.slots.len() + 256, 0);
+                    let page = self.slots.len() / 256;
+                    self.pages[(gram >> 8) as usize] = page as u32;
+                    page
+                }
+                page => page as usize,
+            };
+            let slot = &mut self.slots[(page - 1) * 256 + (gram & 0xFF) as usize];
+            if *slot == 0 {
+                self.lists.push((gram, Vec::new()));
+                *slot = self.lists.len() as u32;
+            }
+            let list = &mut self.lists[*slot as usize - 1].1;
+            debug_assert!(list.last().is_none_or(|&last| last <= id));
+            if list.last() != Some(&id) {
+                list.push(id);
+            }
+        }
+    }
+
+    /// The index of these postings and of `ids` — every id walked, ascending
+    /// and unique, whether its strings have a trigram or not. The same index
+    /// as [`StringIndex::build_candidates`] makes, its lists without growth
+    /// slack. `check` is called for every thousand lists or so: its error
+    /// ends the build.
+    pub(crate) fn into_index(
+        self,
+        mut ids: Vec<u32>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<StringIndex> {
+        let mut trigrams = HashMap::with_capacity(self.lists.len());
+        for (n, (gram, mut list)) in self.lists.into_iter().enumerate() {
+            if n % 1024 == 0 {
+                check()?;
+            }
+            list.shrink_to_fit();
+            trigrams.insert(gram, list);
+        }
+        ids.shrink_to_fit();
+        Ok(StringIndex {
+            trigrams,
+            ids,
+            ..StringIndex::candidates_only()
+        })
+    }
+}
+
 /// Pack a 3-byte window into a `u32` trigram key.
 fn pack(w: &[u8]) -> u32 {
     ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | (w[2] as u32)
@@ -571,6 +658,75 @@ mod tests {
         // Short needles: every id, ascending and unique.
         assert_eq!(idx.contains_candidates("1"), vec![5, 10, 20, 30]);
         assert_eq!(idx.len(), 4);
+    }
+
+    /// The postings a dictionary walk collects in its table are those the
+    /// index's own map collects term by term: any bytes, terms of several
+    /// strings, terms without a trigram, a trigram repeated in one string.
+    #[test]
+    fn postings_from_the_table_make_the_same_index() {
+        const PIECES: [&str; 12] = [
+            "a",
+            "ab",
+            "aaaa",
+            "é",
+            "漢字",
+            "😀",
+            "\0",
+            "\u{7f}",
+            " ",
+            "<http://e/",
+            "0012",
+            "zz",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut pairs: Vec<(u32, String)> = Vec::new();
+        let mut id = 0;
+        for _ in 0..3000 {
+            // Now and then the same id again (another form of the term), a
+            // gap (freed ids), or the start of the literals.
+            id = match below(10) {
+                0 => id,
+                1 => id + 1 + below(50) as u32,
+                2 if id < 2_000_000_000 && below(100) == 0 => 2_000_000_000,
+                _ => id + 1,
+            };
+            let text = (0..below(5)).map(|_| PIECES[below(PIECES.len())]);
+            pairs.push((id, text.collect()));
+        }
+        let mut postings = Postings::new();
+        let mut ids = Vec::new();
+        for (id, s) in &pairs {
+            postings.post(*id, s);
+            ids.push(*id);
+        }
+        ids.dedup();
+        let mut checks = 0;
+        let got = postings
+            .into_index(ids, || {
+                checks += 1;
+                Ok(())
+            })
+            .unwrap();
+        let want = StringIndex::build_candidates(pairs.iter().map(|(id, s)| (*id, s.as_str())));
+        assert_eq!(got.trigrams, want.trigrams);
+        assert_eq!(got.ids, want.ids);
+        assert!(!got.keeps_strings() && got.by_id.is_empty());
+        assert!(got.trigrams.values().all(|l| l.capacity() == l.len()));
+        assert_eq!(checks, got.trigrams.len().div_ceil(1024));
+
+        let mut postings = Postings::new();
+        postings.post(1, "abc");
+        let stopped = postings.into_index(vec![1], || Err(GStoreError::Cancelled));
+        assert!(matches!(stopped, Err(GStoreError::Cancelled)));
+        let empty = Postings::new().into_index(Vec::new(), || Ok(())).unwrap();
+        assert!(empty.is_empty() && empty.contains_candidates("abc").is_empty());
     }
 
     #[test]

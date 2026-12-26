@@ -5,11 +5,17 @@
 //! of a Stream-mode database, and RocksDB (feature `rocksdb`).
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
 
-use super::{IdVisitor, MutableStore, PairVisitor, TripleSource, TripleStore, TripleVisitor};
+use super::{
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
+    MutableStore, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
+    TripleStore, TripleVisitor,
+};
 
 /// The runtime-selectable storage backend the [`Database`](crate::Database)
 /// holds (DESIGN §"Phase 2", route A). It is a [`StorageBackend`](super::StorageBackend)
@@ -222,6 +228,104 @@ impl TripleSource for Backend {
     fn has_predicate(&self, pred: PredId) -> bool {
         backend_dispatch!(self, s, TripleSource::has_predicate(s, pred))
     }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        backend_dispatch!(self, s, TripleSource::distinct_stat_probes(s, stat))
+    }
+
+    // ---- whole-predicate reads: dispatched, so a variant's own is used -----
+
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        backend_dispatch!(self, s, TripleSource::with_so_by_p(s, pred, f))
+    }
+    fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        backend_dispatch!(self, s, TripleSource::with_so_by_p_for_lookups(s, pred, f))
+    }
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        backend_dispatch!(self, s, TripleSource::with_pairs_at_hand(s, pred, f))
+    }
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
+    }
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::note_lookups(s, pred, cost, cancelled)
+        )
+    }
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        backend_dispatch!(self, s, TripleSource::listed_entities(s, bits, list))
+    }
+    fn subject_runs(&self, pred: PredId) -> Option<Box<dyn SubjectRuns + '_>> {
+        backend_dispatch!(self, s, TripleSource::subject_runs(s, pred))
+    }
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        backend_dispatch!(self, s, TripleSource::by_object(s, pred))
+    }
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        backend_dispatch!(self, s, TripleSource::object_counts(s, pred, first_subs))
+    }
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::group_counts(s, pred, side, firsts, make)
+        )
+    }
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        backend_dispatch!(self, s, TripleSource::value_order(s, pred))
+    }
+
+    // ---- bounded reads: dispatched, so a variant's own is used -------------
+
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::count_s_by_po_within(s, pred, obj, limit)
+        )
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::count_o_by_sp_within(s, sub, pred, limit)
+        )
+    }
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::objs_by_p_within(s, pred, max_ids, budget)
+        )
+    }
+
+    fn scan_per_lookup(&self) -> usize {
+        backend_dispatch!(self, s, TripleSource::scan_per_lookup(s))
+    }
+
+    fn lookup_cost(&self) -> u64 {
+        backend_dispatch!(self, s, TripleSource::lookup_cost(s))
+    }
+
+    fn exists_cost(&self) -> Option<u64> {
+        backend_dispatch!(self, s, TripleSource::exists_cost(s))
+    }
 
     // ---- lazy scans: dispatched, so a variant's lazy override is used ------
 
@@ -252,6 +356,25 @@ impl TripleSource for Backend {
     }
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         backend_dispatch!(self, s, TripleSource::for_each_triple(s, f))
+    }
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::for_each_so_by_p_early(s, pred, reader, f)
+        )
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_triple_early(s, reader, f))
     }
 }
 

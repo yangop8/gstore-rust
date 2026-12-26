@@ -7,10 +7,10 @@
 //! * **Reported reads.** Every [`TripleSource`] read goes through the
 //!   fallible `DiskStore::try_*` methods; a read error is reported with
 //!   [`note_read_error`] (contract C2) — the statement running in the
-//!   current [`ReadScope`](crate::store::read_scope::ReadScope) fails — and the
-//!   read answers empty. The counts, `distinct_*` and `has_*` methods use the
-//!   store's exact prefix counts; `has_*` answer `true` on an error. The same
-//!   reporting reader is available on its own as [`DiskSource`].
+//!   current [`ReadScope`](crate::store::read_scope::ReadScope) fails — and
+//!   the read answers empty. The counts, `distinct_*` and `has_*` methods use
+//!   the store's exact prefix counts; `has_*` answer `true` on an error. The
+//!   same reporting reader is available on its own as [`DiskSource`].
 //! * **A transaction overlay.** Between [`begin`](DiskTriples::begin) and
 //!   [`commit`](DiskTriples::commit) every triple write lands in an exact
 //!   [`Overlay`] and **no triple reaches the pager**: reads see the
@@ -58,7 +58,6 @@
 //! the same database gets an error instead of waiting for itself.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -71,14 +70,28 @@ use crate::dict::{DiskTermSource, Space, TermId};
 use crate::error::{GStoreError, Result};
 use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
+use crate::signature::Signature;
+use crate::store::group_counts::KeptGroups;
+use crate::store::list_account::{ListAccounts, PairList, Walk};
+use crate::store::list_cache::{
+    Entry, KeptListCounts, KeptLists, ListKey, Listed, Piece, LIST_CACHE_MIN_LEN,
+};
+use crate::store::list_making::STEP_NANOS;
 use crate::store::read_scope::note_read_error;
+use crate::store::value_order::ValueOrders;
 use crate::store::{
-    visit_ids, visit_pairs, IdVisitor, MutableStore, Overlay, OverlayChanges, OverlayView,
+    visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
+    KeptOrder, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor,
     PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
-use super::store::{DiskStore, TRIPLE_PASS};
+use super::pos_order::PosOrder;
+use super::store::{DiskStore, WalkEnd, PAIR_LEFT_COST, PAIR_READ_COST, TRIPLE_PASS};
+
+// A full scan's pass holds a list that may be kept only as its first
+// predicate, where `for_each_committed_triple` looks the list up.
+const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
 
 // ---- reporting reads ---------------------------------------------------------
 
@@ -227,6 +240,37 @@ impl TripleSource for DiskSource<'_> {
         or_true(self.store.try_has_predicate(pred))
     }
 
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        self.store.pair_list_cost(pred)
+    }
+    fn object_counts(&self, pred: PredId, _first_subs: bool) -> Option<ObjectCounts> {
+        Some(or_report(self.store.try_object_counts(pred)))
+    }
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        Some(Box::new(PosOrder::new(self.store, pred)))
+    }
+
+    // The bounded reads: a failed one is reported, and no answer.
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        let n = self.store.try_count_s_by_po_within(pred, obj, limit);
+        or_report(n.map(Some))
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        let n = self.store.try_count_o_by_sp_within(sub, pred, limit);
+        or_report(n.map(Some))
+    }
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        if !self.store.lists_objects_within(pred, max_ids, budget) {
+            return None;
+        }
+        or_report(self.store.try_objs_by_p(pred).map(Some))
+    }
+
     // A full scan reads a predicate, or a run of small ones, at a time, as far
     // as the visitor goes (`DiskStore::try_for_each_triple`); the other lazy
     // scans keep the defaults (their lists are read whole and sorted anyway,
@@ -234,6 +278,108 @@ impl TripleSource for DiskSource<'_> {
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
         or_report_flow(self.store.try_for_each_triple(f))
     }
+    /// Nothing is remembered from one scan to the next here, so each may walk
+    /// for as much as the list costs.
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let list = PairList {
+            pred,
+            pairs: self.count_so_by_p(pred),
+            per_pair: PAIR_READ_COST,
+            due: None,
+        };
+        let mut walk = ListAccounts::default().walk(0, &list, reader.after);
+        match walk_pairs(self.store, pred, &mut walk, reader, f) {
+            WalkEnd::Stopped => ControlFlow::Break(()),
+            WalkEnd::Done => ControlFlow::Continue(()),
+            WalkEnd::Cut(last) => visit_after(&self.so_by_p(pred), last, f),
+        }
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let mut early = true;
+        scan_passes(self.store, f, |p, f| {
+            let walks = early && self.store.pred_num(p) > TRIPLE_PASS;
+            walks.then(|| {
+                early = false;
+                self.for_each_so_by_p_early(p, reader, &mut |s, o| f(IdTriple::new(s, p, o)))
+            })
+        })
+    }
+}
+
+/// Make the `walk` over the pairs of `pred` in `store`
+/// ([`DiskStore::try_walk_so_by_p`]), reporting a read error.
+fn walk_pairs(
+    store: &DiskStore,
+    pred: PredId,
+    walk: &mut Walk,
+    reader: &EarlyReader<'_>,
+    f: &mut PairVisitor<'_>,
+) -> WalkEnd {
+    let end = store.try_walk_so_by_p(pred, walk, reader.cancelled, f);
+    end.unwrap_or_else(|e| {
+        report(e);
+        WalkEnd::Done
+    })
+}
+
+/// Visit the ascending `pairs` behind `last`, all of them if there is none.
+fn visit_after(
+    pairs: &[(u32, u32)],
+    last: Option<(u32, u32)>,
+    f: &mut PairVisitor<'_>,
+) -> ControlFlow<()> {
+    let from = last.map_or(0, |last| pairs.partition_point(|&x| x <= last));
+    visit_pairs(pairs[from..].iter().copied(), f)
+}
+
+/// Every triple of `store` in `(p, s, o)` order, a pass at a time as
+/// [`DiskStore::try_for_each_triple`] reads them — one predicate, or a run of
+/// small ones. `own` is given the predicate that starts a pass, and visits
+/// its triples alone if it has a better way.
+fn scan_passes(
+    store: &DiskStore,
+    f: &mut TripleVisitor<'_>,
+    mut own: impl FnMut(PredId, &mut TripleVisitor<'_>) -> Option<ControlFlow<()>>,
+) -> ControlFlow<()> {
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let p = match store.try_next_predicate(start) {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(e) => {
+                report(e);
+                break;
+            }
+        };
+        if let Some(flow) = own(p, f) {
+            flow?;
+            from = p.checked_add(1);
+            continue;
+        }
+        let (pass, next) = match store.try_triple_pass(p, TRIPLE_PASS) {
+            Ok(pass) => pass,
+            Err(e) => {
+                report(e);
+                break;
+            }
+        };
+        for (q, pairs) in pass {
+            for (s, o) in pairs {
+                f(IdTriple::new(s, q, o))?;
+            }
+        }
+        from = next;
+    }
+    ControlFlow::Continue(())
 }
 
 /// The outcome of a lazy scan; a read error is reported and ends the scan
@@ -244,123 +390,6 @@ fn or_report_flow(r: io::Result<ControlFlow<()>>) -> ControlFlow<()> {
         report(e);
         ControlFlow::Continue(())
     })
-}
-
-// ---- long posting lists --------------------------------------------------------
-
-/// Lists with at least this many entries are kept in the [`ListCache`].
-const LIST_CACHE_MIN_LEN: usize = 2048;
-// A full scan's pass holds a cacheable list only as its first predicate,
-// where `for_each_committed_triple` looks the list up.
-const _: () = assert!(LIST_CACHE_MIN_LEN >= TRIPLE_PASS);
-
-/// The byte budget of the [`ListCache`] (entries are charged 4 or 8 bytes
-/// each, plus [`LIST_ENTRY_OVERHEAD`]).
-const LIST_CACHE_BYTES: usize = 32 << 20;
-/// Bytes charged per cached list on top of its entries.
-const LIST_ENTRY_OVERHEAD: usize = 64;
-
-/// Which long posting list a [`ListCache`] entry holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ListKey {
-    SByPo(PredId, EntityLiteralId),
-    PsByO(EntityLiteralId),
-    SoByP(PredId),
-    SubsByP(PredId),
-    ObjsByP(PredId),
-}
-
-/// A cached posting list.
-#[derive(Clone)]
-enum CachedList {
-    Ids(Arc<[u32]>),
-    Pairs(Arc<[(u32, u32)]>),
-}
-
-impl CachedList {
-    fn bytes(&self) -> usize {
-        LIST_ENTRY_OVERHEAD
-            + match self {
-                CachedList::Ids(v) => v.len() * 4,
-                CachedList::Pairs(v) => v.len() * 8,
-            }
-    }
-}
-
-/// A posting list lent by the [`ListCache`] or just read from the store.
-enum Listed<T> {
-    Cached(Arc<[T]>),
-    Read(Vec<T>),
-}
-
-impl<T: Copy> Listed<T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Listed::Cached(list) => list,
-            Listed::Read(list) => list,
-        }
-    }
-
-    fn into_vec(self) -> Vec<T> {
-        match self {
-            Listed::Cached(list) => list.to_vec(),
-            Listed::Read(list) => list,
-        }
-    }
-}
-
-/// The long posting lists of the committed store (a class's members, a
-/// predicate's pairs), decoded once from their B+ tree leaves and kept until
-/// the store changes: the epoch they were read at is checked on every
-/// lookup, and a write moves it. Bounded by [`LIST_CACHE_BYTES`] (the oldest
-/// entries go first); lists shorter than [`LIST_CACHE_MIN_LEN`] are never
-/// cached (a point read of them is cheap). An answer from the cache is the
-/// very list the decode gave, so results and their order do not change.
-#[derive(Default)]
-struct ListCache {
-    epoch: u64,
-    bytes: usize,
-    order: VecDeque<ListKey>,
-    lists: HashMap<ListKey, CachedList>,
-}
-
-impl ListCache {
-    /// The cached list of `key` at `epoch` (emptying a cache of an older one).
-    fn get(&mut self, epoch: u64, key: ListKey) -> Option<CachedList> {
-        if self.epoch != epoch {
-            self.clear(epoch);
-            return None;
-        }
-        self.lists.get(&key).cloned()
-    }
-
-    fn put(&mut self, epoch: u64, key: ListKey, list: CachedList) {
-        if self.epoch != epoch {
-            self.clear(epoch);
-        }
-        let cost = list.bytes();
-        if cost > LIST_CACHE_BYTES || self.lists.contains_key(&key) {
-            return;
-        }
-        while self.bytes + cost > LIST_CACHE_BYTES {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(gone) = self.lists.remove(&old) {
-                self.bytes -= gone.bytes();
-            }
-        }
-        self.bytes += cost;
-        self.order.push_back(key);
-        self.lists.insert(key, list);
-    }
-
-    fn clear(&mut self, epoch: u64) {
-        self.epoch = epoch;
-        self.bytes = 0;
-        self.order.clear();
-        self.lists.clear();
-    }
 }
 
 // ---- the writer gate -----------------------------------------------------------
@@ -704,6 +733,10 @@ impl DiskTxn {
 /// No write failure is injected.
 const NO_INJECTION: u64 = u64::MAX;
 
+/// The cost of finding the triples of a subject or an object, for
+/// [`KeptOrder`].
+const ORDER_LOOKUP: u64 = 256;
+
 /// The on-disk triple store of a Stream-mode database (see the module docs):
 /// a [`TripleSource`] + [`MutableStore`] over a [`DiskStore`], with a
 /// transaction overlay, a writer gate for [`DiskReadView`]s and a broken
@@ -719,8 +752,14 @@ pub struct DiskTriples {
     error: Mutex<Option<String>>,
     /// Debug: the number of pager writes to let through before failing one.
     fail_after: AtomicU64,
-    /// Long posting lists of the committed store (see [`ListCache`]).
-    lists: Mutex<ListCache>,
+    /// Long posting lists of the committed store (see [`KeptLists`]).
+    lists: KeptLists,
+    /// The groups by size of the committed store's predicates, as counted for
+    /// queries.
+    groups: KeptGroups,
+    /// The distinct objects of the committed store's predicates in `ORDER BY`
+    /// order, as made for queries.
+    orders: ValueOrders,
     /// Triple and quad changes applied since the last successful commit
     /// point (see [`unsynced_writes`](Self::unsynced_writes)).
     unsynced: AtomicU64,
@@ -763,7 +802,9 @@ impl DiskTriples {
             dirty: AtomicBool::new(dirty),
             error: Mutex::new(None),
             fail_after: AtomicU64::new(NO_INJECTION),
-            lists: Mutex::new(ListCache::default()),
+            lists: KeptLists::in_pieces(PAIR_READ_COST, PAIR_LEFT_COST),
+            groups: KeptGroups::default(),
+            orders: ValueOrders::default(),
             unsynced: AtomicU64::new(0),
         })
     }
@@ -1364,111 +1405,125 @@ impl DiskTriples {
         }
     }
 
-    fn list_cache(&self) -> MutexGuard<'_, ListCache> {
-        self.lists.lock().unwrap_or_else(PoisonError::into_inner)
+    /// What the lists kept in memory have saved and cost: a work counter for
+    /// tests and measurements, not an API.
+    #[doc(hidden)]
+    pub fn kept_list_counts(&self) -> KeptListCounts {
+        self.lists.counts()
     }
 
-    /// An id list of the committed store: from the [`ListCache`], or `read`
-    /// (whose result is cached when it is long).
-    fn cached_ids(&self, key: ListKey, read: impl FnOnce() -> Vec<u32>) -> Vec<u32> {
-        self.listed_ids(key, read).into_vec()
+    /// Forget the lists kept in memory and the one in the making, and give them
+    /// `bytes` of room from now on. For tests and measurements, not an API.
+    #[doc(hidden)]
+    pub fn debug_set_list_budget(&self, bytes: usize) {
+        self.lists.start_with(bytes);
     }
 
-    /// [`cached_ids`](Self::cached_ids), lending a cached list instead of
-    /// copying it (a lazy scan visits it in place).
-    fn listed_ids(&self, key: ListKey, read: impl FnOnce() -> Vec<u32>) -> Listed<u32> {
-        let epoch = self.epoch();
-        // The cache's guard is released at the end of this statement: the
-        // hit is copied out of (or visited in) its `Arc` after that, so
-        // concurrent readers of long lists do not queue on the copy.
-        let hit = self.list_cache().get(epoch, key);
-        if let Some(CachedList::Ids(hit)) = hit {
-            return Listed::Cached(hit);
+    /// A list of the committed store: a kept one, or `read`, and kept when it
+    /// is long.
+    fn listed<T: Entry>(&self, key: ListKey, read: impl FnOnce() -> Vec<T>) -> Listed<T> {
+        self.lists.list(self.epoch(), key, read)
+    }
+
+    /// The pair list of `pred` in the committed store (see
+    /// [`listed`](Self::listed)); one that is in the making is finished for it.
+    fn listed_so_by_p(&self, pred: PredId) -> Listed<(u32, u32)> {
+        let mut read = |from, most, into: &mut _| self.pairs_by_object(pred, from, most, into);
+        if let Some(list) = self.lists.finish(self.epoch(), pred, &mut read) {
+            return list;
         }
-        let list = read();
-        if list.len() >= LIST_CACHE_MIN_LEN {
-            self.list_cache()
-                .put(epoch, key, CachedList::Ids(Arc::from(list.as_slice())));
-        }
-        Listed::Read(list)
+        self.listed(ListKey::SoByP(pred), || {
+            DiskSource::new(&self.store).so_by_p(pred)
+        })
     }
 
-    /// A pair list of the committed store (see [`cached_ids`](Self::cached_ids)).
-    fn cached_pairs(
+    /// Read pairs of `pred` in the committed store for a list in the making, and
+    /// take the time (see [`ReadPairs`](crate::store::list_making::ReadPairs)).
+    fn pairs_by_object(
         &self,
-        key: ListKey,
-        read: impl FnOnce() -> Vec<(u32, u32)>,
-    ) -> Vec<(u32, u32)> {
-        self.listed_pairs(key, read).into_vec()
+        pred: PredId,
+        from: (u32, u32),
+        most: usize,
+        into: &mut Vec<(u32, u32)>,
+    ) -> io::Result<(bool, usize)> {
+        let start = Instant::now();
+        let more = self.store.try_pairs_by_object(pred, from, most, into)?;
+        let steps = start.elapsed().as_nanos() / STEP_NANOS;
+        Ok((more, usize::try_from(steps).unwrap_or(usize::MAX)))
     }
 
-    /// [`cached_pairs`](Self::cached_pairs), lending a cached list (see
-    /// [`listed_ids`](Self::listed_ids)).
-    fn listed_pairs(
+    /// Make a piece of a list that a reader has been given for what it has spent
+    /// on doing without one: of the committed store, whose lists are the ones
+    /// kept, also while a transaction holds changes.
+    fn make(&self, epoch: u64, piece: Piece, cancelled: &dyn Fn() -> bool) {
+        let pred = piece.pred;
+        let mut read = |from, most, into: &mut _| self.pairs_by_object(pred, from, most, into);
+        self.lists.make(epoch, piece, cancelled, &mut read);
+    }
+
+    /// The pairs of `pred` in the committed store for a reader that may stop
+    /// early. The list, where [`KeptLists`] has it. Else a walk from subject
+    /// to subject, as far as the predicate's
+    /// [account](crate::store::list_account) allows, then the list — read,
+    /// and kept if it is long — from where the walk stopped.
+    fn for_each_committed_pair(
         &self,
-        key: ListKey,
-        read: impl FnOnce() -> Vec<(u32, u32)>,
-    ) -> Listed<(u32, u32)> {
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
         let epoch = self.epoch();
-        // Copied or visited after the guard is released (see `listed_ids`).
-        let hit = self.list_cache().get(epoch, key);
-        if let Some(CachedList::Pairs(hit)) = hit {
-            return Listed::Cached(hit);
+        if let Some(hit) = self.lists.at_hand(epoch, ListKey::SoByP(pred)) {
+            return visit_pairs(hit.iter().copied(), f);
         }
-        let list = read();
-        if list.len() >= LIST_CACHE_MIN_LEN {
-            self.list_cache()
-                .put(epoch, key, CachedList::Pairs(Arc::from(list.as_slice())));
-        }
-        Listed::Read(list)
+        let pairs = self.store.pred_num(pred) as u64;
+        let list = self.lists.pair_list(epoch, pred, pairs);
+        let mut walk = self.lists.walk(epoch, &list, reader.after);
+        let last = match walk_pairs(&self.store, pred, &mut walk, reader, f) {
+            WalkEnd::Cut(last) => last,
+            ended => {
+                if let Some(piece) = self.lists.ended(epoch, &list, &walk) {
+                    self.make(epoch, piece, reader.cancelled);
+                }
+                return match ended {
+                    WalkEnd::Stopped => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                };
+            }
+        };
+        self.lists.cut(epoch, &list, &walk);
+        visit_after(self.listed_so_by_p(pred).as_slice(), last, f)
     }
 
     /// [`for_each_triple`](TripleSource::for_each_triple) of the committed
-    /// store, a pass at a time as
-    /// [`DiskStore::try_for_each_triple`] reads it — one predicate, or a run
-    /// of small ones — except that a pass's first predicate (found by a POS
-    /// seek) is visited from the [`ListCache`] when it holds the predicate's
-    /// pairs: a list long enough to be cached starts a pass of its own (its
-    /// statistics permitting). What a pass reads is not cached: a full scan
-    /// would push the lists queries reuse out of the cache, and `iter_all`,
-    /// the list it visits, never used the cache either.
-    fn for_each_committed_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
+    /// store, a pass at a time ([`scan_passes`]), except that a pass's first
+    /// predicate is visited from the [`KeptLists`] when they hold the
+    /// predicate's pairs: a list long enough to be cached starts a pass of
+    /// its own (its statistics permitting). What a pass reads is not cached:
+    /// a full scan would push the lists queries reuse out of the cache, and
+    /// `iter_all`, the list it visits, never used the cache either.
+    ///
+    /// For an `early` reader the first long predicate is not read at once
+    /// ([`for_each_committed_pair`](Self::for_each_committed_pair)), unless
+    /// it wants a good part of it. A reader that goes on after it is taken
+    /// to read the rest.
+    fn for_each_committed_triple(
+        &self,
+        mut early: Option<&EarlyReader<'_>>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
         let epoch = self.epoch();
-        let mut from = Some(0);
-        while let Some(start) = from {
-            let p = match self.store.try_next_predicate(start) {
-                Ok(Some(p)) => p,
-                Ok(None) => break,
-                Err(e) => {
-                    report(e);
-                    break;
-                }
-            };
-            // The cache's guard is released at the end of this statement,
-            // before the visitor runs: it may read through the cache too.
-            let hit = self.list_cache().get(epoch, ListKey::SoByP(p));
-            if let Some(CachedList::Pairs(hit)) = hit {
-                for &(s, o) in hit.iter() {
-                    f(IdTriple::new(s, p, o))?;
-                }
-                from = p.checked_add(1);
-                continue;
+        scan_passes(&self.store, f, |p, f| {
+            let hit = self.lists.at_hand(epoch, ListKey::SoByP(p));
+            let f = &mut |s, o| f(IdTriple::new(s, p, o));
+            if let Some(hit) = hit {
+                return Some(visit_pairs(hit.iter().copied(), f));
             }
-            let (pass, next) = match self.store.try_triple_pass(p, TRIPLE_PASS) {
-                Ok(pass) => pass,
-                Err(e) => {
-                    report(e);
-                    break;
-                }
-            };
-            for (q, pairs) in pass {
-                for (s, o) in pairs {
-                    f(IdTriple::new(s, q, o))?;
-                }
-            }
-            from = next;
-        }
-        ControlFlow::Continue(())
+            let pairs = self.store.pred_num(p);
+            let reader = early.filter(|r| pairs > TRIPLE_PASS && r.after < pairs / 4)?;
+            early = None;
+            Some(self.for_each_committed_pair(p, reader, f))
+        })
     }
 
     /// The transaction overlay to read through, if it holds anything.
@@ -1478,6 +1533,12 @@ impl DiskTriples {
             .as_ref()
             .map(|t| &t.overlay)
             .filter(|o| !o.is_empty())
+    }
+
+    /// The transaction overlay, if it may hold changes of predicate `pred`.
+    #[inline]
+    fn overlay_of(&self, pred: PredId) -> Option<&Overlay> {
+        self.overlay().filter(|o| o.may_touch_predicate(pred))
     }
 }
 
@@ -1498,10 +1559,10 @@ impl Drop for DiskTriples {
 }
 
 /// A long-list read: through the overlay when a transaction holds changes,
-/// else from the [`ListCache`] or the store (`$cache` is `cached_ids` or
-/// `cached_pairs`); a broken store answers empty after reporting.
+/// else a kept one, or from the store; a broken store answers empty after
+/// reporting.
 macro_rules! read_list {
-    ($self:ident, $cache:ident, $key:expr, |$src:ident| $body:expr) => {{
+    ($self:ident, $key:expr, |$src:ident| $body:expr) => {{
         if !$self.readable() {
             return Vec::new();
         }
@@ -1511,10 +1572,12 @@ macro_rules! read_list {
                 let $src = OverlayView::new(&base, overlay);
                 $body
             }
-            None => $self.$cache($key, || {
-                let $src = base;
-                $body
-            }),
+            None => $self
+                .listed($key, || {
+                    let $src = base;
+                    $body
+                })
+                .into_vec(),
         }
     }};
 }
@@ -1577,23 +1640,25 @@ impl TripleSource for DiskTriples {
         read!(self, Vec::new(), |s| s.p_by_so(sub, obj))
     }
     fn ps_by_o(&self, obj: EntityLiteralId) -> Vec<(PredId, EntityLiteralId)> {
-        read_list!(self, cached_pairs, ListKey::PsByO(obj), |s| s.ps_by_o(obj))
+        read_list!(self, ListKey::PsByO(obj), |s| s.ps_by_o(obj))
     }
     fn s_by_po(&self, pred: PredId, obj: EntityLiteralId) -> Vec<EntityLiteralId> {
-        read_list!(self, cached_ids, ListKey::SByPo(pred, obj), |s| s
-            .s_by_po(pred, obj))
+        read_list!(self, ListKey::SByPo(pred, obj), |s| s.s_by_po(pred, obj))
     }
     fn so_by_p(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
-        read_list!(self, cached_pairs, ListKey::SoByP(pred), |s| s
-            .so_by_p(pred))
+        if !self.readable() {
+            return Vec::new();
+        }
+        match self.overlay() {
+            Some(overlay) => OverlayView::new(&DiskSource::new(&self.store), overlay).so_by_p(pred),
+            None => self.listed_so_by_p(pred).into_vec(),
+        }
     }
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, cached_ids, ListKey::SubsByP(pred), |s| s
-            .subs_by_p(pred))
+        read_list!(self, ListKey::SubsByP(pred), |s| s.subs_by_p(pred))
     }
     fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, cached_ids, ListKey::ObjsByP(pred), |s| s
-            .objs_by_p(pred))
+        read_list!(self, ListKey::ObjsByP(pred), |s| s.objs_by_p(pred))
     }
     fn subject_keys(&self) -> Vec<EntityLiteralId> {
         read!(self, Vec::new(), |s| s.subject_keys())
@@ -1659,16 +1724,156 @@ impl TripleSource for DiskTriples {
     fn has_predicate(&self, pred: PredId) -> bool {
         read!(self, true, |s| s.has_predicate(pred))
     }
+    fn distinct_stat_probes(&self, stat: DistinctStat) -> u64 {
+        read!(self, 0, |s| s.distinct_stat_probes(stat))
+    }
+
+    /// The list `so_by_p` gives, lent: a kept one when it is there, through the
+    /// overlay while a transaction holds changes that may concern the
+    /// predicate (the lists of the others are the committed store's, which are
+    /// the ones kept). A broken store lends an empty one after reporting.
+    fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
+        if !self.readable() {
+            return f(&[]);
+        }
+        match self.overlay_of(pred) {
+            Some(overlay) => {
+                let base = DiskSource::new(&self.store);
+                OverlayView::new(&base, overlay).with_so_by_p(pred, f)
+            }
+            None => f(self.listed_so_by_p(pred).as_slice()),
+        }
+    }
+    /// A list that is kept, if no transaction may have changed it. Neither its
+    /// price nor its place is touched by asking for one that is not there.
+    fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return false;
+        }
+        let Some(hit) = self.lists.at_hand(self.epoch(), ListKey::SoByP(pred)) else {
+            return false;
+        };
+        f(&hit);
+        true
+    }
+    /// 0 for a list that is kept; else what reading it takes, less what its
+    /// readers have spent on doing without it if it will be kept: all of that
+    /// for early scans that ended before they had read it, and for look-ups as
+    /// far as `PAIR_LEFT_COST` allows.
+    fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
+        if !self.readable() {
+            return Some(0);
+        }
+        let base = DiskSource::new(&self.store);
+        if let Some(overlay) = self.overlay_of(pred) {
+            return OverlayView::new(&base, overlay).pair_list_cost(pred);
+        }
+        let (epoch, pairs) = (self.epoch(), base.count_so_by_p(pred));
+        Some(self.lists.price(epoch, pred, pairs))
+    }
+    /// Counted for the committed list, unless a transaction may have changed
+    /// the predicate.
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
+        if self.readable() && self.overlay_of(pred).is_none() {
+            let (epoch, pairs) = (self.epoch(), self.store.pred_num(pred) as u64);
+            if let Some(piece) = self.lists.pay(epoch, pred, pairs, cost) {
+                self.make(epoch, piece, cancelled);
+            }
+        }
+    }
+    /// Kept, unless a transaction holds changes, or a read failed.
+    fn listed_entities(
+        &self,
+        bits: &Signature,
+        list: &mut dyn FnMut() -> Vec<EntityLiteralId>,
+    ) -> Arc<Vec<EntityLiteralId>> {
+        if !self.readable() || self.overlay().is_some() {
+            return Arc::new(list());
+        }
+        self.lists.entities(self.epoch(), bits, list)
+    }
+    /// Read from the POS leaves each time: the pair list, sorted by subject,
+    /// would not be cheaper to count, and it would push others out of memory.
+    fn object_counts(&self, pred: PredId, first_subs: bool) -> Option<ObjectCounts> {
+        read!(self, None, |s| s.object_counts(pred, first_subs))
+    }
+    /// Kept until the store changes; counted each time for a predicate that a
+    /// transaction may have changed.
+    fn group_counts(
+        &self,
+        pred: PredId,
+        side: GroupSide,
+        firsts: bool,
+        make: &mut dyn FnMut() -> Option<GroupCounts>,
+    ) -> Option<Arc<GroupCounts>> {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return make().map(Arc::new);
+        }
+        let (epoch, triples) = (self.epoch(), self.store.pred_num(pred) as u64);
+        self.groups
+            .kept_or_made(epoch, triples, (pred, side), firsts, make)
+    }
+    /// Kept until the store changes; none for a predicate that a transaction
+    /// may have changed. Its objects are read past the `ListCache`: they are
+    /// read once, and a million of them would push other lists out.
+    fn value_order(&self, pred: PredId) -> Option<KeptOrder<'_>> {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return None;
+        }
+        let objects = move || DiskSource::new(&self.store).objs_by_p(pred);
+        let epoch = self.epoch();
+        let orders = &self.orders;
+        Some(KeptOrder::new(orders, epoch, pred, ORDER_LOOKUP, objects))
+    }
+    /// Read from the POS leaves; none for a predicate that a transaction
+    /// may have changed.
+    fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
+        if !self.readable() || self.overlay_of(pred).is_some() {
+            return None;
+        }
+        Some(Box::new(PosOrder::new(&self.store, pred)))
+    }
+
+    fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
+        read!(self, None, |s| s.count_s_by_po_within(pred, obj, limit))
+    }
+    fn count_o_by_sp_within(&self, sub: EntityLiteralId, pred: PredId, limit: u64) -> Option<u64> {
+        read!(self, None, |s| s.count_o_by_sp_within(sub, pred, limit))
+    }
+    /// A list that is kept costs its copy only; one read for the caller goes
+    /// there as [`objs_by_p`](TripleSource::objs_by_p)'s does.
+    fn objs_by_p_within(
+        &self,
+        pred: PredId,
+        max_ids: usize,
+        budget: u64,
+    ) -> Option<Vec<EntityLiteralId>> {
+        if !self.readable() {
+            return None;
+        }
+        if let Some(overlay) = self.overlay() {
+            let base = DiskSource::new(&self.store);
+            return OverlayView::new(&base, overlay).objs_by_p_within(pred, max_ids, budget);
+        }
+        let ids = self.store.pred_object_count(pred);
+        if ids > max_ids {
+            return None;
+        }
+        let cached = ids as u64 <= budget
+            && ids >= LIST_CACHE_MIN_LEN
+            && self.lists.holds(self.epoch(), ListKey::ObjsByP(pred));
+        (cached || self.store.objs_by_p_cost(pred) <= budget).then(|| self.objs_by_p(pred))
+    }
 
     // Lazy scans. Through the overlay while a transaction holds changes
     // (its lazy merges over the store); otherwise a long list comes as its
-    // list method gives it — from the `ListCache`, or read and cached when
-    // long — but a cached one is visited in place instead of copied. The
+    // list method gives it — a kept one, or read, and kept when long — but a
+    // kept one is visited in place instead of copied. The
     // per-key lists (`po_by_s`, `o_by_sp`) keep the defaults.
 
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         visit_list!(self, f, |s| s.for_each_ps_by_o(obj, f), visit_pairs, {
-            self.listed_pairs(ListKey::PsByO(obj), || {
+            self.listed(ListKey::PsByO(obj), || {
                 DiskSource::new(&self.store).ps_by_o(obj)
             })
         })
@@ -1680,16 +1885,14 @@ impl TripleSource for DiskTriples {
         f: &mut IdVisitor<'_>,
     ) -> ControlFlow<()> {
         visit_list!(self, f, |s| s.for_each_s_by_po(pred, obj, f), visit_ids, {
-            self.listed_ids(ListKey::SByPo(pred, obj), || {
+            self.listed(ListKey::SByPo(pred, obj), || {
                 DiskSource::new(&self.store).s_by_po(pred, obj)
             })
         })
     }
     fn for_each_so_by_p(&self, pred: PredId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         visit_list!(self, f, |s| s.for_each_so_by_p(pred, f), visit_pairs, {
-            self.listed_pairs(ListKey::SoByP(pred), || {
-                DiskSource::new(&self.store).so_by_p(pred)
-            })
+            self.listed_so_by_p(pred)
         })
     }
     fn for_each_triple(&self, f: &mut TripleVisitor<'_>) -> ControlFlow<()> {
@@ -1700,7 +1903,38 @@ impl TripleSource for DiskTriples {
             Some(overlay) => {
                 OverlayView::new(&DiskSource::new(&self.store), overlay).for_each_triple(f)
             }
-            None => self.for_each_committed_triple(f),
+            None => self.for_each_committed_triple(None, f),
+        }
+    }
+    // The early scans go over the committed store, whose lists are the ones
+    // kept, with a transaction's changes merged in.
+    fn for_each_so_by_p_early(
+        &self,
+        pred: PredId,
+        reader: &EarlyReader<'_>,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.readable() {
+            return ControlFlow::Continue(());
+        }
+        let committed = |g: &mut PairVisitor<'_>| self.for_each_committed_pair(pred, reader, g);
+        match self.overlay() {
+            Some(overlay) => overlay.visit_so_by_p(pred, committed, f),
+            None => committed(f),
+        }
+    }
+    fn for_each_triple_early(
+        &self,
+        reader: &EarlyReader<'_>,
+        f: &mut TripleVisitor<'_>,
+    ) -> ControlFlow<()> {
+        if !self.readable() {
+            return ControlFlow::Continue(());
+        }
+        let committed = |g: &mut TripleVisitor<'_>| self.for_each_committed_triple(Some(reader), g);
+        match self.overlay() {
+            Some(overlay) => overlay.visit_all(committed, f),
+            None => committed(f),
         }
     }
 }
@@ -1744,6 +1978,10 @@ fn disk_triples_are_send_and_sync() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::group_counts::Group;
+    use crate::store::list_cache::{
+        LEAST_PART, LIST_CACHE_BYTES, LIST_ENTRY_OVERHEAD, LOOKUP_WEIGHT, SET_CACHE_BYTES,
+    };
     use crate::store::read_scope::ReadScope;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
@@ -1818,12 +2056,12 @@ mod tests {
         }
         let first = dt.s_by_po(1, 2);
         assert_eq!(first.len(), n as usize);
-        assert_eq!(dt.list_cache().lists.len(), 1, "a long list is cached");
+        assert_eq!(dt.lists.counts().held, 1, "a long list is cached");
         assert_eq!(dt.s_by_po(1, 2), first, "served from the cache");
         assert_eq!(dt.so_by_p(1).len(), n as usize);
         // A short list is not cached.
         assert!(dt.s_by_po(0, 1).is_empty());
-        assert_eq!(dt.list_cache().lists.len(), 2);
+        assert_eq!(dt.lists.counts().held, 2);
 
         // A write moves the epoch: the cached lists are not used again.
         assert!(dt.insert_triple(IdTriple::new(3, 1, 2)).unwrap());
@@ -1839,6 +2077,981 @@ mod tests {
         assert_eq!(dt.s_by_po(1, 2), after);
         drop(dt);
         cleanup(&p);
+    }
+
+    /// An early scan of a long predicate gives the pairs of its list in
+    /// order, whether it walks to its end, turns to the list anywhere on the
+    /// way, or finds the list in the cache; also with a transaction's changes
+    /// merged in, before and after the turn. The scan of every triple does so
+    /// for its first long predicate.
+    #[test]
+    fn early_scans_turn_from_the_walk_to_the_list_without_a_seam() {
+        let p = tmp("early");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for i in 0..1500u32 {
+            a.extend([(3 * i, 1, i % 40), (3 * i, 1, 50 + i % 7)]);
+            b.push((3 * i + i % 2, 0, i % 5));
+            b.push((3 * i, 2, i));
+        }
+        let all: Vec<IdTriple> = a
+            .iter()
+            .chain(&b)
+            .map(|&(s, p, o)| IdTriple::new(s, p, o))
+            .collect();
+        dt.insert_many(all).unwrap();
+        let list = dt.lists.pair_list(dt.epoch(), 1, 3000);
+        assert_eq!(dt.count_so_by_p(1), 3000);
+        let reader = EarlyReader {
+            after: 1,
+            cancelled: &|| false,
+        };
+        // The pairs of an early scan that may walk for `budget`, up to `stop`.
+        let scan = |dt: &DiskTriples, budget: u64, stop: usize| {
+            dt.lists.start_with(LIST_CACHE_BYTES);
+            let spent = Walk {
+                spent: list.cost() - budget,
+                ..Walk::within(0)
+            };
+            dt.lists.ended(dt.epoch(), &list, &spent);
+            let mut seen = Vec::new();
+            let flow = dt.for_each_so_by_p_early(1, &reader, &mut |s, o| {
+                seen.push((s, o));
+                match seen.len() == stop {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            });
+            assert_eq!(flow.is_break(), seen.len() == stop);
+            (seen, dt.lists.counts().held)
+        };
+        let check = |dt: &DiskTriples, ctx: &str| {
+            let want = dt.so_by_p(1);
+            let n = want.len();
+            let (mut walked, mut turned) = (0, 0);
+            for budget in (0..list.cost()).step_by(331).chain([list.cost()]) {
+                let (seen, cached) = scan(dt, budget, 0);
+                assert_eq!(seen, want, "{ctx}, budget {budget}");
+                turned += cached;
+                // Again: from the cache, or by a second walk.
+                let mut again = Vec::new();
+                let _ = dt.for_each_so_by_p_early(1, &reader, &mut |s, o| {
+                    again.push((s, o));
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(again, want, "{ctx}, after budget {budget}");
+                for stop in [1, 2, n / 3, n - 1, n] {
+                    let (seen, cached) = scan(dt, budget, stop);
+                    walked += usize::from(cached == 0);
+                    assert_eq!(seen, want[..stop], "{ctx}, budget {budget}, stop {stop}");
+                }
+                let mut all = Vec::new();
+                scan(dt, budget, 1);
+                let _ = dt.for_each_triple_early(&reader, &mut |t| {
+                    all.push(t);
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(all, dt.iter_all(), "{ctx}, budget {budget}");
+            }
+            assert!(walked > 100 && turned > 100, "{ctx}: {walked}, {turned}");
+        };
+        check(&dt, "committed");
+        dt.begin().unwrap();
+        for i in 0..1500u32 {
+            match i % 5 {
+                0 => dt.remove_triple(IdTriple::new(3 * i, 1, i % 40)).unwrap(),
+                1 => dt
+                    .insert_triple(IdTriple::new(3 * i + 1, 1, i % 9))
+                    .unwrap(),
+                2 => dt.insert_triple(IdTriple::new(3 * i, 1, i % 40)).unwrap(),
+                3 => dt.insert_triple(IdTriple::new(3 * i, 1, 45)).unwrap(),
+                _ => dt.insert_triple(IdTriple::new(3 * i, 3, 1)).unwrap(),
+            };
+        }
+        check(&dt, "in a transaction");
+        dt.rollback();
+    }
+
+    /// What a series of early scans costs, in page reads' worth of work: no
+    /// more than twice what one read of the list does, however far each of
+    /// them goes; and one that finds what it wants at once never reads the
+    /// list.
+    #[test]
+    fn early_scans_buy_the_list_when_their_walks_have_cost_it() {
+        let p = tmp("series");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let pairs = (0..4000u32).map(|i| IdTriple::new(i, 1, i % 9));
+        dt.insert_many(pairs).unwrap();
+        let list = dt.lists.pair_list(dt.epoch(), 1, 4000);
+        let reader = EarlyReader {
+            after: 1,
+            cancelled: &|| false,
+        };
+        let scan = |stop: usize| {
+            let mut n = 0;
+            let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| {
+                n += 1;
+                match n == stop {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            });
+            let due = dt.lists.pair_list(dt.epoch(), 1, 4000).due;
+            (dt.lists.counts().held, list.cost() - due.unwrap())
+        };
+        // One pair each: many scans walk.
+        for _ in 0..40 {
+            assert_eq!(scan(1).0, 0);
+        }
+        let (_, spent) = scan(1);
+        assert!(spent < list.cost() / 2, "{spent}");
+        // A quarter of the subjects each: soon the list is there.
+        let mut before = spent;
+        let mut scans = 0;
+        loop {
+            let (held, spent) = scan(1000);
+            scans += 1;
+            if held == 1 {
+                break;
+            }
+            assert!(spent > before && spent <= list.cost() + 4096, "{spent}");
+            before = spent;
+        }
+        assert!((2..=8).contains(&scans), "{scans}");
+        // Most of the list is wanted: it is read without a walk.
+        dt.insert_triple(IdTriple::new(9999, 1, 1)).unwrap();
+        let reader = EarlyReader {
+            after: 3000,
+            cancelled: &|| false,
+        };
+        let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| ControlFlow::Break(()));
+        assert_eq!(dt.lists.counts().held, 1);
+    }
+
+    /// The first query on a database just opened that needs a few solutions
+    /// reads a few pages; a list read whole and sorted for it took hundreds.
+    #[test]
+    fn a_first_query_that_stops_early_reads_few_pages() {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(tmp("first_query").with_extension("db"));
+        let mut nt = String::new();
+        for i in 0..30_000 {
+            nt += &format!(
+                "<http://s/{i}> <http://p> <http://o/{}> .\n",
+                i * 7 % 30_000
+            );
+            nt += &format!("<http://o/{i}> <http://q> \"{}\" .\n", i % 50);
+        }
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (file, db) = (dir.0.join("data.nt"), dir.0.join("db"));
+        std::fs::write(&file, &nt).unwrap();
+        crate::Database::build_disk(&db, &[&file]).unwrap();
+        let stream = crate::OpenOptions::new().with_disk_query_mode(crate::DiskQueryMode::Stream);
+        let reads = |q: &str, rows: usize| {
+            let mut db = crate::Database::open_with(&db, &stream).unwrap();
+            let before = Pager::file_reads();
+            let got = match db.query(q).unwrap() {
+                crate::QueryResult::Select(r) => r.rows.len(),
+                crate::QueryResult::Ask(yes) => usize::from(yes),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(got, rows, "{q}");
+            Pager::file_reads() - before
+        };
+        for (q, rows) in [
+            ("SELECT * { ?s ?p ?o } LIMIT 1", 1),
+            ("SELECT ?s { ?s <http://p> ?o } LIMIT 5", 5),
+            (
+                "SELECT ?s { ?s <http://p> ?o OPTIONAL { ?o <http://q> ?x } } LIMIT 5",
+                5,
+            ),
+            (
+                "SELECT ?s { ?s <http://p> ?o FILTER NOT EXISTS { ?s <http://q> ?x } } LIMIT 5",
+                5,
+            ),
+        ] {
+            let n = reads(q, rows);
+            assert!(n < 60, "{n} pages read for {q}");
+        }
+        let all = reads(
+            "SELECT (MAX(?o) AS ?m) { ?s <http://p> ?o FILTER(1 = 1) }",
+            1,
+        );
+        assert!(all > 130, "{all} pages");
+    }
+
+    /// The entities with some predicate bits are listed once until the store
+    /// changes, also when there are none; not while a transaction holds
+    /// changes, and not kept when a read failed.
+    #[test]
+    fn entities_with_the_same_bits_are_listed_once() {
+        use crate::signature::EdgeDir;
+        let p = tmp("entities");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 5);
+        let bits = |p: u32| {
+            let mut bits = Signature::new();
+            bits.encode_query_edge(Some(p), None, EdgeDir::Out);
+            bits
+        };
+        let made = std::cell::Cell::new(0);
+        let ask = |dt: &DiskTriples, p: u32, ids: &[u32]| {
+            made.set(0);
+            let set = dt.listed_entities(&bits(p), &mut || {
+                made.set(made.get() + 1);
+                ids.to_vec()
+            });
+            (set, made.get())
+        };
+        let (first, n) = ask(&dt, 1, &[3, 4]);
+        assert_eq!((first.as_slice(), n), (&[3, 4][..], 1));
+        let (again, n) = ask(&dt, 1, &[]);
+        assert_eq!(n, 0);
+        assert!(Arc::ptr_eq(&first, &again), "lent, not copied");
+        // Whoever narrows a set that was lent narrows a copy.
+        let mut narrowed = again;
+        Arc::make_mut(&mut narrowed).clear();
+        assert_eq!(ask(&dt, 1, &[]), (first, 0));
+        // Other bits; and an empty set is kept, too.
+        assert_eq!(ask(&dt, 2, &[]), (Arc::new(vec![]), 1));
+        assert_eq!(ask(&dt, 2, &[9]), (Arc::new(vec![]), 0));
+        // The changes of a transaction, and what it leaves behind.
+        dt.begin().unwrap();
+        assert_eq!(ask(&dt, 2, &[9]).1, 0, "no changes yet");
+        assert!(dt.insert_triple(IdTriple::new(0, 2, 1)).unwrap());
+        for _ in 0..2 {
+            assert_eq!(ask(&dt, 2, &[900]), (Arc::new(vec![900]), 1));
+        }
+        dt.rollback();
+        assert_eq!(ask(&dt, 2, &[9]), (Arc::new(vec![]), 0));
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(0, 2, 1)).unwrap());
+        dt.commit().unwrap();
+        assert_eq!(ask(&dt, 2, &[900]), (Arc::new(vec![900]), 1));
+        assert_eq!(ask(&dt, 2, &[]), (Arc::new(vec![900]), 0));
+        // A set made while a read failed is neither kept nor unreported.
+        let scope = ReadScope::enter();
+        let set = dt.listed_entities(&bits(3), &mut || {
+            note_read_error("no such page");
+            vec![1]
+        });
+        assert_eq!(set.as_slice(), [1]);
+        assert_eq!(scope.take_error().as_deref(), Some("no such page"));
+        assert_eq!(ask(&dt, 3, &[1, 2]), (Arc::new(vec![1, 2]), 1));
+    }
+
+    /// The groups' sizes of a long predicate are counted once until the store
+    /// changes; for a predicate that a transaction changed, each time.
+    #[test]
+    fn group_sizes_are_counted_once_until_the_store_changes() {
+        let p = tmp("groups");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        for pred in [1, 2] {
+            let all = (0..3000u32).map(|i| IdTriple::new(i, pred, i % 9));
+            dt.insert_many(all).unwrap();
+        }
+        // The number of triples by the summary, and whether it was made.
+        let ask = |dt: &DiskTriples, pred: u32| {
+            let mut made = false;
+            let counts = dt.group_counts(pred, GroupSide::Object, true, &mut || {
+                made = true;
+                let mut sizes = [0; 101];
+                dt.with_so_by_p(pred, &mut |pairs| {
+                    pairs.iter().for_each(|x| sizes[x.1 as usize] += 1)
+                });
+                let there = (0..).zip(sizes).filter(|x| x.1 > 0);
+                let groups: Vec<Group> = there.map(|(key, n)| Group { first: 0, key, n }).collect();
+                GroupCounts::of(&groups, true, &|| false)
+            });
+            let counts = counts.unwrap();
+            let triples = counts.classes().iter().map(|c| c.size * c.groups);
+            (triples.sum::<u32>(), made)
+        };
+        let twice = |dt: &DiskTriples, pred: u32| (ask(dt, pred), ask(dt, pred));
+        assert_eq!(twice(&dt, 1), ((3000, true), (3000, false)));
+        assert_eq!(twice(&dt, 2), ((3000, true), (3000, false)));
+        // Any change of the store drops them.
+        dt.insert_triple(IdTriple::new(0, 1, 100)).unwrap();
+        assert_eq!(twice(&dt, 1), ((3001, true), (3001, false)));
+        assert_eq!(twice(&dt, 2), ((3000, true), (3000, false)));
+        // A transaction's are seen through it, and keep nothing.
+        dt.begin().unwrap();
+        assert_eq!(ask(&dt, 1), (3001, false));
+        dt.remove_triple(IdTriple::new(0, 1, 100)).unwrap();
+        assert_eq!(twice(&dt, 1), ((3000, true), (3000, true)));
+        assert_eq!(ask(&dt, 2), (3000, false));
+        dt.rollback();
+        assert_eq!(ask(&dt, 1), (3001, false));
+        dt.begin().unwrap();
+        dt.remove_triple(IdTriple::new(0, 1, 100)).unwrap();
+        assert_eq!(ask(&dt, 1), (3000, true));
+        dt.commit().unwrap();
+        assert_eq!(twice(&dt, 1), ((3000, true), (3000, false)));
+    }
+
+    /// A list costs what reading it takes, less what its readers have spent
+    /// without it if it would be kept — look-ups pay for a part of it only —;
+    /// nothing while it is held; and all of it again when they have spent so
+    /// much that it is made in pieces, when it had to make room for another, or
+    /// is too long, or too short, to be kept. After a write it starts afresh.
+    #[test]
+    fn a_list_costs_less_the_more_was_spent_without_it() {
+        let p = tmp("price");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let n = LIST_CACHE_MIN_LEN as u64;
+        for i in 0..n as u32 {
+            let e = dt.store.intern_entity(&format!("<m{i}>")).unwrap();
+            dt.insert_triple(IdTriple::new(e, 1, 2)).unwrap();
+        }
+        let first = Some(n * PAIR_READ_COST);
+        let cost = |dt: &DiskTriples| dt.pair_list_cost(1);
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
+        spend(&dt, 1, 1000);
+        spend(&dt, 1, 100);
+        let paid = 1100 * LOOKUP_WEIGHT;
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST - paid));
+        spend(&dt, 1, n * PAIR_READ_COST - 1101);
+        assert_eq!(cost(&dt), Some(n * PAIR_LEFT_COST));
+        // Whether there was a walk or not, it ended when so much was spent.
+        let list = dt.lists.pair_list(dt.epoch(), 1, n);
+        let walk = |spent| Walk {
+            spent,
+            ..Walk::within(0)
+        };
+        let piece = dt.lists.ended(dt.epoch(), &list, &walk(0));
+        assert!(piece.is_none());
+        assert_eq!(cost(&dt), Some(n * PAIR_LEFT_COST));
+        // They have spent all of it on doing without the list: it is begun, and
+        // costs as much as it did for one who cannot do without it.
+        assert_eq!(dt.kept_list_counts().making, 0);
+        spend(&dt, 1, 1);
+        assert_eq!(dt.kept_list_counts().making, 1);
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
+        dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
+        assert_eq!(cost(&dt), Some(0));
+        // A longer one drops it: that it is asked for again says little now.
+        let longest = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8;
+        for _ in 0..2 {
+            let long = || vec![(0, 0); longest];
+            dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        }
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
+        for _ in 0..5 {
+            dt.with_so_by_p(1, &mut |_| ());
+        }
+        assert_eq!(cost(&dt), Some(0));
+        // After a write nobody has asked for anything.
+        assert!(dt.insert_triple(IdTriple::new(3, 0, 1)).unwrap());
+        assert_eq!(cost(&dt), first);
+        // Lists that are never kept.
+        for pairs in [n - 1, longest as u64 + 1] {
+            for _ in 0..2 {
+                dt.lists.pay(dt.epoch(), 7, pairs, 5000);
+                let cost = dt.lists.price(dt.epoch(), 7, pairs);
+                assert_eq!(cost, pairs * PAIR_READ_COST, "{pairs} pairs");
+            }
+        }
+        // In a transaction a predicate it does not touch costs the same.
+        dt.with_so_by_p(1, &mut |_| ());
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(2, 0, 1)).unwrap());
+        assert_eq!(cost(&dt), Some(0));
+        assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
+        // (The list of this view is made anew each time: it is not paid for.)
+        spend(&dt, 1, u64::MAX);
+        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
+        dt.rollback();
+    }
+
+    /// A reader has spent `cost` for want of the list of `pred`.
+    fn spend(dt: &DiskTriples, pred: PredId, cost: u64) {
+        dt.note_lookups(pred, cost, &|| false);
+    }
+
+    /// A store at `p` with 2^14 pairs of predicate 1, as those of no other, that
+    /// is on the disk and opened again with little page cache.
+    fn with_pairs(p: &Path) -> DiskTriples {
+        let mut dt = seeded(p, 4);
+        let pairs = (0..1 << 14).map(|i: u32| IdTriple::new(i * 11 % (1 << 14), 1, 500 + i / 9));
+        dt.insert_many(pairs).unwrap();
+        dt.insert_triple(IdTriple::new(2, 3, 2)).unwrap();
+        dt.close().unwrap();
+        DiskTriples::open(p, 64).unwrap()
+    }
+
+    /// Readers spend the whole price of the list of predicate 1 on doing without
+    /// it: it is begun, but no piece is made yet.
+    fn begin_list(dt: &DiskTriples) {
+        let price = dt.store.pred_num(1) as u64 * PAIR_READ_COST;
+        spend(dt, 1, price - 1);
+        assert_eq!(dt.kept_list_counts().making, 0);
+        spend(dt, 1, 1);
+        let counts = dt.kept_list_counts();
+        assert_eq!((counts.making, counts.pieces), (1, 0));
+    }
+
+    /// A list that its readers make in pieces is the one that reading it gives,
+    /// and a reader that needs it finishes it, without reading a page twice. The
+    /// page cache holds what it held.
+    #[test]
+    fn readers_make_a_list_in_pieces() {
+        let p = tmp("pieces");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        let want = dt.store.try_so_by_p(1).unwrap();
+        assert!(want.len() == 1 << 14 && want.windows(2).all(|w| w[0] < w[1]));
+        for finished in [false, true] {
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            begin_list(&dt);
+            let reads = Pager::file_reads();
+            spend(&dt, 1, 1 << 15);
+            assert_eq!(dt.kept_list_counts().pieces, 1);
+            assert_eq!(dt.kept_list_counts().making, 1);
+            assert_eq!(dt.pair_list_cost(1), Some((1 << 14) * PAIR_READ_COST));
+            if finished {
+                dt.with_so_by_p(1, &mut |pairs| assert!(pairs == want));
+            }
+            // (How long a piece is depends on the clock too.)
+            for _ in 0..100_000 {
+                if dt.kept_list_counts().making == 0 {
+                    break;
+                }
+                spend(&dt, 3, 1 << 15);
+            }
+            let counts = dt.kept_list_counts();
+            assert_eq!((counts.making, counts.failed, counts.given_up), (0, 0, 0));
+            assert_eq!((counts.made, counts.read), (1, 0));
+            assert_eq!(dt.pair_list_cost(1), Some(0));
+            assert!(dt.with_pairs_at_hand(1, &mut |pairs| assert!(pairs == want)));
+            // (Each piece looks for its place again: three pages, and the leaf
+            // the one before has ended with.)
+            let reads = Pager::file_reads() - reads;
+            let pieces = counts.pieces + 1;
+            assert!(reads < 200 + 20 * pieces, "{reads} reads, {pieces} pieces");
+        }
+    }
+
+    /// A walk that its reader ended is paid for with a piece, too; not one that
+    /// was cancelled.
+    #[test]
+    fn a_walk_that_ends_makes_a_piece() {
+        use std::cell::Cell;
+        let p = tmp("pieces_walk");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        begin_list(&dt);
+        for cancelled in [true, false] {
+            let seen = Cell::new(0);
+            let reader = EarlyReader {
+                after: 1,
+                cancelled: &|| cancelled && seen.get() > 1000,
+            };
+            let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| {
+                seen.set(seen.get() + 1);
+                match seen.get() < 2000 {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(()),
+                }
+            });
+            assert!(seen.get() > 1000);
+            let counts = dt.kept_list_counts();
+            assert_eq!(counts.held, 0, "it is no longer than a walk: {counts:?}");
+            assert_eq!(counts.pieces, u64::from(!cancelled), "{counts:?}");
+        }
+    }
+
+    /// What is done on a list goes with the store: it is never finished with
+    /// what was read before a change, and does not keep the store from being
+    /// closed and opened again.
+    #[test]
+    fn a_store_can_be_closed_with_a_list_in_the_making() {
+        let p = tmp("pieces_close");
+        let _files = Files(p.clone());
+        let mut dt = with_pairs(&p);
+        for round in 0..6 {
+            begin_list(&dt);
+            spend(&dt, 1, 1 << 15);
+            assert_eq!(dt.kept_list_counts().making, 1);
+            match round % 3 {
+                0 => drop(dt),
+                1 => dt.close().unwrap(),
+                _ => {
+                    assert!(dt.remove_triple(IdTriple::new(2, 3, 2)).unwrap());
+                    assert!(!dt.lists.holds(dt.epoch(), ListKey::SoByP(1)));
+                    let counts = dt.kept_list_counts();
+                    assert_eq!((counts.making, counts.given_up), (0, 1));
+                    assert!(dt.insert_triple(IdTriple::new(2, 3, 2)).unwrap());
+                    dt.commit_point().unwrap();
+                    drop(dt);
+                }
+            }
+            dt = DiskTriples::open(&p, 64).unwrap();
+            let counts = dt.kept_list_counts();
+            assert_eq!((counts.making, counts.held), (0, 0));
+            assert_eq!(dt.so_by_p(1).len(), 1 << 14);
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+        }
+    }
+
+    /// Pages that cannot be read, or are damaged. A piece of a list that fails is
+    /// no error of the query that made it, which has its answer: it is counted,
+    /// and the list has to be paid for again, three times. A reader that needs
+    /// the list hears of it as if nobody had begun it.
+    #[test]
+    fn a_list_that_cannot_be_made_fails_no_reader_that_does_without_it() {
+        let p = tmp("pieces_error");
+        let _files = Files(p.clone());
+        drop(with_pairs(&p));
+        let sound = std::fs::read(&p).unwrap();
+        // The last leaves of predicate 1 in the order of its objects, by their
+        // first keys: no other index has keys that begin so.
+        let page = super::super::pager::PAGE_SIZE;
+        let (from, to) = (500 + 1000u32, 500 + (1 << 14) / 9);
+        let leaves: Vec<usize> = (1..sound.len() / page)
+            .filter(|i| {
+                let key = &sound[i * page + 9..][..8];
+                let object = u32::from_be_bytes(key[4..].try_into().unwrap());
+                sound[i * page] == 1 && key[..4] == [0, 0, 0, 1] && (from..to).contains(&object)
+            })
+            .collect();
+        assert!(leaves.len() > 20);
+        let mut damaged = sound.clone();
+        for i in &leaves {
+            damaged[i * page + 7 + 16 * 3] = 13;
+        }
+        let cut = sound[..leaves[0] * page].to_vec();
+        for (file, name) in [(&damaged, "damaged"), (&cut, "cut")] {
+            for needs_it in [false, true] {
+                std::fs::write(&p, &sound).unwrap();
+                let dt = DiskTriples::open(&p, 16).unwrap();
+                let scope = ReadScope::enter();
+                begin_list(&dt);
+                std::fs::write(&p, file).unwrap();
+                if needs_it {
+                    assert!(dt.so_by_p(1).is_empty());
+                    assert!(scope.take_error().is_some(), "{name}: not reported");
+                } else {
+                    for _ in 0..100_000 {
+                        if dt.kept_list_counts().making == 0 {
+                            break;
+                        }
+                        spend(&dt, 1, 1 << 15);
+                    }
+                    assert_eq!(scope.take_error(), None, "{name}");
+                }
+                let counts = dt.kept_list_counts();
+                assert_eq!((counts.making, counts.failed), (0, 1), "{name}");
+                assert_eq!((counts.made, counts.held), (0, 0), "{name}");
+                // The file is sound again, and no other page is cached.
+                std::fs::write(&p, &sound).unwrap();
+                assert_eq!(dt.iter_all().len(), (1 << 14) + 1);
+                let price = (1 << 14) * PAIR_READ_COST;
+                spend(&dt, 1, 3 * price - 1);
+                assert_eq!(dt.kept_list_counts().making, 0, "{name}");
+                spend(&dt, 1, 1);
+                assert_eq!(dt.kept_list_counts().making, 1, "{name}");
+                dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len(), 1 << 14));
+                assert_eq!(dt.kept_list_counts().made, 1, "{name}");
+                assert_eq!(scope.take_error(), None, "{name}");
+            }
+        }
+    }
+
+    /// Many readers at once, some of which need the list: every one sees the
+    /// same, and it is made once.
+    #[test]
+    fn many_readers_make_one_list() {
+        let p = tmp("pieces_many");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        let want = dt.store.try_so_by_p(1).unwrap();
+        for round in 0..4 {
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            begin_list(&dt);
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for reader in 0..8 {
+                    let (dt, want, start) = (&dt, &want, &start);
+                    s.spawn(move || {
+                        let scope = ReadScope::enter();
+                        start.wait();
+                        for i in 0.. {
+                            if dt.kept_list_counts().making == 0 {
+                                break;
+                            }
+                            // (Where one makes a piece the others go on.)
+                            std::thread::yield_now();
+                            if round % 2 == 1 && (reader, i) == (3, 2) {
+                                dt.with_so_by_p(1, &mut |pairs| assert!(pairs == want));
+                            }
+                            spend(dt, 1, 1 << 14);
+                        }
+                        assert!(dt.with_pairs_at_hand(1, &mut |pairs| assert!(pairs == want)));
+                        assert_eq!(scope.take_error(), None);
+                    });
+                }
+            });
+            let counts = dt.kept_list_counts();
+            assert_eq!((counts.made, counts.read), (1, 0), "round {round}");
+            assert_eq!((counts.given_up, counts.failed), (0, 0));
+        }
+    }
+
+    /// Whatever is done with a store — writes one by one and many at once,
+    /// transactions, writes that fail, commit points, compaction, closing —
+    /// while its readers pay, walk, need a list or do without it: every list
+    /// that is lent is the one of the triples there are.
+    #[test]
+    fn a_list_that_is_lent_is_as_the_store_is() {
+        use std::collections::BTreeSet;
+        /// How many pairs the predicates have, and what their ids are like: those
+        /// of the last one are of literals, up to the greatest there is.
+        const PREDS: [(u32, u32); 4] = [
+            (0, 300),
+            (0, LIST_CACHE_MIN_LEN as u32 + 40),
+            (0, 9000),
+            (u32::MAX - 700, 5000),
+        ];
+        let p = tmp("pieces_state");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        // (subject, object) of each predicate.
+        let mut model: [BTreeSet<(u32, u32)>; 4] = Default::default();
+        for (pred, &(first, pairs)) in PREDS.iter().enumerate() {
+            let n = u64::from(pairs);
+            while model[pred].len() < pairs as usize {
+                let (s, o) = (below(2 * n) as u32, first + below(700) as u32);
+                model[pred].insert((s, o));
+            }
+            let triples = model[pred].iter();
+            let triples = triples.map(|&(s, o)| IdTriple::new(s, pred as u32, o));
+            dt.insert_many(triples.collect::<Vec<_>>()).unwrap();
+        }
+        let check = |dt: &DiskTriples, model: &[BTreeSet<(u32, u32)>; 4], step: &str| {
+            let mut held = 0;
+            for (pred, want) in model.iter().enumerate() {
+                let key = ListKey::SoByP(pred as u32);
+                if let Some(list) = dt.lists.at_hand::<(u32, u32)>(dt.epoch(), key) {
+                    assert!(list.iter().eq(want), "{step}: predicate {pred}");
+                    held += 1;
+                }
+            }
+            held
+        };
+        let (mut held, mut made, mut given_up, mut pieces) = (0, 0, 0, 0);
+        for step in 0..1500 {
+            let pred = below(4) as usize;
+            let price = u64::from(PREDS[pred].1) * PAIR_READ_COST;
+            let what = below(100);
+            let name = format!("step {step}, {what}");
+            let mut write = |n: u64| -> Vec<(bool, IdTriple)> {
+                let of = |below: &mut dyn FnMut(u64) -> u64| {
+                    let (s, o) = (below(9000) as u32, PREDS[pred].0 + below(700) as u32);
+                    IdTriple::new(s, pred as u32, o)
+                };
+                (0..n).map(|_| (below(2) == 0, of(&mut below))).collect()
+            };
+            let apply = |model: &mut [BTreeSet<(u32, u32)>; 4], writes: &[(bool, IdTriple)]| {
+                for &(insert, t) in writes {
+                    match insert {
+                        true => model[t.pred as usize].insert((t.sub, t.obj)),
+                        false => model[t.pred as usize].remove(&(t.sub, t.obj)),
+                    };
+                }
+            };
+            match what {
+                0..60 => spend(&dt, pred as u32, below(3 * price)),
+                60..75 => {
+                    let stop = below(12_000) as usize;
+                    let reader = EarlyReader {
+                        after: below(3000) as usize,
+                        cancelled: &|| false,
+                    };
+                    let mut got = Vec::new();
+                    let _ = dt.for_each_so_by_p_early(pred as u32, &reader, &mut |s, o| {
+                        got.push((s, o));
+                        match got.len() > stop {
+                            true => ControlFlow::Break(()),
+                            false => ControlFlow::Continue(()),
+                        }
+                    });
+                    assert!(got.iter().eq(model[pred].iter().take(stop + 1)), "{name}");
+                }
+                75..79 => {
+                    let list = dt.so_by_p(pred as u32);
+                    assert!(list.iter().eq(&model[pred]), "{name}");
+                }
+                79..84 => {
+                    for (insert, t) in write(3) {
+                        let changed = match insert {
+                            true => dt.insert_triple(t).unwrap(),
+                            false => dt.remove_triple(t).unwrap(),
+                        };
+                        let before = model[pred].len();
+                        apply(&mut model, &[(insert, t)]);
+                        assert_eq!(changed, model[pred].len() != before, "{name}");
+                        held += check(&dt, &model, &name);
+                    }
+                }
+                84..87 => {
+                    let mut writes = write(400);
+                    writes.iter_mut().for_each(|w| w.0 = what == 84);
+                    apply(&mut model, &writes);
+                    let triples = writes.into_iter().map(|w| w.1);
+                    match what {
+                        84 => dt.insert_many(triples).unwrap(),
+                        _ => dt.remove_many(triples).unwrap(),
+                    };
+                }
+                87..94 => {
+                    // What a transaction has changed is seen by its reads, and
+                    // never in a list that is kept.
+                    dt.begin().unwrap();
+                    let writes = write(30);
+                    for &(insert, t) in &writes {
+                        match insert {
+                            true => dt.insert_triple(t).unwrap(),
+                            false => dt.remove_triple(t).unwrap(),
+                        };
+                    }
+                    let mut changed = model.clone();
+                    apply(&mut changed, &writes);
+                    for pred in 0..4 {
+                        spend(&dt, pred, price);
+                        let list = dt.so_by_p(pred);
+                        assert!(list.iter().eq(&changed[pred as usize]), "{name}");
+                    }
+                    held += check(&dt, &model, &name);
+                    if what < 91 {
+                        dt.commit().unwrap();
+                        model = changed;
+                    } else {
+                        dt.rollback();
+                    }
+                }
+                94 => dt.commit_point().unwrap(),
+                95 => dt.debug_set_list_budget([LIST_CACHE_BYTES, 150_000][step % 2]),
+                _ => {
+                    // The store is opened again: closed, compacted, or after a
+                    // write that failed.
+                    let counts = dt.kept_list_counts();
+                    made += counts.made;
+                    given_up += counts.given_up;
+                    pieces += counts.pieces;
+                    match what {
+                        96 => dt.close().unwrap(),
+                        97 => {
+                            drop(dt);
+                            let mut store = DiskStore::open(&p, 256).unwrap();
+                            store.compact().unwrap();
+                            store.commit().unwrap();
+                        }
+                        _ => {
+                            dt.commit_point().unwrap();
+                            dt.debug_fail_write_after(below(3));
+                            // (Already there, or not there: no write.)
+                            let t = IdTriple::new(20_000, pred as u32, PREDS[pred].0);
+                            if dt.insert_triple(t).is_ok() {
+                                model[pred].insert((t.sub, t.obj));
+                            } else {
+                                assert!(dt.broken().is_some());
+                                spend(&dt, pred as u32, u64::MAX);
+                                assert!(!dt.with_pairs_at_hand(pred as u32, &mut |_| ()));
+                            }
+                            drop(dt);
+                        }
+                    }
+                    dt = DiskTriples::open(&p, 256).unwrap();
+                    // Whether a write that failed is there is not said.
+                    let t = IdTriple::new(20_000, pred as u32, PREDS[pred].0);
+                    match dt.store.try_exists(t.sub, t.pred, t.obj).unwrap() {
+                        true => model[pred].insert((t.sub, t.obj)),
+                        false => model[pred].remove(&(t.sub, t.obj)),
+                    };
+                }
+            }
+            held += check(&dt, &model, &name);
+            assert_eq!(dt.kept_list_counts().failed, 0, "{name}");
+        }
+        assert!(held > 100, "{held}");
+        assert!(made > 20 && given_up > 2, "{made} made, {given_up} not");
+        assert!(pieces > made, "{pieces}");
+    }
+
+    /// A list the cache holds is lent, as it is; asking for one it does not
+    /// hold reads nothing, and leaves the list as dear as it was. One that a
+    /// transaction changed is not at hand, and none is after a write.
+    #[test]
+    fn asking_for_a_list_at_hand_has_no_effect() {
+        let p = tmp("at_hand");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let n = LIST_CACHE_MIN_LEN as u32;
+        for i in 0..n {
+            for pred in [1, 2] {
+                dt.insert_triple(IdTriple::new(i, pred, 2)).unwrap();
+            }
+        }
+        let lent = |dt: &DiskTriples, pred| {
+            let mut list = None;
+            let lent = dt.with_pairs_at_hand(pred, &mut |l| list = Some(l.to_vec()));
+            assert_eq!(lent, list.is_some());
+            list
+        };
+        for _ in 0..100 {
+            assert_eq!(lent(&dt, 1), None);
+        }
+        assert_eq!(dt.lists.counts().held, 0, "nothing was read");
+        let price = |dt: &DiskTriples| dt.pair_list_cost(1).unwrap() / u64::from(n);
+        assert_eq!(price(&dt), PAIR_READ_COST);
+        dt.with_so_by_p(1, &mut |_| ());
+        assert_eq!(lent(&dt, 1), Some(dt.so_by_p(1)));
+        assert_eq!(lent(&dt, 2), None);
+        // It is in use: another one makes room for the next.
+        dt.with_so_by_p(2, &mut |_| ());
+        assert!(lent(&dt, 1).is_some());
+        let rest = (LIST_CACHE_BYTES - 2 * LIST_ENTRY_OVERHEAD) / 8 - n as usize;
+        for _ in 0..2 {
+            assert!(lent(&dt, 1).is_some());
+            let long = || vec![(0, 0); rest];
+            dt.lists.list(dt.epoch(), ListKey::SoByP(9), long);
+        }
+        assert_eq!((lent(&dt, 1).is_some(), lent(&dt, 2)), (true, None));
+
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(2, 2, 1)).unwrap());
+        assert!(lent(&dt, 1).is_some(), "of a predicate it does not touch");
+        assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
+        assert_eq!(lent(&dt, 1), None);
+        dt.rollback();
+        assert!(dt.insert_triple(IdTriple::new(2, 2, 1)).unwrap());
+        assert_eq!(lent(&dt, 1), None);
+    }
+
+    /// A list is let in where there is room, or in the place of others that
+    /// nobody has asked for since it was last read, whatever it is read for;
+    /// one that is not costs the lists in use nothing, and its price stays.
+    #[test]
+    fn a_list_without_a_place_drops_no_other() {
+        let p = tmp("no_place");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        for i in 0..LIST_CACHE_MIN_LEN as u32 {
+            for pred in [1, 2] {
+                dt.insert_triple(IdTriple::new(i, pred, 2)).unwrap();
+            }
+        }
+        // A step of a query, and a reader that has no other way.
+        let step = |pred| {
+            let cost = dt.pair_list_cost(pred).unwrap() / dt.count_so_by_p(pred);
+            let mut pairs = 0;
+            dt.with_so_by_p_for_lookups(pred, &mut |l| pairs = l.len());
+            assert_eq!(pairs as u64, dt.count_so_by_p(pred));
+            cost
+        };
+        let read = |pred| dt.with_so_by_p(pred, &mut |_| ());
+        let held = |pred| dt.lists.holds(dt.epoch(), ListKey::SoByP(pred));
+        // Everything another reader wants, but for 8 bytes.
+        let other = || {
+            let long = (LIST_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 8 - 1;
+            dt.lists
+                .list(dt.epoch(), ListKey::SoByP(9), || vec![(0, 0); long]);
+        };
+        // The sets leave no room for a guest beside the lists.
+        let ids = (SET_CACHE_BYTES - LIST_ENTRY_OVERHEAD) / 4;
+        dt.lists
+            .entities(dt.epoch(), &Signature::new(), &mut || vec![0; ids]);
+        assert_eq!((step(1), step(1)), (PAIR_READ_COST, 0), "there is room");
+        read(1);
+        other();
+        assert!(held(1) && !held(9));
+        other();
+        assert!(!held(1) && held(9), "nobody has asked for 1 since");
+        for _ in 0..5 {
+            assert_eq!(step(2), PAIR_READ_COST);
+            read(1);
+            other();
+            assert!(!held(1) && !held(2) && held(9), "in use all the time");
+        }
+        read(1);
+        assert_eq!((held(1), held(9)), (false, true));
+        let part = dt.count_so_by_p(1) * PAIR_READ_COST / LEAST_PART;
+        assert_eq!(dt.pair_list_cost(1), Some(part), "the last read has paid");
+        assert_eq!((step(1), held(1), held(9)), (0, true, false));
+        assert_eq!((step(2), held(2)), (0, true), "room again");
+    }
+
+    /// The triples by object: the tree is searched for the first one and for
+    /// ones far off, not for the ones that follow; a predicate that a
+    /// transaction changed, and a broken store, have none.
+    #[test]
+    fn a_walk_by_object_searches_for_far_triples_only() {
+        let p = tmp("by_object");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 1);
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        for o in 0..100 {
+            for s in 0..100 {
+                want.push((o, s));
+                dt.insert_triple(IdTriple::new(s, 5, o)).unwrap();
+            }
+            dt.insert_triple(IdTriple::new(o, 4, 1)).unwrap();
+            dt.insert_triple(IdTriple::new(o, 6, 1)).unwrap();
+        }
+        let scope = ReadScope::enter();
+        // (Some 200 keys fit in a leaf. The first batches are shorter, so a
+        // step may lead past the rest of one's leaf.)
+        for (step, most) in [(1, 1), (7, 3), (5000, 2)] {
+            let mut walk = PosOrder::new(&dt.store, 5);
+            for &t in want.iter().step_by(step) {
+                assert_eq!(walk.seek(t), Some(t));
+            }
+            assert!(walk.searches <= most, "every {step}th: {}", walk.searches);
+            assert_eq!(walk.seek((100, 0)), None);
+        }
+        // After a stretch read leaf by leaf the ones up to a far triple are
+        // not, but for one.
+        let mut walk = PosOrder::new(&dt.store, 5);
+        for &t in &want[..2000] {
+            assert_eq!(walk.seek(t), Some(t));
+        }
+        let read = walk.batches;
+        assert_eq!(walk.seek(want[9000]), Some(want[9000]));
+        assert!(walk.searches <= 2 && walk.batches - read <= 2);
+        let mut walk = dt.by_object(4).unwrap();
+        assert_eq!(walk.seek((1, 98)), Some((1, 98)));
+        assert_eq!(walk.seek((1, 100)), None);
+        assert_eq!(walk.seek((u32::MAX, u32::MAX)), None);
+        assert_eq!(dt.by_object(7).unwrap().seek((0, 0)), None);
+        drop(walk);
+        assert_eq!(scope.take_error(), None);
+
+        dt.begin().unwrap();
+        assert!(dt.by_object(5).is_some());
+        assert!(dt.insert_triple(IdTriple::new(1, 5, 1000)).unwrap());
+        assert!(dt.by_object(5).is_none() && dt.by_object(4).is_some());
+        dt.rollback();
+        assert!(dt.by_object(5).is_some());
+        dt.debug_fail_next_write();
+        assert!(dt.insert_triple(IdTriple::new(0, 0, 1)).is_err());
+        assert!(dt.by_object(5).is_none(), "a broken store");
     }
 
     #[test]

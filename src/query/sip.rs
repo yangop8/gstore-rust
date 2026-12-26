@@ -552,7 +552,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         r: &Restriction,
     ) -> Vec<Binding> {
         let none = FilterEstimates::default();
@@ -574,7 +574,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         &self,
         tps: &[TriplePattern],
         layout: &VarLayout,
-        str_constraints: &HashMap<usize, Vec<String>>,
+        str_constraints: &SubstringConstraints,
         estimates: &FilterEstimates,
         r: &Restriction,
     ) -> PreparedBgp {
@@ -589,9 +589,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     continue;
                 }
                 match p.cands.entry(*v) {
-                    Entry::Occupied(mut e) => retain_sorted(e.get_mut(), values),
+                    Entry::Occupied(mut e) => narrow(e.get_mut(), values),
                     Entry::Vacant(e) => {
-                        e.insert(values.clone());
+                        e.insert(Arc::new(values.clone()));
                     }
                 }
             }
@@ -631,9 +631,11 @@ mod tests {
                 IsSend::<SipModeGuard>::SEND,
                 IsSend::<FilterPushdownGuard>::SEND,
                 IsSend::<vs_policy::SeedLimitGuard>::SEND,
+                IsSend::<ValueSetsGuard>::SEND,
             ],
-            [true, false, false, false],
-            "SipMode (the check itself), SipModeGuard, FilterPushdownGuard, SeedLimitGuard"
+            [true, false, false, false, false],
+            "SipMode (the check itself), SipModeGuard, FilterPushdownGuard, SeedLimitGuard, \
+             ValueSetsGuard"
         );
     }
 }

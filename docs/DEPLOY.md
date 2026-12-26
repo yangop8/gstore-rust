@@ -869,7 +869,11 @@ backup and close. Its prefix scans reuse pooled iterators: between writes
 an idle pooled iterator pins the RocksDB version it was created on, so
 table files that compaction replaced can stay on disk until the next write,
 flush, close, or a scan more than one second after that iterator's
-creation — allow for that in the database's disk space. `[system] id_reclaim`
+creation — allow for that in the database's disk space. What a database
+keeps in memory for its queries beside these caches has no key: see [Memory
+a database keeps for its queries](#memory-a-database-keeps-for-its-queries);
+how RocksDB's files are read ahead and how many threads an open takes, see
+[Opening a large database](#opening-a-large-database). `[system] id_reclaim`
 (`on`, the default) reuses the ids of deleted terms; with it on, a new
 on-disk database is created in `kvstore.kv` version 2, which binaries older
 than Phase 6 refuse (`id_reclaim=off` keeps creating version 1).
@@ -1097,6 +1101,11 @@ header says is refused at open as torn or truncated, and a database whose
 `vstree.kv` is empty or corrupt fails to open naming the file (remove it to
 rebuild the index).
 
+An update that would write to a damaged page of an index fails with
+`corrupt B+ tree page: …` and leaves the file as it was (earlier versions
+panicked). Restore the database from a backup, or export what can still be
+read and rebuild it.
+
 ### Monitoring
 
 * HTTP `500` or StatusCode `1005` with "applied in memory but not durable"
@@ -1146,6 +1155,114 @@ settings `TaskConfig::callback_workers`, default 2,
 task of the running server are removed by the retention sweep (see
 [Downloads and exports](#downloads-and-exports)).
 
+### Memory a database keeps for its queries
+
+Beside its data, or the page caches of a database on disk, a loaded database
+keeps what its queries worked out, so that later ones over the same
+predicates need not do it again. All of it is made on demand, can be dropped
+at any time without changing an answer, and is gone when the database is
+unloaded.
+
+| What | Where | At most | Setting | Dropped by |
+|---|---|---|---|---|
+| Results of read queries, by text | every layout, per database | 64 MiB | `[query] query_cache_size` | any write to the database |
+| B+ tree pages | on-disk layout (both query modes), per database | 16 MiB | `[storage] disk_cache_mb` | use of other pages |
+| Dictionary strings and ids | Stream mode, per database | 80 MiB | `[storage] dict_cache_mb` | use of other terms; freeing a term |
+| RocksDB blocks | RocksDB, one cache for the process | 256 MiB | `[storage] rocksdb_block_cache_mb` | use of other blocks |
+| Lists of 2,048 entries or more: a predicate's pairs, subjects, objects | Stream mode and RocksDB, per database | 64 MiB | none | any write |
+| One such list in the making | Stream mode, per database | 64 MiB, for as long as it takes | none | any write |
+| Sets of entities with certain predicates | Stream mode, per database; Materialize mode, per copy of the indexes | 16 MiB; 32 MiB | none | any write |
+| Distinct objects of a predicate that has few for its triples | snapshot layout and Materialize mode, per copy of the indexes | 16 MiB | none | a write that gives the predicate a new object or takes one away |
+| Sizes of a predicate's groups | every layout | 8 MiB | none | a write to the predicate; Stream mode and RocksDB: any write |
+| Values of a predicate in `ORDER BY` order | every layout | 16 MiB | none | a new or lost value of the predicate; Stream mode and RocksDB: any write |
+| Terms that contain the constant of a substring filter | every layout but Stream mode, per database | 8 MiB | none | a new or freed term; the substring index |
+| Substring index | every layout but Stream mode, per database | no bound: grows with the texts of the dictionary, may take more memory than they do | none; see below | nothing: a write extends it |
+| Graph for the graph functions (CSR) | every layout, per database | no bound: grows with the triples | none; built by the first such query or `loadcsr` | any write |
+
+The parts without a setting, from the lists to the values in order, take
+together at most
+
+* **40 MiB** with the snapshot layout and **72 MiB** in Materialize mode, for
+  each copy of the indexes. There is one copy as long as nobody reads an
+  older state; there are two while a transaction or a snapshot reader does,
+  and up to three with the library's `ConcurrentDb`. Copies share what no
+  write has touched since;
+* **104 MiB** in Stream mode and on RocksDB (which has room for 16 MiB of
+  entity sets, though no query makes them there today), for each loaded
+  database. In Stream mode up to **64 MiB more** while the queries make a
+  long list; it takes up to twice the room of the finished one. A server
+  whose queries fill the lists of a large database has needed 40 to 60 MiB
+  more than before for that and the lists that came to stay.
+
+Before this version it was 32 MiB in Stream mode and nothing elsewhere. The
+bounds do not depend on the size of the database, but a small one never
+reaches them: lists and group sizes are kept for predicates of about 2,000
+triples or more. A server with many large databases should count them for
+each one that is loaded at the same time. Every named graph is an in-memory
+store of its own and has the bounds of the snapshot layout, on every layout.
+In RocksDB, every transaction opened with `/begin` copies the default graph
+into memory for its reads; until it ends that copy has the bounds of the
+snapshot layout, too.
+
+On top comes what a single query needs while it runs: up to 32 MiB to put a
+predicate's values in order, up to 8 MiB for a list of terms or a bitmap.
+
+The **substring index** is the largest part, where it is built: by the query
+that brings the fourth different constant to `CONTAINS`, `STRSTARTS`,
+`STRENDS` or a plain `REGEX` over a dictionary of 65,536 terms or more (by
+the first over a smaller one). The queries before read the dictionary's texts
+once each. Constants of one or two bytes do not count: they use neither. A
+server on which such filters are rare keeps that memory free.
+
+**The first runs of a query are not the ones it settles at.** After a start,
+after `load`, and in Stream mode and on RocksDB after every write, what is
+kept has to be made again, mostly by the second or third query that could use
+it; that one takes longer, up to five times where it puts values in order
+and up to three times where it reads a long list on RocksDB. A single slow
+run between fast ones is that, not a fault. In Stream mode queries share the
+work on a long list instead: one at a time is in the making, and until it is
+there every query that looks something up for want of a list, this one or
+another, makes a piece of it. Queries that do little else take 1.1 to 1.3
+times as long meanwhile (1.5 at worst); with the benchmark kit's 38 queries
+taking turns that took 17 rounds for the lists that matter and 26 for the
+last. A server that is asked each query a few times in a row and then the
+next one gains nothing from it, and with a write every 60 queries or more
+often no such list was begun. The query result cache is
+separate and does more for identical texts: it answers them in 0.1 to 0.2 ms
+from the second run on, until the next write. To have a server warm before
+its users arrive, send it the queries that matter two or three times with
+different constants, or while `query_cache_size` is `0` in the configuration
+(`refreshconf` applies a change to the loaded databases): a repeated text is
+answered from the result cache and warms nothing. A database that is written
+to before every query gains little from any of this; it is not slower for it
+but for the cases listed in the [`CHANGELOG`](../CHANGELOG.md) under
+"Accepted trade-offs".
+
+### Opening a large database
+
+* **Threads.** An on-disk database in Materialize mode reads its dictionary,
+  its default graph and its named graphs side by side when they are large
+  (from about a million terms and triples beside the longest of them), with
+  one more thread, seldom two. A snapshot reads its files side by side when
+  they have 64 MiB or more beside the largest, with one to three more. While
+  four threads of the process are loading, or as many as there are cores, no
+  other is started and an open goes on alone. It is the free cores that make
+  such an open faster (the kit's database in Materialize mode: 3.8 s with
+  one thread, 3.0 s with two), for up to a fifth more CPU time. RocksDB,
+  Stream mode and small databases take one thread. There is no setting.
+* **Memory.** The peak of an open grows by a few per cent at most. A process
+  that opens and closes a large snapshot again and again with three or four
+  threads can keep more freed memory than before (the allocator's areas of
+  the additional threads).
+* **RocksDB reads ahead.** Its table files are opened without the advice
+  that they will be read at random, so the kernel reads ahead as
+  `read_ahead_kb` of the block device says. With a cold page cache this makes
+  the first queries after a start much faster. On a store thirty times the
+  block cache, look-ups scattered over it were as fast as with the advice or
+  faster, but where the page cache had room for a fraction of the blocks in
+  use only, they read 1.7 times the bytes from the device. If a server on a
+  slow device reads far more than its queries need, lower `read_ahead_kb`.
+
 ### Latency after very large queries (glibc malloc)
 
 Before this release, the first one to three requests a worker thread served
@@ -1170,8 +1287,9 @@ process's environment (there is no `conf.ini` key):
   run, which glibc's default per-thread arenas can do: the benchmark's
   x02, when it still allocated about 29 MB per run in four blocks, took
   6.6–7.4 ms instead of 9.3–11.1 ms on-disk Stream after another large
-  query (it now allocates two such blocks, and no history measured
-  re-faults them on every run). Before the fix it also lowered one run's
+  query (after the fix it allocated two such blocks, and no history measured
+  re-faulted them on every run; today it is counted from the indexes).
+  Before the fix it also lowered one run's
   peak RSS from 1059 to 658 MiB. Its effect on concurrent throughput was
   not measured.
 * `GLIBC_TUNABLES=glibc.malloc.mxfast=0` and `MALLOC_ARENA_MAX=1` were
@@ -1349,6 +1467,15 @@ Behaviour an upgraded server or script may notice (the
 * **`gbuild` exit status `3`** (built, statements skipped) and **`gserver`
   exit status `2`** (invalid arguments): see [Command-line
   tools](#command-line-tools).
+* **More memory for queries, and other first runs.** A loaded database
+  keeps lists, group sizes and value orders between queries, up to 40 MiB
+  with the snapshot layout, 72 MiB in Materialize mode, 104 MiB on RocksDB
+  and 168 MiB in Stream mode, without a setting; the first runs after a
+  start or a write may take longer than the ones after them: see [Memory a
+  database keeps for its
+  queries](#memory-a-database-keeps-for-its-queries). Large
+  databases open with more than one thread: see [Opening a large
+  database](#opening-a-large-database).
 * **The packaged systemd unit** creates files that are not
   world-readable (`UMask=0027`), does not restart a server that exits with
   status `1` or `2` (a refused configuration, invalid arguments;

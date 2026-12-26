@@ -1,13 +1,22 @@
 //! A disk-backed B+ tree (variable-length byte key → variable-length byte value).
 //!
 //! Corresponds to gStore's `SITree`/`Tree` B+ trees. Nodes live in [`Pager`]
-//! pages. Writes parse a page into an in-memory `Node`, mutate it, and write
-//! it back (correctness-first). Reads never materialize a node: they walk the
-//! shared cached page through a zero-copy, bounds-checked [`NodeView`] (a
-//! malformed page is an `Err`, never a panic), so a lookup or a range scan
-//! copies and allocates nothing per entry. Leaves are linked for ordered range
-//! scans, which give the RDF store its prefix lookups (e.g. all `(p, o)` for a
-//! subject = prefix scan on SPO).
+//! pages. Reads never materialize a node: they walk the shared cached page
+//! through a zero-copy, bounds-checked [`NodeView`] (a malformed page is an
+//! `Err`, never a panic), so a lookup or a range scan copies and allocates
+//! nothing per entry. Leaves are linked for ordered range scans, which give the
+//! RDF store its prefix lookups (e.g. all `(p, o)` for a subject = prefix scan
+//! on SPO).
+//!
+//! Writes descend through the same views and change the one entry in a copy of
+//! its leaf's page (`splice_entry`), which is all there is to do unless the
+//! leaf overflows or becomes underfull; an underfull leaf that a sibling can
+//! spare an entry for gets it the same way. Only the nodes that take part in a
+//! split or a merge are parsed into an in-memory `Node`, changed and written
+//! back. Both ways leave the same bytes: a page is always what
+//! `Node::serialize` makes of its entries — packed in key order, zeros behind
+//! them — so the file does not tell which way wrote it. A malformed page met by
+//! a write is an `Err` as well.
 //!
 //! Both keys and values are byte strings: keys carry composite triple keys or
 //! dictionary strings; values carry ids (as bytes) or, for `id → string`, the
@@ -28,12 +37,12 @@
 //! (half a node), so an internal node always splits in two; a leaf entry may
 //! fill a page, so a leaf splits in up to three.
 
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use crate::error::{GStoreError, Result};
 
-use super::pager::{Page, PageId, Pager, PAGE_SIZE};
+use super::pager::{Page, PageId, Pager, Passing, PAGE_SIZE};
 
 /// Deepest descent a read accepts before declaring the tree corrupt (a cycle
 /// of child pointers would otherwise loop forever). A 4 KiB-page tree of
@@ -55,6 +64,15 @@ pub const MAX_KEY_LEN: usize = NODE_ROOM / 2 - 2 - 4;
 
 fn corrupt(what: &str) -> GStoreError {
     GStoreError::Database(format!("corrupt B+ tree page: {what}"))
+}
+
+/// An entry whose recorded sizes are not those of its uniform node. (Out of
+/// line: the code that builds the message would keep the readers of keys and
+/// entries from being inlined into the loops they serve.)
+#[cold]
+#[inline(never)]
+fn odd_entry() -> GStoreError {
+    corrupt("entry size differs from its node's layout")
 }
 
 /// The `u16 LE` at `off`, bounds-checked.
@@ -177,6 +195,71 @@ struct Pos {
     off: usize,
 }
 
+/// The bytes `start..end` one key's entry takes in a leaf (empty, at the place
+/// the entry would go, when the leaf does not hold the key), and where the
+/// leaf's entries end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slot {
+    start: usize,
+    end: usize,
+    used: usize,
+}
+
+impl Slot {
+    /// Whether the leaf holds the key.
+    fn occupied(&self) -> bool {
+        self.end > self.start
+    }
+
+    /// The bytes the leaf holds once an entry of `len` bytes takes the slot.
+    fn used_with(&self, len: usize) -> usize {
+        self.used - (self.end - self.start) + len
+    }
+}
+
+/// The bytes of a leaf entry.
+fn leaf_entry_len(key: &[u8], val: &[u8]) -> usize {
+    2 + key.len() + 2 + val.len()
+}
+
+/// Put `entry` (or nothing) into `slot` of the leaf `page` and move the entries
+/// behind it. The leaf must be one [`NodeView::slot`] found well-formed, and
+/// the result must fit the page. Leaves the bytes `Node::serialize` writes for
+/// the same entries.
+fn splice_entry(page: &mut Page, slot: Slot, entry: Option<(&[u8], &[u8])>) {
+    let at = slot.start..slot.end;
+    let mut count = u16_in(page, 5) - usize::from(slot.occupied());
+    match entry {
+        None => splice(page, at, slot.used, &[]),
+        Some((key, val)) => {
+            let klen = (key.len() as u16).to_le_bytes();
+            let vlen = (val.len() as u16).to_le_bytes();
+            splice(page, at, slot.used, &[&klen, key, &vlen, val]);
+            count += 1;
+        }
+    }
+    set_leaf_len(page, count);
+}
+
+/// Replace the bytes `old` of a node whose entries end at `used` by `new`,
+/// moving what follows them. Nothing but zeros is left behind the entries.
+fn splice(page: &mut Page, old: Range<usize>, used: usize, new: &[&[u8]]) {
+    let len: usize = new.iter().map(|part| part.len()).sum();
+    page.copy_within(old.end..used, old.start + len);
+    let mut at = old.start;
+    for part in new {
+        page[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    page[used - old.len() + len..].fill(0);
+}
+
+/// Write a leaf's flag and number of entries.
+fn set_leaf_len(page: &mut Page, count: usize) {
+    page[0] = 1;
+    page[5..7].copy_from_slice(&(count as u16).to_le_bytes());
+}
+
 /// A zero-copy view of one node page: the header and the entry layout are
 /// decoded eagerly, entries on access. Every access is bounds-checked, so a
 /// malformed page yields `Err`, never a panic. Nodes whose entries all have
@@ -249,11 +332,13 @@ impl<'a> NodeView<'a> {
     /// Key `i` of a uniform node. The entry lies inside the page (layout
     /// detection checked `7 + count * stride`); its recorded key length is
     /// re-checked here, so a page that only looks uniform is an error.
-    #[inline]
+    // Always inlined: every search and scan of a tree reads its keys here, and
+    // as a call it costs more than the comparison it is made for.
+    #[inline(always)]
     fn ukey(&self, stride: usize, klen: usize, i: usize) -> Result<&'a [u8]> {
         let at = 7 + i * stride;
         if u16_in(self.page, at) != klen {
-            return Err(corrupt("entry size differs from its node's layout"));
+            return Err(odd_entry());
         }
         Ok(&self.page[at + 2..at + 2 + klen])
     }
@@ -269,12 +354,51 @@ impl<'a> NodeView<'a> {
     ) -> Result<(&'a [u8], &'a [u8])> {
         let at = 7 + i * stride;
         if u16_in(self.page, at) != klen || u16_in(self.page, at + 2 + klen) != vlen {
-            return Err(corrupt("entry size differs from its node's layout"));
+            return Err(odd_entry());
         }
         Ok((
             &self.page[at + 2..at + 2 + klen],
             &self.page[at + 4 + klen..at + 4 + klen + vlen],
         ))
+    }
+
+    /// Leaf: the first index in `from + 1 .. to` whose key does not share the
+    /// first `LEN` bytes of the key at `from` (`to` when all do). The keys of
+    /// a node ascend, so those that share them follow each other: the end is
+    /// found by doubling steps and a binary search, in about twice the
+    /// logarithm of the run's length. (`LEN` is a constant so that the
+    /// comparison is two loads and not a call of `memcmp`.)
+    fn run_end<const LEN: usize>(
+        &self,
+        stride: usize,
+        klen: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<usize> {
+        let head = &self.ukey(stride, klen, from)?[..LEN];
+        let shares = |i: usize| -> Result<bool> { Ok(&self.ukey(stride, klen, i)?[..LEN] == head) };
+        // `lo` shares the bytes; `hi` does not, or is `to`.
+        let (mut lo, mut step) = (from, 1);
+        let mut hi = loop {
+            let next = lo.saturating_add(step);
+            if next >= to {
+                break to;
+            }
+            if !shares(next)? {
+                break next;
+            }
+            lo = next;
+            step *= 2;
+        };
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if shares(mid)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(hi)
     }
 
     /// The first position whose key is `> key` (`past_equal`) or `>= key`.
@@ -331,32 +455,97 @@ impl<'a> NodeView<'a> {
     /// Internal node: the child to descend into for `key` (the child after the
     /// last separator `<= key`, or the leftmost child).
     pub fn child_for(&self, key: &[u8]) -> Result<PageId> {
+        Ok(self.child_at(key)?.1)
+    }
+
+    /// Internal node: the child to descend into for `key` with its index
+    /// among the node's children, 0 being the leftmost.
+    fn child_at(&self, key: &[u8]) -> Result<(usize, PageId)> {
         if self.is_leaf {
             return Err(corrupt("child lookup on a leaf"));
         }
         let at = self.search(key, true)?;
         if at.idx == 0 {
-            return Ok(self.link);
+            return Ok((0, self.link));
         }
-        match self.layout {
-            Layout::Uniform { stride, klen, .. } => {
-                let c = 7 + (at.idx - 1) * stride + 2 + klen;
-                let b = &self.page[c..c + 4];
-                Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            }
-            Layout::Variable => {
-                // Re-walk to entry idx-1 (variable nodes keep no offset table).
-                let mut it = self.entries();
-                let mut child = self.link;
-                for _ in 0..at.idx {
-                    match it.next_child()? {
-                        Some((_, c)) => child = c,
-                        None => break,
-                    }
-                }
-                Ok(child)
+        // Entry `idx - 1` ends where entry `idx` starts.
+        Ok((at.idx, self.child_ending_at(at.off)?))
+    }
+
+    /// Leaf: the bytes of `key`'s entry, or where they would go. Walks a
+    /// variable leaf to its end, so with a view that classified the node by
+    /// all its entries ([`new`](Self::new), not by a declared shape) every
+    /// entry of the leaf is known to lie inside the page.
+    fn slot(&self, key: &[u8]) -> Result<Slot> {
+        if !self.is_leaf {
+            return Err(corrupt("entry lookup on an internal node"));
+        }
+        if let Layout::Uniform { stride, klen, .. } = self.layout {
+            let at = self.lower_bound(key)?;
+            let present = at.idx < self.count && self.ukey(stride, klen, at.idx)? == key;
+            return Ok(Slot {
+                start: at.off,
+                end: at.off + if present { stride } else { 0 },
+                used: NODE_HEADER + self.count * stride,
+            });
+        }
+        let mut it = self.entries();
+        let (mut start, mut end) = (None, None);
+        while let Some(k) = it.peek_key()? {
+            let from = it.off;
+            it.skip()?;
+            if start.is_none() && k >= key {
+                start = Some(from);
+                end = (k == key).then_some(it.off);
             }
         }
+        let start = start.unwrap_or(it.off);
+        Ok(Slot {
+            start,
+            end: end.unwrap_or(start),
+            used: it.off,
+        })
+    }
+
+    /// The bytes entry `i` takes in the page.
+    fn entry(&self, i: usize) -> Result<Range<usize>> {
+        if i >= self.count {
+            return Err(corrupt("entry count"));
+        }
+        if let Layout::Uniform { stride, .. } = self.layout {
+            let at = NODE_HEADER + i * stride;
+            return Ok(at..at + stride);
+        }
+        let mut it = self.entries();
+        for _ in 0..i {
+            it.skip()?;
+        }
+        let at = it.off;
+        it.skip()?;
+        Ok(at..it.off)
+    }
+
+    /// Where the node's entries end: its size in bytes, header included.
+    fn used(&self) -> Result<usize> {
+        match self.count {
+            0 => Ok(NODE_HEADER),
+            n => Ok(self.entry(n - 1)?.end),
+        }
+    }
+
+    /// Internal node: child `i` among all its children, 0 being the leftmost.
+    fn child(&self, i: usize) -> Result<PageId> {
+        match i {
+            0 => Ok(self.link),
+            _ => self.child_ending_at(self.entry(i - 1)?.end),
+        }
+    }
+
+    /// Internal node: the child of the entry that ends at `end` (an entry ends
+    /// with its child).
+    fn child_ending_at(&self, end: usize) -> Result<PageId> {
+        let c = slice_at(self.page, end - 4, 4)?;
+        Ok(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
     }
 
     /// Leaf: hand entries `from .. to` (`to` an index) to `f` in order.
@@ -509,7 +698,7 @@ impl LeafCursor {
         let key_at = |i: usize| -> Result<&[u8]> {
             let at = self.off + i * stride;
             if u16_in(page, at) != klen {
-                return Err(corrupt("entry size differs from its node's layout"));
+                return Err(odd_entry());
             }
             Ok(&page[at + 2..at + 2 + klen])
         };
@@ -529,6 +718,52 @@ impl LeafCursor {
         self.off += lo * stride;
         self.left -= lo;
         Ok(true)
+    }
+
+    /// Whether every entry of the current leaf was handed out.
+    pub(super) fn at_leaf_end(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Hand the next keys of the current leaf, or of the next one when none is
+    /// left in it, to `f`: at most `most` of them. How many it was; 0 at the
+    /// end of the tree. (For a reader of many keys of one length, `K`, without
+    /// values: a leaf is checked once, not at each of its keys, and what the
+    /// entries of the usual leaf take is known to the compiler.)
+    pub(super) fn keys_of_leaf<const K: usize>(
+        &mut self,
+        pager: &Pager,
+        most: usize,
+        mut f: impl FnMut(&[u8; K]),
+    ) -> Result<usize> {
+        let sized =
+            |key: &[u8]| <[u8; K]>::try_from(key).map_err(|_| corrupt("a key of the wrong length"));
+        let Some((key, _)) = self.next_entry(pager)? else {
+            return Ok(0);
+        };
+        f(&sized(key)?);
+        let more = self.left.min(most.saturating_sub(1));
+        let stride = 2 + K + 2;
+        let usual = |layout| matches!(layout, Layout::Uniform { klen, vlen: 0, .. } if klen == K);
+        if let Some(page) = self.page.as_deref().filter(|_| usual(self.layout)) {
+            let entries = &page[self.off..self.off + more * stride];
+            for entry in entries.chunks_exact(stride) {
+                if u16_in(entry, 0) != K || u16_in(entry, 2 + K) != 0 {
+                    return Err(corrupt("entry size differs from its node's layout"));
+                }
+                f(&sized(&entry[2..2 + K])?);
+            }
+            self.off += more * stride;
+            self.left -= more;
+        } else {
+            for _ in 0..more {
+                let (key, _) = self
+                    .next_entry(pager)?
+                    .ok_or_else(|| corrupt("entry count"))?;
+                f(&sized(key)?);
+            }
+        }
+        Ok(1 + more)
     }
 
     /// The next `(key, value)` in key order, or `None` at the end of the tree.
@@ -560,7 +795,7 @@ impl LeafCursor {
             Layout::Uniform { stride, klen, vlen } => {
                 let at = self.off;
                 if u16_in(page, at) != klen || u16_in(page, at + 2 + klen) != vlen {
-                    return Err(corrupt("entry size differs from its node's layout"));
+                    return Err(odd_entry());
                 }
                 self.off += stride;
                 self.left -= 1;
@@ -659,51 +894,44 @@ impl Node {
         buf
     }
 
-    fn parse(page: &[u8; PAGE_SIZE]) -> Node {
-        let is_leaf = page[0] != 0;
-        let link = u32::from_le_bytes(page[1..5].try_into().unwrap());
-        let count = u16::from_le_bytes(page[5..7].try_into().unwrap()) as usize;
-        let mut keys = Vec::with_capacity(count);
-        let mut vals = Vec::new();
-        let mut children = Vec::new();
-        let mut off = 7;
-        for _ in 0..count {
-            let klen = u16::from_le_bytes(page[off..off + 2].try_into().unwrap()) as usize;
-            off += 2;
-            keys.push(page[off..off + klen].to_vec());
-            off += klen;
-            if is_leaf {
-                let vlen = u16::from_le_bytes(page[off..off + 2].try_into().unwrap()) as usize;
-                off += 2;
-                vals.push(page[off..off + vlen].to_vec());
-                off += vlen;
-            } else {
-                children.push(u32::from_le_bytes(page[off..off + 4].try_into().unwrap()));
-                off += 4;
+    /// Decode a page. Entries past the page end (a malformed page) are an
+    /// error.
+    fn parse(page: &Page) -> Result<Node> {
+        #[cfg(test)]
+        tests::NODES_PARSED.with(|n| n.set(n.get() + 1));
+        let is_leaf = is_leaf_page(page);
+        let count = u16_in(page, 5);
+        let mut it = Entries {
+            page,
+            off: NODE_HEADER,
+            left: count,
+            is_leaf,
+        };
+        let mut node = Node {
+            is_leaf,
+            link: u32::from_le_bytes([page[1], page[2], page[3], page[4]]),
+            keys: Vec::with_capacity(count),
+            vals: Vec::new(),
+            children: Vec::new(),
+        };
+        if is_leaf {
+            node.vals.reserve(count);
+            while let Some((k, v)) = it.next_kv()? {
+                node.keys.push(k.to_vec());
+                node.vals.push(v.to_vec());
+            }
+        } else {
+            node.children.reserve(count);
+            while let Some((k, c)) = it.next_child()? {
+                node.keys.push(k.to_vec());
+                node.children.push(c);
             }
         }
-        Node {
-            is_leaf,
-            link,
-            keys,
-            vals,
-            children,
-        }
-    }
-
-    /// Internal: child page to descend into for `key`.
-    fn child_for(&self, key: &[u8]) -> PageId {
-        let i = self.keys.partition_point(|k| k.as_slice() <= key);
-        if i == 0 {
-            self.link
-        } else {
-            self.children[i - 1]
-        }
+        Ok(node)
     }
 
     /// Internal: the full child vector `[child0, children…]` (`child0` == `link`),
-    /// of length `keys.len() + 1`. Convenient for delete-time rebalancing, where
-    /// borrow/merge rotate children through the parent separators.
+    /// of length `keys.len() + 1`.
     fn children_vec(&self) -> Vec<PageId> {
         let mut v = Vec::with_capacity(self.children.len() + 1);
         v.push(self.link);
@@ -711,10 +939,18 @@ impl Node {
         v
     }
 
-    /// Internal: rebuild `link`/`children` from a full child vector.
-    fn set_children_vec(&mut self, all: Vec<PageId>) {
-        self.link = all[0];
-        self.children = all[1..].to_vec();
+    /// Append the entries of the right sibling `right`; `sep` is the separator
+    /// between the two (a leaf does not need it: its keys carry their values).
+    fn absorb(&mut self, sep: Vec<u8>, right: Node) {
+        if self.is_leaf {
+            self.link = right.link;
+        } else {
+            self.keys.push(sep);
+            self.children.push(right.link);
+        }
+        self.keys.extend(right.keys);
+        self.vals.extend(right.vals);
+        self.children.extend(right.children);
     }
 }
 
@@ -741,7 +977,8 @@ impl BTree {
     /// bytes (the triple and quad indexes: 12- or 16-byte keys, empty values).
     /// Reads then classify each node in `O(1)` and binary-search it; a page
     /// that does not match the shape is still read correctly (or reported
-    /// corrupt), never misread. The on-disk format is the same as for
+    /// corrupt), never misread; a write to a leaf that does not is an error.
+    /// The on-disk format is the same as for
     /// [`new`](Self::new); the shape is a promise about the data the caller
     /// stores, which [`insert`](Self::insert) enforces.
     pub fn with_fixed_shape(root_slot: usize, key_len: usize, val_len: usize) -> BTree {
@@ -757,6 +994,25 @@ impl BTree {
     /// A zero-copy view of one of this tree's pages.
     fn view<'p>(&self, page: &'p [u8]) -> Result<NodeView<'p>> {
         NodeView::with_shape(page, self.shape)
+    }
+
+    /// A view of the leaf `page` for a write to it, which would otherwise make
+    /// a damaged leaf look sound: classified by all its entries, not by its
+    /// ends as [`view`](Self::view) does, and of the declared shape if the tree
+    /// has one.
+    fn leaf_to_write<'p>(&self, page: &'p Page) -> Result<NodeView<'p>> {
+        let view = NodeView::new(page)?;
+        match (self.shape, view.layout) {
+            (Some(shape), Layout::Uniform { klen, vlen, .. })
+                if (klen, vlen) == (shape.klen, shape.vlen) =>
+            {
+                Ok(view)
+            }
+            (Some(_), _) if !view.is_empty() => {
+                Err(corrupt("entry size differs from its tree's shape"))
+            }
+            _ => Ok(view),
+        }
     }
 
     fn root(&self, pager: &Pager) -> PageId {
@@ -810,7 +1066,7 @@ impl BTree {
             self.set_root(pager, id);
             return Ok(());
         }
-        let splits = self.insert_rec(pager, root, key, val)?;
+        let splits = self.insert_rec(pager, root, 0, key, val)?;
         if !splits.is_empty() {
             let new_root = pager.alloc()?;
             let (keys, children) = splits.into_iter().unzip();
@@ -827,9 +1083,25 @@ impl BTree {
         Ok(())
     }
 
-    fn insert_rec(&self, pager: &mut Pager, page: PageId, key: &[u8], val: &[u8]) -> Result<Split> {
-        let mut node = Node::parse(&pager.read_page(page)?);
-        if node.is_leaf {
+    /// Insert into the subtree at `page`, `depth` levels below the root. The
+    /// leaf is changed in place when the entry fits it; nodes are parsed only
+    /// for a split.
+    fn insert_rec(
+        &self,
+        pager: &mut Pager,
+        page: PageId,
+        depth: usize,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<Split> {
+        check_depth(depth)?;
+        let shared = pager.read_page_shared(page)?;
+        if is_leaf_page(&shared) {
+            let slot = self.leaf_to_write(&shared)?.slot(key)?;
+            if slot.used_with(leaf_entry_len(key, val)) <= PAGE_SIZE {
+                return edit_leaf(pager, page, shared, slot, Some((key, val))).map(|()| Vec::new());
+            }
+            let mut node = Node::parse(&shared)?;
             match node.keys.binary_search_by(|k| k.as_slice().cmp(key)) {
                 Ok(i) => node.vals[i] = val.to_vec(),
                 Err(i) => {
@@ -837,30 +1109,25 @@ impl BTree {
                     node.vals.insert(i, val.to_vec());
                 }
             }
-            // Sized just now: write it directly (the per-insert hot path).
-            if node.size() <= PAGE_SIZE {
-                pager.write_page(page, &node.serialize())?;
-                Ok(Vec::new())
-            } else {
-                self.split_leaf(pager, page, node)
-            }
+            drop(shared);
+            return self.split_leaf(pager, page, node);
+        }
+        let (pos, child) = self.view(&shared[..])?.child_at(key)?;
+        let splits = self.insert_rec(pager, child, depth + 1, key, val)?;
+        if splits.is_empty() {
+            return Ok(splits);
+        }
+        let mut node = Node::parse(&shared)?;
+        drop(shared);
+        for (j, (sep, right)) in splits.into_iter().enumerate() {
+            node.keys.insert(pos + j, sep);
+            node.children.insert(pos + j, right);
+        }
+        if node.size() <= PAGE_SIZE {
+            pager.write_page(page, &node.serialize())?;
+            Ok(Vec::new())
         } else {
-            let child = node.child_for(key);
-            let pos = node.keys.partition_point(|k| k.as_slice() <= key);
-            let splits = self.insert_rec(pager, child, key, val)?;
-            if splits.is_empty() {
-                return Ok(splits);
-            }
-            for (j, (sep, right)) in splits.into_iter().enumerate() {
-                node.keys.insert(pos + j, sep);
-                node.children.insert(pos + j, right);
-            }
-            if node.size() <= PAGE_SIZE {
-                pager.write_page(page, &node.serialize())?;
-                Ok(Vec::new())
-            } else {
-                self.split_internal(pager, page, node)
-            }
+            self.split_internal(pager, page, node)
         }
     }
 
@@ -1089,6 +1356,146 @@ impl BTree {
         })
     }
 
+    /// Hand the keys from `from` (which is not before those that start with
+    /// `prefix`) on that start with `prefix` to `f`, for a
+    /// reader of many of them, of a tree of 12-byte keys without values: the
+    /// pages are read past the cache ([`Pager::read_passing`]). It ends with the
+    /// leaf in which the `most`th key was handed out. Whether there may be more.
+    ///
+    /// `f` gets the entries of a leaf together, as they lie in the page: a key
+    /// between the two bytes of its length and two of its value's. All of them
+    /// were looked at before, and an odd one is an error. Read-only.
+    pub(crate) fn pass_keys(
+        &self,
+        pager: &Pager,
+        from: &[u8],
+        prefix: &[u8],
+        most: usize,
+        mut f: impl FnMut(&[[u8; 16]]),
+    ) -> Result<bool> {
+        const K: usize = 12;
+        const STRIDE: usize = 2 + K + 2;
+        let upper = prefix_upper(prefix);
+        let mut pass = Passing::default();
+        let mut next = self.root(pager);
+        if next == 0 {
+            return Ok(false);
+        }
+        let mut depth = 0;
+        while let Some(child) = pager.read_passing(next, &mut pass, |page| {
+            let view = self.view(page)?;
+            if view.is_leaf() {
+                return Ok(None);
+            }
+            view.child_for(from).map(Some)
+        })? {
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                return Err(corrupt("tree deeper than the depth limit (a cycle?)"));
+            }
+            next = child;
+        }
+        let (mut seen, mut hops) = (0, 0u64);
+        loop {
+            let (n, link) = pager.read_passing(next, &mut pass, |page| {
+                let view = self.view(page)?;
+                if !view.is_leaf() {
+                    return Err(corrupt("leaf chain reaches an internal node"));
+                }
+                let start = match hops {
+                    0 => view.lower_bound(from)?,
+                    _ => Pos {
+                        idx: 0,
+                        off: NODE_HEADER,
+                    },
+                };
+                let to = match &upper {
+                    Some(u) if view.last_key_below(u)? == Some(true) => view.len(),
+                    Some(u) => view.lower_bound(u)?.idx,
+                    None => view.len(),
+                };
+                let n = to.saturating_sub(start.idx);
+                match view.layout {
+                    Layout::Uniform {
+                        klen: K, vlen: 0, ..
+                    } => {
+                        let run = &page[start.off..start.off + n * STRIDE];
+                        let (entries, _) = run.as_chunks::<STRIDE>();
+                        let odd = entries.iter().fold(0, |odd, e| {
+                            let klen = u16::from_le_bytes([e[0], e[1]]);
+                            let vlen = u16::from_le_bytes([e[STRIDE - 2], e[STRIDE - 1]]);
+                            odd | (klen ^ K as u16) | vlen
+                        });
+                        if odd != 0 {
+                            return Err(odd_entry());
+                        }
+                        f(entries);
+                    }
+                    _ if n == 0 => {}
+                    _ => return Err(odd_entry()),
+                }
+                let ends = to < view.len() || view.link() == 0;
+                Ok((n, (!ends).then_some(view.link())))
+            })?;
+            seen += n;
+            let Some(link) = link else {
+                return Ok(false);
+            };
+            if seen >= most {
+                return Ok(true);
+            }
+            hops += 1;
+            if hops > u64::from(pager.page_count()) {
+                return Err(corrupt("cyclic leaf chain"));
+            }
+            next = link;
+        }
+    }
+
+    /// Visit the entries whose key starts with `prefix` as runs of keys that
+    /// share their first `LEN` bytes, in key order: `f(key, n)` for `n`
+    /// entries that follow each other, `key` the first of them. A run comes
+    /// in several pieces, one after the other, where it crosses a leaf (and,
+    /// on a leaf whose entries vary in size, entry by entry): the caller adds
+    /// up the pieces whose keys share the bytes. On a uniform leaf (every
+    /// fixed-width tree) only a few entries of a long run are looked at. A key
+    /// shorter than `LEN` is an error, as is an error `f` returns. Read-only.
+    pub(crate) fn scan_runs_with<const LEN: usize>(
+        &self,
+        pager: &Pager,
+        prefix: &[u8],
+        mut f: impl FnMut(&[u8], usize) -> Result<()>,
+    ) -> Result<()> {
+        let short = || corrupt("a key is shorter than the runs asked for");
+        self.for_each_run_leaf(pager, prefix, |view, from, to| {
+            if let Layout::Uniform { stride, klen, .. } = view.layout {
+                if klen < LEN {
+                    return Err(short());
+                }
+                let mut i = from.idx;
+                while i < to {
+                    let end = view.run_end::<LEN>(stride, klen, i, to)?;
+                    f(view.ukey(stride, klen, i)?, end - i)?;
+                    i = end;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            let mut failed = None;
+            let flow = view.visit(from, to, &mut |k, _| match if k.len() < LEN {
+                Err(short())
+            } else {
+                f(k, 1)
+            } {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    failed = Some(e);
+                    ControlFlow::Break(())
+                }
+            })?;
+            failed.map_or(Ok(flow), Err)
+        })
+    }
+
     /// The first entry whose key starts with `prefix` (owned copies). Read-only.
     pub fn first_with_prefix(
         &self,
@@ -1115,7 +1522,7 @@ impl BTree {
             return Ok(out);
         };
         loop {
-            let node = Node::parse(&pager.read_page(page)?);
+            let node = read_node(pager, page)?;
             while idx < node.keys.len() {
                 let k = &node.keys[idx];
                 if k.starts_with(prefix) {
@@ -1159,6 +1566,27 @@ impl BTree {
         Ok(n)
     }
 
+    /// [`count_prefix`](Self::count_prefix) if it is at most `limit`, else
+    /// `limit + 1`: the leaves after the one that takes the count past
+    /// `limit` are not read. Read-only.
+    pub(crate) fn count_prefix_within(
+        &self,
+        pager: &Pager,
+        prefix: &[u8],
+        limit: u64,
+    ) -> Result<u64> {
+        let mut n = 0u64;
+        self.for_each_run_leaf(pager, prefix, |_, from, to| {
+            n += (to - from.idx) as u64;
+            Ok(if n > limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        Ok(n.min(limit.saturating_add(1)))
+    }
+
     /// Whether *any* entry has a key starting with `prefix`. Descends to the first
     /// key `>= prefix` and checks it — `O(height)`, touching a single leaf (or
     /// its successor) — so it is far cheaper than a scan when the caller only
@@ -1194,60 +1622,146 @@ impl BTree {
         if root == 0 {
             return Ok(false);
         }
-        let removed = self.delete_rec(pager, root, key)?;
-        if !removed {
+        if self.delete_rec(pager, root, 0, key)?.is_none() {
             return Ok(false);
         }
         // Shrink the root: an empty leaf clears the tree; an internal node that
         // lost its last separator is replaced by its sole remaining child.
-        let node = Node::parse(&pager.read_page(root)?);
-        if node.is_leaf {
-            if node.keys.is_empty() {
-                pager.free(root)?;
-                self.set_root(pager, 0);
+        let left = {
+            let shared = pager.read_page_shared(root)?;
+            let view = self.view(&shared[..])?;
+            match (view.is_empty(), view.is_leaf()) {
+                (false, _) => root,
+                (true, true) => 0,
+                (true, false) => view.link(),
             }
-        } else if node.keys.is_empty() {
-            let only_child = node.link;
-            self.set_root(pager, only_child);
+        };
+        if left != root {
             pager.free(root)?;
+            self.set_root(pager, left);
         }
         Ok(true)
     }
 
-    fn delete_rec(&self, pager: &mut Pager, page: PageId, key: &[u8]) -> Result<bool> {
-        let mut node = Node::parse(&pager.read_page(page)?);
-        if node.is_leaf {
-            return match node.keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-                Ok(i) => {
-                    node.keys.remove(i);
-                    node.vals.remove(i);
-                    write_node(pager, page, &node)?;
-                    Ok(true)
-                }
-                Err(_) => Ok(false),
-            };
-        }
-        let ci = node.keys.partition_point(|k| k.as_slice() <= key);
-        let child_page = if ci == 0 {
-            node.link
-        } else {
-            node.children[ci - 1]
-        };
-        let removed = self.delete_rec(pager, child_page, key)?;
-        if removed {
-            let child = Node::parse(&pager.read_page(child_page)?);
-            if child.size() < UNDERFLOW_BYTES {
-                self.rebalance(pager, &mut node, page, ci)?;
+    /// Remove `key` from the subtree at `page`, `depth` levels below the root.
+    /// `None` when the subtree does not hold it (nothing is written), else
+    /// whether the node at `page` is underfull now ([`UNDERFLOW_BYTES`]), which
+    /// is for the caller, its parent, to repair. The leaf is changed in place;
+    /// nodes are parsed only for a repair.
+    fn delete_rec(
+        &self,
+        pager: &mut Pager,
+        page: PageId,
+        depth: usize,
+        key: &[u8],
+    ) -> Result<Option<bool>> {
+        check_depth(depth)?;
+        let shared = pager.read_page_shared(page)?;
+        if is_leaf_page(&shared) {
+            let slot = self.leaf_to_write(&shared)?.slot(key)?;
+            if !slot.occupied() {
+                return Ok(None);
             }
+            edit_leaf(pager, page, shared, slot, None)?;
+            return Ok(Some(slot.used_with(0) < UNDERFLOW_BYTES));
         }
-        Ok(removed)
+        let view = self.view(&shared[..])?;
+        let (ci, child) = view.child_at(key)?;
+        let Some(child_underfull) = self.delete_rec(pager, child, depth + 1, key)? else {
+            return Ok(None);
+        };
+        if !child_underfull {
+            // This node did not change, but it may have been underfull before
+            // (a bulk-built tree's last nodes, a repair that was not
+            // possible): the parent tries again whenever a delete comes by.
+            return Ok(Some(view.used()? < UNDERFLOW_BYTES));
+        }
+        let left = match self.borrow_leaf_entry(pager, page, &shared, ci)? {
+            Some(left) => left,
+            None => {
+                let mut node = Node::parse(&shared)?;
+                drop(shared);
+                self.rebalance(pager, &mut node, page, ci)?;
+                node.size()
+            }
+        };
+        Ok(Some(left < UNDERFLOW_BYTES))
+    }
+
+    /// Repair the underfull leaf `ci` of the node `parent` (page `parent_page`)
+    /// with one entry of a sibling that can spare it: the left one's last, else the
+    /// right one's first. The three pages are changed in place. Returns the size
+    /// of the parent after that; `None`, nothing written, when there is no such
+    /// sibling or the children are not leaves.
+    fn borrow_leaf_entry(
+        &self,
+        pager: &mut Pager,
+        parent_page: PageId,
+        parent: &Page,
+        ci: usize,
+    ) -> Result<Option<usize>> {
+        let node = NodeView::new(parent)?;
+        let child_id = node.child(ci)?;
+        let child = pager.read_page_shared(child_id)?;
+        if !is_leaf_page(&child) {
+            return Ok(None);
+        }
+        let child_view = self.leaf_to_write(&child)?;
+        let (child_used, node_used) = (child_view.used()?, node.used()?);
+        for from_left in [true, false] {
+            // The separator between the two leaves, and the sibling.
+            let sep = if from_left { ci.wrapping_sub(1) } else { ci };
+            if sep >= node.len() {
+                continue;
+            }
+            let sibling_id = node.child(if from_left { sep } else { ci + 1 })?;
+            let sibling = pager.read_page_shared(sibling_id)?;
+            if !is_leaf_page(&sibling) || sibling_id == child_id {
+                return Err(corrupt("a node's children are not siblings"));
+            }
+            let view = self.leaf_to_write(&sibling)?;
+            if view.len() < 2 {
+                continue;
+            }
+            let entry = view.entry(if from_left { view.len() - 1 } else { 0 })?;
+            // The separator becomes the first key of the right one of the two:
+            // the entry that moves right, or the one behind that which moves left.
+            // A key is stored alike in leaves and inner nodes.
+            let first = if from_left { entry.start } else { entry.end };
+            let key = slice_at(&sibling[..], first, 2 + read_u16_at(&sibling[..], first)?)?;
+            let sep = node.entry(sep)?;
+            let sep = sep.start..sep.end - 4;
+            let (view_used, node_after) = (view.used()?, node_used - sep.len() + key.len());
+            if view_used - entry.len() < UNDERFLOW_BYTES
+                || child_used + entry.len() > PAGE_SIZE
+                || node_after > PAGE_SIZE
+            {
+                continue;
+            }
+            let (mut node_page, mut child_page, mut sibling_page) = (*parent, *child, *sibling);
+            splice(&mut node_page, sep, node_used, &[key]);
+            let to = if from_left { NODE_HEADER } else { child_used };
+            let moved = &sibling[entry.clone()];
+            splice(&mut child_page, to..to, child_used, &[moved]);
+            set_leaf_len(&mut child_page, child_view.len() + 1);
+            splice(&mut sibling_page, entry, view_used, &[]);
+            set_leaf_len(&mut sibling_page, view.len() - 1);
+            drop((child, sibling));
+            pager.write_page(sibling_id, &sibling_page)?;
+            pager.write_page(child_id, &child_page)?;
+            pager.write_page(parent_page, &node_page)?;
+            return Ok(Some(node_after));
+        }
+        Ok(None)
     }
 
     /// Repair an underfull child at index `ci` (in the parent's full child
-    /// vector) by borrowing one entry from a sibling, or merging with one. The
-    /// parent is mutated in place and written back here; sibling/child pages are
-    /// rewritten and any emptied page is freed. Projected sizes are checked
-    /// exactly so a node never overflows its page.
+    /// vector): an inner node borrows one entry from a sibling that can spare
+    /// it, else it is merged with one. A leaf is only merged: its caller tried
+    /// [`borrow_leaf_entry`](Self::borrow_leaf_entry) first. The parent is
+    /// mutated in place and written back here; sibling/child pages are
+    /// rewritten and any emptied page is freed.
+    /// Projected sizes are checked exactly so a node never overflows its page.
     fn rebalance(
         &self,
         pager: &mut Pager,
@@ -1256,187 +1770,123 @@ impl BTree {
         ci: usize,
     ) -> Result<()> {
         let all = parent.children_vec();
-        let child = Node::parse(&pager.read_page(all[ci])?);
+        let mut child = (all[ci], read_node(pager, all[ci])?);
+        let is_leaf = child.1.is_leaf;
+        // Whether `sibling` can give its entry `i` to the child: the entry's
+        // key moves up to the separator `sep`, which moves down.
+        let can_give = |sibling: &Node, i: usize, sep: usize| {
+            let (key, sep) = (sibling.keys[i].len(), parent.keys[sep].len());
+            sibling.size() - (6 + key) >= UNDERFLOW_BYTES
+                && child.1.size() + 6 + sep <= PAGE_SIZE
+                && parent.size() - sep + key <= PAGE_SIZE
+        };
 
         // Borrow from the left sibling.
+        let mut left = None;
         if ci > 0 {
-            let left = Node::parse(&pager.read_page(all[ci - 1])?);
-            if left.keys.len() >= 2 {
-                let entry = boundary_bytes(&left, left.keys.len() - 1);
-                let sep_len = parent.keys[ci - 1].len();
-                let child_gain = if child.is_leaf { entry } else { 6 + sep_len };
-                // Either way the left sibling's last key becomes the separator.
-                let new_sep = left.keys[left.keys.len() - 1].len();
-                if left.size() - entry >= UNDERFLOW_BYTES
-                    && child.size() + child_gain <= PAGE_SIZE
-                    && parent.size() - sep_len + new_sep <= PAGE_SIZE
-                {
-                    self.borrow_from_left(pager, parent, ci)?;
-                    write_node(pager, parent_page, parent)?;
-                    return Ok(());
-                }
+            let (id, sibling) = left.insert(read_sibling(pager, all[ci - 1], &child)?);
+            let n = sibling.keys.len();
+            if !is_leaf && n >= 2 && can_give(sibling, n - 1, ci - 1) {
+                let (key, moved) = (sibling.keys.remove(n - 1), sibling.children.remove(n - 1));
+                let sep = std::mem::replace(&mut parent.keys[ci - 1], key);
+                // The separator comes down in front of the child's old
+                // leftmost child.
+                let first = std::mem::replace(&mut child.1.link, moved);
+                child.1.keys.insert(0, sep);
+                child.1.children.insert(0, first);
+                write_node(pager, *id, sibling)?;
+                write_node(pager, child.0, &child.1)?;
+                return write_node(pager, parent_page, parent);
             }
         }
         // Borrow from the right sibling.
+        let mut right = None;
         if ci + 1 < all.len() {
-            let right = Node::parse(&pager.read_page(all[ci + 1])?);
-            if right.keys.len() >= 2 {
-                let entry = boundary_bytes(&right, 0);
-                let sep_len = parent.keys[ci].len();
-                let child_gain = if child.is_leaf { entry } else { 6 + sep_len };
-                // A leaf's new separator is the right sibling's second key, an
-                // internal node's its first (which moves up).
-                let new_sep = right.keys[usize::from(child.is_leaf)].len();
-                if right.size() - entry >= UNDERFLOW_BYTES
-                    && child.size() + child_gain <= PAGE_SIZE
-                    && parent.size() - sep_len + new_sep <= PAGE_SIZE
-                {
-                    self.borrow_from_right(pager, parent, ci)?;
-                    write_node(pager, parent_page, parent)?;
-                    return Ok(());
-                }
+            let (id, sibling) = right.insert(read_sibling(pager, all[ci + 1], &child)?);
+            if !is_leaf && sibling.keys.len() >= 2 && can_give(sibling, 0, ci) {
+                let (key, next) = (sibling.keys.remove(0), sibling.children.remove(0));
+                let sep = std::mem::replace(&mut parent.keys[ci], key);
+                child.1.keys.push(sep);
+                child
+                    .1
+                    .children
+                    .push(std::mem::replace(&mut sibling.link, next));
+                write_node(pager, child.0, &child.1)?;
+                write_node(pager, *id, sibling)?;
+                return write_node(pager, parent_page, parent);
             }
         }
-        // Merge with the left sibling.
-        if ci > 0 {
-            let left = Node::parse(&pager.read_page(all[ci - 1])?);
-            let merged = if child.is_leaf {
-                left.size() + child.size() - 7
+        // Merge with the left sibling, else merge the right sibling into the
+        // child: the right one of the two goes into the other, and its page and
+        // the separator `sep` between them go away.
+        let fits = |a: &Node, b: &Node, sep: usize| {
+            let comes_down = if is_leaf {
+                0
             } else {
-                left.size() + child.size() - 1 + parent.keys[ci - 1].len()
+                6 + parent.keys[sep].len()
             };
-            if merged <= PAGE_SIZE {
-                self.merge_into_left(pager, parent, ci)?;
-                write_node(pager, parent_page, parent)?;
-                return Ok(());
-            }
-        }
-        // Merge the right sibling into the child.
-        if ci + 1 < all.len() {
-            let right = Node::parse(&pager.read_page(all[ci + 1])?);
-            let merged = if child.is_leaf {
-                child.size() + right.size() - 7
-            } else {
-                child.size() + right.size() - 1 + parent.keys[ci].len()
-            };
-            if merged <= PAGE_SIZE {
-                self.merge_right_into(pager, parent, ci)?;
-                write_node(pager, parent_page, parent)?;
-                return Ok(());
-            }
-        }
-        // No feasible rebalance (e.g. lone huge entries): leave the node
-        // underfull. The tree stays correct, only slightly less compact.
-        Ok(())
+            a.size() + b.size() - NODE_HEADER + comes_down <= PAGE_SIZE
+        };
+        let (sep, mut into, from) = match (left, right) {
+            (Some(left), _) if fits(&left.1, &child.1, ci - 1) => (ci - 1, left, child),
+            (_, Some(right)) if fits(&child.1, &right.1, ci) => (ci, child, right),
+            // No feasible rebalance (e.g. lone huge entries): leave the node
+            // underfull. The tree stays correct, only slightly less compact.
+            _ => return Ok(()),
+        };
+        let sep_key = parent.keys.remove(sep);
+        parent.children.remove(sep);
+        into.1.absorb(sep_key, from.1);
+        write_node(pager, into.0, &into.1)?;
+        pager.free(from.0)?;
+        write_node(pager, parent_page, parent)
     }
+}
 
-    /// Move the left sibling's last entry into the front of child `ci`.
-    fn borrow_from_left(&self, pager: &mut Pager, parent: &mut Node, ci: usize) -> Result<()> {
-        let all = parent.children_vec();
-        let (lp, cp) = (all[ci - 1], all[ci]);
-        let mut left = Node::parse(&pager.read_page(lp)?);
-        let mut child = Node::parse(&pager.read_page(cp)?);
-        if child.is_leaf {
-            let k = left.keys.pop().unwrap();
-            let v = left.vals.pop().unwrap();
-            child.keys.insert(0, k);
-            child.vals.insert(0, v);
-            parent.keys[ci - 1] = child.keys[0].clone();
-        } else {
-            let sep = parent.keys[ci - 1].clone();
-            let mut left_all = left.children_vec();
-            let moved = left_all.pop().unwrap();
-            let lk = left.keys.pop().unwrap();
-            left.set_children_vec(left_all);
-            child.keys.insert(0, sep);
-            let mut child_all = child.children_vec();
-            child_all.insert(0, moved);
-            child.set_children_vec(child_all);
-            parent.keys[ci - 1] = lk;
-        }
-        write_node(pager, lp, &left)?;
-        write_node(pager, cp, &child)?;
-        Ok(())
-    }
+/// Parse the node on page `id`.
+fn read_node(pager: &Pager, id: PageId) -> Result<Node> {
+    Node::parse(&*pager.read_page_shared(id)?)
+}
 
-    /// Move the right sibling's first entry onto the end of child `ci`.
-    fn borrow_from_right(&self, pager: &mut Pager, parent: &mut Node, ci: usize) -> Result<()> {
-        let all = parent.children_vec();
-        let (cp, rp) = (all[ci], all[ci + 1]);
-        let mut child = Node::parse(&pager.read_page(cp)?);
-        let mut right = Node::parse(&pager.read_page(rp)?);
-        if child.is_leaf {
-            let k = right.keys.remove(0);
-            let v = right.vals.remove(0);
-            child.keys.push(k);
-            child.vals.push(v);
-            parent.keys[ci] = right.keys[0].clone();
-        } else {
-            let sep = parent.keys[ci].clone();
-            child.keys.push(sep);
-            let mut right_all = right.children_vec();
-            let moved = right_all.remove(0);
-            let rk = right.keys.remove(0);
-            right.set_children_vec(right_all);
-            let mut child_all = child.children_vec();
-            child_all.push(moved);
-            child.set_children_vec(child_all);
-            parent.keys[ci] = rk;
-        }
-        write_node(pager, cp, &child)?;
-        write_node(pager, rp, &right)?;
-        Ok(())
+/// Parse a node next to `child` under the same parent. One of the other kind
+/// (a leaf beside an internal node), or the same page again, is a damaged tree.
+fn read_sibling(pager: &Pager, id: PageId, child: &(PageId, Node)) -> Result<(PageId, Node)> {
+    let node = read_node(pager, id)?;
+    if id == child.0 || node.is_leaf != child.1.is_leaf {
+        return Err(corrupt("a node's children are not siblings"));
     }
+    Ok((id, node))
+}
 
-    /// Merge child `ci` into its left sibling (`ci-1`); free child `ci`'s page.
-    fn merge_into_left(&self, pager: &mut Pager, parent: &mut Node, ci: usize) -> Result<()> {
-        let all = parent.children_vec();
-        let (lp, cp) = (all[ci - 1], all[ci]);
-        let mut left = Node::parse(&pager.read_page(lp)?);
-        let child = Node::parse(&pager.read_page(cp)?);
-        if child.is_leaf {
-            left.keys.extend(child.keys);
-            left.vals.extend(child.vals);
-            left.link = child.link;
-        } else {
-            let sep = parent.keys[ci - 1].clone();
-            let mut left_all = left.children_vec();
-            left_all.extend(child.children_vec());
-            left.keys.push(sep);
-            left.keys.extend(child.keys);
-            left.set_children_vec(left_all);
-        }
-        parent.keys.remove(ci - 1);
-        parent.children.remove(ci - 1);
-        write_node(pager, lp, &left)?;
-        pager.free(cp)?;
-        Ok(())
-    }
+/// Whether a node page is a leaf's.
+fn is_leaf_page(page: &Page) -> bool {
+    page[0] != 0
+}
 
-    /// Merge the right sibling (`ci+1`) into child `ci`; free the right page.
-    fn merge_right_into(&self, pager: &mut Pager, parent: &mut Node, ci: usize) -> Result<()> {
-        let all = parent.children_vec();
-        let (cp, rp) = (all[ci], all[ci + 1]);
-        let mut child = Node::parse(&pager.read_page(cp)?);
-        let right = Node::parse(&pager.read_page(rp)?);
-        if child.is_leaf {
-            child.keys.extend(right.keys);
-            child.vals.extend(right.vals);
-            child.link = right.link;
-        } else {
-            let sep = parent.keys[ci].clone();
-            let mut child_all = child.children_vec();
-            child_all.extend(right.children_vec());
-            child.keys.push(sep);
-            child.keys.extend(right.keys);
-            child.set_children_vec(child_all);
-        }
-        parent.keys.remove(ci);
-        parent.children.remove(ci);
-        write_node(pager, cp, &child)?;
-        pager.free(rp)?;
+/// Refuse a descent that has passed [`MAX_DEPTH`] levels.
+fn check_depth(depth: usize) -> Result<()> {
+    if depth < MAX_DEPTH {
         Ok(())
+    } else {
+        Err(corrupt("tree deeper than the depth limit (a cycle?)"))
     }
+}
+
+/// Write the leaf `id`, whose bytes are `shared`, with `entry` (or nothing) in
+/// `slot` (see [`splice_entry`]). Takes the shared page so that the cache's
+/// copy has no other holder by the time it is written: `write_page` then
+/// overwrites it instead of allocating a new one.
+fn edit_leaf(
+    pager: &mut Pager,
+    id: PageId,
+    shared: Arc<Page>,
+    slot: Slot,
+    entry: Option<(&[u8], &[u8])>,
+) -> Result<()> {
+    let mut page: Page = *shared;
+    drop(shared);
+    splice_entry(&mut page, slot, entry);
+    pager.write_page(id, &page)
 }
 
 /// Write `node` to page `id`. A node larger than a page is an error, never a
@@ -1545,8 +1995,17 @@ pub fn de32(b: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
+mod write_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Nodes parsed by this thread (`Node::parse`): the work an in-place
+        /// write spares.
+        pub(super) static NODES_PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("gstore_bt_{tag}_{}.kv", std::process::id()));
@@ -1841,24 +2300,24 @@ mod tests {
     // ---- Phase 6 R1-KV: zero-copy NodeView reads ---------------------------
 
     /// xorshift64*: a tiny deterministic generator for the property tests.
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(super) fn next(&mut self) -> u64 {
             self.0 ^= self.0 >> 12;
             self.0 ^= self.0 << 25;
             self.0 ^= self.0 >> 27;
             self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
         }
-        fn below(&mut self, n: usize) -> usize {
+        pub(super) fn below(&mut self, n: usize) -> usize {
             (self.next() % n.max(1) as u64) as usize
         }
-        fn bytes(&mut self, n: usize) -> Vec<u8> {
+        pub(super) fn bytes(&mut self, n: usize) -> Vec<u8> {
             (0..n).map(|_| self.next() as u8).collect()
         }
     }
 
     /// A random well-formed node (sorted distinct keys) that fits a page.
-    fn random_node(rng: &mut Rng) -> Node {
+    pub(super) fn random_node(rng: &mut Rng) -> Node {
         let is_leaf = rng.below(2) == 0;
         let mut keys: Vec<Vec<u8>> = (0..rng.below(120))
             .map(|_| {
@@ -1920,7 +2379,7 @@ mod tests {
             let node = random_node(&mut rng);
             let page = node.serialize();
             let view = NodeView::new(&page).unwrap();
-            let parsed = Node::parse(&page);
+            let parsed = Node::parse(&page).unwrap();
             assert_eq!(view.is_leaf(), parsed.is_leaf, "round {round}");
             assert_eq!(view.link(), parsed.link);
             assert_eq!(view.len(), parsed.keys.len());
@@ -1933,7 +2392,8 @@ mod tests {
                 for _ in 0..8 {
                     let n = rng.below(24);
                     let probe = rng.bytes(n);
-                    assert_eq!(view.child_for(&probe).unwrap(), parsed.child_for(&probe));
+                    let i = parsed.keys.partition_point(|k| k.as_slice() <= &probe[..]);
+                    assert_eq!(view.child_for(&probe).unwrap(), parsed.children_vec()[i]);
                 }
             }
 
@@ -1955,8 +2415,10 @@ mod tests {
             for candidate in [&bad, &noise] {
                 let view = NodeView::new(&candidate[..]).unwrap();
                 if let Ok((ks, vs, cs)) = view_entries(&view) {
-                    let parsed = Node::parse(candidate);
+                    let parsed = Node::parse(candidate).unwrap();
                     assert_eq!((ks, vs, cs), (parsed.keys, parsed.vals, parsed.children));
+                } else {
+                    assert!(Node::parse(candidate).is_err());
                 }
             }
         }
@@ -2048,19 +2510,256 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Passes over a prefix, each from the key behind the last one of the pass
+    /// before, hand out the keys of a plain scan, in runs that end with a leaf,
+    /// whatever is in the cache; and from any key on. Entries of another size,
+    /// a damaged page and a chain of leaves that does not end are errors.
+    #[test]
+    fn passes_give_the_keys_of_a_scan() {
+        let path = tmp("pass_keys");
+        let _files = Rm(path.clone());
+        let mut pg = Pager::open(&path, 32).unwrap();
+        let mut rng = Rng(5);
+        let t = BTree::with_fixed_shape(0, 12, 0);
+        let pass = |pg: &Pager, from: &[u8], prefix: &[u8], most| {
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            let more = t.pass_keys(pg, from, prefix, most, |entries| {
+                got.extend(entries.iter().map(|e| e[2..14].to_vec()));
+            });
+            more.map(|more| (got, more))
+        };
+        assert_eq!(pass(&pg, &[], &[], 9).unwrap(), (vec![], false));
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for a in 0..5u32 {
+            // (None of 1, and a few of 3.)
+            for _ in 0..[4000, 0, 9000, 3, 700][a as usize] {
+                keys.push(
+                    [
+                        be32(a),
+                        be32(rng.below(300) as u32),
+                        be32(rng.next() as u32),
+                    ]
+                    .concat(),
+                );
+            }
+        }
+        for k in &keys {
+            t.insert(&mut pg, k, &[]).unwrap();
+        }
+        // Whole leaves empty out, and some more keys here and there.
+        keys.sort();
+        for (i, k) in keys.iter().enumerate() {
+            if (6000..8000).contains(&i) || i % 7 == 0 {
+                assert!(t.delete(&mut pg, k).unwrap());
+            }
+        }
+        for on_disk in [false, true] {
+            if on_disk {
+                pg.flush().unwrap();
+                pg = Pager::open(&path, 32).unwrap();
+            }
+            for prefix in [
+                vec![],
+                be32(1).to_vec(),
+                be32(2).to_vec(),
+                be32(3).to_vec(),
+                be32(4).to_vec(),
+                be32(9).to_vec(),
+            ] {
+                let all = t.scan_prefix(&pg, &prefix).unwrap();
+                let want: Vec<Vec<u8>> = all.into_iter().map(|(k, _)| k).collect();
+                for most in [1, 100, 1000, usize::MAX] {
+                    let (mut got, mut from) = (Vec::new(), prefix.clone());
+                    loop {
+                        let (keys, more) = pass(&pg, &from, &prefix, most).unwrap();
+                        assert!(!more || keys.len() >= most && keys.len() - most < 256);
+                        got.extend(keys);
+                        if !more {
+                            break;
+                        }
+                        from = got.last().unwrap().clone();
+                        from.push(0);
+                    }
+                    assert!(got == want, "{prefix:?}, {most} at a time");
+                }
+                for _ in 0..20 {
+                    if !be32(2).starts_with(&prefix) {
+                        break;
+                    }
+                    let from = [be32(2), be32(rng.below(310) as u32), be32(0)].concat();
+                    let (got, _) = pass(&pg, &from, &prefix, usize::MAX).unwrap();
+                    let at = want.partition_point(|k| *k < from);
+                    assert!(got == want[at..], "{prefix:?} from {from:?}");
+                }
+            }
+        }
+        // Damage to a leaf: an entry in its middle, its kind, its link.
+        let mut leaf = t.root(&pg);
+        while let Some(child) = {
+            let page = pg.read_page(leaf).unwrap();
+            let view = t.view(&page).unwrap();
+            (!view.is_leaf()).then(|| view.child_for(&be32(2)).unwrap())
+        } {
+            leaf = child;
+        }
+        let sound = pg.read_page(leaf).unwrap();
+        let whole = |pg: &Pager| pass(pg, &[], &[], usize::MAX).map(|(keys, _)| keys.len());
+        let n = whole(&pg).unwrap();
+        for (at, byte) in [(7 + 16 * 5, 11), (7 + 16 * 5 + 14, 1), (0, 0)] {
+            let mut page = sound;
+            page[at] = byte;
+            pg.write_page(leaf, &page).unwrap();
+            assert!(whole(&pg).is_err(), "byte {at}");
+        }
+        let mut page = sound;
+        page[1..5].copy_from_slice(&leaf.to_le_bytes());
+        pg.write_page(leaf, &page).unwrap();
+        assert!(whole(&pg).unwrap_err().to_string().contains("cyclic"));
+        pg.write_page(leaf, &sound).unwrap();
+        assert_eq!(whole(&pg).unwrap(), n);
+        // Keys of another length, and values.
+        for (len, value) in [(11, &[][..]), (12, &[1])] {
+            let other = BTree::new(1);
+            pg.set_root(1, 0);
+            other.insert(&mut pg, &vec![1; len], value).unwrap();
+            let read = other.pass_keys(&pg, &[], &[], 9, |_| ());
+            assert!(read.is_err(), "{len}, {value:?}");
+        }
+    }
+
+    /// The pieces of `scan_runs_with`, added up, are the runs of the keys a
+    /// plain scan gives - with runs of one key, of a few and of many leaves,
+    /// a run that ends with its leaf, after deletes, and on a tree whose
+    /// entries vary in size.
+    #[test]
+    fn scan_runs_with_counts_the_runs_of_a_scan() {
+        type OnRun<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<()>;
+        let runs = |t: &BTree, pg: &Pager, prefix: &[u8], len: usize, f: OnRun<'_>| match len {
+            4 => t.scan_runs_with::<4>(pg, prefix, f),
+            8 => t.scan_runs_with::<8>(pg, prefix, f),
+            12 => t.scan_runs_with::<12>(pg, prefix, f),
+            _ => t.scan_runs_with::<13>(pg, prefix, f),
+        };
+        let path = tmp("scan_runs");
+        let mut pg = Pager::open(&path, 32).unwrap();
+        let mut rng = Rng(77);
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for a in 0..4u32 {
+            for b in 0..40u32 {
+                let n = match (a, b % 5) {
+                    (3, 0) => 3000,
+                    (_, 0) => 700,
+                    (_, 1) => 1,
+                    (_, 2) => 150 + rng.below(80),
+                    _ => 1 + rng.below(12),
+                };
+                for c in 0..n as u32 {
+                    keys.push([be32(a), be32(b), be32(c * 3)].concat());
+                }
+            }
+        }
+        let fixed = BTree::with_fixed_shape(0, 12, 0);
+        let varied = BTree::new(1);
+        for k in &keys {
+            fixed.insert(&mut pg, k, &[]).unwrap();
+            let v = vec![7u8; k[11] as usize % 3];
+            varied.insert(&mut pg, k, &v).unwrap();
+        }
+        for round in 0..2 {
+            for t in [&fixed, &varied] {
+                let all = t.scan_prefix(&pg, &[]).unwrap();
+                for prefix in [vec![], be32(1).to_vec(), be32(3).to_vec(), be32(9).to_vec()] {
+                    for len in [4, 8, 12] {
+                        let mut want: Vec<(Vec<u8>, usize)> = Vec::new();
+                        for (k, _) in all.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                            match want.last_mut() {
+                                Some((head, n)) if head[..len] == k[..len] => *n += 1,
+                                _ => want.push((k.clone(), 1)),
+                            }
+                        }
+                        let mut got: Vec<(Vec<u8>, usize)> = Vec::new();
+                        runs(t, &pg, &prefix, len, &mut |k, n| {
+                            match got.last_mut() {
+                                Some((head, m)) if head[..len] == k[..len] => *m += n,
+                                _ => got.push((k.to_vec(), n)),
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                        assert_eq!(got, want, "round {round}, {prefix:?}, {len} bytes");
+                    }
+                }
+                // Longer than a key: an error, not a panic.
+                assert!(runs(t, &pg, &[], 13, &mut |_, _| Ok(())).is_err());
+                // An error of the visitor ends the scan.
+                let mut calls = 0;
+                let stopped = runs(t, &pg, &[], 4, &mut |_, _| {
+                    calls += 1;
+                    Err(corrupt("enough"))
+                });
+                assert!(stopped.is_err() && calls == 1);
+            }
+            if round == 0 {
+                for k in keys.iter().filter(|_| rng.below(3) == 0) {
+                    assert!(fixed.delete(&mut pg, k).unwrap());
+                    assert!(varied.delete(&mut pg, k).unwrap());
+                }
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Removes a tree's files, also when an assertion fails.
+    struct Rm(std::path::PathBuf);
+    impl Drop for Rm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let mut wal = self.0.clone().into_os_string();
+            wal.push(".wal");
+            let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
+        }
+    }
+
+    /// The keys a leaf at a time are those of the scan, whatever else the leaves
+    /// hold; a key of another length is an error.
+    #[test]
+    fn keys_of_leaf_hands_out_every_key_of_the_length() {
+        let path = tmp(&format!("keys_of_leaf_{}", std::process::id()));
+        let _rm = Rm(path.clone());
+        let mut pg = Pager::open(&path, 64).unwrap();
+        // Without values, with values of one length, and of several.
+        for (root, value) in [|_: usize| 0, |_| 3, |i| i % 5].into_iter().enumerate() {
+            let t = BTree::new(root);
+            let keys: Vec<[u8; 12]> = (0..2000u32)
+                .map(|i| {
+                    let mut k = [0; 12];
+                    k[8..].copy_from_slice(&be32(i));
+                    k
+                })
+                .collect();
+            for (i, k) in keys.iter().enumerate() {
+                t.insert(&mut pg, k, &[7; 8][..value(i)]).unwrap();
+            }
+            let mut cursor = t.cursor_ge(&pg, &keys[5]).unwrap();
+            let mut got = Vec::new();
+            for most in [1, 2, 1024].into_iter().cycle() {
+                let before = got.len();
+                let n = cursor.keys_of_leaf(&pg, most, |k: &[u8; 12]| got.push(*k));
+                assert_eq!(n.unwrap(), got.len() - before);
+                assert!(got.len() - before <= most);
+                if got.len() == before {
+                    break;
+                }
+            }
+            assert_eq!(got, keys[5..]);
+            let mut cursor = t.cursor_ge(&pg, &keys[5]).unwrap();
+            assert!(cursor.keys_of_leaf(&pg, 9, |_: &[u8; 8]| ()).is_err());
+        }
+    }
+
     #[test]
     fn seek_in_leaf_lands_where_a_fresh_cursor_would() {
         let path = tmp(&format!("seek_in_leaf_{}", std::process::id()));
-        // Removed also when an assertion fails.
-        struct Rm(std::path::PathBuf);
-        impl Drop for Rm {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-                let mut wal = self.0.clone().into_os_string();
-                wal.push(".wal");
-                let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
-            }
-        }
         let _rm = Rm(path.clone());
         let mut pg = Pager::open(&path, 64).unwrap();
         let t = BTree::with_fixed_shape(0, 12, 0);
@@ -2189,7 +2888,7 @@ mod tests {
         // wrong): reads through the shaped tree report corruption.
         let mut id = shaped.root(&pg);
         loop {
-            let node = Node::parse(&pg.read_page(id).unwrap());
+            let node = Node::parse(&pg.read_page(id).unwrap()).unwrap();
             if node.is_leaf {
                 break;
             }
@@ -2239,6 +2938,49 @@ mod tests {
         };
         pg.write_page(root, &node.serialize()).unwrap();
         assert!(t.get(&pg, &be32(1)).is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A bounded count equals the full one up to its limit, tells any larger
+    /// one from them, and does not read the leaves past the one that decides.
+    #[test]
+    fn a_bounded_count_stops_at_its_limit() {
+        let path = tmp("count_within");
+        let mut pg = Pager::open(&path, 256).unwrap();
+        let t = BTree::with_fixed_shape(0, 8, 0);
+        let key = |a: u32, b: u32| {
+            let mut k = be32(a).to_vec();
+            k.extend_from_slice(&be32(b));
+            k
+        };
+        let runs = [(1, 1u32), (2, 700), (3, 5000), (5, 3)];
+        for (a, n) in runs {
+            for b in 0..n {
+                t.insert(&mut pg, &key(a, b), &[]).unwrap();
+            }
+        }
+        for a in 0..7 {
+            let n = t.count_prefix(&pg, &be32(a)).unwrap() as u64;
+            for limit in [0, 1, 2, 3, 699, 700, 701, 4999, 5000, u64::MAX] {
+                assert_eq!(
+                    t.count_prefix_within(&pg, &be32(a), limit).unwrap(),
+                    n.min(limit.saturating_add(1)),
+                    "{a} within {limit}"
+                );
+            }
+        }
+        // Damage the third leaf of the long run: only a count that gets
+        // there fails.
+        let (mut leaf, _) = t.find_leaf_ge(&pg, &key(3, 0)).unwrap().unwrap();
+        for _ in 0..2 {
+            leaf = Node::parse(&pg.read_page(leaf).unwrap()).unwrap().link;
+        }
+        let mut page = pg.read_page(leaf).unwrap();
+        page[0] = 0;
+        pg.write_page(leaf, &page).unwrap();
+        assert!(t.count_prefix(&pg, &be32(3)).is_err());
+        assert!(t.count_prefix_within(&pg, &be32(3), u64::MAX).is_err());
+        assert_eq!(t.count_prefix_within(&pg, &be32(3), 100).unwrap(), 101);
         std::fs::remove_file(&path).ok();
     }
 

@@ -13,6 +13,8 @@
 
 #[path = "common/alloc_counter.rs"]
 mod alloc_counter;
+#[path = "common/cpu_time.rs"]
+mod cpu_time;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cpu_time::thread_cpu_time;
 use gstore::json::{self, Json};
 use gstore::reason::manage;
 use gstore::reason::store::{copy_rule_dir, RuleStore};
@@ -598,35 +601,6 @@ fn a_wide_pfn_argument_neither_overflows_the_stack_nor_takes_quadratic_time() {
         expand < parse * 60,
         "expansion {expand:?} against parse {parse:?} for 130 000 keys: more than linear"
     );
-}
-
-/// This thread's CPU time (64-bit Linux: `CLOCK_THREAD_CPUTIME_ID`, so a
-/// busy machine's other work does not count; elsewhere the wall clock since
-/// a fixed start).
-fn thread_cpu_time() -> Duration {
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    {
-        #[repr(C)]
-        struct Timespec {
-            sec: i64,
-            nsec: i64,
-        }
-        extern "C" {
-            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
-        }
-        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-        let mut ts = Timespec { sec: 0, nsec: 0 };
-        // SAFETY: `ts` is a valid, writable `struct timespec` (64-bit Linux
-        // layout: two 64-bit fields).
-        let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        assert_eq!(rc, 0, "clock_gettime");
-        Duration::new(ts.sec as u64, ts.nsec as u32)
-    }
-    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-    {
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        START.get_or_init(Instant::now).elapsed()
-    }
 }
 
 /// Finding: every argument combination was built (and held) before the

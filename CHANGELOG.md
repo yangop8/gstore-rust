@@ -15,13 +15,356 @@ and performance) was developed on the merged Phases 0–5. A review-fix
 campaign then fixed the findings of a code review of the Phase 6 tree,
 dependency security updates followed it, a follow-up to an IMDb
 benchmark then made the slow query and server paths it found faster, a
-serde_json security update followed that, and a fix of the allocator stall
-that the follow-up's re-benchmark had found came last. The stall fix comes
-first below, followed by the serde_json update, the IMDb follow-up, the
-earlier dependency security updates, the campaign, Phase 6 and the CI
-notes. Then the integration sections record what joining the earlier phases
-changed, newest first, and the remaining ones each phase, newest first
-(Phase 5, then Phase 4, …).
+serde_json security update followed that, then a fix of the allocator stall
+that the follow-up's re-benchmark had found, and a third round on the same
+benchmark (counts, groups, filters and top-k queries answered from indexes,
+and state that a database keeps between queries) came last. That round comes
+first below, followed by the stall fix, the serde_json update, the IMDb
+follow-up, the earlier dependency security updates, the campaign, Phase 6
+and the CI notes. Then the integration sections record what joining the
+earlier phases changed, newest first, and the remaining ones each phase,
+newest first (Phase 5, then Phase 4, …).
+
+### Performance round 3 (IMDb kit, after the allocator stall fix)
+
+A third round on the queries of the IMDb kit. The follow-up and the stall
+fix below had removed the outliers; this round goes after the work that
+every query still did: reading a whole predicate to count it, to find a few
+values in it or to sort the ten best out of it, looking up row by row what
+one pass gives, and working out again what the query before had just worked
+out. Its packages were built in four waves; what a later one replaced is
+described here as it is now, and the steps are in the history of
+`changelog.d/`. **Answers are unchanged on every layout, and so is the order
+of solutions, with one exception** (below). There is no new option, and no
+change of a file format, the HTTP interfaces or a command.
+
+On a quiet machine the 38 kit queries together, run again on a warm server,
+take 51 ms instead of 4.7 s on a snapshot, 57 ms instead of 4.4 s in
+Materialize mode, 138 ms instead of 7.3 s in Stream mode and 79 ms instead
+of 11.6 s on RocksDB; their first runs take 0.23 instead of 9.1 s, 0.35
+instead of 9.4 s, 0.73 instead of 9.7 s and 0.95 instead of 17.4 s. No query
+is more than 10 % slower in each of three rounds of measurement on any
+layout; by the medians, eleven of the 152 pairs of a query and a layout are,
+by 0.2 ms at most. Method,
+tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
+
+#### What you notice first
+
+- **A database now remembers what its queries worked out**, until a write
+  makes it wrong: long lists of a predicate's pairs, the sizes of its
+  groups, its values in `ORDER BY` order, the entities that have certain
+  predicates. The next query over the same predicates finds them, also one
+  with another constant, another `LIMIT` or another aggregate. This is
+  memory that a server did not use before. Each part has a fixed bound; none
+  is configurable:
+
+  | kept (at most) | snapshot | Materialize | Stream | RocksDB | dropped by |
+  |---|---|---|---|---|---|
+  | pair, subject and object lists | none | none | 64 MiB | 64 MiB | any write |
+  | distinct objects of a predicate | 16 MiB | 16 MiB | (in the lists) | (in the lists) | a write that gives the predicate a new object or takes one away |
+  | sets of entities | none | 32 MiB | 16 MiB | 16 MiB | any write |
+  | group sizes | 8 MiB | 8 MiB | 8 MiB | 8 MiB | a write to the predicate; any write on Stream and RocksDB |
+  | value orders | 16 MiB | 16 MiB | 16 MiB | 16 MiB | as the distinct objects; any write on Stream and RocksDB |
+  | one list in the making | none | none | 64 MiB | none | any write; it is gone when the list is done |
+  | together | 40 MiB | 72 MiB | 168 MiB | 104 MiB | |
+
+  Stream and RocksDB have this once per open database; before, Stream had a
+  list cache of 32 MiB and RocksDB none. The stores in memory (snapshot,
+  Materialize, and every named graph on any layout) have it per copy of
+  their indexes: a second one exists while a transaction or a `ConcurrentDb`
+  snapshot reads an older state, and shares what no write has touched. Lists
+  and group sizes are kept for predicates of about 2,000 triples or more.
+  (On RocksDB no query makes sets of entities today; the last list read that
+  was not let in may use their room.) Except in Stream mode, up to 8 MiB of
+  term lists of substring filters come on top (below). The table for
+  operators is in `docs/DEPLOY.md`, "Memory a database keeps for its
+  queries".
+- **The first run of a query is not the one it settles at.** What is kept
+  has to be made, and mostly it is a repeated question that pays for it: the
+  order of a predicate's values is made by the second or third query that
+  could use it, which then takes up to five times as long as without; a
+  RocksDB store reads a long list once look-ups have cost as much, usually
+  in the second or third run, which takes up to three times as long. In
+  Stream mode a single query seldom pays for such a list: the queries that
+  do without it make it in pieces, for some rounds each of them takes a
+  little longer, and it is there for all of them after that. After a
+  write to a database on disk (Stream) or in RocksDB, and after a restart,
+  it starts again. A workload that writes before every query gains only from
+  the parts that need no kept state.
+- **The query result cache hides much of this.** It is on by default
+  (`query_cache_size`, 64 MiB) and answers the second run of an identical
+  text in 0.1 to 0.2 ms, as before this round. The kit switches it off. The
+  gains are for first runs, for texts that differ, for results too large for
+  that cache, and for queries after a write.
+- **Substring filters no longer make the first query wait for an index.**
+  Over a dictionary in memory of 65,536 terms or more, the first three
+  different constants of `CONTAINS`, `STRSTARTS`, `STRENDS` or a plain
+  `REGEX` read the dictionary's texts once each (the kit's q18, first run:
+  1.8 to 2.0 → 0.12 to 0.3 s). The query with the fourth builds the index
+  and waits for it, about half as long as such a build took before this
+  round. Until then the process also saves the memory of the index, more
+  than that of the terms. As before, a constant of one or two bytes uses
+  neither: every value is tested.
+- **Opening.** A large on-disk database in Materialize mode reads its
+  dictionary, default graph and named graphs side by side, and a large
+  snapshot its files, with one to three threads more. None is added while
+  four threads of the process are loading, or as many as there are cores.
+  The kit's database opens in 3.0 s instead of 4.6 s (Materialize, files in
+  the page cache), of which 0.8 s need a second core that is free, and in
+  3.3 instead of 4.5 s on RocksDB, which starts no thread. The peak memory
+  of an open grows by a few per cent at most.
+- **Loading and updating.** Building from plain N-Triples takes 40 to 60 %
+  of the time (the kit's file: 64 → 26 s with `--disk`, 127 → 73 s as a
+  snapshot). `gadd` takes a quarter to a third of the time on an on-disk
+  database and `gsub` a twelfth to a half. A request that writes one triple
+  still costs its `fsync`.
+- **Errors.** A write that meets a damaged B+ tree leaf fails with "corrupt
+  B+ tree page: ..." and leaves the file as it was; it used to panic. A
+  query that no longer reads a damaged page no longer fails for it. Under
+  `ORDER BY … LIMIT` a solution that cannot be among the best is dropped
+  early, so an error that only it would have raised (the duplicate budget of
+  a property path, a failing `SERVICE` inside an `EXISTS`) is no longer
+  reported. A sort of 2^32 rows or more is refused.
+- **Cancelling.** Sorts, scans over candidate sets and joins of operands
+  that share no variable now watch the cancel flag; they ran to their end
+  before, whatever `query_timeout` or `/cancel` said.
+
+#### What changed, by topic
+
+- **Counts and groups come from indexes.** A query whose only results are
+  `COUNT(*)`, `COUNT(?v)` or `COUNT(DISTINCT ?v)` over one triple pattern is
+  answered from the statistics. Over a *star* — patterns around one subject
+  variable, up to 64, also two that share their object, and `OPTIONAL`s of
+  one pattern — it multiplies the number of triples each subject has instead
+  of building the solutions (`src/query/star_count.rs`); predicates that
+  have the subject and the object in common are walked side by side in the
+  order of their objects, or their two lists are merged where the store
+  holds both. `OPTIONAL`s that cannot change a count are skipped. `GROUP BY`
+  one variable of one pattern reads the groups from an index and works on
+  their *sizes*: a million groups have few different counts, so `HAVING`,
+  projections and `ORDER BY` keys are computed once per size, only the
+  groups shown are looked at, and an average, a maximum or a histogram over
+  the counts needs the sizes alone (`src/query/index_agg.rs`). Not covered,
+  evaluated as before: a `FILTER` in the star, other aggregates than counts
+  over a pattern, groups over several patterns.
+- **A FILTER decides where the plan starts.** The values an equality, an
+  `IN` or a range lets through are found before the plan runs: by the
+  constant's id, or by testing each distinct object of the predicate once.
+  The plan itself stays as it was chosen; its first scan is cut to the rows
+  with such a value (`src/query/value_sets.rs`). What this may cost is
+  bounded by what it can save, by a small fixed budget for readers that stop
+  early. A bushy plan first asks its small left operands for one solution,
+  so that an empty join is seen before anything is prepared for it.
+- **FILTERs are compiled.** Comparisons with constants, `CONTAINS`,
+  `STRSTARTS`, `STRENDS`, `REGEX` (also over `STR`, `LCASE`, `UCASE`), `IN`,
+  `NOT IN`, `!(… IN …)`, and `||` of these are decided on the string the
+  dictionary holds, without building a term. Long `IN` lists are sorted and
+  looked up once they have been evaluated often enough to pay for it. A text
+  test of a whole predicate reads the distinct texts in the order of the
+  dictionary: in Stream mode one pass over its pages where every row had
+  needed one of its own.
+- **`ORDER BY … LIMIT k` stops looking at rows that cannot win.** With a
+  full heap, a row whose first key is worse than the worst one kept is
+  dropped before the rest of its pattern is evaluated
+  (`src/query/key_bound.rs`). Where the first key is the object of a pattern
+  `?x <p> ?v` and the plan starts at `?x`, the store keeps the distinct
+  values of `<p>` in order and the pattern is evaluated for the best ones
+  first, a batch at a time, until `k` solutions are there
+  (`src/query/best_first.rs`); a page further down (`FILTER(?v < c)`) costs
+  the same as the first. It is tried for a small `k` only, at most about one
+  row for 500 triples of `<p>` in memory, 650 on RocksDB and 1,200 in Stream
+  mode, and over up to 2.6 million distinct values; not for `CONSTRUCT`, and
+  not with `DISTINCT`, `GROUP BY`, `OPTIONAL`, `UNION`, `MINUS`,
+  sub-`SELECT`s or `GRAPH ?g` below the `ORDER BY`. It is also tried where a
+  condition on another variable has left few rows of the first pattern, if it
+  spares looking these up in the next one. An attempt that finds too little
+  may cost an eighth of the query, then the query runs in full.
+- **Full sorts** compute a later key only for rows that tie on the earlier
+  ones, keep the keys' texts in one buffer, and read an out-of-core
+  dictionary in id order (`src/query/key_order.rs`). `ORDER BY` keys of a
+  sub-`SELECT` that nothing outside can see are not computed.
+- **Join steps read a predicate once instead of looking up every row**, in
+  the materializing executor, where the look-ups would cost more
+  (`src/query/list_step.rs`): from the list where the store has it or where
+  reading it is cheaper, or along the objects where the object is bound. In
+  memory this applies from 8 rows on and up to 512 pairs a row. The
+  streaming executor (`LIMIT`) keeps its look-ups.
+- **`ASK`, `EXISTS` and `LIMIT` on Stream and RocksDB** go from subject to
+  subject before they read and sort a whole predicate, for as long as that
+  is cheaper; what such walks cost over a series of queries is added up, so
+  that they never cost more than about twice the list. The candidate set a
+  query lists from an on-disk database is kept for the next one, in both
+  modes.
+- **What the stores on disk keep goes by use** (`src/store/list_cache.rs`).
+  RocksDB keeps long lists as Stream does. While there is room every list
+  stays; after that one is let in only in the place of lists nobody asked
+  for since it was last asked for, so queries that take turns do not push
+  each other out. Look-ups pay for the list that would have spared them: in
+  full on RocksDB, for up to three fifths of its price in Stream mode, where
+  a query reads the list at once only if it would spend the other two fifths
+  itself. A list that was dropped before it had paid costs three times as
+  much the next time, then nine times.
+- **In Stream mode queries make their long lists in pieces**
+  (`src/store/list_making.rs`). Once the queries that do without a list have
+  spent its whole price on that, it is begun. From then on every query that
+  looks something up for want of a list, this one or another, does a piece of
+  it in return, for a quarter to two fifths of the time its own look-ups
+  take; it is done after they have spent about two and a half times the
+  price more. One list per database is in the making at a time, never in the
+  place of lists in use, and none of more than about 4 million pairs: those
+  stay at three fifths. No thread is started, and an idle database does
+  nothing. A query that needs the list itself finishes it; a cancelled one
+  does no piece, and a long piece looks at the cancel flag every 4 ms or so.
+  An unreadable page ends the making, is logged once and does not touch the
+  answer of the query that met it. Reading a long list, in one go or in
+  pieces, takes a third to a half less time than before.
+- **RocksDB files are opened without the "random reads" advice**, so that
+  the kernel reads ahead. With a cold page cache the first join-heavy
+  queries take a third to two fifths of the time (q07 2.3 to 2.5 → 0.9 s).
+- **B+ tree writes edit the entry in its page** instead of taking the leaf
+  apart; files and logs are the same to the byte. A bulk load into an empty
+  store sorts once instead of three times. A dictionary read from disk takes
+  one string per term.
+- **The JSON writer** builds rows in one buffer passed on every 8 KiB, not
+  several strings per cell. XML, CSV and TSV are as before.
+
+#### Order of solutions
+
+Every solution order, with and without `ORDER BY`, is the one of before, but
+for one fix: rows whose `ORDER BY` key is `NaN` tie whether it is an
+`xsd:double` or an `xsd:float`. A full sort (no `LIMIT`) grouped them by
+datatype; it leaves them in solution order now, as a `LIMIT` always did. One
+order that depended on timing no longer does: a query that met the substring
+index half built was planned without candidates.
+
+#### API and compatibility
+
+- **`TripleSource`** has new provided methods; an implementation outside the
+  crate compiles unchanged and is read as before. One that wraps another
+  store should forward them, or it loses the gains: `count_s_by_po_within`,
+  `count_o_by_sp_within`, `objs_by_p_within`, `with_so_by_p`,
+  `with_so_by_p_for_lookups`, `with_pairs_at_hand`, `object_counts`,
+  `group_counts`, `value_order`, `subject_runs`, `by_object`,
+  `listed_entities`, `for_each_so_by_p_early`, `for_each_triple_early`; and
+  the hints `scan_per_lookup`, `lookup_cost`, `exists_cost`,
+  `pair_list_cost`, `note_lookups` (which gets a callback that says whether
+  the query was cancelled, as a store may work on a list before it returns),
+  `distinct_stat_probes`. New types:
+  `ObjectCounts`, `ObjectRun`, `DistinctStat`, `PairListVisitor`,
+  `SubjectRuns`, `ByObject`, `EarlyReader`, `GroupCounts`, `GroupSide`,
+  `SizeClass`, `KeptOrder`, `ValueOrder`.
+- **The statistics of `TripleSource` are exact by contract**
+  (`triple_count`, `pred_card`, `distinct_*`, `num_predicates`,
+  `pred_distinct_*`): they are answers now, not estimates. An implementation
+  that estimates them would give wrong counts.
+- New: `DiskTermSource::visit_sorted` (provided),
+  `DiskStore::try_count_s_by_po_within`, `try_count_o_by_sp_within` and
+  `try_object_counts`.
+- **`EvalStats` has 31 new public fields** (work counters, among them
+  `index_counts`, `star_counts`, `scanned`, `value_sets`, `step_lists`,
+  `best_first_runs`, `list_rent`). A program that builds the struct field by
+  field without `..Default::default()` has to name them. The counters are
+  not a stable interface.
+- An equality finds its constant by the dictionary key of the term. A
+  literal that an embedding program interned through
+  `Dictionary::intern_literal` in a spelling other than `Term::dict_key`'s
+  is not matched by it. The loaders, SPARQL Update and the API that takes
+  terms write that key.
+- `Database::string_index()` builds the substring index on first use, as
+  before: call it once after opening to have it ahead of the queries.
+- The rules for counts, groups and best values are off with
+  `TopKOptions::early_termination` off (`[query] early_termination`).
+- `ShardedStore` and a cluster's checked view answer `count_so_by_p` as
+  `pred_card`, from the shards' counts, instead of gathering the list.
+
+#### Accepted trade-offs
+
+What is slower than at the start of the round, or can be. Times are from
+single packages' measurements on a machine that was doing other work.
+
+- **The run that makes something for the ones after it.** A value order over
+  0.8 million different texts: 81 → 364 ms for that one query in memory, 0.4
+  → 1.0 s on Stream. On RocksDB the first three rounds of the kit buy its
+  lists, the second taking 1.5 times as long; q07 takes about twice as long
+  the second time and a twenty-fifth from the third on.
+- **Lists made in pieces on Stream** are a gain of long sessions. With the
+  kit's queries taking turns, the lists are begun in the fourth round and
+  done in rounds 5 to 26; rounds 4 to 10 take 1.05 to 1.10 times as long, all
+  rounds together are about level after 15, and after the 26th a round takes
+  0.61 to 0.62 times as long (142 to 153 → 87 to 95 ms; q07 43 to 47 → 8 ms).
+  A session that asks each query six times in a row and then the next gains
+  nothing (1.07 times). A query of nothing but look-ups takes 1.1 to 1.3
+  times as long while a list is made, 1.5 at worst. A dear query, though
+  not as dear as its list, may have several slow runs in a row where it had
+  one: 1.26 times over fourteen runs of one such. q04 settles at 1.09 to
+  1.15 times its time (2.3 → 2.5 ms), four others below 4 ms at 1.02 to 1.11:
+  they use a list where look-ups were as fast. q18 is not helped.
+- **Writes between queries.** Where a list serves two or three queries
+  before a write drops it, RocksDB gains no time and executes up to a fifth
+  more instructions. A new best value before every query makes orders in
+  vain, ever more rarely: up to 1.3 times over the first 60 queries, no
+  difference over 500 queries. On Stream and RocksDB a write to one
+  predicate drops what is kept for all of them.
+- **Four or more different substring constants** in one process cost three
+  passes and the build, 0.1 to 0.9 s more CPU than the build alone, once.
+  Clients whose first such queries come together read the dictionary each:
+  the slowest of eight had its answer 3.5 to 8 times sooner, the seven
+  others, which used to go on without a list, 1.3 to 2 times later.
+  Constants made of digits over numbers with an exponent, or floats of more
+  than six digits, take about ten times as long a pass. A predicate of at
+  most 4,096 triples is tested, not looked up in the index: up to 1.6 ms
+  where the index, once built, took 0.02 to 1.1 ms.
+- **A `LIMIT` of some per cent of a predicate on Stream**, asked again and
+  again: walks first, then the list: ten runs 254 → 296 ms together. The
+  bound for any such series is twice the first run.
+- **An attempt from the best values that fails**: 1.00 to 1.08 times the
+  query on synthetic data, up to 1.14 times on the kit's data (Materialize,
+  a query of 30 ms).
+- **`ORDER BY` a long text, `LIMIT`, before a cheap step that loses most
+  rows**: 1.2 to 1.3 times on the snapshot and Stream, since the key is read
+  for all rows.
+- **Small queries**, all below about 2 ms: `LIMIT n` whose first rows are
+  answers, with a FILTER (0.04 → 0.085 ms); `ORDER BY` with a small `LIMIT`
+  and few solutions (0.58 → 0.71 ms); Stream, `IN` over some 200 texts not
+  all of which exist (1.2 → 1.6 ms); RocksDB, a predicate with many deleted
+  versions not compacted yet (0.15 → 0.26 ms) and star counts of a few
+  microseconds (0.022 → 0.027 ms); on a small RocksDB database, a range or
+  an equality joined with a condition on another variable, nine of 84 shapes
+  1.15 to 2.2 times (0.50 → 1.07 ms the most). `GROUP BY` inside `GRAPH ?g`
+  over 20,000 graphs of six triples: 6 % more instructions.
+- **Memory**: the table above. The kit's server ended at 1,215 → 1,253 MiB
+  on RocksDB when that layout began to keep lists, and at 134 → 194 MiB in
+  Stream mode when that one began to make them in pieces. A process that
+  opens and closes a large snapshot again and again with three or four
+  threads can keep more freed memory than before.
+- **Not helped**: groups over several patterns, and aggregates other than
+  counts over a pattern; `GROUP BY ?x LIMIT k` without an order over a
+  predicate of many groups; look-ups of the streaming executor; stores over
+  shards, but for equalities, join steps and counts of one pattern. What is
+  open, with reasons: `docs/REFACTOR_BACKLOG.md` part L.
+
+#### Tests
+
+New files: `tests/dt_index_aggregates.rs`, `tests/dt_step_lists.rs`,
+`tests/dt_value_sets.rs`, `tests/dt_value_sets_work.rs`,
+`tests/dt_text_checks.rs`, `tests/dt_topk_bound_layouts.rs`,
+`tests/dt_best_first.rs`, `tests/dt_best_first_layouts.rs`,
+`tests/dt_substring_lists.rs`, `tests/dt_substring_lists_work.rs`,
+`tests/kept_lists.rs`, `tests/update_order_layouts.rs`,
+`tests/alloc_disk_open.rs`, `tests/string_index_build_work.rs`; in the crate
+`src/db/disk_open_tests.rs`, `src/db/snapshot_open_tests.rs`,
+`src/kvstore/bptree/write_tests.rs` and `src/parser/stream_tests/plain.rs`.
+Most compare random queries on random data with the evaluation without the
+rule, row by row and in order, on every layout, inside and after
+transactions and in named graphs; the `_work` files count what is read, so
+that a rule that stops paying fails a test instead of getting slower. When
+the cost rules were settled last, some 600,000 random queries were compared
+with the code at the start of the round or before that step, and 270,000
+answers of readers beside a writer with the state each reader saw: no
+difference in the rows or their order. Two tests that compared wall times
+compare CPU time now (`tests/common/cpu_time.rs`), and CI builds and runs
+the RocksDB integration tests 60 at a time, because all their executables
+together filled its disk.
 
 ### Allocator stall fix (K.9, after the serde_json update)
 

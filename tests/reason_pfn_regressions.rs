@@ -12,12 +12,16 @@
 //!   (ext#2), instantiation is charged and one query's calls share a budget
 //!   (ext#1), and compiling builds what `data.json` records (ext#8).
 
+#[path = "common/cpu_time.rs"]
+mod cpu_time;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use cpu_time::thread_cpu_time;
 use gstore::reason::store::RuleStore;
 use gstore::{Database, QueryResult};
 
@@ -194,35 +198,6 @@ fn chain(n: usize) -> String {
     (0..n)
         .map(|i| format!("<http://ex/n{i}> <http://ex/p> <http://ex/n{}> .\n", i + 1))
         .collect()
-}
-
-/// The CPU time the calling thread has used (Linux
-/// `CLOCK_THREAD_CPUTIME_ID`): unlike the wall clock, it does not grow while
-/// the thread waits for a CPU, so a ratio of two measurements does not
-/// depend on what else the machine runs (parallel tests, other builds).
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn thread_cpu_time() -> Duration {
-    #[repr(C)]
-    struct Timespec {
-        sec: i64,
-        nsec: i64,
-    }
-    extern "C" {
-        fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
-    }
-    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-    let mut t = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: a plain syscall wrapper writing a properly sized struct
-    // (64-bit Linux `timespec`).
-    assert_eq!(unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
-    Duration::new(t.sec as u64, t.nsec as u32)
-}
-
-/// Elsewhere: the wall clock since the first call.
-#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-fn thread_cpu_time() -> Duration {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed()
 }
 
 /// The least thread CPU time of `tries` runs of a two-hop rule over a chain
