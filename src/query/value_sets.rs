@@ -176,9 +176,9 @@ const PASSED: u64 = 2;
 const MOST_NEIGHBOURS: u64 = 1 << 24;
 /// The cost of testing one of many values in the order of the dictionary.
 const VISIT: u64 = 16;
-/// The most constants of a conjunct that is compiled before the values it is to
+/// The most members of an `IN` list that is compiled before the values it is to
 /// test are listed.
-const SHORT_LIST: u64 = 16;
+const SHORT_LIST: usize = 16;
 /// How many objects are looked at to see whether the rows of the first scan
 /// lead to most of them, and how many objects or subjects of each at most.
 const REACH_SAMPLE: usize = 32;
@@ -1070,8 +1070,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let mut compiled = Vec::new();
         let mut untested = Vec::new();
         for &test in tests {
-            let short = constants(test) <= SHORT_LIST || always;
-            let compile = short.then(|| ev.term_tests(test, self.layout));
+            let long = matches!(test, Expr::In { list, .. } if list.len() > SHORT_LIST);
+            let compile = (always || !long).then(|| ev.term_tests(test, self.layout));
             match compile.flatten() {
                 Some(test) => compiled.push(test),
                 None => untested.push(test),

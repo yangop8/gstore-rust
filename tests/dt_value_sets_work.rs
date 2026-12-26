@@ -837,6 +837,8 @@ fn a_text_test_of_all_rows_goes_through_the_objects() {
     let title = |test: &str| format!("{{ ?f :title ?t FILTER({test}) }}");
     let some = title("CONTAINS(?t, \"77\")");
     let late = "{ ?f :year ?y . ?f :title ?t FILTER(?y > 1 && CONTAINS(?t, \"77\")) }";
+    let twenty: Vec<String> = (0..20).map(|i| format!("\"T{i}\"")).collect();
+    let or_listed = format!("CONTAINS(?t, \"77\") || ?t IN ({})", twenty.join(", "));
     for (q, rows) in [
         // Selected, counted and sorted; few pass, none or all.
         (format!("SELECT * WHERE {some}"), 560),
@@ -862,6 +864,8 @@ fn a_text_test_of_all_rows_goes_through_the_objects() {
             ),
             18,
         ),
+        // A text test beside a list in one conjunct, however long.
+        (format!("SELECT * WHERE {}", title(&or_listed)), 580),
         // Bound by a look-up for each film, none of them dropped before.
         (format!("SELECT * WHERE {late}"), 560),
     ] {
@@ -870,7 +874,7 @@ fn a_text_test_of_all_rows_goes_through_the_objects() {
             assert_eq!((off.visited, on.visited), (0, all), "{q}: {on:?}");
             // (And the hundred years, tested once.)
             assert!(on.checks <= all + 100, "{q}: {on:?}");
-            assert!(off.checks + 10 >= all, "{q}: {off:?}");
+            assert!(off.checks + 20 >= all, "{q}: {off:?}");
         });
     }
 }
