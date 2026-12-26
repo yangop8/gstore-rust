@@ -304,6 +304,13 @@ use filter_push::{BgpFilter, Schedule};
 #[path = "term_test.rs"]
 mod term_test;
 
+// The same tests on the terms of an out-of-core dictionary, a batch at a time.
+// A child module for the same reason.
+#[path = "term_batch.rs"]
+mod term_batch;
+#[doc(hidden)]
+pub use term_batch::{term_batches_on_this_thread, TermBatches, TermBatchesGuard};
+
 // Value sets: the values a pushed FILTER admits for a variable, found before
 // the BGP runs, cut the candidate sets its plan starts from. A child module so
 // it can drive the private BGP machinery.

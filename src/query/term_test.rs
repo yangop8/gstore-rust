@@ -31,6 +31,13 @@
 //! (or `xsd:string`, the same); a pattern or flags that are invalid, and a
 //! needle with a language tag, are left to the evaluator. A constant is any
 //! expression without variables that is no error.
+//!
+//! # Texts that are not read
+//!
+//! An out-of-core dictionary may know of a text it has read before that it does
+//! not hold what a test looks for ([`TextSieve`]). So a test of one variable says
+//! what a text must hold for it to be true ([`TermTests::sieve`]): the needle, or
+//! what is to be read off a pattern ([`pattern_sieve`]).
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Deref;
@@ -39,6 +46,7 @@ use std::rc::Rc;
 use memchr::memmem::Finder;
 
 use super::*;
+use crate::dict::TextSieve;
 use crate::model::term::KeyParts;
 use crate::query::value::{datetime_instant, LiteralKind};
 use crate::query::xpath_regex::Compiled;
@@ -48,6 +56,8 @@ use crate::query::xpath_regex::Compiled;
 pub(super) struct TermTests {
     /// By the slot of the variable.
     tests: Vec<(usize, TermTest)>,
+    /// See [`TermTests::sieve`].
+    sieve: Option<TextSieve>,
     /// How often they were asked; added to [`EvalStats::term_checks`] at the
     /// end.
     asked: Cell<u64>,
@@ -62,6 +72,32 @@ impl TermTests {
         self.asked.set(self.asked.get() + 1);
         let mut tests = self.tests.iter();
         tests.any(|(v, test)| key(*v).is_some_and(|key| test.holds(&Read::of(&key))))
+    }
+
+    /// The slot of the variable, if they are of one.
+    pub(super) fn slot(&self) -> Option<usize> {
+        match self.tests.as_slice() {
+            [(v, _)] => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// What the text of a term must hold for them to hold, if they are of one
+    /// variable and that is known. (The text is the term's lexical form.)
+    pub(super) fn sieve(&self) -> Option<&TextSieve> {
+        self.sieve.as_ref()
+    }
+
+    /// [`hold`](Self::hold) for the term with this dictionary key, of tests of
+    /// one variable.
+    #[inline]
+    pub(super) fn hold_for(&self, key: &str) -> bool {
+        self.hold(|_| Some(key))
+    }
+
+    /// They were asked of `n` terms more, and the [sieve](Self::sieve) said no.
+    pub(super) fn note_spared(&self, n: u64) {
+        self.asked.set(self.asked.get() + n);
     }
 
     /// Whether a text function is among them.
@@ -145,6 +181,23 @@ impl TermTest {
         }
     }
 
+    /// What the text of a term must hold for the test to hold, if that is known.
+    fn sieve(&self) -> Option<TextSieve> {
+        match self {
+            TermTest::Text(test) => test.sieve.clone(),
+            TermTest::Any(tests) => {
+                let mut sieves = tests.iter().map(TermTest::sieve);
+                let first = sieves.next()??;
+                sieves.try_fold(first, |all, sieve| all.or(sieve?))
+            }
+            TermTest::All(tests) => {
+                let sieves = tests.iter().filter_map(TermTest::sieve);
+                sieves.reduce(|all, sieve| all.and(&sieve))
+            }
+            TermTest::Compare { .. } | TermTest::Members(_) => None,
+        }
+    }
+
     fn reads_text(&self) -> bool {
         match self {
             TermTest::Text(_) => true,
@@ -174,6 +227,8 @@ struct TextTest {
     lexical: bool,
     fold: Option<Case>,
     look: Look,
+    /// What a text must hold for the test to hold.
+    sieve: Option<TextSieve>,
     /// ASCII text in the case of `fold`.
     folded: RefCell<String>,
 }
@@ -376,8 +431,14 @@ impl<S: TripleSource> Evaluator<'_, S> {
     /// The tests that `e`, a pushed FILTER conjunct over solutions of
     /// `layout`, is; `None` when a part of it is none of this module's.
     pub(super) fn term_tests(&self, e: &Expr, layout: &VarLayout) -> Option<TermTests> {
+        let tests = self.tests_of(e, layout)?;
+        let sieve = match tests.as_slice() {
+            [(_, test)] => test.sieve(),
+            _ => None,
+        };
         Some(TermTests {
-            tests: self.tests_of(e, layout)?,
+            tests,
+            sieve,
             asked: Cell::new(0),
             stats: Rc::clone(&self.stats),
         })
@@ -416,7 +477,10 @@ impl<S: TripleSource> Evaluator<'_, S> {
                 };
                 Some((var, test))
             }
-            Expr::Builtin(name, args) => self.text_test(name, args, layout),
+            Expr::Builtin(name, args) => {
+                let (var, test) = self.text_test(name, args, layout)?;
+                Some((var, TermTest::Text(test)))
+            }
             Expr::In {
                 expr,
                 list,
@@ -446,7 +510,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
         name: &str,
         args: &[Expr],
         layout: &VarLayout,
-    ) -> Option<(usize, TermTest)> {
+    ) -> Option<(usize, TextTest)> {
         let (x, args) = args.split_first()?;
         let (x, fold) = match x {
             Expr::Builtin(f, x) if f == "LCASE" => (single(x)?, Some(Case::Lower)),
@@ -459,25 +523,40 @@ impl<S: TripleSource> Evaluator<'_, S> {
         };
         let var = term_slot(x, layout)?;
         let text = |e: &Expr| simple_literal(self.constant(e, layout)?);
-        let look = match (name, args) {
+        let part = |part: &str, start, end| TextSieve::part(part, start, end, fold.is_some());
+        let matches = |pattern: String, flags: String| {
+            let sieve = pattern_sieve(&pattern, &flags, fold.is_some());
+            Some((Look::Matches(self.ctx.regex(&pattern, &flags)?), sieve))
+        };
+        let (look, sieve) = match (name, args) {
             ("CONTAINS", [needle]) => {
-                Look::Contains(Box::new(Finder::new(text(needle)?.as_bytes()).into_owned()))
+                let needle = text(needle)?;
+                let finder = Finder::new(needle.as_bytes()).into_owned();
+                (
+                    Look::Contains(Box::new(finder)),
+                    part(&needle, false, false),
+                )
             }
-            ("STRSTARTS", [needle]) => Look::Starts(text(needle)?),
-            ("STRENDS", [needle]) => Look::Ends(text(needle)?),
-            ("REGEX", [pattern]) => Look::Matches(self.ctx.regex(&text(pattern)?, "")?),
-            ("REGEX", [pattern, flags]) => {
-                Look::Matches(self.ctx.regex(&text(pattern)?, &text(flags)?)?)
+            ("STRSTARTS", [needle]) => {
+                let sieve = part(&text(needle)?, true, false);
+                (Look::Starts(text(needle)?), sieve)
             }
+            ("STRENDS", [needle]) => {
+                let sieve = part(&text(needle)?, false, true);
+                (Look::Ends(text(needle)?), sieve)
+            }
+            ("REGEX", [pattern]) => matches(text(pattern)?, String::new())?,
+            ("REGEX", [pattern, flags]) => matches(text(pattern)?, text(flags)?)?,
             _ => return None,
         };
         let test = TextTest {
             lexical,
             fold,
             look,
+            sieve,
             folded: RefCell::default(),
         };
-        Some((var, TermTest::Text(test)))
+        Some((var, test))
     }
 
     /// The value `e`, part of a pushed conjunct, has whatever the solution: a
@@ -497,6 +576,55 @@ impl<S: TripleSource> Evaluator<'_, S> {
     }
 }
 
+/// What a text must hold to match `pattern` with these `flags` — in whatever
+/// case if `folded` or the flags say so: the characters that the pattern asks for
+/// one after the other. `None` when it asks for none, or is more than plain
+/// characters, `.`, a `*`, `+` or `?` behind one of these, and a `^` at the start
+/// and a `$` at the end.
+fn pattern_sieve(pattern: &str, flags: &str, folded: bool) -> Option<TextSieve> {
+    if !flags.chars().all(|flag| matches!(flag, 'i' | 'm' | 's')) {
+        return None;
+    }
+    let folded = folded || flags.contains('i');
+    // (With `m` they are the start and the end of a line.)
+    let whole = !flags.contains('m');
+    let (rest, start) = match pattern.strip_prefix('^') {
+        Some(rest) => (rest, whole),
+        None => (pattern, false),
+    };
+    let (rest, end) = match rest.strip_suffix('$') {
+        Some(rest) => (rest, whole),
+        None => (rest, false),
+    };
+    if rest.contains(['^', '$', '(', ')', '[', ']', '{', '}', '|', '\\']) {
+        return None;
+    }
+    let repeats = |c: char| matches!(c, '*' | '+' | '?');
+    let mut sieves = Vec::new();
+    // The characters asked for since the last that may be any or any number.
+    let (mut run, mut from_start) = (String::new(), start);
+    let mut chars = rest.chars().peekable();
+    if chars.peek().is_some_and(|&c| repeats(c)) {
+        return None;
+    }
+    while let Some(c) = chars.next() {
+        let mut repeated = String::new();
+        while let Some(more) = chars.next_if(|&c| repeats(c)) {
+            repeated.push(more);
+        }
+        if c != '.' && (repeated.is_empty() || repeated == "+") {
+            run.push(c);
+        }
+        if c == '.' || !repeated.is_empty() {
+            sieves.extend(TextSieve::part(&run, from_start, false, folded));
+            run.clear();
+            from_start = false;
+        }
+    }
+    sieves.extend(TextSieve::part(&run, from_start, end, folded));
+    sieves.into_iter().reduce(|all, sieve| all.and(&sieve))
+}
+
 /// The one argument of a call.
 fn single(args: &[Expr]) -> Option<&Expr> {
     match args {
@@ -512,4 +640,102 @@ pub(super) fn term_slot(e: &Expr, layout: &VarLayout) -> Option<usize> {
         _ => None,
     }
     .filter(|&v| !layout.is_pred[v])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict::text_marks::Mark;
+    use crate::query::xpath_regex::compile;
+
+    fn mark(text: &str) -> Mark {
+        Mark::of_key(&format!("\"{text}\""))
+    }
+
+    /// What is read off a pattern never keeps out a text that matches it.
+    #[test]
+    fn a_text_that_matches_a_pattern_is_never_sieved_out() {
+        let mut state = 11u64;
+        let mut below = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let letters = [
+            "a", "b", "R", "s", "\u{e9}", "\u{17f}", " ", "1", "ab", "Ra",
+        ];
+        let mut pieces = |longest: usize, other: &[&str]| -> String {
+            let n = below(longest + 1);
+            let of = letters.len() + other.len();
+            let pick = |i: usize| letters.get(i).unwrap_or_else(|| &other[i - letters.len()]);
+            (0..n).map(|_| *pick(below(of))).collect()
+        };
+        let special = [
+            ".", ".*", ".+", "*", "+", "?", "+?", "*?", "^", "$", "a|b", "[ab]",
+        ];
+        let (mut matched, mut kept_out, mut unknown) = (0, 0, 0);
+        for round in 0..60_000 {
+            let mut pattern = pieces(4, &special);
+            if round % 3 == 0 {
+                pattern.insert(0, '^');
+            }
+            if round % 5 == 0 {
+                pattern.push('$');
+            }
+            let flags = ["", "i", "m", "s", "im", "x", "q"][round % 7];
+            let Some(compiled) = compile(&pattern, flags) else {
+                continue;
+            };
+            let Some(sieve) = pattern_sieve(&pattern, flags, false) else {
+                unknown += 1;
+                continue;
+            };
+            for _ in 0..8 {
+                let text = pieces(6, &[]);
+                let matches = compiled.re.is_match(&text);
+                let admits = sieve.admits(mark(&text));
+                assert!(admits || !matches, "{pattern:?} ({flags}): {text:?}");
+                matched += usize::from(matches);
+                kept_out += usize::from(!admits);
+            }
+        }
+        assert!(
+            matched > 1000 && kept_out > 10_000 && unknown > 1000,
+            "{matched}, {kept_out}, {unknown}"
+        );
+    }
+
+    /// And it says what it can.
+    #[test]
+    fn what_a_pattern_asks_for() {
+        let admits = |pattern: &str, flags: &str, text: &str| {
+            pattern_sieve(pattern, flags, false).map(|sieve| sieve.admits(mark(text)))
+        };
+        for (pattern, flags, text, answer) in [
+            ("river", "", "the river", Some(true)),
+            ("river", "", "stone", Some(false)),
+            ("^river", "", "the river", Some(false)),
+            ("^river", "m", "the river", Some(true)),
+            ("river$", "", "rivers", Some(false)),
+            ("the.*ver", "", "the river", Some(true)),
+            ("the.*ver", "", "the stone", Some(false)),
+            ("colou?r", "", "color", Some(true)),
+            ("colou?r", "", "coat", Some(false)),
+            ("^$", "", "b", Some(false)),
+            ("^$", "", "", Some(true)),
+            ("river|stone", "", "night", None),
+            ("riv\\w+", "", "night", None),
+            ("river", "x", "night", None),
+            ("river", "q", "night", None),
+            ("^.*$", "", "night", None),
+            ("r", "", "night", None),
+        ] {
+            assert_eq!(
+                admits(pattern, flags, text),
+                answer,
+                "{pattern} ({flags}): {text}"
+            );
+        }
+    }
 }

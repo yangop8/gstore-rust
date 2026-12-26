@@ -67,6 +67,7 @@
 
 pub mod cache;
 pub mod prefix;
+pub(crate) mod text_marks;
 
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
@@ -82,6 +83,7 @@ use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use cache::CacheStats;
+pub use text_marks::{TextMarks, TextSieve};
 
 use crate::error::{GStoreError, Result};
 use crate::model::id::{
@@ -90,6 +92,7 @@ use crate::model::id::{
 };
 use crate::model::Term;
 use crate::store::read_scope::note_read_error;
+use text_marks::Mark;
 
 /// Exclusive upper bound of the entity id space: entity ids are
 /// `[0, ENTITY_ID_LIMIT)` (gStore: `limitID_entity < LITERAL_FIRST_ID`).
@@ -392,6 +395,44 @@ pub trait DiskTermSource: fmt::Debug + Send + Sync {
             }
         }
         Ok(())
+    }
+
+    /// Hand the strings of `ids` (in any order, all in `space`) to `f`, each
+    /// with the number of its id, in any order, leaving out an id that names no
+    /// term — and, if the backend can tell without the string, one whose text is
+    /// none that `sieve` is for. `f` must not read the dictionary or the store,
+    /// and a caller with many ids passes them in pieces, as for
+    /// [`visit_sorted`](Self::visit_sorted). If they are to be `cached`, a
+    /// string is taken from the backend's cache or left there, like
+    /// [`resolve`](Self::resolve) does, unless `sieve` is for other texts.
+    /// Returns of how many of the ids it was told so without their strings:
+    /// not of those whose strings had to be read to tell (the default: none).
+    fn visit_texts(
+        &self,
+        space: Space,
+        ids: &[u32],
+        sieve: Option<&TextSieve>,
+        cached: bool,
+        f: &mut dyn FnMut(usize, &str),
+    ) -> Result<usize> {
+        let _ = sieve;
+        for (i, &id) in ids.iter().enumerate() {
+            let key = match cached {
+                true => self.resolve(space, id)?,
+                false => self.resolve_uncached(space, id)?,
+            };
+            if let Some(key) = key {
+                f(i, &key);
+            }
+        }
+        Ok(0)
+    }
+
+    /// The marks the backend keeps of the texts it has read, as the ids are
+    /// now: to be taken before a text is read whose mark is noted in them
+    /// (default: none).
+    fn text_marks(&self) -> Option<Arc<TextMarks>> {
+        None
     }
 
     /// Intern `key` in `space`, returning its id (existing or new). A
@@ -1996,6 +2037,77 @@ impl Dictionary {
                 }
             }
         }
+    }
+
+    /// Hand the strings of `ids`, entities and literals in any order, to `f`,
+    /// each with the number of its id ([`DiskTermSource::visit_texts`], whose
+    /// conditions on `f` hold here too): not that of an id whose text is known
+    /// to be none that `sieve` is for. A backend's read error is noted (C2) and
+    /// ends the visit. Returns of how many ids that was known without the string.
+    pub(crate) fn visit_texts(
+        &self,
+        ids: &[EntityLiteralId],
+        sieve: Option<&TextSieve>,
+        cached: bool,
+        f: &mut dyn FnMut(usize, &str),
+    ) -> usize {
+        let Some(b) = &self.backing else {
+            for (i, &id) in ids.iter().enumerate() {
+                if let Some(key) = self.mem_resolve(Space::of_id(id), id) {
+                    f(i, key);
+                }
+            }
+            return 0;
+        };
+        let visit = |space: Space, ids: &[u32], f: &mut dyn FnMut(usize, &str)| {
+            b.visit_texts(space, ids, sieve, cached, f)
+                .unwrap_or_else(|e| {
+                    note_read_error(format_args!("dictionary {}: {e}", space.name()));
+                    0
+                })
+        };
+        let Some(&first) = ids.first() else {
+            return 0;
+        };
+        let space = Space::of_id(first);
+        if ids.iter().all(|&id| Space::of_id(id) == space) {
+            return visit(space, ids, f);
+        }
+        let mut spared = 0;
+        for space in [Space::Entity, Space::Literal] {
+            let of_space = ids.iter().enumerate();
+            let of_space = of_space.filter(|(_, &id)| Space::of_id(id) == space);
+            let (numbers, ids): (Vec<usize>, Vec<u32>) = of_space.map(|(i, &id)| (i, id)).unzip();
+            spared += visit(space, &ids, &mut |i, key| f(numbers[i], key));
+        }
+        spared
+    }
+
+    /// [`term`](Self::term), or `None` as well if its text is known to be none
+    /// that `sieve` is for.
+    pub(crate) fn term_passing(
+        &self,
+        id: EntityLiteralId,
+        sieve: &TextSieve,
+    ) -> Option<TermStr<'_>> {
+        let Some(marks) = self.text_marks() else {
+            return self.term(id);
+        };
+        let space = Space::of_id(id);
+        let mark = marks.get(space, id);
+        if mark.is_some_and(|mark| !sieve.admits(mark)) {
+            return None;
+        }
+        let key = self.term(id);
+        if let (None, Some(key)) = (mark, &key) {
+            marks.set(space, id, Mark::of_key(key));
+        }
+        key
+    }
+
+    /// See [`DiskTermSource::text_marks`]; `None` in memory.
+    pub(crate) fn text_marks(&self) -> Option<Arc<TextMarks>> {
+        self.backing.as_ref()?.text_marks()
     }
 
     /// [`resolve`](Self::resolve) through the backend's

@@ -406,6 +406,13 @@ pub struct EvalStats {
     /// value a variable may have: comparisons, `IN`, `CONTAINS`, `STRSTARTS`,
     /// `STRENDS` and `REGEX`. The others were evaluated as expressions.
     pub term_checks: u64,
+    /// Those of them that were decided for a batch of terms at once, whose
+    /// strings an out-of-core dictionary handed out together.
+    pub batched_checks: u64,
+    /// Those of them in batches that such a dictionary decided without looking
+    /// the string up or reading it: by what it remembered of the text from
+    /// before.
+    pub texts_spared: u64,
     /// The objects of predicates that were tested by a FILTER's text functions
     /// in the order of the dictionary, before the BGP ran and in place of its
     /// rows.

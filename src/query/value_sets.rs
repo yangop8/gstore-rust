@@ -61,7 +61,9 @@
 //! of them. Where the plan is about to test at least as many rows as a
 //! predicate has objects, the objects are tested first, in the order the
 //! dictionary holds their strings, and a row is then only looked up in the set
-//! ([`Reduction::objects_passing`]). That replaces the tests of the rows, so it
+//! ([`Reduction::objects_passing`]). Objects of whose texts such a dictionary
+//! remembers that they do not pass are left out at once
+//! ([`Evaluator::not_spared`]). That replaces the tests of the rows, so it
 //! is not counted against what the scans cost; but to list the objects a store
 //! may have to read all triples of the predicate, which must cost no more than
 //! the rows do. It is done last, when all other sets have cut the rows, for a
@@ -384,30 +386,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             self.has_empty_operand(first, plan, starts, left, sched, layout)
         };
         empty || self.has_empty_operand(second, plan, starts, left, sched, layout)
-    }
-
-    /// The members of `ids` on which all of `tests`, conjuncts of the one
-    /// variable of slot `v`, hold.
-    fn values_passing(
-        &self,
-        ids: Vec<u32>,
-        v: usize,
-        tests: &[&Expr],
-        layout: &VarLayout,
-    ) -> std::result::Result<Vec<u32>, Stop> {
-        let test = self.test_of_values(tests, ids.len(), layout);
-        let mut row = Binding::unbound(layout.len());
-        let mut passing = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            if i % SCAN_POLL == SCAN_POLL - 1 && self.cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            row[v] = Some(id);
-            if test(&row) {
-                passing.push(id);
-            }
-        }
-        Ok(passing)
     }
 }
 
@@ -969,7 +947,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         } else {
             let cost = self.test_cost(v, untested);
             self.charge(v, (ids.len() as u64).saturating_mul(cost));
-            self.ev.values_passing(ids, v, untested, self.layout)?
+            self.ev
+                .values_passing(ids, v, untested, self.layout)
+                .ok_or(Stop::Cancelled)?
         };
         if ids.is_empty() {
             return Err(Stop::Empty);
@@ -1092,9 +1072,16 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             return Ok(None);
         }
         self.visited += objects.len() as u64;
+        let sieve = ev.pass_sieve(&compiled, &objects);
+        let objects = match &sieve {
+            Some(sieve) => ev
+                .not_spared(objects, sieve, &compiled)
+                .ok_or(Stop::Cancelled)?,
+            None => objects,
+        };
         let mut passing = Vec::new();
         let mut test = |id, key: &str| {
-            if compiled.iter().all(|test| test.hold(|_| Some(key))) {
+            if compiled.iter().all(|test| test.hold_for(key)) {
                 passing.push(id);
             }
         };
@@ -1106,6 +1093,17 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             for piece in ids.chunks(SCAN_POLL) {
                 if ev.cancelled() {
                     return Err(Stop::Cancelled);
+                }
+                // (A pass past the cache without marks needs no batches.)
+                if ev.batches_terms() && (keep || sieve.is_some()) {
+                    let mut tested = 0;
+                    let test = &mut |i: usize, key: &str| {
+                        tested += 1;
+                        test(piece[i], key);
+                    };
+                    let spared = ev.dict.visit_texts(piece, sieve.as_ref(), keep, test);
+                    ev.note_batch(&compiled[0], piece.len(), tested, spared);
+                    continue;
                 }
                 if !keep {
                     ev.dict.visit_sorted(space, piece, &mut test);
@@ -1119,8 +1117,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 }
             }
         }
+        // (The dictionary has its own order for the strings in its cache.)
+        passing.sort_unstable();
         if !untested.is_empty() {
-            passing = ev.values_passing(passing, v, &untested, self.layout)?;
+            passing = ev
+                .values_passing(passing, v, &untested, self.layout)
+                .ok_or(Stop::Cancelled)?;
         }
         if passing.is_empty() {
             return Err(Stop::Empty);
