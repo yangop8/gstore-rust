@@ -62,6 +62,13 @@
 //! of a row above; the others are looked up, and so are all where `?s` has a
 //! candidate set, which may be shorter than an object's subjects.
 //!
+//! # Triples that are known
+//!
+//! The FILTER of a plan may have been turned into sets of values, and those into
+//! sets of subjects (`value_sets`). The triples read for that are all of their
+//! pattern that a solution can have, a pair list of the ones that pass: the step
+//! takes them from there, and asks the store for nothing.
+//!
 //! The streaming executor (`topk`) goes depth first, one row at a time, and
 //! keeps its look-ups; it gives the same sequence.
 
@@ -229,14 +236,26 @@ impl<'l> ListCursor<'l> {
 impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Extend each of `rows` by the pattern `plan`, in their order, and keep
     /// the new rows on which the conjuncts of `checks` hold; `None` once the
-    /// query is cancelled.
+    /// query is cancelled. `known`: all triples of the pattern that a solution
+    /// can have, if they are ([`EndSets::among`]).
     pub(super) fn extend_rows(
         &self,
         rows: &[Binding],
         plan: &PatPlan,
         cands: &Candidates,
+        known: Option<&[(u32, u32)]>,
         checks: Option<Checks<'_>>,
     ) -> Option<Vec<Binding>> {
+        if let Some(pairs) = known.filter(|_| !plain_plans()) {
+            if rows
+                .first()
+                .and_then(|row| slot_known(&plan.s, row))
+                .is_some()
+            {
+                self.bump(|s| s.step_pairs += 1);
+                return self.extend_from_list(rows, plan, cands, checks, pairs);
+            }
+        }
         if let Some(p) = self.list_to_read(rows, plan) {
             self.bump(|s| s.step_lists += 1);
             let mut done = None;
@@ -253,20 +272,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         let mut next = NewRows::new(self, checks);
         let members = Members::default();
+        let sets = EndSets::of(plan, cands, || &members).among(known);
         for (i, row) in rows.iter().enumerate() {
             // Once per batch of rows, so one huge step (a cross product)
             // stops too (review robust#5).
             if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
                 return None;
             }
-            self.extend(row, plan, cands, &members, &mut next.rows);
+            self.extend_within(row, plan, &sets, &mut next.rows);
             next.check();
         }
         Some(next.finish())
     }
 
     /// [`extend_rows`](Self::extend_rows) by `?s <p> ?o`, whose `?s` every row
-    /// binds, from the pair list of `<p>`.
+    /// binds, from the pair list of `<p>`, or from those of its pairs that a
+    /// solution can have.
     ///
     /// A subject is not tested against its candidate set again: it passed when
     /// it was bound.

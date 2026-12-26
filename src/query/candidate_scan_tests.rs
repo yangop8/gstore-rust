@@ -55,6 +55,7 @@ fn scan<S: TripleSource>(
     let sets = EndSets {
         subjects: s,
         objects: o.map(|set| (set, &members)),
+        pairs: None,
     };
     let flow = ev.scan_candidates(binding, plan, &sets, wanted, &mut |s, p, o| {
         got.push((s, p, o));
@@ -598,6 +599,7 @@ fn a_nested_scan_builds_one_bitmap() {
             tree: None,
         },
         known: Vec::new(),
+        pairs: Default::default(),
         members: Default::default(),
     };
     let start = bitmaps_built();
@@ -611,7 +613,7 @@ fn a_nested_scan_builds_one_bitmap() {
     assert_eq!(bitmaps_built() - start, 2);
     let mut rows = vec![Binding::unbound(4)];
     for (plan, built) in p.plans.iter().zip([3, 4]) {
-        rows = ev.extend_rows(&rows, plan, &p.cands, None).unwrap();
+        rows = ev.extend_rows(&rows, plan, &p.cands, None, None).unwrap();
         assert_eq!(bitmaps_built() - start, built);
     }
     assert!(rows == streamed);

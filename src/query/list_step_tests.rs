@@ -247,7 +247,7 @@ fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel
         o: Slot::Var(1),
     };
     let _mode = step_lists_on_this_thread(mode);
-    let rows = ev.extend_rows(rows, &plan, &Candidates::default(), None);
+    let rows = ev.extend_rows(rows, &plan, &Candidates::default(), None, None);
     assert_eq!(ev.stats().step_lists, priced.lists.get());
     assert_eq!(ev.stats().list_rent, priced.heard.get());
     Went {
@@ -447,7 +447,7 @@ fn a_walk_by_object_follows_the_rows_that_ascend() {
         };
         let ev = Evaluator::new(&dict, &priced).with_cancel(flag);
         let _mode = step_lists_on_this_thread(mode);
-        let rows = ev.extend_rows(&rows(objects.iter().copied()), &plan, cands, None);
+        let rows = ev.extend_rows(&rows(objects.iter().copied()), &plan, cands, None, None);
         let walks = ev.stats().step_walks;
         (rows, walks, priced.lookups.get(), priced.moves.get())
     };

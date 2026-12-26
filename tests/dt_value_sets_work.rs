@@ -12,6 +12,7 @@
 //! `tests/dt_value_sets.rs`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +81,8 @@ struct Asked {
     longest: u64,
     /// How often a predicate's pair list was lent.
     lent: u64,
+    /// How often the objects of a subject were looked up, by predicate.
+    looked_up: BTreeMap<PredId, u64>,
     /// All calls that read a list or a count.
     calls: u64,
     /// Statistics asked for: sizes of the store and of its predicates. (A
@@ -95,6 +98,9 @@ struct Probe<'a> {
     shards: bool,
     /// As the stores that have the pair lists at hand.
     lends: bool,
+    /// As the stores that would have to read them, at any price, and that scan so
+    /// many triples in the time of a look-up.
+    out_of_core: Option<usize>,
     asked: RefCell<Asked>,
     /// Raised at the `trip`-th call (`0`: never).
     flag: Arc<AtomicBool>,
@@ -108,6 +114,7 @@ impl<'a> Probe<'a> {
             inner,
             shards: false,
             lends: false,
+            out_of_core: None,
             asked: RefCell::default(),
             flag: Arc::default(),
             trip: 0,
@@ -153,6 +160,7 @@ impl TripleSource for Probe<'_> {
         TripleSource::po_by_s(self.inner, s)
     }
     fn o_by_sp(&self, s: EntityLiteralId, p: PredId) -> Vec<EntityLiteralId> {
+        *self.asked.borrow_mut().looked_up.entry(p).or_default() += 1;
         self.list(TripleSource::o_by_sp(self.inner, s, p))
     }
     fn p_by_so(&self, s: EntityLiteralId, o: EntityLiteralId) -> Vec<PredId> {
@@ -232,6 +240,14 @@ impl TripleSource for Probe<'_> {
         }
         self.lends && TripleSource::with_pairs_at_hand(self.inner, p, f)
     }
+    fn scan_per_lookup(&self) -> usize {
+        let plain = || TripleSource::scan_per_lookup(self.inner);
+        self.out_of_core.unwrap_or_else(plain)
+    }
+    fn pair_list_cost(&self, p: PredId) -> Option<u64> {
+        let pairs = TripleSource::pred_card(self.inner, p) as u64;
+        self.out_of_core.map(|_| pairs * 1_000_000)
+    }
     fn for_each_s_by_po(
         &self,
         p: PredId,
@@ -261,7 +277,17 @@ struct Went {
     checks: u64,
     passes: u64,
     probes: u64,
+    /// Steps that took their triples from those a set was made of.
+    from_sets: u64,
     asked: Asked,
+}
+
+impl Went {
+    /// How often the objects of a subject under `pred` were looked up.
+    fn looked_up(&self, data: &Data, pred: &str) -> u64 {
+        let pred = data.dict.predicate_id(&iri(pred).dict_key()).unwrap();
+        self.asked.looked_up.get(&pred).copied().unwrap_or(0)
+    }
 }
 
 /// What the store under a query is like ([`Probe`]).
@@ -272,6 +298,9 @@ enum Like {
     Shards,
     /// As a plain one, with its pair lists at hand.
     Lending,
+    /// As a plain one, whose pair lists would have to be read, at any price, and
+    /// that scans so many triples in the time of a look-up.
+    OutOfCore(usize),
 }
 
 impl std::fmt::Debug for Went {
@@ -300,6 +329,10 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, like: Like) -> Wen
     let store = Probe {
         shards: like == Like::Shards,
         lends: like == Like::Lending,
+        out_of_core: match like {
+            Like::OutOfCore(per_lookup) => Some(per_lookup),
+            _ => None,
+        },
         ..Probe::new(&data.store)
     };
     let ev = Evaluator::new(&data.dict, &store).with_topk_options(if streaming {
@@ -323,6 +356,7 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, like: Like) -> Wen
         checks: stats.term_checks,
         passes: stats.value_set_passes,
         probes: stats.operand_probes,
+        from_sets: stats.step_pairs,
         asked,
     }
 }
@@ -451,6 +485,80 @@ fn a_range_is_tested_once_for_each_value() {
     }
 }
 
+/// The triples that a set was made of are all of their pattern that a solution
+/// can have: the plan takes them from there, wherever the pattern stands in it,
+/// and looks no subject up under that predicate.
+#[test]
+fn the_triples_of_a_set_are_not_looked_up_again() {
+    let data = films();
+    for (q, rows, preds) in [
+        // The scan that the plan starts with, and the step after it.
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :director ?d . ?f :title ?t \
+             FILTER(?y >= 1990 && ?y < 1993 && ?d IN (:d12, :d70, :d113, :d1056)) }",
+            30,
+            &["director"][..],
+        ),
+        // Two steps from the start.
+        (
+            "SELECT * WHERE { ?f :year ?y . ?f :director ?d . ?d :name ?n \
+             FILTER(?n = \"N12\" || ?n = \"N13\") }",
+            20,
+            &["director", "name"][..],
+        ),
+    ] {
+        compare(&data, q, |off, on| {
+            assert_eq!(on.rows.len(), rows, "{q}");
+            let looked_up = |went: &Went| -> Vec<u64> {
+                preds.iter().map(|p| went.looked_up(&data, p)).collect()
+            };
+            assert_eq!(looked_up(on), vec![0; preds.len()], "{q}: {on:?}");
+            assert_eq!(off.from_sets, 0, "{q}");
+            assert!(on.from_sets > 0, "{q}: {on:?}");
+        });
+    }
+}
+
+/// Where the index is out of core, the look-ups that these triples spare are
+/// worth reading some more neighbours than the plan has candidates left; not
+/// where the neighbours are many times as many.
+#[test]
+fn triples_are_read_in_place_of_look_ups_out_of_core() {
+    // Twenty films of each year, those of a few years far apart. Four in five
+    // have a mark, by which the plan starts, as it has the fewest triples; two in
+    // seven of these pass.
+    let data = Data::new((0..20_000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let mark = (f % 5 != 0).then(|| (film.clone(), "mark", int(f % 7)));
+        [
+            (film.clone(), "year", int(1000 + f * 37 % 1000)),
+            (film, "title", lit(&format!("T{f}"))),
+        ]
+        .into_iter()
+        .chain(mark)
+    }));
+    for (year, spared) in [
+        ("?y >= 1100 && ?y < 1120", true),
+        ("?y >= 1100 && ?y < 1101", false),
+    ] {
+        let q = format!(
+            "SELECT * WHERE {{ ?f :mark ?m . ?f :year ?y . ?f :title ?t \
+             FILTER({year} && ?m > 4) }}"
+        );
+        for streaming in [false, true] {
+            let plain = go(&data, &q, ValueSets::Auto, streaming, Like::Plain);
+            let out = go(&data, &q, ValueSets::Auto, streaming, Like::OutOfCore(32));
+            assert_eq!(out.rows, plain.rows, "{q}");
+            // For the set alone the films with such a mark are not read.
+            assert!(plain.asked.longest < 1000, "{q}: {plain:?}");
+            let looked_up = out.looked_up(&data, "mark");
+            assert_eq!(looked_up == 0, spared, "{q}: {out:?}");
+            // (Counted or not, the marks add little to the tests of the years.)
+            assert!(out.work < plain.work + 50_000, "{q}: {out:?} vs {plain:?}");
+        }
+    }
+}
+
 /// Where a good share of the values passes, reading and sorting their subjects
 /// costs more than the rows it spares: they are counted, up to that share, and
 /// the plan is left as it is.
@@ -460,7 +568,8 @@ fn a_range_that_keeps_a_good_share_is_not_read() {
     for (range, share, cut) in [
         ("?y < 1905", 5, true),
         ("?y < 1908", 8, true),
-        ("?y < 1930", 30, false),
+        ("?y < 1930", 30, true),
+        ("?y < 1950", 50, false),
         ("?y != 1930", 99, false),
     ] {
         for q in [
@@ -471,7 +580,9 @@ fn a_range_that_keeps_a_good_share_is_not_read() {
                 assert_eq!(on.rows.len(), FILMS * share / 100, "{q}");
                 assert_eq!(on.value_sets, u64::from(cut), "{q}: {on:?}");
                 if cut {
-                    assert!(on.scanned * 3 < off.scanned, "{q}: {on:?} vs {off:?}");
+                    // (The triples of the set are looked at twice.)
+                    let most = (off.scanned as usize - FILMS) + FILMS * share / 50;
+                    assert!(on.scanned as usize <= most, "{q}: {on:?} vs {off:?}");
                 } else {
                     assert_eq!(on.scanned, off.scanned, "{q}");
                     assert!(on.asked.longest <= 1, "{q}: {on:?}");
@@ -479,6 +590,10 @@ fn a_range_that_keeps_a_good_share_is_not_read() {
                     assert!(on.work <= 40_000, "{q}: {on:?}");
                 }
             });
+            // Where a look-up is worth fewer triples of a scan, reading a
+            // neighbour costs more.
+            let out = go(&data, &q, ValueSets::Auto, false, Like::OutOfCore(16));
+            assert_eq!(out.value_sets, u64::from(share < 10), "{q}: {out:?}");
         }
     }
 }
@@ -817,8 +932,9 @@ fn a_cancelled_query_stops_making_sets() {
         assert!(after <= 1024, "{after} calls after a cancel at {trip}");
     }
     // The first calls where the lists are at hand: to weigh a pass, and to make
-    // it.
-    for trip in 1..5 {
+    // it. (The one after them is a look-up of the plan's first step: its scan has
+    // the triples of the pass.)
+    for trip in 1..4 {
         let (out, _, after) = run(trip, true);
         assert!(
             matches!(out, Err(GStoreError::Cancelled)),
@@ -1408,7 +1524,9 @@ fn values_are_priced_with_the_list_they_are_compared_with() {
     };
     for (n, tested) in [(2, true), (400, false)] {
         compare(&data, &late(n), |_, on| {
-            assert_eq!(on.work >= 199 * 128, tested, "{n}: {on:?}");
+            // (Beside those of the flags.)
+            let lists = on.asked.object_lists_given;
+            assert_eq!(lists == 2, tested, "{n}: {on:?}");
         });
     }
     // `IN` behind a `!` is `NOT IN`, and has a compiled form if its list is one of

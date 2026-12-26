@@ -383,6 +383,9 @@ pub struct EvalStats {
     /// Steps of left-deep plans that found their rows' subjects in a walk
     /// through the predicate in the order of its objects.
     pub step_walks: u64,
+    /// Steps of plans that took their triples from those that a value set of a
+    /// FILTER had been made of, and read none.
+    pub step_pairs: u64,
     /// What look-ups and walks cost that could have been spared by a pair list
     /// the store has not at hand, in the unit of
     /// [`TripleSource::pair_list_cost`]: what it was told
@@ -481,16 +484,20 @@ pub(super) struct BgpPlan {
     /// The values the pushed FILTER conjuncts of a variable admit, where they
     /// were found beforehand (`value_sets`).
     pub(super) known: value_sets::KnownValues,
+    /// The triples of some patterns that have such a value, where they were read
+    /// on the way (`value_sets`).
+    pub(super) pairs: value_sets::KnownPairs,
     /// Per pattern what the tests of its objects against their candidate set
     /// have in common ([`BgpPlan::end_sets`]), once there was one.
     pub(super) members: OnceCell<Vec<Members>>,
 }
 
 impl BgpPlan {
-    /// The candidate sets of the ends of pattern `i`, for its scans.
+    /// The candidate sets of the ends of pattern `i`, for its scans, and its
+    /// triples if they are known.
     #[inline]
-    fn end_sets(&self, i: usize) -> EndSets<'_> {
-        EndSets::of(&self.plans[i], &self.cands, || self.members_of(i))
+    pub(super) fn end_sets(&self, i: usize) -> EndSets<'_> {
+        EndSets::of(&self.plans[i], &self.cands, || self.members_of(i)).among(self.pairs.of(i))
     }
 
     /// What the tests of pattern `i`'s objects have in common.
@@ -1475,10 +1482,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut right: Option<Probe> = None;
                 self.stream_join_tree(l, p, sched, below, layout, &mut |lb| {
                     let probe = right.get_or_insert_with(|| {
-                        Probe::new(
-                            self.eval_join_tree(r, &p.plans, &p.cands, layout, sched).0,
-                            &shared,
-                        )
+                        Probe::new(self.eval_join_tree(r, p, layout, sched).0, &shared)
                     });
                     probe.for_each_compatible(&lb, &|| self.cancelled(), &mut |m| {
                         self.note_bindings(1);
@@ -3424,6 +3428,7 @@ mod tests {
                     tree: Some(tree.clone()),
                 },
                 known: Vec::new(),
+                pairs: Default::default(),
                 members: Default::default(),
             };
             ev.stream_join_tree(&tree, &p, None, Some(bound), &layout, &mut |b| {
@@ -3482,7 +3487,6 @@ mod tests {
             let worst = order_key_tuple(&Some(Value::Iri("http://ex/e4".into())));
             for tree in &trees {
                 let (plans, cands) = compiled(&ev, &gp, &layout);
-                let full = ev.eval_join_tree(tree, &plans, &cands, &layout, None).0;
                 let p = BgpPlan {
                     plans,
                     cands,
@@ -3491,8 +3495,10 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                     known: Vec::new(),
+                    pairs: Default::default(),
                     members: Default::default(),
                 };
+                let full = ev.eval_join_tree(tree, &p, &layout, None).0;
                 for var in ["a", "b", "c", "d", "e"] {
                     let v = layout.index[var];
                     let q = format!("SELECT * WHERE {{ ?s ?p ?o }} ORDER BY ?{var}");
@@ -3536,7 +3542,6 @@ mod tests {
                 join(join(leaf(3), leaf(2)), join(leaf(1), leaf(0))),
             ];
             for tree in trees {
-                let full = ev.eval_join_tree(&tree, &plans, &cands, &layout, None).0;
                 let p = BgpPlan {
                     plans: copy_plans(&plans),
                     cands: cands.clone(),
@@ -3545,8 +3550,10 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                     known: Vec::new(),
+                    pairs: Default::default(),
                     members: Default::default(),
                 };
+                let full = ev.eval_join_tree(&tree, &p, &layout, None).0;
                 let streamed =
                     collect(|sink| ev.stream_join_tree(&tree, &p, None, None, &layout, sink));
                 assert_eq!(streamed, full, "{tree:?}");
@@ -3570,6 +3577,7 @@ mod tests {
                         tree: None,
                     },
                     known: Vec::new(),
+                    pairs: Default::default(),
                     members: Default::default(),
                 };
                 let streamed = collect(|sink| {
@@ -3648,6 +3656,7 @@ mod tests {
                     tree: None,
                 },
                 known: Vec::new(),
+                pairs: Default::default(),
                 members: Default::default(),
             };
             let left_deep =
