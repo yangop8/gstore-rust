@@ -1191,13 +1191,13 @@ together at most
   database.
 
 Before this version it was 32 MiB in Stream mode and nothing elsewhere. The
-bounds do not depend on the size of the database: a small one never reaches
-them, since only predicates of about 2,000 triples or more are worth keeping.
-A server with many large databases should count them for each one that is
-loaded at the same time. Every named graph is an in-memory store of its own
-and has the bounds of the snapshot layout, on every layout. In RocksDB,
-opening a transaction for reading (`/begin`) copies the store into memory;
-the copy has them, too.
+bounds do not depend on the size of the database, but a small one never
+reaches them: lists and group sizes are kept for predicates of about 2,000
+triples or more. A server with many large databases should count them for
+each one that is loaded at the same time. Every named graph is an in-memory
+store of its own and has the bounds of the snapshot layout, on every layout.
+In RocksDB, opening a transaction for reading (`/begin`) copies the store
+into memory; the copy has them, too.
 
 On top comes what a single query needs while it runs: up to 32 MiB to put a
 predicate's values in order, up to 8 MiB for a list of terms or a bitmap.

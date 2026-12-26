@@ -375,10 +375,10 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   half of it what queries leave for later ones:
   [`docs/DEPLOY.md`](docs/DEPLOY.md#memory-a-database-keeps-for-its-queries));
   Materialize stays the default because Stream is still slower on queries
-  with large results (see [Performance](#performance)). Both modes read and write the same
-  `kvstore.kv`, so a directory can be opened in either, in turn. `gadd`
-  and `gsub` are the exception: they open an on-disk database in Stream
-  mode unless `GSTORE_DISK_QUERY_MODE` names a mode
+  with large results (see [Performance](#performance)). Both modes read and
+  write the same `kvstore.kv`, so a directory can be opened in either, in
+  turn. `gadd` and `gsub` are the exception: they open an on-disk database
+  in Stream mode unless `GSTORE_DISK_QUERY_MODE` names a mode
   (`GSTORE_DISK_QUERY_MODE=memory` for Materialize, their earlier default;
   see [`docs/DEPLOY.md`](docs/DEPLOY.md)).
 * **RocksDB statements are crash-atomic.** Every SPARQL UPDATE request
@@ -403,8 +403,8 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   statement — each with an error naming the file or column family (a
   corrupt VS-tree node met by a query only turns its candidate filtering
   off). A write that meets a damaged B+ tree page fails and leaves the file
-  as it was. `gcompact --check` also verifies RocksDB's statistics against the
-  data.
+  as it was. `gcompact --check` also verifies RocksDB's statistics against
+  the data.
 * **Id reclamation** (`[system] id_reclaim=on`, the default): after a delete,
   every term no triple or quad references any more leaves the dictionary and
   its id is reused by the next new term, lowest first, on every layout; the
