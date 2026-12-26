@@ -19,11 +19,12 @@
 //! others. The on-disk store has its lists made by all of them instead
 //! ([`KeptLists::in_pieces`]). Once they have spent the whole price of a list on
 //! doing without it, each reader that does so again, of this list or any other,
-//! makes a [`Piece`] of it when it is done: about two fifths of the time that it
-//! has just spent, and at most a few milliseconds. So no run takes much longer
-//! than the ones before, no other thread is needed, and a store that is not
-//! read does nothing. From then on the list costs its full price again, for one
-//! that would rather read it than do without it: that one
+//! makes a [`Piece`] of it in return: for a quarter to two fifths of the time
+//! that it spends itself, and at most a few milliseconds. So no run takes much
+//! longer than the ones before, no other thread is needed, and a store that is
+//! not read does nothing. The list is there when they have spent about two and
+//! a half times its price more. Until then it costs its full price again, for
+//! one that would rather read it than do without it: that one
 //! [finishes](KeptLists::finish) what the others have begun.
 //!
 //! A store makes one list at a time, of its committed triples. It is dropped
@@ -73,13 +74,19 @@ pub(crate) const LOOKUP_WEIGHT: u64 = 2;
 /// because of what others have spent.
 pub(crate) const LEAST_PART: u64 = 32;
 
-/// About how many [steps](super::list_making) a pair of a list takes until that
-/// is made: two to read it, and one for each of the two passes that sort it.
+/// How many [steps](super::list_making) of a list its readers make for each pair
+/// that they could have had read for what they spend on doing without one. A pair
+/// takes ten until its list is made: three to read it, three for each of the two
+/// passes that sort it as a rule, and one for the memory of those.
+///
+/// (Measured, a look-up that is taken to cost 512 takes 0.9 microseconds and
+/// more, with what is done with its answer, and the 102 steps for it 0.3 to 0.5.
+/// With twice as much, runs that were nothing but look-ups took twice as long.)
 const STEPS_PER_PAIR: u64 = 4;
 
 /// The fewest and the most steps that a piece of a list is. For fewer it does
 /// not pay to look for the place where the last one ended: what is owed is
-/// carried over. The most take 7 to 9 milliseconds.
+/// carried over. The most take 3 to 6 milliseconds.
 const LEAST_PIECE: u64 = 1 << 12;
 const MOST_PIECE: u64 = 1 << 20;
 
@@ -186,7 +193,7 @@ pub struct KeptListCounts {
     pub making: usize,
     pub making_bytes: usize,
     /// The pieces that were made, and the steps of work done on such lists: a
-    /// pair takes about four until its list is there.
+    /// pair takes ten until its list is there, as a rule.
     pub pieces: u64,
     pub steps: u64,
     /// The lists that were made so to the end; those given up before, as the
@@ -1690,7 +1697,7 @@ mod tests {
         Some(of)
     }
 
-    /// The list of `pred` is begun, and about an eighth of it made.
+    /// The list of `pred` is begun, and a sixth of it read.
     fn begins(lists: &KeptLists, epoch: u64, pred: PredId) {
         assert_eq!(pays(lists, epoch, pred, PRICE - 1), None);
         assert_eq!(pays(lists, epoch, pred, PRICE / 8), Some(pred));
@@ -1724,7 +1731,7 @@ mod tests {
         assert_eq!((counts.made, counts.kept, counts.read), (1, 1, 0));
         assert_eq!((counts.making, counts.making_bytes), (0, 0));
         assert!(counts.steps <= paid / 5 + 200 * counts.pieces, "{counts:?}");
-        assert!((5..=12).contains(&counts.pieces), "{counts:?}");
+        assert!((12..=24).contains(&counts.pieces), "{counts:?}");
         let list = lists.at_hand::<(u32, u32)>(1, ListKey::SoByP(1));
         assert!(*list.unwrap() == sorted(LEN));
         assert_eq!(pays(&lists, 1, 1, PRICE), None, "it is there");
@@ -1955,7 +1962,7 @@ mod tests {
                 pays(&lists, epoch, 1, PRICE / 2);
                 paid += PRICE / 2;
             }
-            assert!((needed * PRICE..=(needed + 2) * PRICE).contains(&paid));
+            assert!((needed * PRICE..=(needed + 3) * PRICE).contains(&paid));
             for _ in 0..50 {
                 assert!(lists
                     .at_hand::<(u32, u32)>(epoch, ListKey::SoByP(1))
@@ -1976,14 +1983,15 @@ mod tests {
         begins(&lists, 0, 1);
         let piece = lists.pay(0, 1, LEN as u64, PRICE / 8).unwrap();
         lists.make(0, piece, &mut reader);
-        assert_eq!(read.get(), LEN / 4);
+        let piece = (LEN / 6).next_multiple_of(100);
+        assert_eq!(read.get(), piece);
         assert!(lists.finish(0, 2, &mut reader).is_none(), "another one is");
         let list = lists.finish(0, 1, &mut |from, most, into| {
             assert!(lists.pay(0, 1, LEN as u64, PRICE).is_none());
             reader(from, most, into)
         });
         assert!(list.unwrap().as_slice() == sorted(LEN));
-        assert_eq!(read.get(), LEN - LEN / 4, "but for the first piece");
+        assert_eq!(read.get(), LEN - piece, "but for the first piece");
         assert!(lists.holds(0, ListKey::SoByP(1)));
         let counts = lists.counts();
         assert_eq!((counts.made, counts.pieces, counts.read), (1, 2, 0));

@@ -436,8 +436,9 @@ fn queries_that_do_without_a_list_make_it_in_pieces() {
             }
             assert_eq!((made.made, made.read), (lists, before.read), "{made:?}");
             assert_eq!((made.making, made.given_up, made.failed), (0, 0, 0));
-            // Two passes to sort them, and as much again to read them.
-            assert!(made.steps <= lists * 12_000 * 5, "{made:?}");
+            // Three to read each pair, three for each of two passes to sort them,
+            // and one for the memory.
+            assert!(made.steps <= lists * 12_000 * 11, "{made:?}");
             assert!(made.pieces > 2 * lists, "{made:?}");
             for (q, first) in queries.iter().zip(&first) {
                 for _ in 0..5 {
@@ -456,7 +457,7 @@ fn queries_that_do_without_a_list_make_it_in_pieces() {
 fn few_lists_are_made_in_vain() {
     let dir = TempDir::new("kept_lists_vain");
     let mut db = with_things("stream", dir.path());
-    // It is worth beginning after four runs, and made after five more.
+    // It is worth beginning after four runs, and made after ten more.
     for (every, begun) in [(3, 0), (6, 1), (8, 1), (20, 2)] {
         room(&db, 64 << 20);
         for write in 0..30 {
@@ -471,7 +472,7 @@ fn few_lists_are_made_in_vain() {
         let (made, vain) = (now.made, now.given_up);
         assert!(vain <= begun && made <= 30, "every {every}: {now:?}");
         assert!(
-            now.steps <= (made + vain) * 60_000,
+            now.steps <= (made + vain) * 12_000 * 11,
             "every {every}: {now:?}"
         );
     }

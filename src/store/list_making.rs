@@ -8,10 +8,13 @@
 //! on from there. So the work is the same however it is cut, and the last piece
 //! is no longer than the others.
 //!
-//! Work is counted in *steps*: half a pair read, a pair moved by the sort, or
-//! four pairs of memory taken for it. (A pair that is read counts twice, as it
-//! may bring page faults and reads of the file with it.) Measured, a step took
-//! 6 to 8 nanoseconds.
+//! Work is counted in *steps*: a third of a pair that is read or moved by the
+//! sort, or two pairs of memory taken for that or given back. (A pair that is
+//! read may bring page faults and reads of the file with it; one that is moved
+//! goes to one of some thousand places, each in a page of memory of its own; and
+//! memory that is new is a page fault for every 512 pairs.) Measured, a step
+//! took 3 to 5 nanoseconds, whichever it was: so pieces of as many steps take
+//! about as long as each other.
 
 use std::io;
 
@@ -23,7 +26,13 @@ pub(crate) type ReadPairs<'a> =
     dyn FnMut((u32, u32), usize, &mut Vec<(u32, u32)>) -> io::Result<(bool, usize)> + 'a;
 
 /// How long a step takes at most where nothing holds it up.
-pub(crate) const STEP_NANOS: u128 = 8;
+pub(crate) const STEP_NANOS: u128 = 4;
+
+/// The steps it takes to read a pair, or to move one.
+const PAIR_STEPS: usize = 3;
+
+/// How many pairs of memory are taken or given back in a step.
+const ROOM_PER_STEP: usize = 2;
 
 /// The sort goes by digits of so many bits: three for an id. (Not by as few as
 /// the ids of the dictionary take: a triple may have one above those.)
@@ -34,7 +43,7 @@ const DIGITS: usize = u32::BITS.div_ceil(DIGIT_BITS) as usize;
 /// How many pairs are read at once at most: the store is locked for so long.
 const READ_AT_ONCE: usize = 1 << 14;
 
-/// How many pairs of new memory are touched at once at most.
+/// How many pairs of memory are taken or given back at once at most.
 const ROOM_AT_ONCE: usize = 1 << 16;
 
 /// Room for more pairs than there should be: reading ends with a leaf of the
@@ -111,7 +120,7 @@ impl Making {
             if left == 0 {
                 return Ok(false);
             }
-            let took = self.read_on(from, left.div_ceil(2), read)?;
+            let took = self.read_on(from, left.div_ceil(PAIR_STEPS), read)?;
             left = left.saturating_sub(took);
         }
         while let Some(digit) = self.pass() {
@@ -124,9 +133,16 @@ impl Making {
                 self.move_on(digit, left)
             };
             self.steps += took as u64;
-            left -= took;
+            left = left.saturating_sub(took);
         }
-        self.other = Vec::new();
+        while !self.other.is_empty() {
+            if left == 0 {
+                return Ok(false);
+            }
+            let took = self.give_back(left);
+            self.steps += took as u64;
+            left = left.saturating_sub(took);
+        }
         Ok(true)
     }
 
@@ -186,7 +202,7 @@ impl Making {
                 "a predicate has fewer triples than its statistics say",
             ));
         }
-        let steps = 2 * new.len();
+        let steps = PAIR_STEPS * new.len();
         self.steps += steps as u64;
         Ok(steps.max(slow).max(1))
     }
@@ -211,13 +227,25 @@ impl Making {
         let all = self.pairs.len();
         self.other.try_reserve_exact(all - self.other.len())?;
         let more = (all - self.other.len())
-            .min(steps.saturating_mul(4))
+            .min(steps.saturating_mul(ROOM_PER_STEP))
             .min(ROOM_AT_ONCE);
         self.other.resize(self.other.len() + more, (0, 0));
-        Ok(more.div_ceil(4))
+        Ok(more.div_ceil(ROOM_PER_STEP))
     }
 
-    /// Move the next pairs in the pass of `digit`: at most `steps`.
+    /// Give that memory back once the pairs are in order, bit by bit, too: all of
+    /// it at once takes a millisecond for some million pairs.
+    fn give_back(&mut self, steps: usize) -> usize {
+        let less = steps.saturating_mul(ROOM_PER_STEP).min(ROOM_AT_ONCE);
+        let left = self.other.len().saturating_sub(less);
+        let less = self.other.len() - left;
+        self.other.truncate(left);
+        self.other.shrink_to_fit();
+        less.div_ceil(ROOM_PER_STEP)
+    }
+
+    /// Move the next pairs in the pass of `digit`, for about so many `steps`.
+    /// How many that took.
     fn move_on(&mut self, d: usize, steps: usize) -> usize {
         let places = &mut self.counts[d];
         if self.at == 0 {
@@ -226,7 +254,8 @@ impl Making {
                 sum += std::mem::replace(count, sum);
             }
         }
-        let to = self.pairs.len().min(self.at.saturating_add(steps));
+        let most = (steps / PAIR_STEPS).max(1);
+        let to = self.pairs.len().min(self.at.saturating_add(most));
         let other = &mut self.other[..];
         for &pair in &self.pairs[self.at..to] {
             let place = &mut places[digit(pair.0, d)];
@@ -239,7 +268,7 @@ impl Making {
             std::mem::swap(&mut self.pairs, &mut self.other);
             (self.at, self.digit) = (0, d + 1);
         }
-        moved
+        moved * PAIR_STEPS
     }
 }
 
@@ -313,18 +342,24 @@ mod tests {
                 let mut pieces = 0;
                 loop {
                     let steps = 1 + next(most) as usize;
-                    let before = list.steps();
+                    let (before, room) = (list.steps(), list.other.capacity());
                     let made = list.work(steps, &mut reader(&index, 0)).unwrap();
                     let did = list.steps() - before;
                     pieces += 1;
-                    assert!(did <= steps as u64 + 2 * 100, "{did} of {steps}");
+                    let rest = PAIR_STEPS * 101;
+                    assert!(did <= (steps + rest) as u64, "{did} of {steps}");
+                    // Nor does it give back more memory than that.
+                    let given = room.saturating_sub(list.other.capacity());
+                    assert!(given <= LEAF + steps * ROOM_PER_STEP, "{given}, {steps}");
                     if made {
                         break;
                     }
                     assert!(did > 0);
                 }
-                // (Memory is counted in whole steps for each piece.)
-                assert!(list.steps().abs_diff(all) <= pieces, "{all}");
+                // (Memory is counted in whole steps for each piece, and each of
+                // its portions.)
+                let portions = 2 * index.len().div_ceil(ROOM_AT_ONCE) as u64;
+                assert!(list.steps().abs_diff(all) <= pieces + portions, "{all}");
                 assert!(list.work(1, &mut reader(&index, 0)).unwrap(), "is made");
                 let list = list.into_list();
                 assert!(list == want, "{n} {objects} {subjects} {most}");
@@ -360,10 +395,13 @@ mod tests {
             pieces.push(n);
         }
         // Four times as much is read at once at most, as long as that takes no
-        // longer than it should. The rest are two pieces: one pass.
+        // longer than it should. The rest is one pass, and the memory for it.
         let calls = index.len().div_ceil(READ_AT_ONCE);
+        let steps = index.len() * PAIR_STEPS + 2 * index.len() / ROOM_PER_STEP;
+        let rest = steps.div_ceil(1 << 17);
         for (n, reads) in pieces.into_iter().zip([calls.div_ceil(4), calls].repeat(2)) {
-            assert!((reads..=reads + 2).contains(&n), "{n} pieces, {reads}");
+            let want = reads + rest - 1..=reads + rest;
+            assert!(want.contains(&n), "{n} pieces, {want:?}");
         }
     }
 

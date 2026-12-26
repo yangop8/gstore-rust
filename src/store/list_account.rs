@@ -31,7 +31,8 @@
 //!   of the list, the next reader that would pay more than a small part of that
 //!   reads the list: twice its price, once. (The sums are with the lists, see
 //!   [`list_cache`](super::list_cache), where it is decided what is kept, and
-//!   when a list is made in pieces in place of that.)
+//!   when a list is made in pieces in place of that: then they spend about
+//!   two and a half times the price more until it is there.)
 //!   A change of the store takes the list from memory, and starts the sum
 //!   again. Where that happens each time before a second scan, and each scan
 //!   ends in the list, only the first two walk: a walk that was cut is a loss,
