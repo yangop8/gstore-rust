@@ -59,8 +59,7 @@ tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
   | sets of entities | none | 32 MiB | 16 MiB | 16 MiB | any write |
   | group sizes | 8 MiB | 8 MiB | 8 MiB | 8 MiB | a write to the predicate; any write on Stream and RocksDB |
   | value orders | 16 MiB | 16 MiB | 16 MiB | 16 MiB | as the distinct objects; any write on Stream and RocksDB |
-  | one list in the making | none | none | 64 MiB | none | any write; it is gone when the list is done |
-  | together | 40 MiB | 72 MiB | 168 MiB | 104 MiB | |
+  | together | 40 MiB | 72 MiB | 104 MiB | 104 MiB | |
 
   Stream and RocksDB have this once per open database; before, Stream had a
   list cache of 32 MiB and RocksDB none. The stores in memory (snapshot,
@@ -78,10 +77,7 @@ tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
   order of a predicate's values is made by the second or third query that
   could use it, which then takes up to five times as long as without; a
   RocksDB store reads a long list once look-ups have cost as much, usually
-  in the second or third run, which takes up to three times as long. In
-  Stream mode a single query seldom pays for such a list: the queries that
-  do without it make it in pieces, for some rounds each of them takes a
-  little longer, and it is there for all of them after that. After a
+  in the second or third run, which takes up to three times as long. After a
   write to a database on disk (Stream) or in RocksDB, and after a restart,
   it starts again. A workload that writes before every query gains only from
   the parts that need no kept state.
@@ -188,22 +184,10 @@ tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
   stays; after that one is let in only in the place of lists nobody asked
   for since it was last asked for, so queries that take turns do not push
   each other out. Look-ups pay for the list that would have spared them: in
-  full on RocksDB, for up to three fifths of its price in Stream mode, where
-  a query reads the list at once only if it would spend the other two fifths
-  itself. A list that was dropped before it had paid costs three times as
-  much the next time, then nine times.
-- **In Stream mode queries make their long lists in pieces**
-  (`src/store/list_making.rs`). Once the queries that do without a list have
-  spent its whole price on that, it is begun, and each of them does a piece
-  of it in return, for a quarter to two fifths of the time its own look-ups
-  take; it is done after they have spent about two and a half times the
-  price more. One list per database is in the making at a time, never in the
-  place of lists in use. No thread is started, and an idle database does
-  nothing. A query that needs the list itself finishes it; a cancelled one
-  does no piece, and a long piece looks at the cancel flag every 4 ms or so.
-  An unreadable page ends the making, is logged once and does not touch the
-  answer of the query that met it. Reading a long list, in one go or in
-  pieces, takes a third to a half less time than before.
+  full on RocksDB, for three fifths of its price in Stream mode, where a
+  query buys the list only if it needs two fifths of the price itself. A
+  list that was dropped before it had paid costs three times as much the
+  next time, then nine times.
 - **RocksDB files are opened without the "random reads" advice**, so that
   the kernel reads ahead. With a cold page cache the first join-heavy
   queries take a third to two fifths of the time (q07 2.3 to 2.5 → 0.9 s).
@@ -233,8 +217,7 @@ index half built was planned without candidates.
   `group_counts`, `value_order`, `subject_runs`, `by_object`,
   `listed_entities`, `for_each_so_by_p_early`, `for_each_triple_early`; and
   the hints `scan_per_lookup`, `lookup_cost`, `exists_cost`,
-  `pair_list_cost`, `note_lookups` (which is also told whether the query was
-  cancelled), `distinct_stat_probes`. New types:
+  `pair_list_cost`, `note_lookups`, `distinct_stat_probes`. New types:
   `ObjectCounts`, `ObjectRun`, `DistinctStat`, `PairListVisitor`,
   `SubjectRuns`, `ByObject`, `EarlyReader`, `GroupCounts`, `GroupSide`,
   `SizeClass`, `KeptOrder`, `ValueOrder`.
@@ -271,16 +254,6 @@ single packages' measurements on a machine that was doing other work.
   → 1.0 s on Stream. On RocksDB the first three rounds of the kit buy its
   lists, the second taking 1.5 times as long; q07 takes about twice as long
   the second time and a twenty-fifth from the third on.
-- **Lists made in pieces on Stream** are a gain of long sessions. With the
-  kit's queries taking turns, the lists are begun in the fourth round and
-  done in rounds 5 to 26; rounds 4 to 10 take 1.05 to 1.10 times as long, all
-  rounds together are about level after 15, and after the 26th a round takes
-  0.61 to 0.62 times as long (142 to 153 → 87 to 95 ms; q07 43 to 47 → 8 ms).
-  A session that asks each query six times in a row and then the next gains
-  nothing (1.07 times). A query of nothing but look-ups takes 1.1 to 1.3
-  times as long while a list is made, 1.5 at worst. q04 settles at 1.09 to
-  1.15 times its time (2.3 → 2.5 ms), four others below 4 ms at 1.02 to 1.11:
-  they use a list where look-ups were as fast. q18 is not helped.
 - **Writes between queries.** Where a list serves two or three queries
   before a write drops it, RocksDB gains no time and executes up to a fifth
   more instructions. A new best value before every query makes orders in
@@ -312,10 +285,9 @@ single packages' measurements on a machine that was doing other work.
   1.15 to 2.2 times (0.50 → 1.07 ms the most). `GROUP BY` inside `GRAPH ?g`
   over 20,000 graphs of six triples: 6 % more instructions.
 - **Memory**: the table above. The kit's server ended at 1,215 → 1,253 MiB
-  on RocksDB when that layout began to keep lists, and at 134 → 194 MiB in
-  Stream mode when that one began to make them in pieces. A process that
-  opens and closes a large snapshot again and again with three or four
-  threads can keep more freed memory than before.
+  on RocksDB when that layout began to keep lists. A process that opens and
+  closes a large snapshot again and again with three or four threads can
+  keep more freed memory than before.
 - **Not helped**: groups over several patterns, and aggregates other than
   counts over a pattern; `GROUP BY ?x LIMIT k` without an order over a
   predicate of many groups; look-ups of the streaming executor; stores over

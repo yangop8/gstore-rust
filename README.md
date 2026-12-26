@@ -372,8 +372,7 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   linear in their quads: [`docs/PHASE6_PLAN.md`](docs/PHASE6_PLAN.md) §8
   D11) and keeps only the named graphs, the per-predicate statistics
   and bounded caches in memory (up to about 200 MiB with the default keys,
-  half of it what queries leave for later ones, and 64 MiB more while they
-  make a long list:
+  half of it what queries leave for later ones:
   [`docs/DEPLOY.md`](docs/DEPLOY.md#memory-a-database-keeps-for-its-queries));
   Materialize stays the default because Stream is still slower on queries
   with large results (see [Performance](#performance)). Both modes read and
@@ -895,7 +894,7 @@ rolled back after 10 minutes; `conf.ini` inline comments follow a narrower
 rule (a note glued to its marker is now part of the value);
 `DELETE DATA { <a> <p> _:x }` is a parse error (use the `sameTerm` form
 above); `gbuild` may exit `3`; a loaded database keeps more in memory for
-its queries (up to 40 to 168 MiB, by layout); `gnode cluster` needs
+its queries (up to 40 to 104 MiB, by layout); `gnode cluster` needs
 `--state-dir` or `--ephemeral`; and `gnlqa` reads no `gnlqa.conf` from the
 working directory.
 
