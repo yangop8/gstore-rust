@@ -111,7 +111,9 @@ pub(crate) fn common_pairs_in(
     while !a.is_empty() && !b.is_empty() {
         let (leaps, skipped) = leap(&mut a, &mut b, found)?;
         work.leaps += leaps as u64;
-        if skipped < SKIPPED * leaps {
+        // (Short lists are at an end after a few leaps: there is no block then.)
+        let at_end = a.is_empty() || b.is_empty();
+        if skipped < SKIPPED * leaps && !at_end {
             merge_block(&mut a, &mut b, kept, work, found)?;
         }
     }

@@ -470,12 +470,14 @@ impl ByObject for PosOrder<'_> {
     }
 
     fn seek(&mut self, from: Pair) -> Option<Pair> {
+        self.used += 1;
         self.go_to(from, &|| false).then(|| self.here()[0])
     }
 
     fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
-        self.in_blocks = true;
-        self.lead = self.lists.is_some().then(Vec::new);
+        if !std::mem::replace(&mut self.in_blocks, true) {
+            self.lead = self.lists.is_some().then(Vec::new);
+        }
         Some(self)
     }
 

@@ -214,6 +214,11 @@ const LEAF: u64 = 256;
 const ROUND: usize = 1 << 15;
 const MANY_IN_COMMON: u64 = 8;
 const SKIPPED: usize = 6;
+/// Two walks in blocks go on from triple to triple once so many blocks in a row
+/// had no more triples next to each other than so many each on average: what a
+/// block costs beside its triples is a fifth of a search.
+const LONELY_ROUNDS: usize = 64;
+const LONELY: usize = 2;
 /// What an id costs that goes into a set, in the unit of
 /// [`TripleSource::pair_list_cost`], as a step of a merge costs one.
 const SET_COST: u64 = 2;
@@ -295,6 +300,43 @@ impl Star<'_> {
             StarCount::Objects(_) => objects,
         };
         self.counts.iter().map(count).collect()
+    }
+}
+
+/// What a walk of such a star has counted, and where it goes on.
+#[derive(Default)]
+struct SharedCount {
+    solutions: u64,
+    objects: u64,
+    subjects: u64,
+    /// The subjects so far, where they are counted, and the last object.
+    seen: IdSet,
+    last: Option<u32>,
+    /// The first triple, `(object, subject)`, that may be a solution besides.
+    from: (u32, u32),
+}
+
+impl SharedCount {
+    /// A solution with the object `o`, which come in order.
+    fn note_object(&mut self, o: u32) {
+        self.objects += u64::from(self.last != Some(o));
+        self.last = Some(o);
+    }
+
+    /// The triples `pairs` are solutions; the subjects count if they are to be
+    /// `distinct`.
+    fn note(&mut self, pairs: &[(u32, u32)], distinct: bool) {
+        self.solutions += pairs.len() as u64;
+        for &(o, s) in pairs {
+            self.note_object(o);
+            if distinct {
+                self.subjects += u64::from(self.seen.insert(s));
+            }
+        }
+    }
+
+    fn of(&self, star: &Star<'_>) -> Vec<u64> {
+        star.shared_counts(self.solutions, self.subjects, self.objects)
     }
 }
 
@@ -1129,22 +1171,27 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let to_the_end = most == usize::MAX && !self.skips_much(star, preds);
         if let ([a, b], true) = (&mut walks[..], to_the_end) {
             if let (Some(a), Some(b)) = (a.in_blocks(), b.in_blocks()) {
-                let (counts, spared) = self.count_in_blocks(star, preds, a, b);
-                let walks = [a.end(), b.end()];
-                let missing = preds.iter().zip(walks).filter(|(p, _)| p.list > 0);
-                if walks.iter().all(|&(_, is_kept)| is_kept) {
+                let mut count = SharedCount::default();
+                let spared = self.count_in_blocks(star, preds, a, b, &mut count);
+                if spared.is_none() {
+                    self.count_in_step(star, walks, most, &mut 0, &mut count);
+                }
+                let ends = walks.iter_mut().filter_map(|w| Some(w.in_blocks()?.end()));
+                let ends: Vec<(u64, bool)> = ends.collect();
+                let missing = preds.iter().zip(&ends).filter(|(p, _)| p.list > 0);
+                if ends.iter().all(|&(_, is_kept)| is_kept) {
                     // Both lists have to be there for that: the longest one first.
                     if let Some((p, _)) = missing.max_by_key(|(p, _)| p.list) {
-                        self.pay_rent(p.pred, spared);
+                        self.pay_rent(p.pred, spared.unwrap_or(0));
                     }
                 } else {
-                    missing.for_each(|(p, (cost, _))| self.pay_rent(p.pred, cost));
+                    missing.for_each(|(p, (cost, _))| self.pay_rent(p.pred, *cost));
                 }
-                return Some(counts);
+                return Some(count.of(star));
             }
         }
-        let mut steps = 0;
-        let counts = self.count_in_step(star, walks, most, &mut steps);
+        let (mut steps, mut count) = (0, SharedCount::default());
+        let is_done = self.count_in_step(star, walks, most, &mut steps, &mut count);
         let each = (steps / walks.len().max(1)) as u64;
         for p in preds.iter().filter(|p| p.list > 0) {
             // They all went to about the same objects: by searches, or, where
@@ -1152,7 +1199,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let walked = p.triples.saturating_mul(p.step);
             self.pay_rent(p.pred, walked.min(each.saturating_mul(p.seek)));
         }
-        counts
+        is_done.then(|| count.of(star))
     }
 
     /// Whether one triple of an object is as good as all, and some of `preds` has
@@ -1166,23 +1213,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             })
     }
 
-    /// The walk of [`count_shared`](Self::count_shared); how far it went is
-    /// left in `steps`.
+    /// The walk of [`count_shared`](Self::count_shared), from where `count` is on;
+    /// how far it went is left in `steps`. Whether that is to the end.
     fn count_in_step(
         &self,
         star: &Star<'_>,
         walks: &mut Walks<'_>,
         most: usize,
         steps: &mut usize,
-    ) -> Option<Vec<u64>> {
+        count: &mut SharedCount,
+    ) -> bool {
         let (first_only, distinct) = (star.first_only(), star.counts_subjects());
-        let (mut solutions, mut objects, mut subjects) = (0u64, 0u64, 0u64);
-        let (mut seen, mut last) = (IdSet::default(), None);
-        let (mut from, mut at, mut agree) = ((0, 0), 0, 0);
+        let (mut from, mut at, mut agree) = (count.from, 0, 0);
         // `agree`: how many walks, those before `at`, have the triple `from`.
         loop {
             if *steps == most {
-                return None;
+                return false;
             }
             *steps += 1;
             let Some(next) = walks[at].seek(from) else {
@@ -1198,14 +1244,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if agree < walks.len() {
                 continue;
             }
-            solutions += 1;
-            if last != Some(from.0) {
-                last = Some(from.0);
-                objects += 1;
-            }
-            if distinct {
-                subjects += u64::from(seen.insert(from.1));
-            }
+            count.note(&[from], distinct);
             let (o, s) = from;
             let after = if first_only { None } else { s.checked_add(1) };
             let Some(next) = after
@@ -1217,29 +1256,32 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             (from, at, agree) = (next, 0, 0);
         }
         self.bump(|s| s.star_walks += 1);
-        Some(star.shared_counts(solutions, subjects, objects))
+        true
     }
 
     /// [`count_in_step`](Self::count_in_step) to the end, of two walks that hand
     /// out many triples at once: those are merged ([`common_pairs`]) as far as
-    /// both walks have come. And how much less a merge of the pair lists of the
-    /// `preds` would cost than one of their triples in memory.
+    /// both walks have come. How much less a merge of the pair lists of the
+    /// `preds` would cost than one of their triples in memory; or `None`, and it is
+    /// for [`count_in_step`](Self::count_in_step) to go on, where hardly any triple
+    /// has one near it, so that there is nothing to be merged.
     fn count_in_blocks(
         &self,
         star: &Star<'_>,
         preds: &[Walked],
         a: &mut dyn BlocksByObject,
         b: &mut dyn BlocksByObject,
-    ) -> (Vec<u64>, u64) {
+        count: &mut SharedCount,
+    ) -> Option<u64> {
         let (first_only, distinct) = (star.first_only(), star.counts_subjects());
-        let (mut solutions, mut objects, mut subjects) = (0u64, 0u64, 0u64);
-        let (mut seen, mut last) = (IdSet::default(), None);
+        let (mut rounds, mut near) = (0, 0);
         let (mut work, mut room) = (MergeWork::default(), Vec::new());
         let (mut from_a, mut from_b) = ((0, 0), (0, 0));
         let most = if first_only { ROUND } else { usize::MAX };
         let (mut used_a, mut used_b) = (0, 0);
         let (mut skips, mut spread) = (false, Spread::new());
         let cancelled = &|| self.cancelled();
+        let mut to_the_end = true;
         while !self.cancelled() {
             let x = a.block(from_a, used_a, cancelled);
             let x = &x[..x.len().min(most)];
@@ -1261,30 +1303,22 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let mut flow = ControlFlow::Continue(());
             if skips {
                 let steps = objects_in_common(x, y, cancelled, &mut |pair| {
-                    objects += u64::from(last != Some(pair.0));
-                    last = Some(pair.0);
+                    count.note_object(pair.0);
                     spread.found(&[pair]);
                 });
                 work.leaps += steps as u64;
                 skips = x.len() + y.len() >= steps * SKIPPED;
             } else {
-                let before = (solutions, objects);
+                let before = (count.solutions, count.objects);
                 flow = common_pairs_in(&mut room, x, y, &mut work, &mut |pairs| {
-                    solutions += pairs.len() as u64;
                     spread.found(pairs);
-                    for &(o, s) in pairs {
-                        objects += u64::from(last != Some(o));
-                        last = Some(o);
-                        if distinct {
-                            subjects += u64::from(seen.insert(s));
-                        }
-                    }
+                    count.note(pairs, distinct);
                     match self.cancelled() {
                         true => ControlFlow::Break(()),
                         false => ControlFlow::Continue(()),
                     }
                 });
-                let (found, of) = (solutions - before.0, objects - before.1);
+                let (found, of) = (count.solutions - before.0, count.objects - before.1);
                 skips = first_only && found > 0 && found / MANY_IN_COMMON >= of;
             }
             // The rest of an object that has one triple in common is of no use
@@ -1292,7 +1326,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let subject = end
                 .1
                 .checked_add(1)
-                .filter(|_| !first_only || last != Some(end.0));
+                .filter(|_| !first_only || count.last != Some(end.0));
             let next = match subject {
                 Some(s) => Some((end.0, s)),
                 None => end.0.checked_add(1).map(|o| (o, 0)),
@@ -1302,23 +1336,39 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             };
             let from = |rest: &[(u32, u32)]| rest.first().map_or(next, |&p| next.max(p));
             (from_a, from_b) = (from(y_rest), from(x_rest));
+            (rounds, near) = (rounds + 1, near + x.len().min(y.len()));
+            if rounds == LONELY_ROUNDS {
+                if near <= LONELY * rounds {
+                    count.from = from_a.max(from_b);
+                    to_the_end = false;
+                    break;
+                }
+                (rounds, near) = (0, 0);
+            }
         }
         self.bump(|s| {
-            s.star_walks += 1;
+            s.star_walks += u64::from(to_the_end);
             s.star_merge_steps += work.steps + work.leaps;
         });
+        if !to_the_end {
+            return None;
+        }
         // By object the subjects have to be remembered to be counted, by subject
         // the objects.
-        let set = |is_counted| if is_counted { SET_COST * solutions } else { 0 };
+        let set = |is_counted| {
+            if is_counted {
+                SET_COST * count.solutions
+            } else {
+                0
+            }
+        };
         let triples = |i: usize| preds.get(i).map_or(0, |p| p.triples);
         let merge = spread.merged_by_subject(triples(0), triples(1));
         let by_subject = merge.cost().saturating_add(set(star.counts_objects()));
         let by_object = work.cost().saturating_add(set(distinct));
         // (An estimate: a little is nothing.)
         let spared = by_object.saturating_sub(by_subject);
-        let spared = if spared > by_object / 8 { spared } else { 0 };
-        let counts = star.shared_counts(solutions, subjects, objects);
-        (counts, spared)
+        Some(if spared > by_object / 8 { spared } else { 0 })
     }
 
     /// Walk the subjects to the end. When the list of an arm is due the walk

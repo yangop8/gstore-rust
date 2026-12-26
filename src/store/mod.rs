@@ -659,7 +659,9 @@ pub trait ByObject {
     /// The same walk for a reader that means to go through all of the
     /// predicate, or as much of it as another one has objects for: many triples
     /// at once. `None` (the default) where it goes from triple to triple only.
-    /// A reader takes one of the two ways, from the first triple on.
+    /// A reader takes this way from the first triple on; where it finds that there
+    /// is little next to what it asks for it may go on with [`seek`](Self::seek),
+    /// and ends with [`BlocksByObject::end`] all the same.
     fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
         None
     }

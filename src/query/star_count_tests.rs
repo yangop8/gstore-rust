@@ -1275,8 +1275,12 @@ fn two_walks_by_object_are_merged_in_blocks() {
                 let in_blocks = short || counts != objects;
                 let moves = priced.moves.get();
                 assert_eq!(priced.blocks.get() > 0, in_blocks, "{ctx}: {moves}");
-                assert!(!in_blocks || priced.moves.get() <= tried, "{ctx}");
-                assert_eq!(stats.star_merge_steps > 0, in_blocks, "{ctx}");
+                // (Small ones are left for good where little is to be merged.)
+                let stays = in_blocks && block > 100;
+                assert!(!stays || priced.moves.get() <= tried, "{ctx}");
+                if stays || !in_blocks {
+                    assert_eq!(stats.star_merge_steps > 0, in_blocks, "{ctx}");
+                }
                 let rent = priced.rent.take();
                 if block == usize::MAX || !in_blocks || !keeps {
                     assert_eq!(rent.is_empty(), in_blocks && keeps, "{ctx}: {rent:?}");
@@ -1304,6 +1308,52 @@ fn two_walks_by_object_are_merged_in_blocks() {
     let (got, _) = eval(&dict, &priced, q, TopKOptions::ALL);
     assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);
     assert!(priced.moves.get() > 0 && priced.blocks.get() == 0);
+}
+
+/// Two walks in blocks go on from triple to triple where next to nothing lies
+/// next to what they ask for, wherever that begins, and count the same; where
+/// there is something to be merged they do not.
+#[test]
+fn walks_with_nothing_to_be_merged_leave_the_blocks() {
+    let (dict, store) = data(6000, &["thin", "thick", "late", "half"], |p, i| match p {
+        0 => match i % 10 {
+            0 => i..i + 1,
+            _ => 0..0,
+        },
+        1 => i..i + 3,
+        // Close together at first, then as `thin`.
+        2 => match i < 1000 || i % 10 == 0 {
+            true => i..i + 2,
+            false => 0..0,
+        },
+        _ => i..i + 1 + i % 2,
+    });
+    let mut priced = Priced::new(TripleStore::new(), |_| Some(1 << 30));
+    priced.store.bulk_load(store.iter_all());
+    (priced.objects, priced.block) = (true, Some(16));
+    let rounds = LONELY_ROUNDS as u64;
+    for (first, blocks) in [
+        ("thin", rounds..rounds + 1),
+        ("late", 2 * rounds..5 * rounds),
+        ("half", 300..2000),
+    ] {
+        for of in ["*", "DISTINCT ?a", "DISTINCT ?c"] {
+            let q = format!("SELECT (COUNT({of}) AS ?n) {{ ?c :{first} ?a ; :thick ?a }}");
+            priced.moves.take();
+            priced.blocks.take();
+            priced.rent.take();
+            let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+            assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+            assert_eq!((stats.star_counts, stats.star_walks), (1, 1), "{q}");
+            // (Two walks. The samples before them are not blocks.)
+            let handed_out = priced.blocks.get() / 2;
+            assert!(blocks.contains(&handed_out), "{q}: {handed_out} blocks");
+            let moved = priced.moves.get() > SAMPLES;
+            assert_eq!(moved, first != "half", "{q}: {} moves", priced.moves.get());
+            // Each walk is at its end once, and the store hears of it.
+            assert_eq!(priced.rent.borrow().len(), 2, "{q}");
+        }
+    }
 }
 
 /// Once both predicates are in memory by object the store hears no more of their
