@@ -46,7 +46,7 @@ RDF项(对应`src/Util/Triple.h`):
 
 `src/dict`提供string↔id双向映射,三套独立的interner:实体、字面量、谓语。字典的键是RDF项的存储形式(`Term::dict_key`:IRI写成`<…>`,空节点`_:label`,字面量`"…"`加`@lang`或`^^<dt>`)。字面量对外暴露的ID = 内部下标 + `LITERAL_FIRST_ID`。
 
-- **内存字典**:每个串只存一次(`Arc<str>`),串→id一侧是开放寻址的id表,id→串一侧是向量;三个interner各是写时复制的`Arc<InternerData>`,克隆O(1),第一次改动只复制被改的那个。
+- **内存字典**:每个串只存一次(`Arc<str>`),串→id一侧是开放寻址的id表,id→串一侧是向量;三个interner各是写时复制的`Arc<InternerData>`,克隆O(1),第一次改动只复制被改的那个。从存储读入的字典每个词只分配一个串(`Dictionary::from_shared`;其它调用者用`from_slots`),id表分批填充(`IdTable::of`:64个词的位置一起预取再一起写,处理器不必逐个等内存)。
 - **磁盘字典**:磁盘布局的字典在`kvstore.kv`里(`*2id` B+树 + `id2*` IvArray,对应上游的SS/SI/II/IS B+树);Stream模式经out-of-core的`DiskDict`与有界缓存访问,不整体载入。RocksDB布局的字典在RocksDB的列族里。
 - 对外API返回`TermStr`(内存时是借用,磁盘时是`Arc<str>`)。
 - **id回收**:删除后无人引用的id先retire,没有更早的`DictPin`存活时才release,最低id优先复用(见`docs/STORAGE_BACKEND.md`"字典"与"id回收")。
@@ -75,7 +75,7 @@ RDF项(对应`src/Util/Triple.h`):
 
 内存表示:`HashMap<key, Vec<(a,b)>>` + 排序去重,提供二分/合并连接所需的有序列表。
 
-> 现状(Phase 6 后):三张有序邻接表放在一个`Arc`包着的`StoreData`里,`TripleStore`写时复制(克隆O(1),第一次写复制一次);批量写`insert_many`/`remove_many`一趟归并进每个被触及的列表;每个谓词的去重subject/object数精确维护。所有后端返回列表都遵守`TripleSource`的顺序契约(见`docs/STORAGE_BACKEND.md`"读面契约")。
+> 现状(Phase 6 后):三张有序邻接表放在一个`Arc`包着的`StoreData`里,`TripleStore`写时复制(克隆O(1),第一次写复制一次);批量写`insert_many`/`remove_many`一趟归并进每个被触及的列表;每个谓词的去重subject/object数精确维护。所有后端返回列表都遵守`TripleSource`的顺序契约(见`docs/STORAGE_BACKEND.md`"读面契约")。向空store批量载入(`bulk_load`)只按主语排序一次:宾语索引由这个顺序经基数排序得到,每个谓词的列表再从两个索引里分发出来(谓词很多、或输入已按谓词有序时仍走原来的排序)。store还记着查询算出的东西(谓词的去重宾语、组的大小、值的顺序、实体集合,见§10"第三轮"),副本带走它们,并与原件共享没有被写动过的部分。
 
 ## 5. 解析层(对应`src/Parser`)
 
@@ -154,7 +154,7 @@ Phase 6(`docs/PHASE6_PLAN.md`)没有改动查询语义:每一项优化都要求�
 - **每语句读错误**:每条查询、UPDATE 的 `WHERE` 求值与 UPDATE 操作、CSR 构建、导出都在一个 `ReadScope` 里运行;后端报告的读错误使这条语句失败,结果不进缓存(契约 C2,见 `docs/STORAGE_BACKEND.md`)。
 - **代价模型只计数**:规划器与代价模型用 C1 计数方法(`count_*`、`distinct_p_of_*`)而不是物化列表,所有估计值不变;`TripleStore` 精确维护每个谓词的去重 subject / object 数,代价模型不再每条查询扫描(LUBM Q4 的热点)。哈希连接的表用 std-only 的 FxHash 风格哈希(输出顺序不变:左为主、右为次)。
 - **候选集生成**(所有布局,所得集合相同):一个变量的常量边列表按长度从短到长求交;比当前集合长得多的列表不读,改为逐个测试集合成员;只有按谓词平均长度估计为短的列表才精确计数,其余按估计排序;已按契约有序的列表不再排序。一个 BGP 编译期间,候选生成与优化器要的精确计数来自同一个备忘(`query::count_memo`)。
-- **扫描里的候选查找**:`?s p ?o` 若 subject 或 object 变量的候选集不到该谓词三元组数的 1/8,就逐个查找候选而不是扫描整个谓词;一端常量、另一端变量最多 64 个候选(且相对谓词平均列表长度很少)的模式,对候选做 `exists` 测试——同样的三元组、同样的顺序。LUBM Q4 因此不再随数据增长。
+- **扫描里的候选查找**:`?s p ?o` 若 subject 或 object 变量的候选集足够小,就逐个查找候选而不是扫描整个谓词:读者会读完时是该谓词三元组数的 1/64(RocksDB 1/16,`TripleSource::scan_per_lookup`),可能提前停止时是 1/8;否则列表与候选集归并,不为每个三元组查一次集合(测试次数多时用位图,`query::members`);一端常量、另一端变量最多 64 个候选(且相对谓词平均列表长度很少)的模式,对候选做 `exists` 测试——同样的三元组、同样的顺序。LUBM Q4 因此不再随数据增长。
 - **常量星形**:至多三个模式、都绑定同一个变量且另两个位置是常量(`?x p o`、`s p ?x`)的 BGP 不做计划搜索:解就是该变量的候选,按升序。
 - **VS-tree**:
   - 内存树是带父指针的 arena 加实体 id → 叶子的定位表(构建与载入时重建,不序列化),`update` 是 O(树高);批量构建按签名 limb 再按 id 做非稳定排序(与旧的稳定排序产生相同的 `vstree.bin` / `vstree.kv` 字节)。
@@ -166,9 +166,19 @@ Phase 6(`docs/PHASE6_PLAN.md`)没有改动查询语义:每一项优化都要求�
   - **惰性扫描**:`TripleSource` 的六个 `for_each_*` 访问者扫描与列表方法访问同样的条目、同样的顺序;执行器逐个三元组地读,`ASK` / `EXISTS` / `LIMIT` 只读到所需为止;取消标志在单个模式的扫描里每读 1024 个三元组轮询一次;`ASK { ?s ?p ?o }`(以及代入外层解之后的同形 `EXISTS`)用数据集的精确三元组计数回答。
   - **侧向信息传递**(`src/query/sip.rs`,模块文档给出限制的契约及其能到达的范围):`OPTIONAL` 的右侧、组里 store 能精确计数的合取项,按前面的解绑定的值受限求值;BGP 在计划选定之后才把这些值作为候选集加入,所以计划、计划缓存与解序都不变。组的连接顺序对精确计数的合取项使用 store 的计数,依赖契约 C1 的 `count_so_by_p` 与 `triple_count` 等于 `iter_all` 的长度。计划与候选集无关的受限 BGP(一个模式、常量星形或已缓存的计划)跳过 VS-tree 精化,这依赖树持有每个实体签名的超集(只在 `index_valid` 时使用)。
   - **FILTER 下推**(`src/query/filter_push.rs`,模块文档给出契约:哪些合取项移动、在哪里检查、扫描界与唯一的解序变化及其确切条件):BGP(或 BGP 上的 BIND 链)之上的 FILTER 在 BGP 的连接里、其变量一绑定就检查;它与常量的比较作为连接顺序的 filter estimates(优化器模块文档 "Filter estimates";带估计选出的计划只有在全扫描不超过不带估计的计划的 `ESTIMATE_SCAN_LIMIT` = 4 倍时才用)。
-  - **聚合**(`src/query/aggregate.rs`):只有计数的 SELECT 不物化其解;`GROUP BY` 一遍按 id 编号分组;`ORDER BY` 对裸变量的排序键每个不同 id 只算一次(字典在磁盘上、排序 ≥ 4096 行时,这些键解码后既不进 `TermCache` 也不进 `IdMemo`,`docs/REFACTOR_BACKLOG.md` K.9);`GROUP BY` 之后的 `ORDER BY … LIMIT` 用有界堆——行与行序与原来的求值相同。
+  - **聚合**(`src/query/aggregate.rs`):只有计数的 SELECT 不物化其解;`GROUP BY` 一遍按 id 编号分组;`ORDER BY` 对裸变量的排序键每个不同 id 只算一次(字典在磁盘上、排序 ≥ 4096 行时,按 id 顺序读这些键,`Dictionary::visit_sorted`,既不进 `TermCache` 也不进 `IdMemo`,`docs/REFACTOR_BACKLOG.md` K.9);`GROUP BY` 之后的 `ORDER BY … LIMIT` 用有界堆——行与行序与原来的求值相同。
+- **第三轮(IMDb 工具包,性能)**:答案不变,解序只有一处修正(`xsd:double` 与 `xsd:float` 的 `NaN` 键并列,保持解序)。各规则的条件、代价界与"为什么答案和解序不变"的论证在各模块的文档里,这里只说它们在哪里、怎么配合;数字见 `docs/BENCHMARKS.md` §10.3。
+  - **计数与分组来自索引**(`src/query/index_agg.rs`;`TopKOptions::early_termination` 关掉时不用):单个模式的 `COUNT` 是 store 的统计(契约:精确);结果只有计数时,不影响计数的 `OPTIONAL` 不求值。**星形计数**(`src/query/star_count.rs`):同一主语变量周围的模式彼此独立,所以每个主语的解数是它在各谓词里行程长度的乘积;行程来自列表、"主语 + 计数"的索引(`subject_runs`,RocksDB)或逐主语查找,按代价选。共享宾语的谓词另有三种走法:两个现成的列表整体归并(`src/query/pair_merge.rs`),按宾语顺序并排走(`by_object`),或经主语。**单个模式的 `GROUP BY`** 先排组的*大小*:上百万个组只有很少几种计数,`HAVING`、投影与排序键每种大小只算一次,只看会显示的组;计数之上的平均、最大、直方图只需要大小。
+  - **value sets**(`src/query/value_sets.rs`):计划选定之后、执行之前,把 FILTER 对一个变量的限制变成候选集——等值与 `IN` 直接给出 id,其余的把谓词的每个去重宾语测一次——再经 store 的列表推到主语。与 `sip` 一样只裁剪候选集,不动计划,所以解与解序不变。能省多少决定能花多少;可能提前停止的读者(`Evaluator::wanting`)整条查询共用一个小的固定预算。整个谓词上的文本条件按字典的存放顺序测每个去重宾语。bushy 计划先向小的左操作数要第一个解,空连接在准备任何东西之前就被看出。
+  - **编译的 FILTER**(`src/query/term_test.rs`、`filter_push.rs`):与常量的比较、`IN` / `NOT IN`、`CONTAINS` / `STRSTARTS` / `STRENDS` / 常量模式的 `REGEX`(也在 `STR` / `LCASE` / `UCASE` 之上)以及它们的 `||`,求值 8 次之后编译,直接在字典的串上判定;不能编译的(`!` 之下、有一部分不属于上述形式的 `||`)仍由求值器计算。长的 `IN` 列表在求值次数够多之后才排序查找。
+  - **top-k**:堆满之后,第一个键比堆里最差的还差的部分解在绑定该变量的那一步就丢掉(`src/query/key_bound.rs`);第一个键是 `?x <p> ?v` 的宾语、计划从 `?x` 开始时,从最好的值开始一批一批地求值(`src/query/best_first.rs`),值的顺序由 store 保存(`src/store/value_order.rs`)。一次尝试最多花整个求值至少要花的 1/8,不成就从头做完整求值。它与堆、DP-B 并列,DP-B 仍先试。
+  - **一处排序**(`src/query/key_order.rs`):所有按 `ORDER BY` 键的完整排序都在这里,一次一个键,后面的键只为前面并列的行计算;键的文本放在一个缓冲区里;排序轮询取消标志。外层看不见的子 `SELECT` 排序键不计算。
+  - **连接步骤的三种读法**(`src/query/list_step.rs`,物化执行器):每行一次查找;整个谓词的列表读一次(已在内存里的列表从 8 行起用,每行至多 512 对);宾语已绑定时按宾语顺序走。由 store 的价格(`pair_list_cost`、`lookup_cost`、`exists_cost`)决定。流式执行器仍逐行查找。
+  - **可能提前停止的扫描**(`for_each_so_by_p_early`):Stream 与 RocksDB 没有按主语排的谓词索引,先逐主语走,直到走的代价达到列表的价格,再从列表接着读。
+  - **哪个列表会被读进来并留下**(`src/store/list_account.rs`、`src/store/list_cache.rs`;Stream 与 RocksDB):不用列表的读者报告自己花了多少(`note_lookups`),store 把它从列表的价格里减掉。RocksDB 上全额计入;Stream 上最多抵五分之三,只有自己的查找就值剩下五分之二的查询才去读列表。去留按使用情况定:放得下就都留,放不下时只能顶替自上次被要求以来没人用过的列表。写入把列表与累计一起清空;白买过的列表下次要三倍、再下次九倍的价。
+  - **查询之间保留的状态**:上面的列表、去重宾语、*listed* 种子(`listed_entities`)、组的大小(`src/store/group_counts.rs`)、值的顺序,都只是加速:键是 store 的 epoch 或谓词本身的变化,读到一半被写入超过的不会借出。各自的上限见 `docs/DEPLOY.md` 的 "Memory a database keeps for its queries"。
 - **结果物化**:SELECT 结果按 4096 行一块物化;字典在磁盘上时,每块每个 id 空间一次排序批量解析。FILTER / BIND / ORDER BY 的 id → term / value 备忘(`IdMemo`)只用于 out-of-core 字典,每查询至多 8 MiB。
-- **子串索引**:`CONTAINS` / `STRSTARTS` / `STRENDS` / 无元字符 `REGEX` 的 trigram 候选剪枝索引按字典 generation 缓存在数据库里(`Database::string_index()` / `cached_string_index()`),新增或释放一个词就失效;只对内存字典构建,建成后常驻内存(R2-DICT 的安静测量阶段,phase6 `0c9bdb6`:univ 38 时 430,954,544 字节)。out-of-core 字典上子串 FILTER 直接扫描(D5)。
+- **子串索引**:`CONTAINS` / `STRSTARTS` / `STRENDS` / 无元字符 `REGEX` 的 trigram 候选剪枝索引按字典 generation 缓存在数据库里(`Database::string_index()` / `cached_string_index()`);新增或释放词之后,下一次使用时扩充它,不重建。只对内存字典构建,建成后常驻内存(R2-DICT 的安静测量阶段,phase6 `0c9bdb6`:univ 38 时 430,954,544 字节)。**字典有 65,536 个词或更多时,前三个不同的常量不建索引**(`src/query/substrings.rs`):各把字典的文本读一遍,所得列表与索引给出的相同,并留给下一条同常量的查询(至多 8 个列表、8 MiB,直到索引建成或字典改变);第四个不同的常量由提问的那条查询建索引,并等它建完。候选集不超过 4096 个、或谓词不超过 4096 个三元组时直接测试,不要列表。构建按 id 顺序走一遍字典,posting 收集在以三个字节为下标的两级表里,最后才填哈希表。out-of-core 字典上子串 FILTER 直接扫描(D5)。
 
 ## 11. 并发(Phase 6)
 
