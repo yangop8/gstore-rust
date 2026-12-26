@@ -3549,6 +3549,13 @@ mod tests {
         let stats = st.stats.clone();
         st.flush().unwrap();
         drop(st);
+        // The pages of the long one.
+        let st = DiskStore::open(&path, 128).unwrap();
+        let before = Pager::file_reads();
+        io(scan_keys(&st.pos, &st.read_pager(), &be32(1), 12, |_| ())).unwrap();
+        let all = Pager::file_reads() - before;
+        assert!(all > 235);
+        drop(st);
         let mut st = DiskStore::open(&path, 128).unwrap();
         // (Read at the open for the predicates of the dictionary: there is none.)
         (st.stats, st.entity_count) = (stats, 60_000);
@@ -3557,8 +3564,9 @@ mod tests {
             assert_eq!(f(), want);
             Pager::file_reads() - before
         };
+        assert_eq!(reads(&|| st.try_subs_by_p(1).unwrap().len(), 60_000), all);
         let short = || st.try_subs_by_p(2).unwrap().len();
-        assert!((3..12).contains(&reads(&short, 500)));
+        assert!((2..12).contains(&reads(&short, 500)));
         assert_eq!(reads(&short, 500), 0);
         let long: [(&dyn Fn() -> usize, usize); 3] = [
             (&|| st.try_subs_by_p(1).unwrap().len(), 60_000),
@@ -3566,8 +3574,9 @@ mod tests {
             (&|| st.try_object_counts(1).unwrap().runs.len(), 50_000),
         ];
         for (f, want) in long {
+            // (The path from the root and the first leaf are in the cache.)
             let read = reads(f, want);
-            assert!((235..=520).contains(&read), "{read} pages");
+            assert!((all - 4..=all).contains(&read), "{read} of {all} pages");
             assert_eq!(reads(&short, 500), 0);
         }
     }

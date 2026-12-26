@@ -1320,9 +1320,10 @@ impl BTree {
     /// Hand the keys from `from` (which is not before those that start with
     /// `prefix`) on that start with `prefix` to `f`, of a tree of 12-byte keys
     /// without values. There are about `keys` of them, for this reader and those
-    /// that go on where it stops: the pages of many are read past the cache
-    /// ([`Pager::pass_over`]). It ends with the leaf in which the `most`th key was
-    /// handed out. Whether there may be more.
+    /// that go on where it stops: the leaves of many are read past the cache
+    /// ([`Pager::pass_over`]), all but the first, which is read like the path to
+    /// it. It ends with the leaf in which the `most`th key was handed out.
+    /// Whether there may be more.
     ///
     /// `f` gets the entries of a leaf together, as they lie in the page: a key
     /// between the two bytes of its length and two of its value's. All of them
@@ -1340,24 +1341,9 @@ impl BTree {
         const STRIDE: usize = 2 + K + 2;
         let upper = prefix_upper(prefix);
         let mut pass = pager.pass_over(keys / ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64);
-        let mut next = self.root(pager);
-        if next == 0 {
+        let Some((mut next, _)) = self.leaf_for(pager, from)? else {
             return Ok(false);
-        }
-        let mut depth = 0;
-        while let Some(child) = pass.read(next, |page| {
-            let view = self.view(page)?;
-            if view.is_leaf() {
-                return Ok(None);
-            }
-            view.child_for(from).map(Some)
-        })? {
-            depth += 1;
-            if depth >= MAX_DEPTH {
-                return Err(corrupt("tree deeper than the depth limit (a cycle?)"));
-            }
-            next = child;
-        }
+        };
         let (mut seen, mut hops) = (0, 0u64);
         loop {
             let (n, link) = pass.read(next, |page| {

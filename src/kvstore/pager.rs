@@ -316,6 +316,8 @@ pub(crate) struct Passing<'p> {
     pager: &'p Pager,
     /// The pages are few: they go through the cache like any other.
     keeps: bool,
+    /// How many pages the pass will still read at least: no more are read ahead.
+    left: u64,
     buf: Vec<u8>,
     /// Which pages `buf` holds, and how many were asked for.
     first: PageId,
@@ -331,6 +333,8 @@ impl Passing<'_> {
         if self.keeps {
             return f(&*self.pager.read_page_shared(id)?);
         }
+        let left = self.left;
+        self.left = left.saturating_sub(1);
         // Always asked first: a page that was changed is in the cache only,
         // whatever was read of the file (and stays there while the pager is
         // shared: a commit marks its pages clean when it has it for itself).
@@ -338,7 +342,7 @@ impl Passing<'_> {
             return f(&page);
         }
         if id < self.first || id - self.first >= self.pages {
-            self.read_ahead(id)?;
+            self.read_ahead(id, left)?;
         }
         let at = (id - self.first) as usize * PAGE_SIZE;
         let page = self.buf.get(at..).and_then(|b| b.first_chunk());
@@ -346,11 +350,14 @@ impl Passing<'_> {
     }
 
     /// Read page `id` into the buffer, and some that follow it in the file:
-    /// twice as many as the last time where it is the one behind those.
-    fn read_ahead(&mut self, id: PageId) -> Result<()> {
+    /// twice as many as the last time where it is the one behind those, but no
+    /// more than the `left` ones the pass still wants, this one among them.
+    fn read_ahead(&mut self, id: PageId, left: u64) -> Result<()> {
         let follows = self.pages > 0 && id.checked_sub(self.first) == Some(self.pages);
         let most = if follows { self.ahead * 2 } else { 1 };
-        self.ahead = most.min(MOST_AHEAD);
+        self.ahead = most
+            .min(MOST_AHEAD)
+            .min(left.clamp(1, MOST_AHEAD.into()) as PageId);
         self.pages = 0;
         let wants = self.ahead as usize * PAGE_SIZE;
         if self.buf.len() < wants {
@@ -787,15 +794,17 @@ impl Pager {
         Some(Arc::clone(&cache.frames[i].data))
     }
 
-    /// Begin a pass over about `pages` pages, in the order of the file as far
-    /// as possible. Few of them, for this cache, are kept there for whoever
-    /// reads them next. More are read past it, several at a time: so a pass over
-    /// more pages than the cache holds, which would find none of them there the
-    /// next time either, leaves it to those who live off it.
+    /// Begin a pass over `pages` pages or somewhat more, in the order of the
+    /// file as far as possible. Few of them, for this cache, are kept there for
+    /// whoever reads them next. More are read past it, several at a time as long
+    /// as so many are to come: so a pass over more pages than the cache holds,
+    /// which would find none of them there the next time either, leaves it to
+    /// those who live off it.
     pub(crate) fn pass_over(&self, pages: u64) -> Passing<'_> {
         Passing {
             pager: self,
             keeps: pages <= self.capacity as u64 / 8,
+            left: pages,
             buf: Vec::new(),
             first: 0,
             pages: 0,
@@ -1917,6 +1926,9 @@ mod tests {
         };
         assert_eq!(reads(1..=10, 10), 10);
         assert_eq!(reads(1..=10, 10), 0);
+        // One that is told how many there are reads none behind them.
+        assert_eq!(reads(20..=59, 40), 40);
+        assert_eq!(reads(20..=59, 30), 40);
         // A longer one finds them there, and leaves the cache as it is.
         assert_eq!(reads(1..=100, 100), 90);
         assert_eq!(reads(1..=100, 11), 90);
