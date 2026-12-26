@@ -90,7 +90,7 @@ Phase 6(`docs/PHASE6_PLAN.md`)的12个工作包都已合并;退出闸门 G1a、G
 - **G5:id 回收**(R4-RECLAIM 安静测量,代码 `b9e8dc0`):
   - 与第 0 轮的 ±5%:+5.20%,而数据本身就变了 +5.23%(每轮 live / triples 都是 0.2480)。后续:`examples/reclaim_churn.rs` 用同样大小的大学,或按每三元组定界。
   - 内存布局的删除开销(Immediate / Off 1.13 / 1.12;回收步骤本身 3.4%)。后续:每条语句每个 interner 只做一次 retire / release,用位图代替 `BTreeSet` 空闲列表,一批释放一条语句的串。
-  - Materialize 的删除开销(1.14;它是默认磁盘查询模式):每次释放是两次 B+ 树写(`*2id` 删除、空闲列表插入),每次写都把整个节点解析成逐项分配再序列化回去。后续:`kvstore::bptree` 里批量有序的叶子更新路径(每条语句每个被触及的叶子只解析、序列化一次),供 `free_term_in` / `release_index` 和 `delete_keys` 使用;或不分配的原地叶子编辑。更新(性能第三轮):后者已做(`splice_entry`,在叶子页的拷贝里移动那一项,磁盘库的 `gsub` 用原来七分之一到一半的时间);前者因此不再有这个理由。1.14 没有重新测量。
+  - Materialize 的删除开销(1.14;它是默认磁盘查询模式):每次释放是两次 B+ 树写(`*2id` 删除、空闲列表插入),每次写都把整个节点解析成逐项分配再序列化回去。后续:`kvstore::bptree` 里批量有序的叶子更新路径(每条语句每个被触及的叶子只解析、序列化一次),供 `free_term_in` / `release_index` 和 `delete_keys` 使用;或不分配的原地叶子编辑。更新(性能第三轮):后者已做(`splice_entry`,在叶子页的拷贝里移动那一项,磁盘库的 `gsub` 用原来十二分之一到一半的时间);前者因此不再有这个理由。1.14 没有重新测量。
   - R4-RECLAIM 自己的验收界(不属 §2):内存 RSS 是第 0 轮的 1.53 倍(第 1 轮的 1.13 倍),Stream `kvstore.kv` 1.474 倍。第 0 轮是精确定长的批量镜像;后续:批量归并时 `reserve_exact`、大删除后 `malloc_trim`,或以稳态轮次为界;文件见 D9。
 
 ### I.3 Stream 模式(默认查询模式翻转的前提)
@@ -512,9 +512,8 @@ What the packages of the round listed as not done and what is still so in the fi
 - **`ASK` / `EXISTS` without the seed first** (a walk with a small budget before the seed is listed) was weighed and left out: warm runs have nothing left to gain, and it would spare part of the first run after each change (a02: 33 ms on Stream, 21 on Materialize) for a second way to prepare a BGP, a work budget through the executor and up to 0.5 ms more for every first `ASK` that is false. Worth another look for a service that writes before every `ASK`.
 - **In Stream mode look-ups pay for three fifths of a list only** (`PAIR_LEFT_COST` in `src/kvstore/store.rs`), so q07, q17 and q18 gain nothing there from the kept lists: paying in full, the query that reads the list would take several times as long as the others. Either a list is made aside, a piece at a time, once it is paid for, or reading and sorting one gets cheaper.
 - **The streaming executor keeps its look-ups** (`LIMIT`, `ORDER BY … LIMIT`): it goes depth first, a row at a time, and does not know how many rows a step will get.
-- **The price of a look-up does not know how long its predicate is.** RocksDB keeps look-ups at steps where the list would be 1.2 to 1.7 times as fast.
+- **The price of a look-up does not know how long its predicate is.** RocksDB keeps look-ups at steps where the list would be 1.2 to 1.7 times as fast, until enough of them have paid for it.
 - **Prices are measured constants** (`src/backend/rocks.rs`, `src/kvstore/store.rs`), taken with cached files on one machine. On a device with slow seeks a list, read in order, is worth more, and a walk in vain may take longer than it is charged. A price per device would need a measurement at open.
-- **The walk of counts by object** does not learn that a query comes back, as look-ups do; and a page read from the file is copied three times on its way into the page cache.
 - **`?s ?p ?o` with a reader that may stop** walks its first long predicate only; the ones after it are read as lists.
 - **No key for the budgets** (64, 16, 8 and 16 MiB, `docs/DEPLOY.md`), nor for the thresholds (2,048 entries, 4,096 triples): constants until somebody needs another value; `debug_set_list_budget` is for tests.
 
