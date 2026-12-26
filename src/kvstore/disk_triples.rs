@@ -2537,6 +2537,35 @@ mod tests {
         }
     }
 
+    /// A walk that its reader ended is paid for with a piece, too; not one that
+    /// was cancelled.
+    #[test]
+    fn a_walk_that_ends_makes_a_piece() {
+        use std::cell::Cell;
+        let p = tmp("pieces_walk");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        begin_list(&dt);
+        for cancelled in [true, false] {
+            let seen = Cell::new(0);
+            let reader = EarlyReader {
+                after: 1,
+                cancelled: &|| cancelled && seen.get() > 1000,
+            };
+            let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| {
+                seen.set(seen.get() + 1);
+                match seen.get() < 2000 {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(()),
+                }
+            });
+            assert!(seen.get() > 1000);
+            let counts = dt.kept_list_counts();
+            assert_eq!(counts.held, 0, "it is no longer than a walk: {counts:?}");
+            assert_eq!(counts.pieces, u64::from(!cancelled), "{counts:?}");
+        }
+    }
+
     /// What is done on a list goes with the store: it is never finished with
     /// what was read before a change, and does not keep the store from being
     /// closed and opened again.
