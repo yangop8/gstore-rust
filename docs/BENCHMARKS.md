@@ -510,3 +510,120 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 - 并发(`bench.py concurrency stream`,默认参数:8 个 keep-alive 客户端各 500 个请求,q01、q03、q15、q19,另有 1 个每次新建连接的客户端;两边各两次,再各两次 `--requests 5000`):每次全部请求 OK,0 错误、0 HTTP 错误、0 错误响应体;吞吐修复后 30,929 / 30,526、5000 请求时 26,712 / 27,870 rps,修复前 28,023 / 36,058、26,089 / 27,148 rps;p99 0.742 / 0.852、0.931 / 0.841 ms 对 0.991 / 0.791、0.955 / 0.881 ms,在运行间的波动之内。
 - x02:修复时 Stream 上每次运行在四个大的临时块里分配约 29 MB,其中两个是 `bit_class_members` 复制的两个主语列表。K.9 没有给 x02 增加指令:callgrind 下每次运行 Stream 47.54 M、Materialize 73.03 M 条,修复前(`9f80b46`)、中间构建 `0e53577` 与修复后(`092140a`)总数相差不到 0.003%,占 Stream 93%、Materialize 98% 指令的那几个函数的计数一条不差;构建之间的差别都在放置上。(1)默认 malloc 下,某些历史之后 glibc 每次运行都把这些块重新缺页(2,691 页,每次 3–6 ms),另一些历史之后不会,哪个构建会取决于历史:新起的 Stream 服务器上每个构建都会(最后一个块落在 glibc 新建、运行后又解除映射的次级 arena 堆里);Stream 上 q08 之后修复后的构建会(9.3–11.1 ms),修复前的不会(5.5–7.7 ms);在 Materialize 上重放 `devcheck --all` 的顺序时反过来,修复前的构建会、修复后的不会。`GLIBC_TUNABLES=glibc.malloc.arena_max=1` 时都不会每次运行重新缺页。(2)新起的服务器上修复后与修复前没有一致的差别:新起的服务器并排、逐请求交错测量(每轮在每个服务器上跑一次 x02、顺序轮换,30 轮一组,按组做符号检验),成对差在 −0.6 至 +0.5 ms 之间,符号在批次之间翻转。之前记的"新起服务器上修复后仍慢约 1 ms"比较的是先后起的服务器(每个构建 1–8 个),而宿主机的速度在漂移。(3)中间构建 `0e53577` 比两者快 0.15–0.9 ms(各批次成对差的中位数),只是因为它的链接把 `retain(is_entity_id)` 那个 29 字节的循环(Stream x02 指令的 62%)放在了 64 字节行里的另一个位置(偏移 16,其它构建是 48):重新链接 `092140a` 自己的目标文件、把含这个循环的代码单元后移 32 字节(x02 的热代码里只有这个循环在行内的偏移变了,变成 16),它就和 `0e53577` 一样快,即循环的对齐。`7d39d31` 去掉了这个循环:过滤改为在每个有序列表的第一个字面量 id 处截断(二分查找),单谓词的 class 直接用存储返回的列表、不再复制。x02 每次 47.54 → 16.51 M 条指令(Stream)、73.03 → 42.00 M(Materialize);Stream 上大的临时块剩两个(约 15 MB,列表缓存的副本),每个服务器上至多再缺页一次、不再每次运行都缺页。交错测量,新起的 Stream 服务器上 x02(两批,各 16 组):单 arena 4.13 / 4.16 ms,`092140a` 7.97 / 8.26、`9f80b46` 7.97 / 8.25 ms,对 `092140a` 成对 −3.77 / −3.98 ms;默认 malloc 4.26 / 4.32 ms,对 13.46 / 13.64、13.71 / 13.52 ms,成对 −9.26 / −9.31 ms;每组都更快(p = 3e-5)。q08 之后 2.5–3.9 ms(`9f80b46` 5.9–7.1、`092140a` 9.7–11.5 ms)。同样的设计下 x07 1.38 → 0.82 ms,a02 2.72 → 2.25 ms,q17 175 → 164 ms。`devcheck --all`(对 `092140a` 交替两对,38/38 OK):x02 Stream 7.47 / 6.70 → 2.56 / 2.60 ms,Materialize 10.5 / 10.9 → 5.97 / 6.55 ms;两对都慢 5% 且 0.2 ms 以上的九条里只有 Stream q14 执行改动的代码(指令少 0.4%),单独以相反顺序复测时只有 Materialize q10 仍慢,交错测量则不慢(3.22 → 3.12 ms,12 组里 3 组慢)。别的历史下剩下的两个块会不会又被每次重新缺页,仍取决于放置。
 - 宽行:超过 6 个槽的行放在堆上,仍是每行一个堆块,每行比修复前多 32 字节。按 8 个变量分组(新起的服务器,两次):Stream VmHWM 185.3 / 185.1 → 213.7 / 213.8 MiB(分组本身在打开后的峰值 174 → 199 MiB,+14%),快照 2606.6 / 2606.5 → 2636.5 / 2636.6 MiB;5 个变量时 Stream 137.8 / 137.4 → 142.6 / 142.5 MiB,快照 2611.0 / 2611.1 → 2601.5 / 2601.8 MiB。LUBM(`testdata/lubm` 的 14 条查询各 3 次,新起的服务器,4 种布局)全部回答;结束时 VmHWM 多 1.4–2.9 MiB(29.0–32.5 对 26.8–30.2 MiB),是文件页(二进制更大),打开后的匿名内存两边相同。
+
+### 10.3 第三轮:计数、分组、过滤与 top-k(2026-12)
+
+第三轮(`922de03` 之后的全部提交;`CHANGELOG.md`,"Performance round 3")分四波,每波几个并行的工作包。它改的不再是个别慢查询,而是每条查询都在重复的工作:为一个计数、几个值或前十行读完整个谓词,逐行查找一次扫描就能给出的东西,以及把上一条查询刚算过的再算一遍。答案不变;解序除一处修正(`NaN` 键的并列)外不变。机制见 `docs/DESIGN.md` §10,数据库因此常驻的内存见 `docs/DEPLOY.md` 的 "Memory a database keeps for its queries"。
+
+**方法**:与 §10.1、§10.2 相同的工具包、数据与四种布局。两边都用 rustc 1.89 以 `--release --features rocksdb` 构建;`devcheck.py --all --warm 5`:每种布局新起一个服务器,38 条查询按固定顺序各跑一次(**首次运行**),接着再跑 5 次取中位数(**热**);起点与被测版本交替两轮,机器上没有其他作业。每个答案都对照期望答案检查。读这些数字时要知道:
+
+- **查询结果缓存是关的。** 产品默认开着它(`query_cache_size`,64 MiB):同一文本第二次运行由它回答,0.1–0.2 ms,这一轮之前就是如此。热运行的数字说的是它帮不上忙的情况:换了常量、`LIMIT` 或聚合的查询,结果大到不进缓存的查询,以及写入之后。
+- **热运行含有前几次运行留下的东西**:长列表、组的大小、值的顺序、列出的种子、子串列表。它们由写入清除,重启后要重新得到;每次查询前都有写入的负载得不到这一部分。
+- 首次运行之和里,一条查询可能用到同一服务器上排在它前面的查询留下的东西(例如 x09 用 q11 数过的组),库文件在 page cache 里;它不是"单独冷启动"的时间。
+- RocksDB 与 Stream 上,值得保留的列表要在查询回来几次之后才读(`CHANGELOG.md`,"What you notice first");中间单独一次变慢的运行是在为后面的运行读列表。`EvalStats::list_rent` 与两个 store 的 `kept_list_counts()` 可以看出来。
+
+**各波之后的总和**(38 条之和,ms;起点是 `f7e9943`,代码与 `922de03` 相同;第 3 波后是 `db0f11e`,第 4 波前半之后是 `71b0af1`):
+
+| 布局 | 热:起点 | 第 3 波后 | 第 4 波前半后 | 首次:起点 | 第 3 波后 | 第 4 波前半后 |
+|---|---:|---:|---:|---:|---:|---:|
+| 快照 | 4528 | 419 | 74 | 10414 | 2839 | 257 |
+| 磁盘 Stream | 7577 | 499 | 168 | 10423 | 1106 | 827 |
+| 磁盘 Materialize | 4797 | 378 | 63 | 10752 | 2745 | 312 |
+| RocksDB | 12535 | 1061 | 526 | 17773 | 3895 | 1014 |
+
+第 3 波后快照、Materialize 与 RocksDB 的首次运行之和里,最大的一条是 q18(约 1.8–2 s):它当时要等子串索引建成;第 4 波起前三个常量改为读一遍字典。
+
+**最终汇总**。FINAL-NUMBERS:起点 → 最终代码,方法如上,两轮的均值;"几何平均"是单查询热中位数之比(起点 / 最终)的几何平均,"快 ≥ 2× / ≥ 10×"与"慢 > 10%"是查询条数(后者只算 1 ms 以上、两轮都慢的)。
+
+| 布局 | 热中位数之和 | 倍数 | 首次运行之和 | 倍数 | 几何平均 | 快 ≥ 2× / ≥ 10× | 慢 > 10% | 答案 OK 起点 / 最终 | 结束时 VmHWM |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 快照 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| 磁盘 Stream | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| 磁盘 Materialize | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| RocksDB | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+
+**逐条查询,热中位数**。FINAL-NUMBERS:起点 → 最终代码,ms,两轮的均值。
+
+| 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
+|---|---:|---:|---:|---:|
+| q01 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q02 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q03 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q04 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q05 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q06 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q07 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q08 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q09 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q10 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q11 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q12 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q13 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q14 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q15 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q16 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q17 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q18 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q19 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q20 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| a01 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| a02 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| a03 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| a04 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| a05 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x01 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x02 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x03 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x04 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x05 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x06 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x07 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x08 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x09 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x10 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x11 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x12 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| x13 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+
+**逐条查询,首次运行**。FINAL-NUMBERS:起点 → 最终代码,ms,两轮的均值;只列起点或最终代码在某种布局上超过 10 ms 的查询,其余一句话概括。
+
+| 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
+|---|---:|---:|---:|---:|
+| FINAL-NUMBERS(查询编号) | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+
+FINAL-NUMBERS(一段):两轮都慢于起点的查询,按布局,连同原因;没有就写"没有"。
+
+哪条查询由什么变快(机制见 `docs/DESIGN.md` §10):
+
+| 机制 | 查询 |
+|---|---|
+| 单个模式的计数来自统计;不影响计数的 `OPTIONAL` 不求值 | x10、x03 |
+| 星形计数:按主语的行程长度相乘,两个列表归并,或按宾语并行走 | x02、x07、q07 |
+| 分组来自索引,先排组的大小,store 记住大小 | q11、q13、x05、x09 |
+| FILTER 的取值先于计划求出(value sets) | x06、q06、q08、q17、q18 |
+| `ORDER BY` 的界,以及从最好的值开始 | q14 |
+| 文本条件在字典的串上判定;前几个子串常量读一遍字典 | q18 |
+| 可能提前停止的扫描先逐主语走;列出的种子留给下一条查询 | a02、a04、a05、q09、q16、x02、x07 |
+| RocksDB 保留长列表 | RocksDB 上的 q06、q07、q08、q14、q17、q18 |
+
+其余查询是点查询,或是 §10 已经修好的形状,这一轮没有改变它们。
+
+**工具包之外**(各包自己的测量,机器上有其他作业,只宜看数量级;起点或该包的基线 → 该包):
+
+| 操作 | 之前 | 之后 |
+|---|---:|---:|
+| `gbuild --disk`,工具包的 N-Triples 文件 | 64 s | 26 s |
+| `gbuild`,快照,同一文件 | 127 s | 73 s |
+| 打开磁盘库(Materialize,文件在 page cache 里) | 4.6 s | 3.0 s |
+| 同上,page cache 已清 | 7.7 s | 5.2 s |
+| 打开 RocksDB 库(`gquery` 加一个空 `ASK`) | 4.5 s | 3.3 s |
+| `gadd` 3 万条合成语句到工具包磁盘库的副本 | 4.0 s | 1.25 s |
+| `gsub` 同样的语句 | 10.5 s | 0.9 s |
+| RocksDB,page cache 已清,q07 首次运行 | 2.3–2.5 s | 0.9 s |
+| 所有标题上的 `REGEX`(`COUNT(*)`),Stream | 1.2 s | 0.15 s |
+| 所有人名上两个字母的 `CONTAINS`(`COUNT(*)`),Stream | 7.3 s | 0.3 s |
+| 8 个客户端同时跑 12 条查询的混合各两遍,快照 / Stream / Materialize / RocksDB | 3.9 / 23 / 5.4 / 19 s | 0.7 / 2.2 / 0.6 / 2.4 s |
+
+快照的打开在空闲的核上快一到两成,在四个核都忙的机器上看不出差别。FINAL-NUMBERS(可选):在安静机器上重测打开、构建与更新;不重测就删去这一句。
+
+**变慢的和没有帮助的**,连同数字:`CHANGELOG.md`,"Performance round 3" 的 "Accepted trade-offs"。要点:为后面的查询做一次准备的那次运行(值的顺序至多 5 倍;RocksDB 读列表至多 3 倍);每两三条查询之间就有写入时,RocksDB 得不到时间上的好处,指令至多多五分之一;一个进程问四个以上不同的子串常量,多付三遍字典;约 2 ms 以下的若干形状慢 1.15–2.2 倍。没有做的事:`docs/REFACTOR_BACKLOG.md` 第 L 部分。
