@@ -246,8 +246,12 @@ impl TripleSource for Backend {
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         backend_dispatch!(self, s, TripleSource::pair_list_cost(s, pred))
     }
-    fn note_lookups(&self, pred: PredId, cost: u64) {
-        backend_dispatch!(self, s, TripleSource::note_lookups(s, pred, cost))
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
+        backend_dispatch!(
+            self,
+            s,
+            TripleSource::note_lookups(s, pred, cost, cancelled)
+        )
     }
     fn listed_entities(
         &self,

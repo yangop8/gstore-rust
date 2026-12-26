@@ -167,7 +167,7 @@ impl TripleSource for Priced<'_> {
     fn pair_list_cost(&self, p: u32) -> Option<u64> {
         (self.cost)(p)
     }
-    fn note_lookups(&self, p: u32, cost: u64) {
+    fn note_lookups(&self, p: u32, cost: u64, _: &dyn Fn() -> bool) {
         self.rent.borrow_mut().push((p, cost));
     }
     fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {

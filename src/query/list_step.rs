@@ -463,14 +463,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         false
     }
 
-    /// The store hears that `cost` was spent on `pred` for want of its list,
+    /// The store hears that `cost` is spent on `pred` for want of its list,
     /// unless the query is cancelled: it may do a part of that much work on a
-    /// list in return, which nothing stops.
+    /// list in return, until it is.
     pub(super) fn pay_rent(&self, pred: PredId, cost: u64) {
         if cost > 0 {
             self.bump(|s| s.list_rent = s.list_rent.saturating_add(cost));
             if !self.cancelled() {
-                self.store.note_lookups(pred, cost);
+                self.store.note_lookups(pred, cost, &|| self.cancelled());
             }
         }
     }

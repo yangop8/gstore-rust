@@ -20,11 +20,11 @@
 //! ([`KeptLists::in_pieces`]). Once they have spent the whole price of a list on
 //! doing without it, each reader that does so again, of this list or any other,
 //! makes a [`Piece`] of it in return: for a quarter to two fifths of the time
-//! that it spends itself, and at most a few milliseconds. So no run takes much
-//! longer than the ones before, no other thread is needed, and a store that is
-//! not read does nothing. The list is there when they have spent about two and
-//! a half times its price more. Until then it costs its full price again, for
-//! one that would rather read it than do without it: that one
+//! that it spends itself, however much that is, a few milliseconds at once. So
+//! no run takes much longer than the ones before, no other thread is needed, and
+//! a store that is not read does nothing. The list is there when they have spent
+//! about two and a half times its price more. Until then it costs its full price
+//! again, for one that would rather read it than do without it: that one
 //! [finishes](KeptLists::finish) what the others have begun.
 //!
 //! A store makes one list at a time, of its committed triples. It is dropped
@@ -84,11 +84,12 @@ pub(crate) const LEAST_PART: u64 = 32;
 /// With twice as much, runs that were nothing but look-ups took twice as long.)
 const STEPS_PER_PAIR: u64 = 4;
 
-/// The fewest and the most steps that a piece of a list is. For fewer it does
-/// not pay to look for the place where the last one ended: what is owed is
-/// carried over. The most take 3 to 6 milliseconds.
+/// The fewest steps that a reader makes, and the most that it makes at once. For
+/// fewer it does not pay to look for the place where the last one ended: what is
+/// owed is carried over. The most take 3 to 6 milliseconds: then it looks whether
+/// it is cancelled, or another one waits for the list.
 const LEAST_PIECE: u64 = 1 << 12;
-const MOST_PIECE: u64 = 1 << 20;
+const MOST_PIECE: usize = 1 << 20;
 
 /// The most memory that a list may take while it is made in pieces.
 const MOST_MAKING: usize = 64 << 20;
@@ -598,7 +599,8 @@ struct Unfinished {
 }
 
 /// A piece of the pair list of `pred` that a reader makes in return for doing
-/// without one ([`KeptLists::make`]).
+/// without one ([`KeptLists::make`]): `steps` of it, at most [`MOST_PIECE`] at
+/// once.
 #[must_use]
 pub(crate) struct Piece {
     pub(crate) pred: PredId,
@@ -735,11 +737,11 @@ impl ListCache {
         if unfinished.owed < LEAST_PIECE {
             return None;
         }
-        let steps = std::mem::take(&mut unfinished.owed).min(MOST_PIECE);
+        let steps = std::mem::take(&mut unfinished.owed);
         Some(Piece {
             pred: unfinished.pred,
             list: Arc::clone(&unfinished.list),
-            steps: steps as usize,
+            steps: usize::try_from(steps).unwrap_or(usize::MAX),
         })
     }
 
@@ -894,21 +896,33 @@ impl KeptLists {
 
     /// Make `piece`, with what `read` reads of its predicate, unless another
     /// reader is at the same list: then nobody waits, and what was to be done is
-    /// left to those who come next. A reader has its answer when it does this: an
-    /// error is noted here, and not one of its query.
-    pub(crate) fn make(&self, epoch: u64, piece: Piece, read: &mut ReadPairs<'_>) {
-        let mut making = match piece.list.try_lock() {
-            Ok(making) => making,
-            Err(TryLockError::WouldBlock) => return,
-            Err(TryLockError::Poisoned(making)) => none_of(making.into_inner()),
-        };
-        let _made = self.work(
-            epoch,
-            (piece.pred, &piece.list),
-            &mut making,
-            piece.steps,
-            read,
-        );
+    /// left to those who come next. So it is once this one is `cancelled`, or
+    /// another one needs the list, as far as it is not done. A reader's answer
+    /// does not depend on this: an error is noted here, and not one of its query.
+    pub(crate) fn make(
+        &self,
+        epoch: u64,
+        piece: Piece,
+        cancelled: &dyn Fn() -> bool,
+        read: &mut ReadPairs<'_>,
+    ) {
+        let mut left = piece.steps;
+        while left > 0 && !cancelled() {
+            let mut making = match piece.list.try_lock() {
+                Ok(making) => making,
+                Err(TryLockError::WouldBlock) => return,
+                Err(TryLockError::Poisoned(making)) => none_of(making.into_inner()),
+            };
+            let steps = left.min(MOST_PIECE);
+            let of = (piece.pred, &piece.list);
+            if !matches!(
+                self.work(epoch, of, &mut making, steps, read),
+                Worked::ToGoOn
+            ) {
+                return;
+            }
+            left -= steps;
+        }
     }
 
     /// The pair list of `pred` for a reader that needs it now, if it is in the
@@ -934,12 +948,16 @@ impl KeptLists {
             Ok(making) => making,
             Err(making) => none_of(making.into_inner()),
         };
-        let list = self.work(epoch, (pred, &list), &mut making, usize::MAX, read)?;
-        Some(Arc::try_unwrap(list).map_or_else(Listed::Cached, Listed::Read))
+        match self.work(epoch, (pred, &list), &mut making, usize::MAX, read) {
+            Worked::Made(list) => {
+                Some(Arc::try_unwrap(list).map_or_else(Listed::Cached, Listed::Read))
+            }
+            Worked::ToGoOn | Worked::Ended => None,
+        }
     }
 
     /// Make so many steps of the list of `pred`, whose lock `making` is, and let
-    /// it in if it is made then. The list, if so.
+    /// it in if it is made then.
     fn work(
         &self,
         epoch: u64,
@@ -947,7 +965,7 @@ impl KeptLists {
         making: &mut Option<Making>,
         steps: usize,
         read: &mut ReadPairs<'_>,
-    ) -> Option<Arc<Vec<(u32, u32)>>> {
+    ) -> Worked {
         let before = making.as_ref().map_or(0, Making::steps);
         let done = match making.as_mut() {
             // (After a panic the list is dropped, in whatever state it is.)
@@ -974,10 +992,12 @@ impl KeptLists {
         // A list of another epoch is not the store's, nor is one begun before
         // the cache was emptied.
         if !cache.is_of(epoch) || !cache.makes(list) {
-            return None;
+            return Worked::Ended;
         }
-        match made? {
-            Ok(pairs) => {
+        match made {
+            None if cache.making.as_ref().is_some_and(|m| m.is_awaited) => Worked::Ended,
+            None => Worked::ToGoOn,
+            Some(Ok(pairs)) => {
                 cache.making = None;
                 cache.made += 1;
                 let price = self.not_offered(pred, pairs.len() as u64).cost();
@@ -988,15 +1008,15 @@ impl KeptLists {
                     price,
                     true,
                 );
-                Some(pairs)
+                Worked::Made(pairs)
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 cache.making = None;
                 cache.failed += 1;
                 cache.lists.give_up(key);
                 drop(cache);
                 crate::gs_warn!("the pair list of predicate {pred} could not be made: {e}");
-                None
+                Worked::Ended
             }
         }
     }
@@ -1131,6 +1151,17 @@ impl KeptLists {
     pub(crate) fn start_with(&self, bytes: usize) {
         *self.cache() = ListCache::new(bytes);
     }
+}
+
+/// What became of a list that a reader has worked on ([`KeptLists::work`]).
+enum Worked {
+    /// It is made, and let in if it had a place.
+    Made(Arc<Vec<(u32, u32)>>),
+    /// There is more to do, by whoever has the time.
+    ToGoOn,
+    /// There is nothing to do for one who does not need it: it could not be
+    /// made, is of no use any more, or is about to be finished by another one.
+    Ended,
 }
 
 /// The unfinished list that somebody has left behind in a panic: none.
@@ -1693,7 +1724,12 @@ mod tests {
     fn pays(lists: &KeptLists, epoch: u64, pred: PredId, cost: u64) -> Option<PredId> {
         let piece = lists.pay(epoch, pred, LEN as u64, cost)?;
         let of = piece.pred;
-        lists.make(epoch, piece, &mut reader(LEN, &Default::default()));
+        lists.make(
+            epoch,
+            piece,
+            &|| false,
+            &mut reader(LEN, &Default::default()),
+        );
         Some(of)
     }
 
@@ -1738,8 +1774,8 @@ mod tests {
         check(&lists);
     }
 
-    /// A piece is a fifth of what was spent, in steps, and has an upper bound;
-    /// what is too little for one is carried over.
+    /// A piece is a fifth of what was spent, in steps; what is too little for one
+    /// is carried over.
     #[test]
     fn a_piece_is_a_part_of_what_was_spent() {
         let lists = in_pieces();
@@ -1753,9 +1789,8 @@ mod tests {
         assert_eq!(pay(5), Some(LEAST_PIECE));
         assert_eq!(pay(5 * LEAST_PIECE - 1), None);
         assert_eq!(pay(5 * LEAST_PIECE), Some(2 * LEAST_PIECE - 1));
-        assert_eq!(pay(5 * MOST_PIECE), Some(MOST_PIECE));
-        assert_eq!(pay(5 * MOST_PIECE + 5), Some(MOST_PIECE));
-        assert_eq!(pay(u64::MAX), Some(MOST_PIECE));
+        let more_than_any = 1 << 40;
+        assert_eq!(pay(5 * more_than_any), Some(more_than_any));
         assert_eq!(pay(4), None, "nothing is left of that");
         // So is what walks have cost.
         let list = lists.pair_list(0, 1, LEN as u64);
@@ -1774,6 +1809,51 @@ mod tests {
         assert_eq!(lists.price(0, 1, LEN as u64), PRICE / LEAST_PART);
     }
 
+    /// A reader that has spent much makes its piece bit by bit, and stops when it
+    /// is cancelled, or another one waits for the list. Nobody waits for long.
+    #[test]
+    fn a_long_piece_is_made_bit_by_bit() {
+        use std::cell::Cell;
+        const LONG: usize = 1_000_000;
+        // (Every pair has a subject of its own; the reader is as fast as can be.)
+        let mut read = |from: (u32, u32), most: usize, into: &mut Vec<(u32, u32)>| {
+            let start = from.0 + u32::from(from.1 > from.0);
+            let end = LONG.min(start as usize + most) as u32;
+            into.extend((start..end).map(|i| (i, i)));
+            Ok(((end as usize) < LONG, 0))
+        };
+        let price = LONG as u64 * 20;
+        for (cancelled_after, awaited_after, want) in [(9, 9, 4), (2, 9, 2), (9, 1, 1), (0, 9, 0)] {
+            let lists = in_pieces();
+            assert!(lists.pay(0, 1, LONG as u64, price - 1).is_none());
+            let cost = 5 * (3 * MOST_PIECE as u64 + 1000);
+            let piece = lists.pay(0, 1, LONG as u64, cost).unwrap();
+            let asked = Cell::new(0);
+            let cancelled = || {
+                let pieces = lists.counts().pieces;
+                assert_eq!(pieces, asked.replace(asked.get() + 1), "asked before each");
+                pieces == cancelled_after
+            };
+            lists.make(0, piece, &cancelled, &mut |from, most, into| {
+                if lists.counts().pieces + 1 == awaited_after {
+                    lists.cache().making.as_mut().unwrap().is_awaited = true;
+                }
+                read(from, most, into)
+            });
+            let counts = lists.counts();
+            assert_eq!((counts.pieces, counts.making), (want, 1));
+            let most = (cost / 5).min(want * MOST_PIECE as u64);
+            assert!(counts.steps.abs_diff(most) < 10, "{counts:?}");
+            // The rest is done by one who needs it, as always.
+            let list = lists.finish(0, 1, &mut read).unwrap();
+            assert!(list
+                .as_slice()
+                .iter()
+                .copied()
+                .eq((0..LONG as u32).map(|i| (i, i))));
+        }
+    }
+
     /// One list is in the making at a time, by whoever has spent something: the
     /// next one is begun when that is done. None is that would have no place, or
     /// would take too much memory on the way.
@@ -1788,7 +1868,7 @@ mod tests {
         let mut others = 0;
         while let Some(piece) = lists.pay(0, 3, 100, PRICE / 8) {
             assert_eq!(piece.pred, 1);
-            lists.make(0, piece, &mut reader(LEN, &Default::default()));
+            lists.make(0, piece, &|| false, &mut reader(LEN, &Default::default()));
             others += 1;
         }
         assert!(others > 0 && lists.holds(0, ListKey::SoByP(1)));
@@ -1891,17 +1971,19 @@ mod tests {
         next(&lists, 0, (0, 0), PRICE);
 
         let lists = begun();
-        lists.make(0, piece(&lists), &mut |_, _, _| {
+        lists.make(0, piece(&lists), &|| false, &mut |_, _, _| {
             Err(io::Error::other("bad block"))
         });
         next(&lists, 0, (0, 1), 3 * PRICE);
 
         let lists = begun();
-        lists.make(0, piece(&lists), &mut |_, _, _| panic!("a test's"));
+        lists.make(0, piece(&lists), &|| false, &mut |_, _, _| {
+            panic!("a test's")
+        });
         next(&lists, 0, (0, 1), 3 * PRICE);
 
         let lists = begun();
-        lists.make(0, piece(&lists), &mut |_, _, _| Ok((false, 0)));
+        lists.make(0, piece(&lists), &|| false, &mut |_, _, _| Ok((false, 0)));
         next(&lists, 0, (0, 1), 3 * PRICE);
 
         // (A panic while a reader has the lock, but not in reading.)
@@ -1913,7 +1995,7 @@ mod tests {
             panic!("a test's");
         });
         assert!(panics.join().is_err());
-        lists.make(0, last, &mut reader(LEN, &unread));
+        lists.make(0, last, &|| false, &mut reader(LEN, &unread));
         assert_eq!(unread.get(), 0);
         next(&lists, 0, (0, 1), 3 * PRICE);
 
@@ -1924,7 +2006,7 @@ mod tests {
         assert!(matches!(read, Listed::Cached(_)));
         let counts = lists.counts();
         assert_eq!((counts.making, counts.given_up), (0, 1));
-        lists.make(0, last, &mut reader(LEN, &unread));
+        lists.make(0, last, &|| false, &mut reader(LEN, &unread));
         assert_eq!((lists.counts().held, lists.counts().made), (1, 0));
         assert!(lists.cache().lists.vain.is_empty());
 
@@ -1932,7 +2014,7 @@ mod tests {
         // when it is done.
         let lists = begun();
         let last = lists.pay(0, 1, LEN as u64, u64::MAX).unwrap();
-        lists.make(0, last, &mut |from, most, into| {
+        lists.make(0, last, &|| false, &mut |from, most, into| {
             assert!(!lists.holds(1, key));
             reader(LEN, &unread)(from, most, into)
         });
@@ -1982,7 +2064,7 @@ mod tests {
         assert!(lists.finish(0, 1, &mut reader).is_none(), "none is begun");
         begins(&lists, 0, 1);
         let piece = lists.pay(0, 1, LEN as u64, PRICE / 8).unwrap();
-        lists.make(0, piece, &mut reader);
+        lists.make(0, piece, &|| false, &mut reader);
         let piece = (LEN / 6).next_multiple_of(100);
         assert_eq!(read.get(), piece);
         assert!(lists.finish(0, 2, &mut reader).is_none(), "another one is");
@@ -2025,7 +2107,7 @@ mod tests {
                     for pred in [1, 2, 1, 3, 2, 1] {
                         while !lists.holds(0, ListKey::SoByP(pred)) {
                             if let Some(piece) = lists.pay(0, pred, LEN as u64, PRICE / 6) {
-                                lists.make(0, piece, &mut counted);
+                                lists.make(0, piece, &|| false, &mut counted);
                             }
                             if reader_of == 7 && lists.cache().making.is_some() {
                                 // One of them cannot wait.

@@ -450,10 +450,11 @@ pub trait TripleSource {
     /// it: that took it `cost`, in the same unit. A store that keeps lists adds
     /// that up, for readers that come back to a list again and again have paid
     /// for it in the end; and it may do a part of that much work on the list
-    /// before it returns, a few milliseconds at most. The default does nothing. A
-    /// hint: it never changes an answer.
-    fn note_lookups(&self, pred: PredId, cost: u64) {
-        let _ = (pred, cost);
+    /// before it returns: less than half of what the reader itself does, and no
+    /// more than some milliseconds once the reader is `cancelled`. The default
+    /// does nothing. A hint: it never changes an answer.
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
+        let _ = (pred, cost, cancelled);
     }
     /// The entities with every predicate bit of `bits` — a query's seed, see
     /// [`vs_policy`](crate::query::vs_policy) — which `list` makes from the

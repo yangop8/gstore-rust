@@ -89,7 +89,7 @@ impl TripleSource for Priced<'_> {
         add_one(&self.asked);
         self.kind.cost
     }
-    fn note_lookups(&self, _: u32, cost: u64) {
+    fn note_lookups(&self, _: u32, cost: u64, _: &dyn Fn() -> bool) {
         self.heard.set(self.heard.get() + cost);
     }
     fn count_so_by_p(&self, p: u32) -> u64 {

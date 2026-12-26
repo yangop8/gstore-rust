@@ -1455,10 +1455,10 @@ impl DiskTriples {
     /// Make a piece of a list that a reader has been given for what it has spent
     /// on doing without one: of the committed store, whose lists are the ones
     /// kept, also while a transaction holds changes.
-    fn make(&self, epoch: u64, piece: Piece) {
+    fn make(&self, epoch: u64, piece: Piece, cancelled: &dyn Fn() -> bool) {
         let pred = piece.pred;
         let mut read = |from, most, into: &mut _| self.pairs_by_object(pred, from, most, into);
-        self.lists.make(epoch, piece, &mut read);
+        self.lists.make(epoch, piece, cancelled, &mut read);
     }
 
     /// The pairs of `pred` in the committed store for a reader that may stop
@@ -1482,9 +1482,8 @@ impl DiskTriples {
         let last = match walk_pairs(&self.store, pred, &mut walk, reader, f) {
             WalkEnd::Cut(last) => last,
             ended => {
-                let piece = self.lists.ended(epoch, &list, &walk);
-                if let Some(piece) = piece.filter(|_| !(reader.cancelled)()) {
-                    self.make(epoch, piece);
+                if let Some(piece) = self.lists.ended(epoch, &list, &walk) {
+                    self.make(epoch, piece, reader.cancelled);
                 }
                 return match ended {
                     WalkEnd::Stopped => ControlFlow::Break(()),
@@ -1774,11 +1773,11 @@ impl TripleSource for DiskTriples {
     }
     /// Counted for the committed list, unless a transaction may have changed
     /// the predicate.
-    fn note_lookups(&self, pred: PredId, cost: u64) {
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
         if self.readable() && self.overlay_of(pred).is_none() {
             let (epoch, pairs) = (self.epoch(), self.store.pred_num(pred) as u64);
             if let Some(piece) = self.lists.pay(epoch, pred, pairs, cost) {
-                self.make(epoch, piece);
+                self.make(epoch, piece, cancelled);
             }
         }
     }
@@ -2416,11 +2415,11 @@ mod tests {
         let first = Some(n * PAIR_READ_COST);
         let cost = |dt: &DiskTriples| dt.pair_list_cost(1);
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
-        dt.note_lookups(1, 1000);
-        dt.note_lookups(1, 100);
+        spend(&dt, 1, 1000);
+        spend(&dt, 1, 100);
         let paid = 1100 * LOOKUP_WEIGHT;
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST - paid));
-        dt.note_lookups(1, n * PAIR_READ_COST - 1101);
+        spend(&dt, 1, n * PAIR_READ_COST - 1101);
         assert_eq!(cost(&dt), Some(n * PAIR_LEFT_COST));
         // Whether there was a walk or not, it ended when so much was spent.
         let list = dt.lists.pair_list(dt.epoch(), 1, n);
@@ -2434,7 +2433,7 @@ mod tests {
         // They have spent all of it on doing without the list: it is begun, and
         // costs as much as it did for one who cannot do without it.
         assert_eq!(dt.kept_list_counts().making, 0);
-        dt.note_lookups(1, 1);
+        spend(&dt, 1, 1);
         assert_eq!(dt.kept_list_counts().making, 1);
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
         dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
@@ -2469,9 +2468,14 @@ mod tests {
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         // (The list of this view is made anew each time: it is not paid for.)
-        dt.note_lookups(1, u64::MAX);
+        spend(&dt, 1, u64::MAX);
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
+    }
+
+    /// A reader has spent `cost` for want of the list of `pred`.
+    fn spend(dt: &DiskTriples, pred: PredId, cost: u64) {
+        dt.note_lookups(pred, cost, &|| false);
     }
 
     /// A store at `p` with 2^14 pairs of predicate 1, as those of no other, that
@@ -2489,9 +2493,9 @@ mod tests {
     /// it: it is begun, but no piece is made yet.
     fn begin_list(dt: &DiskTriples) {
         let price = dt.store.pred_num(1) as u64 * PAIR_READ_COST;
-        dt.note_lookups(1, price - 1);
+        spend(dt, 1, price - 1);
         assert_eq!(dt.kept_list_counts().making, 0);
-        dt.note_lookups(1, 1);
+        spend(dt, 1, 1);
         let counts = dt.kept_list_counts();
         assert_eq!((counts.making, counts.pieces), (1, 0));
     }
@@ -2510,7 +2514,7 @@ mod tests {
             dt.debug_set_list_budget(LIST_CACHE_BYTES);
             begin_list(&dt);
             let reads = Pager::file_reads();
-            dt.note_lookups(1, 1 << 15);
+            spend(&dt, 1, 1 << 15);
             assert_eq!(dt.kept_list_counts().pieces, 1);
             assert_eq!(dt.kept_list_counts().making, 1);
             assert_eq!(dt.pair_list_cost(1), Some((1 << 14) * PAIR_READ_COST));
@@ -2522,7 +2526,7 @@ mod tests {
                 if dt.kept_list_counts().making == 0 {
                     break;
                 }
-                dt.note_lookups(3, 1 << 15);
+                spend(&dt, 3, 1 << 15);
             }
             let counts = dt.kept_list_counts();
             assert_eq!((counts.making, counts.failed, counts.given_up), (0, 0, 0));
@@ -2576,7 +2580,7 @@ mod tests {
         let mut dt = with_pairs(&p);
         for round in 0..6 {
             begin_list(&dt);
-            dt.note_lookups(1, 1 << 15);
+            spend(&dt, 1, 1 << 15);
             assert_eq!(dt.kept_list_counts().making, 1);
             match round % 3 {
                 0 => drop(dt),
@@ -2641,7 +2645,7 @@ mod tests {
                         if dt.kept_list_counts().making == 0 {
                             break;
                         }
-                        dt.note_lookups(1, 1 << 15);
+                        spend(&dt, 1, 1 << 15);
                     }
                     assert_eq!(scope.take_error(), None, "{name}");
                 }
@@ -2652,9 +2656,9 @@ mod tests {
                 std::fs::write(&p, &sound).unwrap();
                 assert_eq!(dt.iter_all().len(), (1 << 14) + 1);
                 let price = (1 << 14) * PAIR_READ_COST;
-                dt.note_lookups(1, 3 * price - 1);
+                spend(&dt, 1, 3 * price - 1);
                 assert_eq!(dt.kept_list_counts().making, 0, "{name}");
-                dt.note_lookups(1, 1);
+                spend(&dt, 1, 1);
                 assert_eq!(dt.kept_list_counts().making, 1, "{name}");
                 dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len(), 1 << 14));
                 assert_eq!(dt.kept_list_counts().made, 1, "{name}");
@@ -2690,7 +2694,7 @@ mod tests {
                             if round % 2 == 1 && (reader, i) == (3, 2) {
                                 dt.with_so_by_p(1, &mut |pairs| assert!(pairs == want));
                             }
-                            dt.note_lookups(1, 1 << 14);
+                            spend(dt, 1, 1 << 14);
                         }
                         assert!(dt.with_pairs_at_hand(1, &mut |pairs| assert!(pairs == want)));
                         assert_eq!(scope.take_error(), None);
@@ -2773,7 +2777,7 @@ mod tests {
                 }
             };
             match what {
-                0..60 => dt.note_lookups(pred as u32, below(3 * price)),
+                0..60 => spend(&dt, pred as u32, below(3 * price)),
                 60..75 => {
                     let stop = below(12_000) as usize;
                     let reader = EarlyReader {
@@ -2830,7 +2834,7 @@ mod tests {
                     let mut changed = model.clone();
                     apply(&mut changed, &writes);
                     for pred in 0..4 {
-                        dt.note_lookups(pred, price);
+                        spend(&dt, pred, price);
                         let list = dt.so_by_p(pred);
                         assert!(list.iter().eq(&changed[pred as usize]), "{name}");
                     }
@@ -2868,7 +2872,7 @@ mod tests {
                                 model[pred].insert((t.sub, t.obj));
                             } else {
                                 assert!(dt.broken().is_some());
-                                dt.note_lookups(pred as u32, u64::MAX);
+                                spend(&dt, pred as u32, u64::MAX);
                                 assert!(!dt.with_pairs_at_hand(pred as u32, &mut |_| ()));
                             }
                             drop(dt);
