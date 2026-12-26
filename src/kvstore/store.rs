@@ -1948,34 +1948,48 @@ impl DiskStore {
         into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
     ) -> io::Result<bool> {
         let (pager, key) = (self.read_pager(), key3(p, from.0, from.1));
-        io(self.pos.pass_keys(&pager, &key, &be32(p), most, |entries| {
-            // POS key = (p, o, s), between the lengths of the key and the value.
-            into.extend(
-                entries
-                    .iter()
-                    .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
-                        let triple = u64::from_be_bytes(triple);
-                        (triple as u32, (triple >> 32) as u32)
-                    }),
-            );
-        }))
+        io(self
+            .pos
+            .pass_keys(&pager, &key, &be32(p), u64::MAX, most, |entries| {
+                // POS key = (p, o, s), between the lengths of the key and the
+                // value.
+                into.extend(
+                    entries
+                        .iter()
+                        .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
+                            let triple = u64::from_be_bytes(triple);
+                            (triple as u32, (triple >> 32) as u32)
+                        }),
+                );
+            }))
     }
 
-    /// Distinct subjects of predicate `p`, ascending.
+    /// Hand the triples of predicate `p` to `f`, in the order of their objects:
+    /// those of a leaf together, each as `(object, subject)`.
+    fn pass_predicate(
+        &self,
+        pager: &Pager,
+        p: PredId,
+        mut f: impl FnMut(&[PosEntry]),
+    ) -> io::Result<()> {
+        let (prefix, triples) = (be32(p), self.stat(p).0.into());
+        let all = usize::MAX;
+        io(self
+            .pos
+            .pass_keys(pager, &prefix, &prefix, triples, all, |entries| f(entries)))?;
+        Ok(())
+    }
+
+    /// Distinct subjects of predicate `p`, ascending. They come in the order of
+    /// the objects: marked in a bit map of the entities where the triples are
+    /// not too few for one, else sorted.
     pub fn try_subs_by_p(&self, p: PredId) -> io::Result<Vec<EntityLiteralId>> {
-        let mut keys: Vec<u64> = with_hint(self.stat(p).0.into());
-        io(scan_keys(
-            &self.pos,
-            &self.read_pager(),
-            &be32(p),
-            12,
-            |k| {
-                keys.push(u64::from(id_at(k, 8)));
-            },
-        ))?;
-        radix_sort_u64(&mut keys);
-        keys.dedup();
-        Ok(keys.into_iter().map(|s| s as u32).collect())
+        let (num, distinct, _) = self.stat(p);
+        let mut subjects = SeenIds::new(num, self.entity_count);
+        self.pass_predicate(&self.read_pager(), p, |entries| {
+            entries.iter().for_each(|e| subjects.add(subject_of(e)));
+        })?;
+        Ok(subjects.into_sorted(distinct))
     }
 
     /// Distinct objects of predicate `p`, ascending (POS order needs no
@@ -1986,16 +2000,14 @@ impl DiskStore {
         let mut out: Vec<u32> = with_hint(self.stat(p).2.into());
         let pager = self.read_pager();
         if !self.seeks_objects(p) {
-            io(self.pos.scan_runs_with::<8>(&pager, &be32(p), |k, _| {
-                if k.len() != 12 {
-                    return Err(malformed("an index key has the wrong length"));
-                }
-                let o = id_at(k, 4);
-                if out.last() != Some(&o) {
-                    out.push(o);
-                }
-                Ok(())
-            }))?;
+            self.pass_predicate(&pager, p, |entries| {
+                for_each_object_run(entries, |first, _| {
+                    let o = object_of(first);
+                    if out.last() != Some(&o) {
+                        out.push(o);
+                    }
+                });
+            })?;
             return Ok(out);
         }
         let mut cursor = io(self.pos.cursor_ge(&pager, &be32(p)))?;
@@ -2056,23 +2068,20 @@ impl DiskStore {
     /// a run holds its smallest subject.
     pub fn try_object_counts(&self, p: PredId) -> io::Result<ObjectCounts> {
         let mut runs: Vec<ObjectRun> = with_hint(self.stat(p).2.into());
-        io(self
-            .pos
-            .scan_runs_with::<8>(&self.read_pager(), &be32(p), |k, n| {
-                if k.len() != 12 {
-                    return Err(malformed("an index key has the wrong length"));
-                }
-                let (obj, n) = (id_at(k, 4), n as u32);
+        self.pass_predicate(&self.read_pager(), p, |entries| {
+            for_each_object_run(entries, |first, n| {
+                let (obj, n) = (object_of(first), n as u32);
                 match runs.last_mut() {
+                    // An object goes on in the next leaf.
                     Some(run) if run.obj == obj => run.count = run.count.saturating_add(n),
                     _ => runs.push(ObjectRun {
                         obj,
                         count: n,
-                        first_sub: id_at(k, 8),
+                        first_sub: subject_of(first),
                     }),
                 }
-                Ok(())
-            }))?;
+            });
+        })?;
         Ok(ObjectCounts {
             runs,
             first_subs: true,
@@ -3225,6 +3234,100 @@ fn radix_sort_u64(keys: &mut Vec<u64>) {
     *keys = src;
 }
 
+/// An entry of a POS leaf: the key `(p, o, s)`, between its length and that of
+/// its value (see [`BTree::pass_keys`]).
+type PosEntry = [u8; 16];
+
+fn object_of(entry: &PosEntry) -> u32 {
+    id_at(entry, 6)
+}
+
+fn subject_of(entry: &PosEntry) -> u32 {
+    id_at(entry, 10)
+}
+
+/// Hand the runs of entries with the same object in `entries`, which ascend, to
+/// `f`: the first entry of each, and how many it has. A long one may come in
+/// several pieces.
+fn for_each_object_run(entries: &[PosEntry], mut f: impl FnMut(&PosEntry, usize)) {
+    /// More entries than a leaf holds.
+    const PIECE: usize = 256;
+    for piece in entries.chunks(PIECE) {
+        let (Some(first), Some(last)) = (piece.first(), piece.last()) else {
+            return;
+        };
+        if object_of(first) == object_of(last) {
+            f(first, piece.len());
+            continue;
+        }
+        // Where runs begin. No branch depends on it: many objects have one
+        // triple, or two, and which is as good as chance.
+        let (mut begins, mut runs) = ([0u8; PIECE], 1);
+        for (i, two) in piece.windows(2).enumerate() {
+            begins[runs % PIECE] = i as u8 + 1;
+            runs += usize::from(object_of(&two[0]) != object_of(&two[1]));
+        }
+        for i in 0..runs {
+            let (from, to) = (
+                begins[i] as usize,
+                begins.get(i + 1).filter(|_| i + 1 < runs),
+            );
+            let to = to.map_or(piece.len(), |&to| to as usize);
+            f(&piece[from], to - from);
+        }
+    }
+}
+
+/// Ids met in any order and any number of times, to be had in order and each
+/// once.
+struct SeenIds {
+    /// A bit for each id below the bound that was given.
+    bits: Vec<u64>,
+    /// The other ids.
+    others: Vec<u64>,
+}
+
+impl SeenIds {
+    /// None yet, of `ids` to come, repeated ones counted, of which few or none
+    /// are not below `bound`.
+    ///
+    /// The bits take no more room than a list of the ids would, of eight bytes
+    /// each; where they would, that list is made.
+    fn new(ids: u32, bound: u32) -> SeenIds {
+        let words = (bound as usize).div_ceil(64);
+        let marks = words <= ids as usize;
+        SeenIds {
+            bits: vec![0; if marks { words } else { 0 }],
+            others: with_hint(if marks && words > 0 { 0 } else { ids.into() }),
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, id: u32) {
+        match self.bits.get_mut(id as usize / 64) {
+            Some(word) => *word |= 1 << (id % 64),
+            None => self.others.push(id.into()),
+        }
+    }
+
+    /// The ids, about `expect` different ones.
+    fn into_sorted(self, expect: u32) -> Vec<u32> {
+        let SeenIds { bits, mut others } = self;
+        radix_sort_u64(&mut others);
+        others.dedup();
+        let mut ids: Vec<u32> = with_hint(expect.into());
+        for (i, mut word) in bits.into_iter().enumerate() {
+            while word != 0 {
+                ids.push(i as u32 * 64 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        }
+        // (All of them past the bits.)
+        ids.extend(others.into_iter().map(|id| id as u32));
+        ids
+    }
+}
+
 /// `(a, b)` packed so that the packed order is the pair order.
 #[inline]
 fn pack(a: u32, b: u32) -> u64 {
@@ -3338,6 +3441,171 @@ mod tests {
     impl Drop for Files {
         fn drop(&mut self) {
             cleanup(&self.0);
+        }
+    }
+
+    /// The subjects of a predicate, its objects and their counts are those of its
+    /// pairs: with a few triples and with many, with one subject or object for
+    /// all, with ids above those of the dictionary, through a cache that holds
+    /// the predicate and through one that does not, before and after the store is
+    /// written, and where the statistics are wrong.
+    #[test]
+    fn the_ids_of_a_predicate_are_those_of_its_pairs() {
+        let path = tmp("ids_of_predicate");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 64).unwrap();
+        let mut rng = Rng(23);
+        // (Triples, different subjects, objects, the least object.)
+        let shapes = [
+            (0, 1, 1, 0),
+            (1, 9, 9, 0),
+            (40, 9000, 3, 0),
+            (700, 1, 1 << 20, 7),
+            (900, 1 << 20, 1, u32::MAX),
+            (3000, 9000, 2000, 1 << 31),
+            (20_000, 5000, 30, 0),
+            (20_000, 9000, 15_000, u32::MAX - 20_000),
+            (9_000, 1 << 31, 9_000, 0),
+        ];
+        let mut want = Vec::new();
+        for (p, &(len, subjects, objects, least)) in shapes.iter().enumerate() {
+            let mut pairs = std::collections::BTreeSet::new();
+            for _ in 0..len {
+                let pair = (least + rng.below(objects), rng.below(subjects));
+                if pairs.insert(pair) {
+                    st.insert_ids(IdTriple::new(pair.1, p as u32, pair.0))
+                        .unwrap();
+                }
+            }
+            want.push(pairs);
+        }
+        let check = |st: &DiskStore, what: &str| {
+            for (p, pairs) in want.iter().enumerate() {
+                let subjects: std::collections::BTreeSet<u32> =
+                    pairs.iter().map(|&(_, s)| s).collect();
+                let mut runs: Vec<ObjectRun> = Vec::new();
+                for &(obj, sub) in pairs {
+                    match runs.last_mut() {
+                        Some(run) if run.obj == obj => run.count += 1,
+                        _ => runs.push(ObjectRun {
+                            obj,
+                            count: 1,
+                            first_sub: sub,
+                        }),
+                    }
+                }
+                let objects: Vec<u32> = runs.iter().map(|run| run.obj).collect();
+                let p = p as u32;
+                assert!(
+                    st.try_subs_by_p(p).unwrap().iter().eq(&subjects),
+                    "{what} {p}"
+                );
+                assert_eq!(st.try_objs_by_p(p).unwrap(), objects, "{what} {p}");
+                let counts = st.try_object_counts(p).unwrap();
+                assert!(counts.runs == runs && counts.first_subs, "{what} {p}");
+            }
+        };
+        // How many entities there are decides how the subjects are sorted.
+        for entities in [0, 5000, u32::MAX, 9000] {
+            st.entity_count = entities;
+            check(&st, &format!("{entities} entities"));
+        }
+        for wrong in [1, 5000, u32::MAX] {
+            for stat in &mut st.stats {
+                stat.0 = stat.0.wrapping_add(wrong);
+            }
+            check(&st, &format!("{wrong} too many"));
+            for stat in &mut st.stats {
+                stat.0 = stat.0.wrapping_sub(wrong);
+            }
+        }
+        let stats = st.stats.clone();
+        st.flush().unwrap();
+        drop(st);
+        for pages in [16, 1000] {
+            let mut st = DiskStore::open(&path, pages).unwrap();
+            check(&st, &format!("a cache of {pages} pages, no statistics"));
+            // (Read at the open for the predicates of the dictionary: there is
+            // none.)
+            (st.stats, st.entity_count) = (stats.clone(), 9000);
+            check(&st, &format!("a cache of {pages} pages"));
+            check(&st, &format!("a cache of {pages} pages, again"));
+        }
+    }
+
+    /// The ids of a predicate that is long for the cache are read past it: what
+    /// was in the cache is still there. Those of a short one are kept.
+    #[test]
+    fn long_lists_leave_the_cache_to_others() {
+        let path = tmp("long_lists");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 4096).unwrap();
+        // (A leaf has room for 255 keys.)
+        let triples = (0..60_000).map(|i| IdTriple::new(i, 1, i * 7 % 50_000));
+        let few = (0..500).map(|i| IdTriple::new(i, 2, i % 100));
+        for t in few.chain(triples) {
+            st.insert_ids(t).unwrap();
+        }
+        let stats = st.stats.clone();
+        st.flush().unwrap();
+        drop(st);
+        let mut st = DiskStore::open(&path, 128).unwrap();
+        // (Read at the open for the predicates of the dictionary: there is none.)
+        (st.stats, st.entity_count) = (stats, 60_000);
+        let reads = |f: &dyn Fn() -> usize, want: usize| {
+            let before = Pager::file_reads();
+            assert_eq!(f(), want);
+            Pager::file_reads() - before
+        };
+        let short = || st.try_subs_by_p(2).unwrap().len();
+        assert!((3..12).contains(&reads(&short, 500)));
+        assert_eq!(reads(&short, 500), 0);
+        let long: [(&dyn Fn() -> usize, usize); 3] = [
+            (&|| st.try_subs_by_p(1).unwrap().len(), 60_000),
+            (&|| st.try_objs_by_p(1).unwrap().len(), 50_000),
+            (&|| st.try_object_counts(1).unwrap().runs.len(), 50_000),
+        ];
+        for (f, want) in long {
+            let read = reads(f, want);
+            assert!((235..=520).contains(&read), "{read} pages");
+            assert_eq!(reads(&short, 500), 0);
+        }
+    }
+
+    /// The pieces of the runs of entries with the same object, added up.
+    #[test]
+    fn object_runs_are_those_of_the_entries() {
+        let mut rng = Rng(9);
+        for round in 0..400 {
+            let most = [1, 3, 40, 700][round % 4];
+            let mut entries: Vec<PosEntry> = Vec::new();
+            let mut object = rng.below(1 << 31);
+            for _ in 0..rng.below(600) {
+                if rng.below(most) == 0 {
+                    object += 1 + rng.below(1 << 20);
+                }
+                let mut entry = [0; 16];
+                entry[6..10].copy_from_slice(&be32(object));
+                entry[10..14].copy_from_slice(&be32(entries.len() as u32));
+                entries.push(entry);
+            }
+            let mut want: Vec<(u32, usize)> = Vec::new();
+            for e in &entries {
+                match want.last_mut() {
+                    Some((o, n)) if *o == object_of(e) => *n += 1,
+                    _ => want.push((object_of(e), 1)),
+                }
+            }
+            let (mut got, mut seen): (Vec<(u32, usize)>, _) = (Vec::new(), 0);
+            for_each_object_run(&entries, |first, n| {
+                assert_eq!(subject_of(first) as usize, seen);
+                seen += n;
+                match got.last_mut() {
+                    Some((o, m)) if *o == object_of(first) => *m += n,
+                    _ => got.push((object_of(first), n)),
+                }
+            });
+            assert_eq!(got, want);
         }
     }
 
