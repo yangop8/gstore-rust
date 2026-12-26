@@ -1786,6 +1786,7 @@ mod tests {
     #[test]
     fn a_pass_leaves_the_cache_alone() {
         let path = tmp("passing");
+        let _files = Files(path.clone());
         let page = |i: u32, round: u8| {
             let mut page = [round; PAGE_SIZE];
             page[..4].copy_from_slice(&i.to_le_bytes());
@@ -1838,9 +1839,6 @@ mod tests {
         let mut reads = |i| pg.read_passing(i, &mut pass, |p| Ok(p[0])).is_ok();
         assert!((44..50).all(&mut reads));
         assert!(!reads(50) && !reads(51) && reads(49));
-        drop(pg);
-        std::fs::remove_file(&path).ok();
-        let _ = std::fs::remove_file(wal_path_for(&path));
     }
 
     /// The bit-at-a-time CRC-32 the log used before (review disk#10), as

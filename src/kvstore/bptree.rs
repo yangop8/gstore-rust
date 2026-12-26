@@ -2517,6 +2517,7 @@ mod tests {
     #[test]
     fn passes_give_the_keys_of_a_scan() {
         let path = tmp("pass_keys");
+        let _files = Rm(path.clone());
         let mut pg = Pager::open(&path, 32).unwrap();
         let mut rng = Rng(5);
         let t = BTree::with_fixed_shape(0, 12, 0);
@@ -2624,9 +2625,6 @@ mod tests {
             let read = other.pass_keys(&pg, &[], &[], 9, |_| ());
             assert!(read.is_err(), "{len}, {value:?}");
         }
-        drop(pg);
-        std::fs::remove_file(&path).ok();
-        let _ = std::fs::remove_file(path.with_extension("kv.wal"));
     }
 
     /// The pieces of `scan_runs_with`, added up, are the runs of the keys a
