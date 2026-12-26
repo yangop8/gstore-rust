@@ -30,7 +30,9 @@
 - The server needs less memory for its first queries: 116 MiB at most instead of
   144 after every query of the benchmark kit was asked six times in a row, 183
   instead of 248 when they are asked in turn.
-- Queries that stop early or ask for one subject read the same pages as before.
+- Queries that stop early or ask for one subject read the same pages as before
+  (one more where two long predicates that are read lie next to each other in the
+  index: the leaf they share is read for each).
   Later runs, which find the lists in memory, take the same time.
 - Answers, plans and the order of rows without `ORDER BY` are the same.
 - API: `TripleSource::ids_by_p(pred, side)`, new, with a default: the list of
@@ -93,48 +95,51 @@ Later runs, which find the lists in memory, are the same work; their times
 differ by the noise of the machine only.
 
 A server of its own for each query, nothing in its memory; CPU time in ms, calls
-that read a file, page faults, and the memory it grew by in MiB (three runs; of
-the state of the branch before its last change, which made no difference to first
-runs in Stream mode):
+that read a file, page faults, and the memory it grew by in MiB, five runs:
 
 | | CPU | reads | faults | memory |
 |---|---|---|---|---|
-| q06 | 127 → 47 | 12,500 → 4,600 | 16,000 → 6,100 | 41 → 25 |
-| q08 | 126 → 48 | 9,000 → 2,600 | 13,300 → 5,500 | 39 → 19 |
-| q11 | 81 → 32 | 13,500 → 2,100 | 7,000 → 2,900 | 29 → 13 |
-| q14 | 168 → 88 | 18,400 → 13,500 | 12,900 → 8,700 | 35 → 33 |
-| q17 | 281 → 114 | 32,800 → 15,600 | 31,600 → 11,400 | 72 → 45 |
-| q18 | 273 → 210 | 55,500 → 49,100 | 16,500 → 10,200 | 40 → 40 |
-| x02 | 173 → 29 | 16,000 → 2,500 | 25,800 → 3,900 | 67 → 17 |
-| x06 | 143 → 31 | 13,700 → 2,100 | 22,700 → 3,800 | 63 → 16 |
-| q02, q05, q10 (selective) | the same | the same | the same | the same |
+| q06 | 151 → 42 | 12,500 → 4,600 | 16,000 → 6,100 | 41 → 25 |
+| q08 | 100 → 40 | 9,000 → 2,600 | 13,300 → 5,500 | 39 → 19 |
+| q11 | 61 → 29 | 13,500 → 2,100 | 7,000 → 2,900 | 28 → 12 |
+| q14 | 125 → 74 | 18,400 → 13,500 | 12,900 → 8,700 | 35 → 33 |
+| q17 | 260 → 106 | 32,800 → 15,600 | 31,600 → 11,400 | 72 → 45 |
+| q18 | 259 → 181 | 55,500 → 49,100 | 16,500 → 10,200 | 40 → 40 |
+| x02 | 162 → 26 | 16,000 → 2,500 | 25,800 → 3,900 | 67 → 17 |
+| x06 | 143 → 30 | 13,700 → 2,100 | 22,700 → 3,800 | 63 → 16 |
+| q02, q04, q05, q10 (selective) | the same | the same | the same | the same |
 
-Files not in the page cache of the system (dropped before each query): the same
-number of bytes from the disk for every query; q06 451 → 357 ms, q08 338 → 247,
-q17 1316 → 1105, x02 347 → 142, q11 214 → 131 and q18 1141 → 1030 (nine runs;
-the last within the noise).
+Files not in the page cache of the system (dropped before each query), five runs:
+the same number of bytes from the disk for every query; q06 427 → 331 ms, q08
+314 → 192, q11 167 → 118, q14 471 → 405, q17 1161 → 1027, q18 1187 → 997, x02
+392 → 143; q02, q05 and q10 the same.
 
 The queries in turn, twelve rounds, three times: the settled rounds are the same
-within the noise (165–178 ms, before 173–229).
+within the noise (165–178 ms, before 173–229), measured before the last change of
+the branch.
 
 Materialize mode, instructions of the first and second runs of q06, q08, q14, q17
 and x02: within 0.1 %, but for the second of x02 (0.9 % fewer); q02 within 1 %.
 
 Synthetic data (400,000 subjects), the store written to since its build, so that its
-signature index is not used: grouping a predicate by its object 3.5 → 2.5 ms the
-first time, stars that are counted the same within the noise (instructions of
-two of them: 3 % fewer, and equal), queries with `LIMIT` the same.
+signature index is not used: grouping a predicate by its object 3.1 → 2.3 ms the
+first time; stars that are counted, and queries with `LIMIT`, the same within the
+noise, in the same pages. Over all shapes of the test program the stars take 14 %
+fewer instructions (lists that have nothing to do with each other) or as many
+(lists that run in step).
 
-Synthetic worst shapes (400,000 subjects):
+Synthetic worst shapes, a store just built:
 
 - a query that reads a predicate twice (its subjects, then its pairs) finds none
   of its pages in the page cache the second time: 15,000 pages instead of 12,400
-  in 69 ms instead of 92. They come from the page cache of the system; from the
+  in 73 ms instead of 84. They come from the page cache of the system; from the
   disk no more is read;
 - a predicate of between an eighth of the page cache and all of it, grouped by its
   object again and again **with a write before each query**, which drops what the
-  store keeps: 1.96 ms instead of 1.83, as its 1,000 pages are read from the file
-  each time. The first time it takes 2.4 instead of 3.2.
+  store keeps: 1.8 ms instead of 1.7, as its 1,000 pages are read from the file
+  each time;
+- `LIMIT 10` over two long predicates, for which whole lists are read as before:
+  47 → 10 ms, 3,496 pages instead of 3,495.
 
 ## Requests/Not yet
 
