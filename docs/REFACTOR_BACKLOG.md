@@ -529,6 +529,7 @@ What the packages of the round listed as not done and what is still so in the fi
 - **An `||` with a part that is not compiled** is evaluated as a whole; its compiled parts could be asked first. **`FILTER(!CONTAINS(…))`** stays with the evaluator: its error is not false.
 - **A text test of a later variable**, or of fewer rows than the predicate has objects, goes row by row. On Stream a row costs about 25 times as much as an object tested in dictionary order, so a set would pay from far fewer rows; it needs a price per store and an estimate of the rows that arrive.
 - **Stream, `IN` over some 200 texts not all of which exist** (1.2 → 1.6 ms): the constants are looked up at 200 places of the dictionary.
+- **A set is made before anything cheaper is looked for.** Two shapes of the check of the merged round (generated data, 12,000 subjects) take more than one package alone took, though less than before the round. A condition on the `ORDER BY` key together with one on another variable (`LIMIT 10`): the set is made and pays, so the best values are not tried first (6.4 instead of 1.5 million instructions a run, 0.7 instead of 0.3 ms). And on RocksDB, where a list that is kept already makes the plain walk cheaper than the set (1.3 to 1.5 times once settled; the first runs are 3 to 4 times cheaper with the set). Making the set is most of the cost in both, so the choice would have to come before the sets.
 - `ValueSets::Always`, a hook for tests, makes sets for each solution of an `EXISTS` and is slow with it.
 
 ### L.4 `ORDER BY` and top-k

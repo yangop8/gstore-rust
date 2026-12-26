@@ -151,7 +151,7 @@ fn mode() -> ValueSets {
 pub(super) const ROW: u64 = 8;
 /// What a row of the first scan costs that a set of a variable bound later
 /// spares: it is looked up in the next pattern as well.
-const LATE_ROW: u64 = ROW + LOOKUP_COST;
+pub(super) const LATE_ROW: u64 = ROW + LOOKUP_COST;
 /// A step for a variable bound later may cost a quarter of what looking up all
 /// rows of the first scan costs ([`Reduction::step`]), but no more than looking
 /// up those that are [left](StartScan::left): these count so many times.

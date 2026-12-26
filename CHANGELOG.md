@@ -169,8 +169,10 @@ tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
   row for 500 triples of `<p>` in memory, 650 on RocksDB and 1,200 in Stream
   mode, and over up to 2.6 million distinct values; not for `CONSTRUCT`, and
   not with `DISTINCT`, `GROUP BY`, `OPTIONAL`, `UNION`, `MINUS`,
-  sub-`SELECT`s or `GRAPH ?g` below the `ORDER BY`. An attempt that finds
-  too little may cost an eighth of the query, then the query runs in full.
+  sub-`SELECT`s or `GRAPH ?g` below the `ORDER BY`. It is also tried where a
+  condition on another variable has left few rows of the first pattern, if it
+  spares looking these up in the next one. An attempt that finds too little
+  may cost an eighth of the query, then the query runs in full.
 - **Full sorts** compute a later key only for rows that tie on the earlier
   ones, keep the keys' texts in one buffer, and read an out-of-core
   dictionary in id order (`src/query/key_order.rs`). `ORDER BY` keys of a
