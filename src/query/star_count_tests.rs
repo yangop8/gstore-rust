@@ -1453,6 +1453,69 @@ fn the_walk_by_object_stops_when_cancelled() {
     }
 }
 
+/// Two predicates that are in memory by object, as far as a merge asks for them,
+/// cost what the merge does, wherever they lie in the store.
+#[test]
+fn a_merge_in_memory_is_weighed_by_what_is_there() {
+    // From an object on to another one, or to the end: a thousand triples.
+    let part = |from: u32, last: u32, to_end: bool| PartByObject {
+        triples: 1000,
+        from: (from, 0),
+        first: (from + 10, 5),
+        last: (last, 5),
+        to_end,
+    };
+    let cost = |a: PartByObject, b: PartByObject, long: u64| {
+        let of = |part: PartByObject, triples: u64, list: u64| Walked {
+            pred: 0,
+            triples,
+            list,
+            step: 4,
+            seek: 64,
+            part: Some(part),
+        };
+        let preds = [
+            of(a, 1000, 0),
+            of(PartByObject { triples: long, ..b }, 1 << 30, 1 << 40),
+        ];
+        // (A lookup is dearer than what is in memory, and else than a search.)
+        let pays = walk_pays(&preds, None, LOOKUP_COST);
+        let merged = merged_in_memory(&preds);
+        assert_eq!(pays, merged.is_some(), "{a:?}, {b:?}");
+        merged
+    };
+    // Whole ones, a part of the second one, and one that ends before the first.
+    assert_eq!(
+        cost(part(0, 900, true), part(0, 900, true), 1000),
+        Some(2000)
+    );
+    assert_eq!(
+        cost(part(0, 900, true), part(10, 900, false), 3000),
+        Some(4000)
+    );
+    assert_eq!(
+        cost(part(0, 900, true), part(9, 500, true), 1000),
+        Some(2000)
+    );
+    assert_eq!(
+        cost(part(0, 900, false), part(10, 899, true), 1000),
+        Some(2000)
+    );
+    // A long one is leapt through: two leaps for each triple of the first.
+    let far = cost(part(0, 900, true), part(0, 900, true), 1 << 20).unwrap();
+    assert_eq!(
+        far,
+        cost(part(0, 900, true), part(0, 900, true), 1 << 30).unwrap()
+    );
+    assert!((8_000..64_000).contains(&far), "{far}");
+    // Something is missing at the start of one, or at the end.
+    assert_eq!(cost(part(1, 900, true), part(1, 900, true), 1000), None);
+    assert_eq!(cost(part(0, 900, true), part(11, 900, true), 1000), None);
+    assert_eq!(cost(part(0, 900, true), part(0, 899, false), 1000), None);
+    assert_eq!(cost(part(0, 900, false), part(0, 900, true), 1000), None);
+    assert_eq!(cost(part(0, 900, false), part(0, 950, false), 1000), None);
+}
+
 /// When walking by object is worth it.
 #[test]
 fn a_walk_by_object_is_weighed_against_the_subjects() {
@@ -1465,6 +1528,7 @@ fn a_walk_by_object_is_weighed_against_the_subjects() {
                 list,
                 step,
                 seek,
+                part: None,
             })
             .collect();
         walk_pays(&preds, candidates, LOOKUP_COST)

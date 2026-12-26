@@ -40,6 +40,10 @@ const POLL: usize = 1024;
 const LEAPS: usize = 64;
 const SKIPPED: usize = 6;
 
+/// What a leap costs, in steps of a merge, where it goes far: it misses the
+/// caches then. Measured with 75 thousand and 1.5 million pairs.
+const LEAP_COST: u64 = 12;
+
 /// How many parts of a block are merged in turn, and the pairs of both lists
 /// in a part. (The pairs kept are half as many: 128 KiB.)
 const LANES: usize = 4;
@@ -50,6 +54,29 @@ const PART: usize = 8 * POLL;
 pub(crate) struct MergeWork {
     pub(crate) steps: u64,
     pub(crate) leaps: u64,
+}
+
+impl MergeWork {
+    /// About what [`common_pairs`] will do with two lists of so many pairs that
+    /// lie in the same range, spread alike.
+    pub(crate) fn expected(a: u64, b: u64) -> MergeWork {
+        let all = a.saturating_add(b);
+        // One to the next pair of the shorter list, and one back.
+        let leaps = 2 * a.min(b);
+        match all < leaps.saturating_mul(SKIPPED as u64) {
+            true => MergeWork {
+                steps: all,
+                leaps: 0,
+            },
+            false => MergeWork { steps: 0, leaps },
+        }
+    }
+
+    /// What it costs, a step of a merge one.
+    pub(crate) fn cost(&self) -> u64 {
+        self.steps
+            .saturating_add(self.leaps.saturating_mul(LEAP_COST))
+    }
 }
 
 /// The pair as one number, in the order of the lists.
@@ -339,6 +366,34 @@ mod tests {
         let (found, work) = common(&short, &long);
         assert_eq!((found, work.steps), (short, 0));
         assert!(work.leaps <= 400, "{work:?}");
+    }
+
+    /// What is expected of two lists that are spread alike is about what a merge
+    /// of them does, whether it leaps or not.
+    #[test]
+    fn the_work_is_foreseen_for_lists_that_are_spread_alike() {
+        let mut rng = Rng(0xF05E);
+        let mut list = |n: u32| -> Vec<Pair> {
+            let pairs = (0..n).map(|_| (rng.below(150_000), rng.below(1000)));
+            pairs.collect::<BTreeSet<Pair>>().into_iter().collect()
+        };
+        let long = list(100_000);
+        for (ratio, leaps) in [(1, false), (4, false), (8, false), (20, true), (300, true)] {
+            let short = list(100_000 / ratio);
+            let (_, work) = common(&short, &long);
+            let expected = MergeWork::expected(short.len() as u64, long.len() as u64);
+            assert_eq!(
+                expected,
+                MergeWork::expected(long.len() as u64, short.len() as u64)
+            );
+            assert_eq!(expected.steps == 0, leaps, "1 : {ratio}: {expected:?}");
+            let part = expected.cost() as f64 / work.cost() as f64;
+            assert!(
+                (0.8..1.25).contains(&part),
+                "1 : {ratio}: {work:?}, {expected:?}"
+            );
+        }
+        assert_eq!(MergeWork::expected(0, 1 << 40).cost(), 0);
     }
 
     /// A visitor that breaks is not called again, and is asked to often enough:

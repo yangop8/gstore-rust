@@ -16,9 +16,10 @@
 //! [room](KeptLists::gather) to keep it: the leaves come in the order of the
 //! list, so it is there as soon as they are read, without a sort. No walk reads
 //! more than it needs for that. What it leaves is a [`ByObjectRun`]: the triples
-//! from one on to another, as a rule all but the first few, or fewer where the
-//! walk ended before the predicate did. The next walk goes through that in
-//! memory, and reads what lies before and behind it, to leave a longer one.
+//! from one on to another, those included that came one by one at the start, as a
+//! rule all the predicate has, or fewer where the walk ended before that did. The
+//! next walk goes through that in memory, and reads what lies before and behind
+//! it, to leave a longer one.
 
 use std::io;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::query::candidates::gallop;
 use crate::store::list_cache::{ByObjectRun, Gathering, KeptLists};
 use crate::store::read_scope::note_read_error;
-use crate::store::{BlocksByObject, ByObject};
+use crate::store::{BlocksByObject, ByObject, PartByObject};
 
 use super::bptree::LeafCursor;
 use super::store::{key3, DiskStore};
@@ -110,6 +111,10 @@ pub(super) struct PosOrder<'a> {
     used: usize,
     pub(super) searches: usize,
     gathered: Option<Gathered<'a>>,
+    /// What a reader of blocks was given before anything is gathered: all triples
+    /// from `lead_from` on, where the walk began. Until one is left out.
+    lead: Option<Vec<Pair>>,
+    lead_from: Pair,
     /// How many batches were read.
     #[cfg(test)]
     pub(super) batches: usize,
@@ -157,6 +162,8 @@ impl<'a> PosOrder<'a> {
             used: 0,
             searches: 0,
             gathered: None,
+            lead: None,
+            lead_from: (0, 0),
             #[cfg(test)]
             batches: 0,
         }
@@ -265,6 +272,8 @@ impl<'a> PosOrder<'a> {
         let mut last = self.cursor.take();
         let near = match &mut last {
             Some(cursor) if cursor.at_leaf_end() => follow,
+            // (Rather a few triples nobody asked for than a gap.)
+            Some(_) if self.lead.is_some() => true,
             Some(cursor) => cursor.seek_in_leaf(&key)?,
             None => false,
         };
@@ -272,6 +281,10 @@ impl<'a> PosOrder<'a> {
             Some(cursor) if near => cursor,
             _ => {
                 self.size = LEAST;
+                match self.searches {
+                    0 => self.lead_from = from,
+                    _ => self.lead = None,
+                }
                 self.searches += 1;
                 tree.cursor_ge(&pager, &key)?
             }
@@ -299,6 +312,9 @@ impl<'a> PosOrder<'a> {
             )?;
             *ended |= n == 0;
         }
+        if let Some(lead) = &mut self.lead {
+            lead.extend_from_slice(&self.batch);
+        }
         self.read += self.batch.len();
         self.size = (2 * self.size).min(2 * MOST);
         self.cursor = Some(cursor);
@@ -319,12 +335,7 @@ impl<'a> PosOrder<'a> {
         if self.gathered.is_some() {
             return self.gather(from, cancelled);
         }
-        let (Some(&first), Some(&last)) = (self.batch.first(), self.batch.last()) else {
-            return Ok(false);
-        };
-        // As far from the last batch as that was wide: it is not known how many
-        // triples lie between, but they may be as many.
-        if from.0 - last.0 > last.0 - first.0 {
+        if !self.is_near(from) {
             return Ok(false);
         }
         self.batch.clear();
@@ -333,9 +344,20 @@ impl<'a> PosOrder<'a> {
         Ok(true)
     }
 
+    /// Whether `from` is not further from the last batch than that is wide: it is
+    /// not known how many triples lie between, but they may be as many.
+    fn is_near(&self, from: Pair) -> bool {
+        match (self.batch.first(), self.batch.last()) {
+            (Some(first), Some(last)) => from.0 - last.0 <= last.0 - first.0,
+            _ => false,
+        }
+    }
+
     /// Gather all triples from `from` on, or from the first one that is kept if
-    /// that is before it: if they may be kept, too.
+    /// that is before it, or with those before it that the reader was given: if
+    /// they may be kept, too.
     fn start_gathering(&mut self, lists: &'a KeptLists, epoch: u64, from: Pair) {
+        let lead = self.lead.take().filter(|_| self.is_near(from));
         let pairs = self.store.pred_num(self.pred);
         let Some(right) = lists.gather(epoch, self.pred, pairs as u64) else {
             return;
@@ -355,6 +377,10 @@ impl<'a> PosOrder<'a> {
         if let Some(run) = self.kept.take_if(|run| run.from < from) {
             gathered.from = run.from;
             self.batch.extend_from_slice(&run.pairs);
+        } else if let Some(lead) = lead {
+            gathered.from = self.lead_from;
+            gathered.before -= lead.len();
+            self.batch.extend_from_slice(&lead);
         }
         self.gathered = Some(gathered);
     }
@@ -449,7 +475,20 @@ impl ByObject for PosOrder<'_> {
 
     fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
         self.in_blocks = true;
+        self.lead = self.lists.is_some().then(Vec::new);
         Some(self)
+    }
+
+    fn at_hand(&self) -> Option<PartByObject> {
+        let run = self.kept.as_ref()?;
+        let (&first, &last) = (run.pairs.first()?, run.pairs.last()?);
+        Some(PartByObject {
+            triples: run.pairs.len() as u64,
+            from: run.from,
+            first,
+            last,
+            to_end: run.to_end,
+        })
     }
 }
 

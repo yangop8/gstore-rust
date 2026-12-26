@@ -3216,6 +3216,15 @@ mod tests {
         assert!(whole <= 60_000 / 100, "{whole} pages");
         let counts = dt.kept_list_counts();
         assert_eq!((counts.gathered, counts.held, counts.read), (1, 1, 0));
+        let at_hand = |pred| TripleSource::by_object(&dt, pred).unwrap().at_hand();
+        let part = crate::store::PartByObject {
+            triples: 60_000,
+            from: (0, 0),
+            first: want[0],
+            last: want[59_999],
+            to_end: true,
+        };
+        assert_eq!((at_hand(1), at_hand(0)), (Some(part), None));
         for _ in 0..3 {
             let (reads, cost, is_kept) = all(want.len());
             assert!(is_kept && cost >= 4 * 57_000, "{cost}");
@@ -3225,6 +3234,12 @@ mod tests {
 
         dt.debug_set_list_budget(LIST_CACHE_BYTES);
         assert!(all(5000).2);
+        let first = at_hand(1).unwrap();
+        assert_eq!(
+            (first.from, first.first, first.to_end),
+            ((0, 0), want[0], false)
+        );
+        assert_eq!(first.last, want[first.triples as usize - 1]);
         let part = dt.kept_list_counts();
         assert!(all(5000).2);
         assert_eq!(dt.kept_list_counts(), part);

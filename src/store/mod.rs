@@ -663,6 +663,27 @@ pub trait ByObject {
     fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
         None
     }
+    /// What of the walk lies ready in memory, for a reader that has the choice;
+    /// `None` (the default) for nothing.
+    fn at_hand(&self) -> Option<PartByObject> {
+        None
+    }
+}
+
+/// The part of a walk by object that a store has in memory
+/// ([`ByObject::at_hand`]). A triple is `(object, subject)` here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartByObject {
+    /// How many triples, one at least.
+    pub triples: u64,
+    /// These are all the predicate has from here on, where there need not be one.
+    pub from: (EntityLiteralId, EntityLiteralId),
+    /// The first one,
+    pub first: (EntityLiteralId, EntityLiteralId),
+    /// and the last one.
+    pub last: (EntityLiteralId, EntityLiteralId),
+    /// Whether that is the last one of the predicate, too.
+    pub to_end: bool,
 }
 
 /// The triples of one predicate by object, many at once

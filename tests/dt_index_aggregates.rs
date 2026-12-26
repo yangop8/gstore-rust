@@ -1092,6 +1092,52 @@ fn by_object_data(seed: u64) -> String {
     out
 }
 
+/// Once two predicates are in memory by object the counts come from there, also
+/// after the pair list of the short one is at hand, for which each of its
+/// subjects would have to be looked up in the store.
+#[test]
+fn predicates_in_memory_by_object_are_not_looked_up() {
+    let mut nt = String::new();
+    for i in 0..4000 {
+        nt += &format!(
+            "{} {} {} .\n",
+            iri(&format!("s{}", i * 7 % 4001)),
+            iri("few"),
+            iri(&format!("o{i}"))
+        );
+    }
+    let mut rng = Rng(0x57A6);
+    for i in 0..90_000 {
+        let (s, o) = match i % 45 {
+            0 => (i / 45 * 7 % 4001, i / 45),
+            _ => (rng.below(9000), rng.below(30_000)),
+        };
+        nt += &format!(
+            "{} {} {} .\n",
+            iri(&format!("s{s}")),
+            iri("many"),
+            iri(&format!("o{o}"))
+        );
+    }
+    each_layout("hand", &nt, &|name, db, _| {
+        for of in ["*", "DISTINCT ?a", "DISTINCT ?c"] {
+            let q = format!(
+                "SELECT (COUNT({of}) AS ?n) {{ ?c <http://ex/few> ?a ; <http://ex/many> ?a }}"
+            );
+            let (first, _) = answer(&db, db.backend(), &q, TopKOptions::ALL);
+            // (As a query does that asks for its subjects.)
+            let few = db.dict().predicate_id("<http://ex/few>").unwrap();
+            assert_eq!(db.backend().so_by_p(few).len(), 4000);
+            let (got, stats) = answer(&db, db.backend(), &q, TopKOptions::ALL);
+            assert_eq!(got, first, "{name}: {q}");
+            if name == "disk/stream" {
+                let did = (stats.star_walks, stats.star_lookups);
+                assert_eq!(did, (1, 0), "{q}");
+            }
+        }
+    });
+}
+
 /// Counts of the triples that long predicates have in common are those of the
 /// evaluation, whatever the walks before them have left in memory: of other
 /// predicates and of the same ones, while triples are written, committed and

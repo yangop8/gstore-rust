@@ -105,7 +105,9 @@
 //! Where the store hands out many triples at once ([`ByObject::in_blocks`]), two
 //! predicates are not walked triple by triple but merged, as two lists are (see
 //! below), each time as far as both blocks go. It may keep what it has read for
-//! that ([`BlocksByObject::end`]): the next count finds it in memory. Where one
+//! that ([`BlocksByObject::end`]): the next count finds it in memory, and is
+//! charged a merge in memory where that is all it needs, however far the triples
+//! would lie apart in the store ([`ByObject::at_hand`]). Where one
 //! triple of an object is as good as all, and the predicates have many in common
 //! for each, the walk skips the rest of an object within the blocks; and it does
 //! without them, to skip whole leaves, where an object has some hundred. Once both
@@ -161,7 +163,7 @@ use super::super::aggregate::IdSet;
 use super::candidates::gallop;
 use super::*;
 use crate::query::pair_merge::{common_pairs, common_pairs_in, MergeWork};
-use crate::store::{BlocksByObject, ByObject, SubjectRuns};
+use crate::store::{BlocksByObject, ByObject, PartByObject, SubjectRuns};
 
 /// Predicates walked in the order of their objects.
 type Walks<'a> = Vec<Box<dyn ByObject + 'a>>;
@@ -212,10 +214,9 @@ const LEAF: u64 = 256;
 const ROUND: usize = 1 << 15;
 const MANY_IN_COMMON: u64 = 8;
 const SKIPPED: usize = 6;
-/// What a leap in memory costs, and an id that goes into a set, in the unit of
+/// What an id costs that goes into a set, in the unit of
 /// [`TripleSource::pair_list_cost`], as a step of a merge costs one.
-const LEAP_COST: u64 = 8;
-const SET_COST: u64 = 4;
+const SET_COST: u64 = 2;
 /// How many subjects of a predicate [`Spread`] looks at in all, and in one block.
 const SPREAD: usize = 256;
 const SPREAD_OF_BLOCK: usize = 64;
@@ -463,6 +464,24 @@ struct Walked {
     list: u64,
     step: u64,
     seek: u64,
+    /// What of them is in memory in that order.
+    part: Option<PartByObject>,
+}
+
+/// What a merge of two predicates by object costs if it will find all it asks for
+/// in memory: it asks for the first one from its start on, for the other one from
+/// there on, and for no more once one is at its end.
+fn merged_in_memory(preds: &[Walked]) -> Option<u64> {
+    let [a, b] = preds else {
+        return None;
+    };
+    let (a, b) = (a.part?, b.part?);
+    let starts = a.from == (0, 0) && b.from <= a.first;
+    let ends = match a.to_end {
+        true => b.to_end || b.last >= a.last,
+        false => b.to_end && b.last < a.last,
+    };
+    (starts && ends).then(|| MergeWork::expected(a.triples, b.triples).cost())
 }
 
 /// Whether walking `preds`, the shortest first, in the order of their objects
@@ -482,6 +501,7 @@ fn walk_pays(preds: &[Walked], candidates: Option<u64>, lookup: u64) -> bool {
             first.triples.saturating_mul(first.step),
             u64::saturating_add,
         );
+    let by_object = merged_in_memory(preds).unwrap_or(by_object);
     preds.iter().any(|p| p.list > 0) && by_object <= by_subject(preds, candidates, lookup)
 }
 
@@ -538,15 +558,15 @@ impl Spread {
         }
     }
 
-    /// About how many pairs a merge of the lists of the two, which have so many,
-    /// goes through: those of the subjects in that range.
-    fn merged_by_subject(&self, a: u64, b: u64) -> u64 {
+    /// About what a merge of the lists of the two, which have so many pairs, has to
+    /// do: with those of the subjects in that range.
+    fn merged_by_subject(&self, a: u64, b: u64) -> MergeWork {
         let share = |samples: &[u32], pairs: u64| {
             let within = |s: &&u32| (self.low..=self.high).contains(*s);
             let n = samples.iter().filter(within).count();
             (pairs as f64 * n as f64 / samples.len().max(1) as f64) as u64
         };
-        share(&self.of_a, a).saturating_add(share(&self.of_b, b))
+        MergeWork::expected(share(&self.of_a, a), share(&self.of_b, b))
     }
 }
 
@@ -1058,6 +1078,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 list: offer.cost,
                 step: walk.step_cost(),
                 seek: walk.seek_cost(),
+                part: walk.at_hand(),
             });
             walks.push(walk);
         }
@@ -1291,8 +1312,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let set = |is_counted| if is_counted { SET_COST * solutions } else { 0 };
         let triples = |i: usize| preds.get(i).map_or(0, |p| p.triples);
         let merge = spread.merged_by_subject(triples(0), triples(1));
-        let by_subject = merge.saturating_add(set(star.counts_objects()));
-        let by_object = work.steps + LEAP_COST * work.leaps + set(distinct);
+        let by_subject = merge.cost().saturating_add(set(star.counts_objects()));
+        let by_object = work.cost().saturating_add(set(distinct));
         // (An estimate: a little is nothing.)
         let spared = by_object.saturating_sub(by_subject);
         let spared = if spared > by_object / 8 { spared } else { 0 };
