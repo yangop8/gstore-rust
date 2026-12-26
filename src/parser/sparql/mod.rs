@@ -1804,10 +1804,24 @@ impl<'s> Parser<'s> {
             _ => return self.parse_primary(),
         };
         self.bump();
-        let operand = Box::new(self.nested(Self::parse_unary)?);
-        Ok(match op {
-            None => Expr::Not(operand),
-            Some(op) => Expr::Unary(op, operand),
+        let operand = self.nested(Self::parse_unary)?;
+        Ok(match (op, operand) {
+            // One form for one test, `NOT IN` being the negation of `IN`. (Not
+            // the other way round: an `IN` takes part in the choice of a plan.)
+            (
+                None,
+                Expr::In {
+                    expr,
+                    list,
+                    negated: false,
+                },
+            ) => Expr::In {
+                expr,
+                list,
+                negated: true,
+            },
+            (None, operand) => Expr::Not(Box::new(operand)),
+            (Some(op), operand) => Expr::Unary(op, Box::new(operand)),
         })
     }
 
@@ -4107,6 +4121,20 @@ mod tests {
         match &q.pattern {
             GraphPattern::Path(p) => assert!(matches!(p.path, PathExpr::ZeroOrOne(_))),
             other => panic!("expected Path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_negated_in_is_not_in() {
+        let pattern = |test: &str| {
+            let q = sel(&format!("SELECT * WHERE {{ ?s ?p ?x FILTER({test}) }}"));
+            format!("{:?}", q.pattern)
+        };
+        for list in ["", "1, 2", "1 / 0, ?s"] {
+            let not_in = pattern(&format!("?x NOT IN ({list})"));
+            assert_eq!(pattern(&format!("!(?x IN ({list}))")), not_in);
+            assert_ne!(pattern(&format!("?x IN ({list})")), not_in);
+            assert_ne!(pattern(&format!("!(?x NOT IN ({list}))")), not_in);
         }
     }
 
