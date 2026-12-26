@@ -14,7 +14,9 @@
 //! A test holds exactly when the evaluator finds the expression true: false
 //! and an error are the same here, so it stands for a FILTER conjunct, or an
 //! operand of the `&&` and `||` a conjunct is made of, and never for the
-//! operand of a `!`. (`NOT IN` is a test of its own.)
+//! operand of a `!`. (`NOT IN` is a test of its own, and so is the `!` of a text
+//! function: that a term has no such text is no error of the constants, so it
+//! can be told from a text that is not found.)
 //!
 //! What a text function sees of a term is
 //!
@@ -100,9 +102,18 @@ impl TermTests {
         self.asked.set(self.asked.get() + n);
     }
 
-    /// Whether a text function is among them.
-    pub(super) fn read_text(&self) -> bool {
-        self.tests.iter().any(|(_, test)| test.reads_text())
+    /// Whether they look for something in texts, which few of many are likely to
+    /// have: a text function is among them, and none with a `!`, which most texts
+    /// pass.
+    pub(super) fn look_for_text(&self) -> bool {
+        let (mut some, mut negated) = (false, false);
+        for (_, test) in &self.tests {
+            test.for_each_text(&mut |text| {
+                some = true;
+                negated |= text.negated;
+            });
+        }
+        some && !negated
     }
 
     /// Whether they are comparisons with a few numbers, more than one and no
@@ -170,10 +181,23 @@ impl TermTest {
                 op,
                 value,
                 value_first,
-            } => term.value().is_some_and(|x| {
-                let (l, r) = if *value_first { (value, x) } else { (x, value) };
-                compare_values(*op, l, r) == Some(true)
-            }),
+            } => match (value, KeyParts::of(term.key)) {
+                (Value::Str { value: text, .. }, Some(key)) if orders(*op) => {
+                    let order = string_text(key).map(|x| x.cmp(text));
+                    let order = order.map(|o| if *value_first { o.reverse() } else { o });
+                    order.is_some_and(|order| match op {
+                        CompareOp::Lt => order.is_lt(),
+                        CompareOp::Le => order.is_le(),
+                        CompareOp::Gt => order.is_gt(),
+                        CompareOp::Ge => order.is_ge(),
+                        CompareOp::Eq | CompareOp::Ne => false,
+                    })
+                }
+                _ => term.value().is_some_and(|x| {
+                    let (l, r) = if *value_first { (value, x) } else { (x, value) };
+                    compare_values(*op, l, r) == Some(true)
+                }),
+            },
             TermTest::Text(test) => test.holds(term.key),
             TermTest::Members(list) => list.holds(term),
             TermTest::Any(tests) => tests.iter().any(|t| t.holds(term)),
@@ -198,11 +222,13 @@ impl TermTest {
         }
     }
 
-    fn reads_text(&self) -> bool {
+    fn for_each_text(&self, f: &mut dyn FnMut(&TextTest)) {
         match self {
-            TermTest::Text(_) => true,
-            TermTest::Compare { .. } | TermTest::Members(_) => false,
-            TermTest::Any(tests) | TermTest::All(tests) => tests.iter().any(TermTest::reads_text),
+            TermTest::Text(test) => f(test),
+            TermTest::Compare { .. } | TermTest::Members(_) => {}
+            TermTest::Any(tests) | TermTest::All(tests) => {
+                tests.iter().for_each(|test| test.for_each_text(f));
+            }
         }
     }
 
@@ -221,12 +247,31 @@ impl TermTest {
     }
 }
 
+/// Whether `op` is `<` or one of its like. Of two strings it compares the texts,
+/// whatever their language tags ([`Value::sparql_cmp`]), and a string with
+/// nothing else.
+fn orders(op: CompareOp) -> bool {
+    !matches!(op, CompareOp::Eq | CompareOp::Ne)
+}
+
+/// The text of a term that is a string, with a language tag or without.
+fn string_text(key: KeyParts<'_>) -> Option<&str> {
+    match key {
+        KeyParts::Literal {
+            value, datatype, ..
+        } if datatype.is_none_or(|dt| dt == xsd::STRING) => Some(value),
+        _ => None,
+    }
+}
+
 /// A text function of a term with constants.
 struct TextTest {
     /// The text is `STR`'s: the lexical form of any term.
     lexical: bool,
     fold: Option<Case>,
     look: Look,
+    /// It is not to be found (`!`), in a text there is.
+    negated: bool,
     /// What a text must hold for the test to hold.
     sieve: Option<TextSieve>,
     /// ASCII text in the case of `fold`.
@@ -283,6 +328,10 @@ impl TextTest {
     }
 
     fn text_holds(&self, text: &str) -> bool {
+        self.found_in(text) != self.negated
+    }
+
+    fn found_in(&self, text: &str) -> bool {
         let Some(case) = self.fold else {
             return self.look.found_in(text);
         };
@@ -481,6 +530,18 @@ impl<S: TripleSource> Evaluator<'_, S> {
                 let (var, test) = self.text_test(name, args, layout)?;
                 Some((var, TermTest::Text(test)))
             }
+            Expr::Not(e) => {
+                let Expr::Builtin(name, args) = e.as_ref() else {
+                    return None;
+                };
+                let (var, test) = self.text_test(name, args, layout)?;
+                let test = TextTest {
+                    negated: true,
+                    sieve: None,
+                    ..test
+                };
+                Some((var, TermTest::Text(test)))
+            }
             Expr::In {
                 expr,
                 list,
@@ -553,6 +614,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
             lexical,
             fold,
             look,
+            negated: false,
             sieve,
             folded: RefCell::default(),
         };

@@ -276,10 +276,11 @@ fn unordered(q: &str, answer: &QueryResult) -> Vec<String> {
 }
 
 /// Every query, in batches and not, twice, by both executors; and against the
-/// answer in memory. Returns how many had rows, were tested in batches, and had
-/// texts that were not read.
-fn check(db: &Database, memory: &Database, state: &str, queries: &[String]) -> [usize; 3] {
-    let mut counts = [0; 3];
+/// answer in memory. Returns how many had rows, were tested in batches, had
+/// texts that were not read, and were tested in batches on the solutions of a
+/// named graph.
+fn check(db: &Database, memory: &Database, state: &str, queries: &[String]) -> [usize; 4] {
+    let mut counts = [0; 4];
     for q in queries {
         let (want, stats) = run(db, q, TermBatches::Off, false);
         assert_eq!((stats.batched_checks, stats.texts_spared), (0, 0), "{q}");
@@ -293,6 +294,7 @@ fn check(db: &Database, memory: &Database, state: &str, queries: &[String]) -> [
             );
             counts[1] += usize::from(stats.batched_checks > 0);
             counts[2] += usize::from(stats.texts_spared > 0);
+            counts[3] += usize::from(stats.batched_checks > 0 && q.contains("GRAPH"));
             let (got, _) = run(db, q, TermBatches::Auto, true);
             assert!(got == want, "{state}, time {time}, streaming: {q}");
         }
@@ -341,9 +343,10 @@ fn batches_give_the_rows_that_single_tests_give() {
     let few = OpenOptions::new().with_dict_cache_bytes(80 << 10);
     let few = stream(&data, &scratch.path().join("few"), few);
     for (name, mut db, spares) in [("all cached", all, true), ("few cached", few, false)] {
-        let [found, batched, spared] = check(&db, &memory, name, &queries);
+        let [found, batched, spared, named] = check(&db, &memory, name, &queries);
         assert!(found > 40, "{found} have rows");
         assert!(batched > 100, "{batched} were tested in batches");
+        assert!(named > 20, "{named} of them in a named graph");
         assert!(
             (spared > 40) == spares && (spared > 0) == spares,
             "{name}: {spared} spared"
@@ -603,6 +606,34 @@ fn the_objects_of_a_predicate_are_not_read_again_for_another_constant() {
         // The last title, of winter, which none of these looks for.
         db.query(&format!("{PREFIXES}DELETE WHERE {{ :i5999 :title ?t }}"))
             .unwrap();
+    }
+}
+
+/// Most texts pass the `!` of a text function: the texts of the rows are tested,
+/// not first all that the predicate has.
+#[test]
+fn a_test_that_most_texts_pass_is_left_to_the_rows() {
+    let dir = TempDir::new("term_batches_not");
+    let db = titles(&dir, 6000, 50);
+    for (test, all_first, want) in [
+        ("CONTAINS(?t, \"river\")", true, 1000),
+        ("!CONTAINS(?t, \"river\")", false, 5000),
+        (
+            "(CONTAINS(?t, \"river\") || !CONTAINS(?t, \"stone\"))",
+            false,
+            5000,
+        ),
+        (
+            "(CONTAINS(?t, \"the\") && !STRSTARTS(?t, \"no\"))",
+            true,
+            6000,
+        ),
+    ] {
+        let q = format!("{PREFIXES}SELECT * WHERE {{ ?i :title ?t FILTER({test}) }}");
+        let (stats, found, _) = asked(&db, &q, TermBatches::Auto);
+        assert_eq!(found, want, "{test}");
+        assert_eq!(stats.values_visited > 0, all_first, "{test}: {stats:?}");
+        assert!(stats.term_checks >= 6000 - 8, "{test}: compiled: {stats:?}");
     }
 }
 

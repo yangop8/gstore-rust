@@ -1046,7 +1046,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 None => untested.push(test),
             }
         }
-        if !compiled.iter().any(TermTests::read_text) {
+        if !compiled.iter().any(TermTests::look_for_text) {
             return Ok(None);
         }
         // (A store may read all triples of a predicate to list its objects.)
