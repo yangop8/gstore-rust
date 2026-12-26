@@ -353,6 +353,29 @@ fn a_step_from_a_list_stops_when_cancelled() {
     }
 }
 
+/// A store may work on a list in return for what it is told; so it is not told
+/// what a query has spent that is cancelled.
+#[test]
+fn a_cancelled_query_is_not_put_to_work() {
+    let store = store([(1, 1)]);
+    let priced = Priced {
+        store: &store,
+        kind: MEMORY,
+        lists: Cell::new(0),
+        lookups: Cell::new(0),
+        asked: Cell::new(0),
+        heard: Cell::new(0),
+        flag: None,
+    };
+    let (dict, flag) = (Dictionary::new(), Arc::new(AtomicBool::new(false)));
+    let ev = Evaluator::new(&dict, &priced).with_cancel(Arc::clone(&flag));
+    ev.pay_rent(P, 5);
+    assert_eq!((ev.stats().list_rent, priced.heard.get()), (5, 5));
+    flag.store(true, Ordering::SeqCst);
+    ev.pay_rent(P, 7);
+    assert_eq!((ev.stats().list_rent, priced.heard.get()), (12, 5));
+}
+
 /// A step that finds the subjects of its rows' objects walks from object to
 /// object where they ascend, and looks up the ones behind it: the rows are the
 /// ones of the look-ups. Not for few rows, and not where the subjects have a

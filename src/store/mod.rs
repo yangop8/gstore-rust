@@ -449,8 +449,9 @@ pub trait TripleSource {
     /// [`pair_list_cost`](Self::pair_list_cost) too high and has done without
     /// it: that took it `cost`, in the same unit. A store that keeps lists adds
     /// that up, for readers that come back to a list again and again have paid
-    /// for it in the end; the default does nothing. A hint: it never changes an
-    /// answer.
+    /// for it in the end; and it may do a part of that much work on the list
+    /// before it returns, a few milliseconds at most. The default does nothing. A
+    /// hint: it never changes an answer.
     fn note_lookups(&self, pred: PredId, cost: u64) {
         let _ = (pred, cost);
     }

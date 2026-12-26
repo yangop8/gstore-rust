@@ -66,7 +66,8 @@
 //!
 //! What lookups have cost at the end the store hears
 //! ([`TripleSource::note_lookups`]), and may name less for the list the next
-//! time if it will keep it: counts that come again and again pay for it once.
+//! time if it will keep it, or have it made in return: counts that come again
+//! and again pay for it once.
 //!
 //! A list at hand when the star is looked at may be gone when its turn comes:
 //! a cache drops lists for the ones read since. It is priced once more then.

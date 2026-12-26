@@ -267,17 +267,14 @@ mod tests {
     }
 
     /// Reads `index` in leaves of 100 pairs, for so many steps a pair.
-    fn reader(
-        index: &[(u32, u32)],
-        slow: usize,
-    ) -> impl FnMut((u32, u32), usize, &mut Vec<(u32, u32)>) -> io::Result<(bool, usize)> + '_ {
-        move |from, most, into| {
+    fn reader(index: &[(u32, u32)], slow: usize) -> Box<ReadPairs<'_>> {
+        Box::new(move |from, most, into| {
             assert!(most > 0);
             let at = index.partition_point(|&x| x < from);
             let to = (at + most).next_multiple_of(100).min(index.len());
             into.extend(index[at..to].iter().map(|&(o, s)| (s, o)));
             Ok((to < index.len(), slow * (to - at)))
-        }
+        })
     }
 
     fn sorted(index: &[(u32, u32)]) -> Vec<(u32, u32)> {
