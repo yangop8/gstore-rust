@@ -93,18 +93,20 @@ tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
   1.8 to 2.0 → 0.12 to 0.3 s). The query with the fourth builds the index
   and waits for it, about half as long as such a build took before this
   round. Until then the process also saves the memory of the index, more
-  than that of the terms.
+  than that of the terms. As before, a constant of one or two bytes uses
+  neither: every value is tested.
 - **Opening.** A large on-disk database in Materialize mode reads its
   dictionary, default graph and named graphs side by side, and a large
-  snapshot its files; one to three more threads, never more than four
-  loading in a process, the opening ones included. The kit's database opens
-  in 3.0 s instead of 4.6 s (Materialize, files in the page cache) and in
+  snapshot its files, with one to three threads more. None is added while
+  four threads of the process are loading, or as many as there are cores.
+  The kit's database opens in 3.0 s instead of 4.6 s (Materialize, files in
+  the page cache), of which 0.8 s need a second core that is free, and in
   3.3 instead of 4.5 s on RocksDB, which starts no thread. The peak memory
   of an open grows by a few per cent at most.
 - **Loading and updating.** Building from plain N-Triples takes 40 to 60 %
   of the time (the kit's file: 64 → 26 s with `--disk`, 127 → 73 s as a
   snapshot). `gadd` takes a quarter to a third of the time on an on-disk
-  database and `gsub` a seventh to a half. A request that writes one triple
+  database and `gsub` a twelfth to a half. A request that writes one triple
   still costs its `fsync`.
 - **Errors.** A write that meets a damaged B+ tree leaf fails with "corrupt
   B+ tree page: ..." and leaves the file as it was; it used to panic. A
@@ -159,10 +161,12 @@ tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
   values of `<p>` in order and the pattern is evaluated for the best ones
   first, a batch at a time, until `k` solutions are there
   (`src/query/best_first.rs`); a page further down (`FILTER(?v < c)`) costs
-  the same as the first. Not with `DISTINCT`, `GROUP BY`, `OPTIONAL`,
-  `UNION`, `MINUS`, sub-`SELECT`s or `GRAPH ?g` below the `ORDER BY`. An
-  attempt that finds too little may cost an eighth of the query, then the
-  query runs in full.
+  the same as the first. It is tried for a small `k` only, at most about one
+  row for 500 triples of `<p>` in memory, 650 on RocksDB and 1,200 in Stream
+  mode, and over up to 2.6 million distinct values; not for `CONSTRUCT`, and
+  not with `DISTINCT`, `GROUP BY`, `OPTIONAL`, `UNION`, `MINUS`,
+  sub-`SELECT`s or `GRAPH ?g` below the `ORDER BY`. An attempt that finds
+  too little may cost an eighth of the query, then the query runs in full.
 - **Full sorts** compute a later key only for rows that tie on the earlier
   ones, keep the keys' texts in one buffer, and read an out-of-core
   dictionary in id order (`src/query/key_order.rs`). `ORDER BY` keys of a
@@ -225,8 +229,9 @@ index half built was planned without candidates.
   (`triple_count`, `pred_card`, `distinct_*`, `num_predicates`,
   `pred_distinct_*`): they are answers now, not estimates. An implementation
   that estimates them would give wrong counts.
-- `DiskTermSource::visit_sorted` (provided),
-  `DiskStore::try_count_s_by_po_within` and `try_count_o_by_sp_within`.
+- New: `DiskTermSource::visit_sorted` (provided),
+  `DiskStore::try_count_s_by_po_within`, `try_count_o_by_sp_within` and
+  `try_object_counts`.
 - **`EvalStats` has 31 new public fields** (work counters, among them
   `index_counts`, `star_counts`, `scanned`, `value_sets`, `step_lists`,
   `best_first_runs`, `list_rent`). A program that builds the struct field by
@@ -262,6 +267,9 @@ single packages' measurements on a machine that was doing other work.
   predicate drops what is kept for all of them.
 - **Four or more different substring constants** in one process cost three
   passes and the build, 0.1 to 0.9 s more CPU than the build alone, once.
+  Clients whose first such queries come together read the dictionary each:
+  the slowest of eight had its answer 3.5 to 8 times sooner, the seven
+  others, which used to go on without a list, 1.3 to 2 times later.
   Constants made of digits over numbers with an exponent, or floats of more
   than six digits, take about ten times as long a pass. A predicate of at
   most 4,096 triples is tested, not looked up in the index: up to 1.6 ms
