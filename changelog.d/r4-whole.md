@@ -6,32 +6,34 @@
   prepared for it.** Where a FILTER tests a variable, the values that pass are
   looked for first when that is cheap beside the scans the plan starts with.
   A bushy plan never runs those scans when a join's left operand has no
-  solution, so its small left operands (up to a quarter of the plan's scans
-  together) are now asked for one first. Such queries took up to 15 times as
-  long as without the sets.
+  solution, so its small left operands (joins that take up to a tenth of the
+  plan's scans together) are now asked for one first. Such queries took up to 15
+  times as long as without the sets.
 - **Sets of values are weighed against the look-ups that would take place.** A
   FILTER on a variable that is bound by the second pattern saves a look-up only
   for the rows that a FILTER on the first pattern's object lets through. The
   values of that object are tested first now (for a reader of all rows), the
-  rows that have one of those that pass are counted, and their share prices the
-  other's set. (The share of the values would not do: a few years may be those
-  of many films.) Where the values are too many to test, the share that an
-  equality is expected to keep prices it. A range is no such promise, and a
-  conjunct that reads another value for nearly each row costs what the look-up
-  does: there, and where the rows are too many to be counted, a set is worth
-  what it was. With one year of a hundred selected, the other variable's values
-  are no longer tested one by one for nothing. Values that a substring scan
-  found already are weighed with their number, against the rows or against one
-  pass over all pairs. A list that is walked for each value, for it has more
-  than constants (`?x IN (1, 2, 1/0)`) or a `!` before it, is priced by its
-  length.
+  rows that have one of those that pass are counted, and where these are less
+  than a quarter of all, their number prices the other's set. (The share of the
+  values would not do: a few years may be those of many films.) Where the values
+  are too many to test, or the rows too many to count, a set is worth what it
+  was: how many rows an equality or a range keeps is not guessed. With one year
+  of a hundred selected, the other variable's values are no longer tested one by
+  one for nothing. Sets for the two kinds of variables have a budget each, so
+  that testing the values of one does not keep the other from being used. Values
+  that a substring scan found already are weighed with their number, against the
+  rows or against one pass over all pairs. A list that is walked for each value,
+  for it has more than constants (`?x IN (1, 2, 1/0)`), is priced by its length
+  where the reader may stop early or few rows ask for the variable.
+- **`!(?x IN (…))` is read as `?x NOT IN (…)`**, and compiled as that: its list
+  was walked for each value.
 - **Long `IN` lists are compiled when they have been evaluated often enough**
   for it to pay: after about 4 x the square root of the list's length where the
   values are found in it, after 32 evaluations where they are not — and before
-  the first where the solutions at hand have more values than that. Before, the
-  constants were looked up in the dictionary at the eighth evaluation however
-  many there were, and those of a text test's companion before it was known
-  whether any text passes.
+  the first where the solutions at hand have more values than one of the two.
+  Before, the constants were looked up in the dictionary at the eighth
+  evaluation however many there were, and those of a text test's companion
+  before it was known whether any text passes.
 - **RocksDB: the price of a look-up is that of a seek.** Star counts
   (`COUNT(*)` over patterns with one subject) weighed a look-up as in memory,
   and preferred many of them to a list that was read faster. The opposite for a
@@ -95,7 +97,8 @@ or instruction counts.
   while the changes above were made (35,000 of them in a build with debug
   assertions and overflow checks), and on their last state 21,000 against the
   start of the round and 21,000 against the merged code: no difference in the
-  rows or in their order.
+  rows or in their order. With the last prices, 105,000 queries more on twelve
+  further sets of data, half against either, and no difference.
 - Reading and writing at once: three readers beside a writer, every answer
   compared with the state the reader saw: 270,000 checks over five layouts,
   45,000 of them on the last state, and no stale answer. (The same check finds
@@ -108,7 +111,7 @@ or instruction counts.
   | bushy plan, left part of the second operand empty | Stream | 0.026 | 0.11 | 0.026 |
   | `IN` with 40 to 900 constants, few solutions | all | 1 | 1.4x to 2x | 0.97x to 1.08x |
   | one year of many, `NOT IN` of a rating | Materialize | 0.126 | 0.21 | 0.13 to 0.14 |
-  | one year of many, a range of the director's year of birth, 3,000 films | RocksDB | 1 | 1.5x | 0.85x |
+  | one year of many, `NOT IN` of a rating, 12,000 films | RocksDB | 4.5 | 3.1 | 2.3 |
   | `LIMIT 1`, a long list with an expression in it | Stream | 0.036 | 0.65 | 0.041 |
   | star count, one shared object | RocksDB | 1.66 | 2.8 | 1.06 |
   | star counts | RocksDB | 1 | 1.5x to 2.5x | 0.9x to 1.2x |
@@ -120,21 +123,33 @@ or instruction counts.
   `GRAPH ?g` with a `NOT IN` of a few hundred constants, Materialize and Stream:
   0.96, 1.6, 1.0 ms.
 
-- The price of a set and the time a long list is compiled at were settled last,
-  on a grid of 69 shapes (a year, a choice or a range of years with ranges and
-  lists of votes, ratings and years of birth, and with six needles in the title)
-  with 3,000, 12,000 and 40,000 films, and on 25 `IN` lists of 20 to 1,000
-  constants, five layouts each: none is slower than in the merged code by more
-  than the noise (one in ten), and against the start of the round they take 0.02
-  to 1.2 times as long. Faster than merged: one year and `NOT IN` of a rating
-  0.2x to 0.9x (up to 12,000 films), a range of years and a high rating 0.35x to
-  0.9x (40,000 films), a range of years and a needle 0.5x to 0.8x (3,000 films,
-  in memory), `IN` with 150 to 1,000 IRIs 0.67x to 0.87x (3,000 films).
-- The same on the IMDb data, where a few years are those of many films: eight
-  ranges of years with six needles, and four conjuncts on the votes with needles,
-  ratings and years, four layouts, against the merged code. Votes and a rating
-  0.02x to 0.5x; RocksDB, years and a needle many titles have 0.3x to 0.7x, a
-  needle few have 0.74x to 1.2x (at most 22 ms of 120); in memory 0.8x to 1.1x.
+- The prices were settled last, on a grid of 84 shapes (a year, a choice or a
+  range of years with ranges and lists of votes, ratings, languages and years of
+  birth, and with needles in the title) with 3,000, 12,000 and 40,000 films, on
+  80 `IN` lists of 20 to 1,000 constants and on some 180 other shapes with lists,
+  limits and joins, in memory, Materialize, Stream and RocksDB, best of 9:
+
+  | grid of 84, geometric mean | 3,000 films | 12,000 | 40,000 |
+  |---|---|---|---|
+  | in memory, against the start of the round | 0.60x | 0.47x | 0.44x |
+  | Materialize | 0.41x | 0.15x | 0.11x |
+  | Stream | 0.34x | 0.20x | 0.17x |
+  | RocksDB | 0.44x | 0.18x | 0.14x |
+  | against the merged code, the four layouts | 0.95x to 1.00x | 0.86x to 0.96x | 0.97x to 1.00x |
+
+  On another set of data the means against the merged code are 0.92x to 1.02x
+  with 3,000 films and up to 1.3x with more: there no year passes the ranges, and
+  the ratings are tested before the years (0.02 -> 0.08 ms at most, 0.2 to 13 ms
+  at the start of the round). The sums are lower than those of the merged code
+  for every size and layout. Of the 80 lists none takes more than 1.15 times as
+  long as in the merged code, and together 0.87 times. What else is slower is
+  listed below.
+- An earlier form of the prices on the IMDb data, where a few years are those of
+  many films: eight ranges of years with six needles, and four conjuncts on the
+  votes with needles, ratings and years, four layouts, against the merged code.
+  Votes and a rating 0.02x to 0.5x; RocksDB, years and a needle many titles have
+  0.3x to 0.7x, a needle few have 0.74x to 1.2x (at most 22 ms of 120); in memory
+  0.8x to 1.1x.
 - A write to one of the query's predicates before every run, 35,000 runs on
   five layouts: 195 s at the start of the round, 129 s now; no query took 1.5
   times as long in the median.
@@ -149,9 +164,15 @@ or instruction counts.
   q09 on the snapshot (+2 % over the wave before) looks the bit of a candidate
   set up for each row, 10 us in all; a05 on Materialize (+2 %) allocates the
   cells of its plan, 2 us.
-- On the last state the 38 queries of the kit scan and bind as many rows as in
-  the merged code, test as many values and spend as much on sets, on all four
-  layouts, but for q17 (7 % less spent on sets) and q18 on RocksDB (1 % more).
+- Before the last form of the prices, the 38 queries of the kit scanned and bound
+  as many rows as in the merged code, tested as many values and spent as much on
+  sets, on all four layouts, but for q17 (7 % less spent on sets) and q18 on
+  RocksDB (1 % more).
+- With the last prices all 38 answers of the kit are right on all four layouts.
+  The least warm times of 27 runs, merged and now, add up to 51.7 and 51.7 ms on
+  the snapshot, 58.0 and 57.5 on Materialize, 133 and 136 on Stream, 429 and 428
+  on RocksDB. No query above 0.4 ms takes more than 1.25 times as long; what
+  smaller ones differ by is the noise of the machine.
 - Before the last form of the prices, of the compiled lists, of the lists behind
   a `!` and of the polls of a join, the kit was counted in instructions, in 76
   pairs of query and layout: within 1.1 % of the merged code but for a01 and a02
@@ -180,24 +201,27 @@ round, all below about 2 ms:
   times what a pair does. The store does not know how many there are.
 - Star counts of a few microseconds on RocksDB (0.022 -> 0.027 ms): making the
   plan.
-- RocksDB, a range of years with a high rating (12,000 films, 1.3 -> 1.55 ms) or
-  with a range of the director's year of birth (3,000 films, 1.3 -> 1.55 ms):
-  sets are priced alike for all stores, but count and read their members with a
-  seek each here. In the merged code, too.
+- RocksDB with 3,000 films, a year or a range of years with a condition on the
+  rating or on the director's year of birth: nine of 84 shapes 1.15 to 2.2 times
+  (0.50 -> 1.07 ms), one of them on Stream, too (0.16 -> 0.21 ms). Sets are priced
+  alike for all stores, but count and read their members with a seek each here.
+  In the merged code, too.
 - `ValueSets::Always`, a hook for tests, makes sets for each solution of an
   `EXISTS`, and is slow with it.
 
-Shapes that are as fast as at the start of the round, but slower than in the
-merged code:
+Shapes that are no slower than at the start of the round, but slower than in
+the merged code:
 
-- `LIMIT` with a list that is walked for each value, some 40 members and one of
-  them an expression or a `!` before it, that no row passes (0.17 ms merged, 2.1
-  on Materialize to 20 on RocksDB, all as at the start of the round). To test all
-  values costs more than sets may for a reader that stops early; the merged
-  code took a comparison with a member for free. The same price keeps lists of
-  hundreds from being walked for nothing.
-- `NOT IN` with a list that holds every value there is, RocksDB (4.7 ms at the
-  start of the round, 0.25 merged, 1.1 to 1.7 now): the same price.
+- `LIMIT` or `ASK` with a list that is walked for each value, some 40 members or
+  more and one of them an expression, that no row passes: 2 to 5 times in memory
+  and on disk, 8 to 22 times on RocksDB (0.29 -> 6.5 ms with 40,000 films, as at
+  the start of the round). To test all values costs more than sets may for a
+  reader that stops early; the merged code took a comparison with a member for
+  free. The same price keeps lists of hundreds from being walked for nothing.
+- Two conditions, of which one is met by no value, where the plan starts with the
+  pattern of the other: the values of that are tested and their rows counted
+  first. Up to 0.1 ms more in memory and on disk, 0.03 -> 0.12 to 0.47 ms on
+  RocksDB with 12,000 films (1.2 to 1.6 ms at the start of the round).
 - `LIMIT` or `ORDER BY … LIMIT` over a long `IN` list, not all of whose values
   are found: up to 1.7 times the time of the merged code with some 800 constants
   (0.7 -> 1.2 ms). These rows come one by one, so how many there will be is not
