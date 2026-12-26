@@ -515,7 +515,7 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 
 第三轮(`922de03` 之后的全部提交;`CHANGELOG.md`,"Performance round 3")分四波,每波几个并行的工作包。它改的不再是个别慢查询,而是每条查询都在重复的工作:为一个计数、几个值或前十行读完整个谓词,逐行查找一次扫描就能给出的东西,以及把上一条查询刚算过的再算一遍。答案不变;解序除一处修正(`NaN` 键的并列)外不变。机制见 `docs/DESIGN.md` §10,数据库因此常驻的内存见 `docs/DEPLOY.md` 的 "Memory a database keeps for its queries"。
 
-**方法**:与 §10.1、§10.2 相同的工具包、数据与四种布局。两边都用 rustc 1.89 以 `--release --features rocksdb` 构建;`devcheck.py --all --warm 5`:每种布局新起一个服务器,38 条查询按固定顺序进行,每条先跑一次(**首次运行**),紧接着再跑 5 次取中位数(**热**),然后才换下一条;起点与被测版本交替两轮,机器上没有其他作业。每个答案都对照期望答案检查。读这些数字时要知道:
+**方法**:与 §10.1、§10.2 相同的工具包、数据与四种布局。两边都用 rustc 1.89 以 `--release --features rocksdb` 构建;`devcheck.py --all --warm 5`:每种布局新起一个服务器,38 条查询按固定顺序进行,每条先跑一次(**首次运行**),紧接着再跑 5 次取中位数(**热**),然后才换下一条;四个版本(起点、第 3 波后、第 4 波前半后、最终代码)在每种布局上轮流测三轮,第二轮次序相反,机器上没有其他作业。下面每条查询的数字是三轮的中位数。每个答案都对照期望答案检查。读这些数字时要知道:
 
 - **查询结果缓存是关的。** 产品默认开着它(`query_cache_size`,64 MiB):同一文本第二次运行由它回答,0.1–0.2 ms,这一轮之前就是如此。热运行的数字说的是它帮不上忙的情况:换了常量、`LIMIT` 或聚合的查询,结果大到不进缓存的查询,以及写入之后。
 - **热运行含有前几次运行留下的东西**:长列表、组的大小、值的顺序、列出的种子、子串列表。它们由写入清除,重启后要重新得到;每次查询前都有写入的负载得不到这一部分。
@@ -523,18 +523,18 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 - RocksDB 与 Stream 上,值得保留的列表要在查询回来几次之后才读(`CHANGELOG.md`,"What you notice first");中间单独一次变慢的运行是在为后面的运行读列表。`EvalStats::list_rent` 与两个 store 的 `kept_list_counts()` 可以看出来。
 - **Stream 的长列表由查询分段制作**,要 38 条查询轮流跑十几到二十几轮之后才齐。`devcheck.py --all` 把每条查询连跑 6 次再换下一条,所以下面的表里看不到它的好处(单独测得 1.07 倍);轮流跑的数字见下文"轮流运行"。
 
-**各波之后的总和**(38 条之和,ms;起点是 `f7e9943`,代码与 `922de03` 相同;第 3 波后是 `db0f11e`,第 4 波前半之后是 `71b0af1`):
+**各波之后的总和**(38 条之和,ms;起点是 `f7e9943`,代码与 `922de03` 相同;第 3 波后是 `db0f11e`,第 4 波前半之后是 `71b0af1`,最终代码是 `49ade82`):
 
-| 布局 | 热:起点 | 第 3 波后 | 第 4 波前半后 | 首次:起点 | 第 3 波后 | 第 4 波前半后 |
-|---|---:|---:|---:|---:|---:|---:|
-| 快照 | 4528 | 419 | 74 | 10414 | 2839 | 257 |
-| 磁盘 Stream | 7577 | 499 | 168 | 10423 | 1106 | 827 |
-| 磁盘 Materialize | 4797 | 378 | 63 | 10752 | 2745 | 312 |
-| RocksDB | 12535 | 1061 | 526 | 17773 | 3895 | 1014 |
+| 布局 | 热:起点 | 第 3 波后 | 第 4 波前半后 | 最终 | 首次:起点 | 第 3 波后 | 第 4 波前半后 | 最终 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 快照 | FINAL-WAVES |
+| 磁盘 Stream | FINAL-WAVES |
+| 磁盘 Materialize | FINAL-WAVES |
+| RocksDB | FINAL-WAVES |
 
 第 3 波后快照、Materialize 与 RocksDB 的首次运行之和里,最大的一条是 q18(约 1.8–2 s):它当时要等子串索引建成;第 4 波起前三个常量改为读一遍字典。
 
-**最终汇总**。FINAL-NUMBERS:起点 → 最终代码,方法如上,两轮的均值;"几何平均"是单查询热中位数之比(起点 / 最终)的几何平均,"快 ≥ 2× / ≥ 10×"与"慢 > 10%"是查询条数(后者只算 1 ms 以上、两轮都慢的)。
+**最终汇总**。FINAL-NUMBERS:起点 → 最终代码,方法如上;"几何平均"是单查询热中位数之比(起点 / 最终)的几何平均,"快 ≥ 2× / ≥ 10×"与"慢 > 10%"是查询条数(后者只算起点在 1 ms 以上、三轮都慢的)。
 
 | 布局 | 热中位数之和 | 倍数 | 首次运行之和 | 倍数 | 几何平均 | 快 ≥ 2× / ≥ 10× | 慢 > 10% | 答案 OK 起点 / 最终 | 结束时 VmHWM |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---:|
@@ -543,7 +543,7 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 | 磁盘 Materialize | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
 | RocksDB | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
 
-**逐条查询,热中位数**。FINAL-NUMBERS:起点 → 最终代码,ms,两轮的均值。
+**逐条查询,热中位数**。FINAL-NUMBERS:起点 → 最终代码,ms。
 
 | 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
 |---|---:|---:|---:|---:|
@@ -586,13 +586,13 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 | x12 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
 | x13 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
 
-**逐条查询,首次运行**。FINAL-NUMBERS:起点 → 最终代码,ms,两轮的均值;只列起点或最终代码在某种布局上超过 10 ms 的查询,其余一句话概括。
+**逐条查询,首次运行**。FINAL-NUMBERS:起点 → 最终代码,ms;只列起点或最终代码在某种布局上超过 10 ms 的查询,其余一句话概括。
 
 | 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
 |---|---:|---:|---:|---:|
 | FINAL-NUMBERS(查询编号) | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
 
-FINAL-NUMBERS(一段):两轮都慢于起点的查询,按布局,连同原因;没有就写"没有"。
+FINAL-NUMBERS(一段):三轮都慢于起点的查询,按布局,连同原因;没有就写"没有"。
 
 哪条查询由什么变快(机制见 `docs/DESIGN.md` §10):
 
