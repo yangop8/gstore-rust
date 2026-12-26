@@ -596,6 +596,12 @@ fn compile_after(conjunct: &Expr) -> u32 {
     COMPILE_AFTER.max(4 * listed(conjunct).isqrt() as u32)
 }
 
+/// For more values than this, known to come, `conjunct` is compiled before it is
+/// evaluated on the first: whether they are in its lists is not known.
+fn compile_for(conjunct: &Expr) -> usize {
+    compile_after(conjunct).min(READ_WHOLE) as usize
+}
+
 /// The [`Check`] of a pushed conjunct, made once it was evaluated so often that
 /// it pays ([`compile_after`], [`READ_WHOLE`]).
 #[derive(Default)]
@@ -873,7 +879,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return;
         };
         let (lazy, conjunct) = (&sched.checks[c], sched.filter.pushed[c].0);
-        let enough = compile_after(conjunct) as usize;
+        let enough = compile_for(conjunct);
         if lazy.evaluated.get() > 0 || rows.len() <= enough || lazy.check.get().is_some() {
             return;
         }
@@ -912,7 +918,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &'t VarLayout,
     ) -> impl Fn(&Binding) -> bool + 't {
         let compiled = |&c: &&'t Expr| {
-            let pays = n > compile_after(c).min(READ_WHOLE) as usize;
+            let pays = n > compile_for(c);
             let is = pays.then(|| self.is_check(c, layout)).flatten();
             let check = is.or_else(|| {
                 let tests = pays.then(|| self.term_tests(c, layout));
@@ -1605,8 +1611,8 @@ mod tests {
                 "{what}"
             );
             // Few solutions, or many of few values, are no reason to compile it
-            // early.
-            let few = &names[1000..1000 + listed.unwrap_or(0)];
+            // early. (Whether the values are in the list is not known then.)
+            let few = &names[1000..1000 + others.unwrap_or(0)];
             let [one_by_one, at_once] = compiled_after(&filter, few);
             assert_eq!(one_by_one, at_once, "{what}");
             let same = few[..5].repeat(200);
