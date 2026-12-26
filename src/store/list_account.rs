@@ -11,7 +11,9 @@
 //!   what that has cost
 //!   ([`TripleSource::note_lookups`](super::TripleSource::note_lookups)). On
 //!   RocksDB that pays for the list in the end; on the on-disk store, whose
-//!   look-ups are quick, for three fifths of it.
+//!   look-ups are quick, for three fifths of it: a reader that would spend
+//!   less than the rest on doing without it leaves it alone, until all of them
+//!   have spent so much that they [make it in pieces](super::list_cache).
 //! * A scan whose reader may stop early
 //!   ([`TripleSource::for_each_so_by_p_early`](super::TripleSource::for_each_so_by_p_early))
 //!   *walks* the predicate's subjects one by one. It is told how far it may
@@ -28,7 +30,9 @@
 //!   So the rent is added up, whoever paid it, and when it comes to the price
 //!   of the list, the next reader that would pay more than a small part of that
 //!   reads the list: twice its price, once. (The sums are with the lists, see
-//!   [`list_cache`](super::list_cache), where it is decided what is kept.)
+//!   [`list_cache`](super::list_cache), where it is decided what is kept, and
+//!   when a list is made in pieces in place of that: then they spend about
+//!   two and a half times the price more until it is there.)
 //!   A change of the store takes the list from memory, and starts the sum
 //!   again. Where that happens each time before a second scan, and each scan
 //!   ends in the list, only the first two walk: a walk that was cut is a loss,

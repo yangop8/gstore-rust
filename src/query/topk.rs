@@ -386,7 +386,8 @@ pub struct EvalStats {
     /// What look-ups and walks cost that could have been spared by a pair list
     /// the store has not at hand, in the unit of
     /// [`TripleSource::pair_list_cost`]: what it was told
-    /// ([`TripleSource::note_lookups`]).
+    /// ([`TripleSource::note_lookups`]), and what a cancelled query did not tell
+    /// it.
     pub list_rent: u64,
     /// BGPs under a FILTER whose first scans were cut to the values the
     /// FILTER admits, found beforehand.

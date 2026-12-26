@@ -404,3 +404,76 @@ fn no_list_is_bought_for_the_next_write() {
         }
     }
 }
+
+/// Queries of which none would ever read a list, as each does without it for
+/// less, make it together: none of them reads it, and before long it is there. It
+/// is made once, and no work is done on lists from then on. (On RocksDB they read
+/// it.)
+#[test]
+fn queries_that_do_without_a_list_make_it_in_pieces() {
+    for layout in LAYOUTS {
+        let dir = TempDir::new("kept_lists_pieces");
+        let mut db = with_things(layout, dir.path());
+        for (queries, lists) in [(&[LABELS][..], 1), (&[NOTES, LABELS, APART], 2)] {
+            room(&db, 64 << 20);
+            let first: Vec<_> = queries.iter().map(|q| rows(&mut db, q)).collect();
+            let before = counts(&db);
+            // (A piece is shorter where the file is slow.)
+            for turn in 0..1000 {
+                for (q, first) in queries.iter().zip(&first) {
+                    assert!(rows(&mut db, q) == *first, "{layout}, {turn}: {q}");
+                }
+                let now = counts(&db);
+                if now.made + now.read - before.read == lists {
+                    break;
+                }
+                assert!(now.making <= 1, "{layout}: {now:?}");
+            }
+            let made = counts(&db);
+            if *layout == "rocksdb" {
+                assert_eq!((made.pieces, made.steps, made.made), (0, 0, 0));
+                continue;
+            }
+            assert_eq!((made.made, made.read), (lists, before.read), "{made:?}");
+            assert_eq!((made.making, made.given_up, made.failed), (0, 0, 0));
+            // Three to read each pair, three for each of two passes to sort them,
+            // and one for the memory.
+            assert!(made.steps <= lists * 12_000 * 11, "{made:?}");
+            assert!(made.pieces > 2 * lists, "{made:?}");
+            for (q, first) in queries.iter().zip(&first) {
+                for _ in 0..5 {
+                    assert!(rows(&mut db, q) == *first, "{q}");
+                }
+            }
+            let after = counts(&db);
+            assert_eq!((after.pieces, after.steps), (made.pieces, made.steps));
+        }
+    }
+}
+
+/// Where the store changes each time before a list is made, little is done on
+/// it: it is begun later the next time, until that is after the change.
+#[test]
+fn few_lists_are_made_in_vain() {
+    let dir = TempDir::new("kept_lists_vain");
+    let mut db = with_things("stream", dir.path());
+    // It is worth beginning after four runs, and made after ten more.
+    for (every, begun) in [(3, 0), (6, 1), (8, 1), (20, 2)] {
+        room(&db, 64 << 20);
+        for write in 0..30 {
+            let new = format!("{PREFIX}INSERT DATA {{ :new{every} :is {write} }}");
+            db.query(&new).unwrap();
+            for _ in 0..every {
+                assert_eq!(rows(&mut db, LABELS).len(), 120);
+            }
+        }
+        let now = counts(&db);
+        assert_eq!(now.failed, 0);
+        let (made, vain) = (now.made, now.given_up);
+        assert!(vain <= begun && made <= 30, "every {every}: {now:?}");
+        assert!(
+            now.steps <= (made + vain) * 12_000 * 11,
+            "every {every}: {now:?}"
+        );
+    }
+}

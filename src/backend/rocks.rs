@@ -2939,7 +2939,7 @@ impl TripleSource for RocksStore {
         Some(self.lists.price(self.epoch(), pred, pairs))
     }
 
-    fn note_lookups(&self, pred: PredId, cost: u64) {
+    fn note_lookups(&self, pred: PredId, cost: u64, _cancelled: &dyn Fn() -> bool) {
         let pairs = self.pred_counts(pred).card;
         self.lists.pay(self.epoch(), pred, pairs, cost);
     }

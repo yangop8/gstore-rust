@@ -74,8 +74,9 @@ use crate::signature::Signature;
 use crate::store::group_counts::KeptGroups;
 use crate::store::list_account::{ListAccounts, PairList, Walk};
 use crate::store::list_cache::{
-    Entry, KeptListCounts, KeptLists, ListKey, Listed, LIST_CACHE_MIN_LEN,
+    Entry, KeptListCounts, KeptLists, ListKey, Listed, Piece, LIST_CACHE_MIN_LEN,
 };
+use crate::store::list_making::STEP_NANOS;
 use crate::store::read_scope::note_read_error;
 use crate::store::value_order::ValueOrders;
 use crate::store::{
@@ -801,7 +802,7 @@ impl DiskTriples {
             dirty: AtomicBool::new(dirty),
             error: Mutex::new(None),
             fail_after: AtomicU64::new(NO_INJECTION),
-            lists: KeptLists::new(PAIR_READ_COST, PAIR_LEFT_COST),
+            lists: KeptLists::in_pieces(PAIR_READ_COST, PAIR_LEFT_COST),
             groups: KeptGroups::default(),
             orders: ValueOrders::default(),
             unsynced: AtomicU64::new(0),
@@ -1411,8 +1412,8 @@ impl DiskTriples {
         self.lists.counts()
     }
 
-    /// Forget the lists kept in memory, and give them `bytes` of room from now
-    /// on. For tests and measurements, not an API.
+    /// Forget the lists kept in memory and the one in the making, and give them
+    /// `bytes` of room from now on. For tests and measurements, not an API.
     #[doc(hidden)]
     pub fn debug_set_list_budget(&self, bytes: usize) {
         self.lists.start_with(bytes);
@@ -1425,11 +1426,39 @@ impl DiskTriples {
     }
 
     /// The pair list of `pred` in the committed store (see
-    /// [`listed`](Self::listed)).
+    /// [`listed`](Self::listed)); one that is in the making is finished for it.
     fn listed_so_by_p(&self, pred: PredId) -> Listed<(u32, u32)> {
+        let mut read = |from, most, into: &mut _| self.pairs_by_object(pred, from, most, into);
+        if let Some(list) = self.lists.finish(self.epoch(), pred, &mut read) {
+            return list;
+        }
         self.listed(ListKey::SoByP(pred), || {
             DiskSource::new(&self.store).so_by_p(pred)
         })
+    }
+
+    /// Read pairs of `pred` in the committed store for a list in the making, and
+    /// take the time (see [`ReadPairs`](crate::store::list_making::ReadPairs)).
+    fn pairs_by_object(
+        &self,
+        pred: PredId,
+        from: (u32, u32),
+        most: usize,
+        into: &mut Vec<(u32, u32)>,
+    ) -> io::Result<(bool, usize)> {
+        let start = Instant::now();
+        let more = self.store.try_pairs_by_object(pred, from, most, into)?;
+        let steps = start.elapsed().as_nanos() / STEP_NANOS;
+        Ok((more, usize::try_from(steps).unwrap_or(usize::MAX)))
+    }
+
+    /// Make a piece of a list that a reader has been given for what it has spent
+    /// on doing without one: of the committed store, whose lists are the ones
+    /// kept, also while a transaction holds changes.
+    fn make(&self, epoch: u64, piece: Piece, cancelled: &dyn Fn() -> bool) {
+        let pred = piece.pred;
+        let mut read = |from, most, into: &mut _| self.pairs_by_object(pred, from, most, into);
+        self.lists.make(epoch, piece, cancelled, &mut read);
     }
 
     /// The pairs of `pred` in the committed store for a reader that may stop
@@ -1453,7 +1482,9 @@ impl DiskTriples {
         let last = match walk_pairs(&self.store, pred, &mut walk, reader, f) {
             WalkEnd::Cut(last) => last,
             ended => {
-                self.lists.ended(epoch, &list, &walk);
+                if let Some(piece) = self.lists.ended(epoch, &list, &walk) {
+                    self.make(epoch, piece, reader.cancelled);
+                }
                 return match ended {
                     WalkEnd::Stopped => ControlFlow::Break(()),
                     _ => ControlFlow::Continue(()),
@@ -1615,7 +1646,13 @@ impl TripleSource for DiskTriples {
         read_list!(self, ListKey::SByPo(pred, obj), |s| s.s_by_po(pred, obj))
     }
     fn so_by_p(&self, pred: PredId) -> Vec<(EntityLiteralId, EntityLiteralId)> {
-        read_list!(self, ListKey::SoByP(pred), |s| s.so_by_p(pred))
+        if !self.readable() {
+            return Vec::new();
+        }
+        match self.overlay() {
+            Some(overlay) => OverlayView::new(&DiskSource::new(&self.store), overlay).so_by_p(pred),
+            None => self.listed_so_by_p(pred).into_vec(),
+        }
     }
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
         read_list!(self, ListKey::SubsByP(pred), |s| s.subs_by_p(pred))
@@ -1736,10 +1773,12 @@ impl TripleSource for DiskTriples {
     }
     /// Counted for the committed list, unless a transaction may have changed
     /// the predicate.
-    fn note_lookups(&self, pred: PredId, cost: u64) {
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
         if self.readable() && self.overlay_of(pred).is_none() {
-            let pairs = self.store.pred_num(pred) as u64;
-            self.lists.pay(self.epoch(), pred, pairs, cost);
+            let (epoch, pairs) = (self.epoch(), self.store.pred_num(pred) as u64);
+            if let Some(piece) = self.lists.pay(epoch, pred, pairs, cost) {
+                self.make(epoch, piece, cancelled);
+            }
         }
     }
     /// Kept, unless a transaction holds changes, or a read failed.
@@ -2360,9 +2399,9 @@ mod tests {
 
     /// A list costs what reading it takes, less what its readers have spent
     /// without it if it would be kept — look-ups pay for a part of it only —;
-    /// nothing while it is held; and all of it again when it had to make room
-    /// for another, or is too long, or too short, to be kept. After a write it
-    /// starts afresh.
+    /// nothing while it is held; and all of it again when they have spent so
+    /// much that it is made in pieces, when it had to make room for another, or
+    /// is too long, or too short, to be kept. After a write it starts afresh.
     #[test]
     fn a_list_costs_less_the_more_was_spent_without_it() {
         let p = tmp("price");
@@ -2376,20 +2415,27 @@ mod tests {
         let first = Some(n * PAIR_READ_COST);
         let cost = |dt: &DiskTriples| dt.pair_list_cost(1);
         assert_eq!((cost(&dt), cost(&dt)), (first, first));
-        dt.note_lookups(1, 1000);
-        dt.note_lookups(1, 100);
+        spend(&dt, 1, 1000);
+        spend(&dt, 1, 100);
         let paid = 1100 * LOOKUP_WEIGHT;
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST - paid));
-        dt.note_lookups(1, u64::MAX);
+        spend(&dt, 1, n * PAIR_READ_COST - 1101);
         assert_eq!(cost(&dt), Some(n * PAIR_LEFT_COST));
         // Whether there was a walk or not, it ended when so much was spent.
         let list = dt.lists.pair_list(dt.epoch(), 1, n);
-        let walk = Walk {
-            spent: n * PAIR_READ_COST,
+        let walk = |spent| Walk {
+            spent,
             ..Walk::within(0)
         };
-        dt.lists.ended(dt.epoch(), &list, &walk);
-        assert_eq!(cost(&dt), Some(n * PAIR_READ_COST / LEAST_PART));
+        let piece = dt.lists.ended(dt.epoch(), &list, &walk(0));
+        assert!(piece.is_none());
+        assert_eq!(cost(&dt), Some(n * PAIR_LEFT_COST));
+        // They have spent all of it on doing without the list: it is begun, and
+        // costs as much as it did for one who cannot do without it.
+        assert_eq!(dt.kept_list_counts().making, 0);
+        spend(&dt, 1, 1);
+        assert_eq!(dt.kept_list_counts().making, 1);
+        assert_eq!((cost(&dt), cost(&dt)), (first, first));
         dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len() as u64, n));
         assert_eq!(cost(&dt), Some(0));
         // A longer one drops it: that it is asked for again says little now.
@@ -2422,9 +2468,431 @@ mod tests {
         assert!(dt.insert_triple(IdTriple::new(2, 1, 1)).unwrap());
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         // (The list of this view is made anew each time: it is not paid for.)
-        dt.note_lookups(1, u64::MAX);
+        spend(&dt, 1, u64::MAX);
         assert_eq!(cost(&dt), Some(n * PAIR_READ_COST + 1));
         dt.rollback();
+    }
+
+    /// A reader has spent `cost` for want of the list of `pred`.
+    fn spend(dt: &DiskTriples, pred: PredId, cost: u64) {
+        dt.note_lookups(pred, cost, &|| false);
+    }
+
+    /// A store at `p` with 2^14 pairs of predicate 1, as those of no other, that
+    /// is on the disk and opened again with little page cache.
+    fn with_pairs(p: &Path) -> DiskTriples {
+        let mut dt = seeded(p, 4);
+        let pairs = (0..1 << 14).map(|i: u32| IdTriple::new(i * 11 % (1 << 14), 1, 500 + i / 9));
+        dt.insert_many(pairs).unwrap();
+        dt.insert_triple(IdTriple::new(2, 3, 2)).unwrap();
+        dt.close().unwrap();
+        DiskTriples::open(p, 64).unwrap()
+    }
+
+    /// Readers spend the whole price of the list of predicate 1 on doing without
+    /// it: it is begun, but no piece is made yet.
+    fn begin_list(dt: &DiskTriples) {
+        let price = dt.store.pred_num(1) as u64 * PAIR_READ_COST;
+        spend(dt, 1, price - 1);
+        assert_eq!(dt.kept_list_counts().making, 0);
+        spend(dt, 1, 1);
+        let counts = dt.kept_list_counts();
+        assert_eq!((counts.making, counts.pieces), (1, 0));
+    }
+
+    /// A list that its readers make in pieces is the one that reading it gives,
+    /// and a reader that needs it finishes it, without reading a page twice. The
+    /// page cache holds what it held.
+    #[test]
+    fn readers_make_a_list_in_pieces() {
+        let p = tmp("pieces");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        let want = dt.store.try_so_by_p(1).unwrap();
+        assert!(want.len() == 1 << 14 && want.windows(2).all(|w| w[0] < w[1]));
+        for finished in [false, true] {
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            begin_list(&dt);
+            let reads = Pager::file_reads();
+            spend(&dt, 1, 1 << 15);
+            assert_eq!(dt.kept_list_counts().pieces, 1);
+            assert_eq!(dt.kept_list_counts().making, 1);
+            assert_eq!(dt.pair_list_cost(1), Some((1 << 14) * PAIR_READ_COST));
+            if finished {
+                dt.with_so_by_p(1, &mut |pairs| assert!(pairs == want));
+            }
+            // (How long a piece is depends on the clock too.)
+            for _ in 0..100_000 {
+                if dt.kept_list_counts().making == 0 {
+                    break;
+                }
+                spend(&dt, 3, 1 << 15);
+            }
+            let counts = dt.kept_list_counts();
+            assert_eq!((counts.making, counts.failed, counts.given_up), (0, 0, 0));
+            assert_eq!((counts.made, counts.read), (1, 0));
+            assert_eq!(dt.pair_list_cost(1), Some(0));
+            assert!(dt.with_pairs_at_hand(1, &mut |pairs| assert!(pairs == want)));
+            // (Each piece looks for its place again: three pages, and the leaf
+            // the one before has ended with.)
+            let reads = Pager::file_reads() - reads;
+            let pieces = counts.pieces + 1;
+            assert!(reads < 200 + 20 * pieces, "{reads} reads, {pieces} pieces");
+        }
+    }
+
+    /// A walk that its reader ended is paid for with a piece, too; not one that
+    /// was cancelled.
+    #[test]
+    fn a_walk_that_ends_makes_a_piece() {
+        use std::cell::Cell;
+        let p = tmp("pieces_walk");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        begin_list(&dt);
+        for cancelled in [true, false] {
+            let seen = Cell::new(0);
+            let reader = EarlyReader {
+                after: 1,
+                cancelled: &|| cancelled && seen.get() > 1000,
+            };
+            let _ = dt.for_each_so_by_p_early(1, &reader, &mut |_, _| {
+                seen.set(seen.get() + 1);
+                match seen.get() < 2000 {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(()),
+                }
+            });
+            assert!(seen.get() > 1000);
+            let counts = dt.kept_list_counts();
+            assert_eq!(counts.held, 0, "it is no longer than a walk: {counts:?}");
+            assert_eq!(counts.pieces, u64::from(!cancelled), "{counts:?}");
+        }
+    }
+
+    /// What is done on a list goes with the store: it is never finished with
+    /// what was read before a change, and does not keep the store from being
+    /// closed and opened again.
+    #[test]
+    fn a_store_can_be_closed_with_a_list_in_the_making() {
+        let p = tmp("pieces_close");
+        let _files = Files(p.clone());
+        let mut dt = with_pairs(&p);
+        for round in 0..6 {
+            begin_list(&dt);
+            spend(&dt, 1, 1 << 15);
+            assert_eq!(dt.kept_list_counts().making, 1);
+            match round % 3 {
+                0 => drop(dt),
+                1 => dt.close().unwrap(),
+                _ => {
+                    assert!(dt.remove_triple(IdTriple::new(2, 3, 2)).unwrap());
+                    assert!(!dt.lists.holds(dt.epoch(), ListKey::SoByP(1)));
+                    let counts = dt.kept_list_counts();
+                    assert_eq!((counts.making, counts.given_up), (0, 1));
+                    assert!(dt.insert_triple(IdTriple::new(2, 3, 2)).unwrap());
+                    dt.commit_point().unwrap();
+                    drop(dt);
+                }
+            }
+            dt = DiskTriples::open(&p, 64).unwrap();
+            let counts = dt.kept_list_counts();
+            assert_eq!((counts.making, counts.held), (0, 0));
+            assert_eq!(dt.so_by_p(1).len(), 1 << 14);
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+        }
+    }
+
+    /// Pages that cannot be read, or are damaged. A piece of a list that fails is
+    /// no error of the query that made it, which has its answer: it is counted,
+    /// and the list has to be paid for again, three times. A reader that needs
+    /// the list hears of it as if nobody had begun it.
+    #[test]
+    fn a_list_that_cannot_be_made_fails_no_reader_that_does_without_it() {
+        let p = tmp("pieces_error");
+        let _files = Files(p.clone());
+        drop(with_pairs(&p));
+        let sound = std::fs::read(&p).unwrap();
+        // The last leaves of predicate 1 in the order of its objects, by their
+        // first keys: no other index has keys that begin so.
+        let page = super::super::pager::PAGE_SIZE;
+        let (from, to) = (500 + 1000u32, 500 + (1 << 14) / 9);
+        let leaves: Vec<usize> = (1..sound.len() / page)
+            .filter(|i| {
+                let key = &sound[i * page + 9..][..8];
+                let object = u32::from_be_bytes(key[4..].try_into().unwrap());
+                sound[i * page] == 1 && key[..4] == [0, 0, 0, 1] && (from..to).contains(&object)
+            })
+            .collect();
+        assert!(leaves.len() > 20);
+        let mut damaged = sound.clone();
+        for i in &leaves {
+            damaged[i * page + 7 + 16 * 3] = 13;
+        }
+        let cut = sound[..leaves[0] * page].to_vec();
+        for (file, name) in [(&damaged, "damaged"), (&cut, "cut")] {
+            for needs_it in [false, true] {
+                std::fs::write(&p, &sound).unwrap();
+                let dt = DiskTriples::open(&p, 16).unwrap();
+                let scope = ReadScope::enter();
+                begin_list(&dt);
+                std::fs::write(&p, file).unwrap();
+                if needs_it {
+                    assert!(dt.so_by_p(1).is_empty());
+                    assert!(scope.take_error().is_some(), "{name}: not reported");
+                } else {
+                    for _ in 0..100_000 {
+                        if dt.kept_list_counts().making == 0 {
+                            break;
+                        }
+                        spend(&dt, 1, 1 << 15);
+                    }
+                    assert_eq!(scope.take_error(), None, "{name}");
+                }
+                let counts = dt.kept_list_counts();
+                assert_eq!((counts.making, counts.failed), (0, 1), "{name}");
+                assert_eq!((counts.made, counts.held), (0, 0), "{name}");
+                // The file is sound again, and no other page is cached.
+                std::fs::write(&p, &sound).unwrap();
+                assert_eq!(dt.iter_all().len(), (1 << 14) + 1);
+                let price = (1 << 14) * PAIR_READ_COST;
+                spend(&dt, 1, 3 * price - 1);
+                assert_eq!(dt.kept_list_counts().making, 0, "{name}");
+                spend(&dt, 1, 1);
+                assert_eq!(dt.kept_list_counts().making, 1, "{name}");
+                dt.with_so_by_p(1, &mut |pairs| assert_eq!(pairs.len(), 1 << 14));
+                assert_eq!(dt.kept_list_counts().made, 1, "{name}");
+                assert_eq!(scope.take_error(), None, "{name}");
+            }
+        }
+    }
+
+    /// Many readers at once, some of which need the list: every one sees the
+    /// same, and it is made once.
+    #[test]
+    fn many_readers_make_one_list() {
+        let p = tmp("pieces_many");
+        let _files = Files(p.clone());
+        let dt = with_pairs(&p);
+        let want = dt.store.try_so_by_p(1).unwrap();
+        for round in 0..4 {
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            begin_list(&dt);
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for reader in 0..8 {
+                    let (dt, want, start) = (&dt, &want, &start);
+                    s.spawn(move || {
+                        let scope = ReadScope::enter();
+                        start.wait();
+                        for i in 0.. {
+                            if dt.kept_list_counts().making == 0 {
+                                break;
+                            }
+                            // (Where one makes a piece the others go on.)
+                            std::thread::yield_now();
+                            if round % 2 == 1 && (reader, i) == (3, 2) {
+                                dt.with_so_by_p(1, &mut |pairs| assert!(pairs == want));
+                            }
+                            spend(dt, 1, 1 << 14);
+                        }
+                        assert!(dt.with_pairs_at_hand(1, &mut |pairs| assert!(pairs == want)));
+                        assert_eq!(scope.take_error(), None);
+                    });
+                }
+            });
+            let counts = dt.kept_list_counts();
+            assert_eq!((counts.made, counts.read), (1, 0), "round {round}");
+            assert_eq!((counts.given_up, counts.failed), (0, 0));
+        }
+    }
+
+    /// Whatever is done with a store — writes one by one and many at once,
+    /// transactions, writes that fail, commit points, compaction, closing —
+    /// while its readers pay, walk, need a list or do without it: every list
+    /// that is lent is the one of the triples there are.
+    #[test]
+    fn a_list_that_is_lent_is_as_the_store_is() {
+        use std::collections::BTreeSet;
+        /// How many pairs the predicates have, and what their ids are like: those
+        /// of the last one are of literals, up to the greatest there is.
+        const PREDS: [(u32, u32); 4] = [
+            (0, 300),
+            (0, LIST_CACHE_MIN_LEN as u32 + 40),
+            (0, 9000),
+            (u32::MAX - 700, 5000),
+        ];
+        let p = tmp("pieces_state");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        // (subject, object) of each predicate.
+        let mut model: [BTreeSet<(u32, u32)>; 4] = Default::default();
+        for (pred, &(first, pairs)) in PREDS.iter().enumerate() {
+            let n = u64::from(pairs);
+            while model[pred].len() < pairs as usize {
+                let (s, o) = (below(2 * n) as u32, first + below(700) as u32);
+                model[pred].insert((s, o));
+            }
+            let triples = model[pred].iter();
+            let triples = triples.map(|&(s, o)| IdTriple::new(s, pred as u32, o));
+            dt.insert_many(triples.collect::<Vec<_>>()).unwrap();
+        }
+        let check = |dt: &DiskTriples, model: &[BTreeSet<(u32, u32)>; 4], step: &str| {
+            let mut held = 0;
+            for (pred, want) in model.iter().enumerate() {
+                let key = ListKey::SoByP(pred as u32);
+                if let Some(list) = dt.lists.at_hand::<(u32, u32)>(dt.epoch(), key) {
+                    assert!(list.iter().eq(want), "{step}: predicate {pred}");
+                    held += 1;
+                }
+            }
+            held
+        };
+        let (mut held, mut made, mut given_up, mut pieces) = (0, 0, 0, 0);
+        for step in 0..1500 {
+            let pred = below(4) as usize;
+            let price = u64::from(PREDS[pred].1) * PAIR_READ_COST;
+            let what = below(100);
+            let name = format!("step {step}, {what}");
+            let mut write = |n: u64| -> Vec<(bool, IdTriple)> {
+                let of = |below: &mut dyn FnMut(u64) -> u64| {
+                    let (s, o) = (below(9000) as u32, PREDS[pred].0 + below(700) as u32);
+                    IdTriple::new(s, pred as u32, o)
+                };
+                (0..n).map(|_| (below(2) == 0, of(&mut below))).collect()
+            };
+            let apply = |model: &mut [BTreeSet<(u32, u32)>; 4], writes: &[(bool, IdTriple)]| {
+                for &(insert, t) in writes {
+                    match insert {
+                        true => model[t.pred as usize].insert((t.sub, t.obj)),
+                        false => model[t.pred as usize].remove(&(t.sub, t.obj)),
+                    };
+                }
+            };
+            match what {
+                0..60 => spend(&dt, pred as u32, below(3 * price)),
+                60..75 => {
+                    let stop = below(12_000) as usize;
+                    let reader = EarlyReader {
+                        after: below(3000) as usize,
+                        cancelled: &|| false,
+                    };
+                    let mut got = Vec::new();
+                    let _ = dt.for_each_so_by_p_early(pred as u32, &reader, &mut |s, o| {
+                        got.push((s, o));
+                        match got.len() > stop {
+                            true => ControlFlow::Break(()),
+                            false => ControlFlow::Continue(()),
+                        }
+                    });
+                    assert!(got.iter().eq(model[pred].iter().take(stop + 1)), "{name}");
+                }
+                75..79 => {
+                    let list = dt.so_by_p(pred as u32);
+                    assert!(list.iter().eq(&model[pred]), "{name}");
+                }
+                79..84 => {
+                    for (insert, t) in write(3) {
+                        let changed = match insert {
+                            true => dt.insert_triple(t).unwrap(),
+                            false => dt.remove_triple(t).unwrap(),
+                        };
+                        let before = model[pred].len();
+                        apply(&mut model, &[(insert, t)]);
+                        assert_eq!(changed, model[pred].len() != before, "{name}");
+                        held += check(&dt, &model, &name);
+                    }
+                }
+                84..87 => {
+                    let mut writes = write(400);
+                    writes.iter_mut().for_each(|w| w.0 = what == 84);
+                    apply(&mut model, &writes);
+                    let triples = writes.into_iter().map(|w| w.1);
+                    match what {
+                        84 => dt.insert_many(triples).unwrap(),
+                        _ => dt.remove_many(triples).unwrap(),
+                    };
+                }
+                87..94 => {
+                    // What a transaction has changed is seen by its reads, and
+                    // never in a list that is kept.
+                    dt.begin().unwrap();
+                    let writes = write(30);
+                    for &(insert, t) in &writes {
+                        match insert {
+                            true => dt.insert_triple(t).unwrap(),
+                            false => dt.remove_triple(t).unwrap(),
+                        };
+                    }
+                    let mut changed = model.clone();
+                    apply(&mut changed, &writes);
+                    for pred in 0..4 {
+                        spend(&dt, pred, price);
+                        let list = dt.so_by_p(pred);
+                        assert!(list.iter().eq(&changed[pred as usize]), "{name}");
+                    }
+                    held += check(&dt, &model, &name);
+                    if what < 91 {
+                        dt.commit().unwrap();
+                        model = changed;
+                    } else {
+                        dt.rollback();
+                    }
+                }
+                94 => dt.commit_point().unwrap(),
+                95 => dt.debug_set_list_budget([LIST_CACHE_BYTES, 150_000][step % 2]),
+                _ => {
+                    // The store is opened again: closed, compacted, or after a
+                    // write that failed.
+                    let counts = dt.kept_list_counts();
+                    made += counts.made;
+                    given_up += counts.given_up;
+                    pieces += counts.pieces;
+                    match what {
+                        96 => dt.close().unwrap(),
+                        97 => {
+                            drop(dt);
+                            let mut store = DiskStore::open(&p, 256).unwrap();
+                            store.compact().unwrap();
+                            store.commit().unwrap();
+                        }
+                        _ => {
+                            dt.commit_point().unwrap();
+                            dt.debug_fail_write_after(below(3));
+                            // (Already there, or not there: no write.)
+                            let t = IdTriple::new(20_000, pred as u32, PREDS[pred].0);
+                            if dt.insert_triple(t).is_ok() {
+                                model[pred].insert((t.sub, t.obj));
+                            } else {
+                                assert!(dt.broken().is_some());
+                                spend(&dt, pred as u32, u64::MAX);
+                                assert!(!dt.with_pairs_at_hand(pred as u32, &mut |_| ()));
+                            }
+                            drop(dt);
+                        }
+                    }
+                    dt = DiskTriples::open(&p, 256).unwrap();
+                    // Whether a write that failed is there is not said.
+                    let t = IdTriple::new(20_000, pred as u32, PREDS[pred].0);
+                    match dt.store.try_exists(t.sub, t.pred, t.obj).unwrap() {
+                        true => model[pred].insert((t.sub, t.obj)),
+                        false => model[pred].remove(&(t.sub, t.obj)),
+                    };
+                }
+            }
+            held += check(&dt, &model, &name);
+            assert_eq!(dt.kept_list_counts().failed, 0, "{name}");
+        }
+        assert!(held > 100, "{held}");
+        assert!(made > 20 && given_up > 2, "{made} made, {given_up} not");
+        assert!(pieces > made, "{pieces}");
     }
 
     /// A list the cache holds is lent, as it is; asking for one it does not
