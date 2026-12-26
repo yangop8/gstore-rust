@@ -1189,11 +1189,11 @@ fn a_reader_that_may_stop_early_learns_that_nothing_passes() {
 #[test]
 fn sets_of_later_variables_are_priced_by_rows_not_values() {
     const FILMS: usize = 12_000;
-    // Of so many films in twelve the years are the last two.
+    // Of so many films in sixty the years are the last two.
     let films = |popular: usize| {
         Data::new((0..FILMS).flat_map(|f| {
             let film = iri(&format!("f{f}"));
-            let year = if f / 199 % 12 < popular {
+            let year = if f / 199 % 60 < popular {
                 1998 + f % 2
             } else {
                 1900 + f % 98
@@ -1210,10 +1210,10 @@ fn sets_of_later_variables_are_priced_by_rows_not_values() {
              FILTER({years} && ?v != 3 && ?v != 5) }}"
         )
     };
-    // Testing the votes pays from about 1,400 films on. (The most films there
-    // are of two years are not counted to the end.)
+    // Testing the votes pays from about 350 films on. (The most films there are
+    // of two years are not counted to the end.)
     let both = (100 + 199) * 128;
-    for (popular, tested) in [(1, false), (3, true), (9, true)] {
+    for (popular, tested) in [(1, false), (3, true), (45, true)] {
         let data = films(popular);
         compare(&data, &q("?y > 1997"), |_, on| {
             assert_eq!(on.work >= both, tested, "{popular}: {on:?}");
@@ -1266,8 +1266,7 @@ fn titles_with_a_needle_are_used_beside_a_set_of_years() {
 
 /// Sets for a variable of the second pattern spare the lookups of the rows that
 /// the first scan's own conjunct keeps. Where its values were tested, that is
-/// known; else it is estimated, but where they are many the conjunct reads the
-/// value of every row, which a set spares, too.
+/// known; else all rows count: an equality may keep most of them.
 #[test]
 fn sets_of_later_variables_are_priced_by_the_rows_left() {
     const FILMS: usize = 12_000;
@@ -1296,11 +1295,6 @@ fn sets_of_later_variables_are_priced_by_the_rows_left() {
         assert_eq!(on.value_sets, 1, "{on:?}");
         assert!((100 * 128..199 * 128).contains(&on.work), "{on:?}");
     });
-    // The years are too many beside the scan, but it reads each only once and
-    // hardly a row is looked up: nothing is worth testing.
-    compare(&films(FILMS / 4), &q("?y = 1912"), |_, on| {
-        assert_eq!(on.work, 0, "{on:?}");
-    });
     // Most of them: the votes are tested once each, not for each row.
     compare(&data, &q("?y > 1912"), |_, on| {
         assert!(on.work >= 299 * 128, "{on:?}");
@@ -1321,6 +1315,52 @@ fn sets_of_later_variables_are_priced_by_the_rows_left() {
         assert!(off.checks > FILMS as u64 / 2, "{off:?}");
         assert_eq!(on.value_sets, 1, "{on:?}");
         assert!(on.checks < off.checks / 10, "{on:?}");
+    });
+}
+
+/// How many rows an equality keeps is not known where its variable has too many
+/// values to test them: a set of a later variable is made whether it keeps one
+/// film in a hundred or half of them, and the plan starts from its few rows.
+#[test]
+fn an_equality_that_was_not_tested_promises_nothing() {
+    let data = Data::new((0..3000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let year = if f % 2 == 0 { 1900 } else { 1901 + f / 2 % 99 };
+        [
+            (film.clone(), "year", int(year)),
+            (film, "rating", int(f % 97)),
+        ]
+    }));
+    for year in [1900, 1950] {
+        let q = format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :rating ?r FILTER(?y = {year} && ?r > 95) }}"
+        );
+        compare(&data, &q, |off, on| {
+            assert_eq!(on.value_sets, 1, "{on:?}");
+            assert!(on.scanned * 10 < off.scanned, "{on:?} {off:?}");
+        });
+    }
+}
+
+/// What the values of a later variable cost does not count against the sets of
+/// the first scan's own: one that leaves it few rows is used, though those of the
+/// other were tested in vain.
+#[test]
+fn a_later_variable_leaves_the_first_scan_its_budget() {
+    let data = Data::new((0..12_000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        // (One film in twenty has the mark 7.)
+        let mark = if f % 20 == 3 { 7 } else { 8 + f % 149 };
+        [
+            (film.clone(), "mark", int(mark)),
+            (film, "votes", int(f % 187)),
+        ]
+    }));
+    let q = "SELECT * WHERE { ?f :mark ?m . ?f :votes ?v FILTER(?m < 8 && ?v != 3 && ?v != 5) }";
+    compare(&data, q, |off, on| {
+        assert!(on.work > (150 + 187) * 128, "both were tested: {on:?}");
+        assert_eq!(on.value_sets, 1, "{on:?}");
+        assert!(on.scanned * 5 < off.scanned, "{on:?} {off:?}");
     });
 }
 
