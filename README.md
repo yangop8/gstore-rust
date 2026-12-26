@@ -372,7 +372,8 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   linear in their quads: [`docs/PHASE6_PLAN.md`](docs/PHASE6_PLAN.md) §8
   D11) and keeps only the named graphs, the per-predicate statistics
   and bounded caches in memory (up to about 200 MiB with the default keys,
-  half of it what queries leave for later ones:
+  half of it what queries leave for later ones, beside the query result
+  cache of every layout, 64 MiB:
   [`docs/DEPLOY.md`](docs/DEPLOY.md#memory-a-database-keeps-for-its-queries));
   Materialize stays the default because Stream is still slower on queries
   with large results (see [Performance](#performance)). Both modes read and

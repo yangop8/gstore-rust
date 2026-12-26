@@ -1171,7 +1171,7 @@ unloaded.
 | RocksDB blocks | RocksDB, one cache for the process | 256 MiB | `[storage] rocksdb_block_cache_mb` | use of other blocks |
 | Lists of 2,048 entries or more: a predicate's pairs, subjects, objects | Stream mode and RocksDB, per database | 64 MiB | none | any write |
 | Sets of entities with certain predicates | Stream mode, per database; Materialize mode, per copy of the indexes | 16 MiB; 32 MiB | none | any write |
-| Distinct objects of a predicate | snapshot layout and Materialize mode, per copy of the indexes | 16 MiB | none | a write that gives the predicate a new object or takes one away |
+| Distinct objects of a predicate that has few for its triples | snapshot layout and Materialize mode, per copy of the indexes | 16 MiB | none | a write that gives the predicate a new object or takes one away |
 | Sizes of a predicate's groups | every layout | 8 MiB | none | a write to the predicate; Stream mode and RocksDB: any write |
 | Values of a predicate in `ORDER BY` order | every layout | 16 MiB | none | a new or lost value of the predicate; Stream mode and RocksDB: any write |
 | Terms that contain the constant of a substring filter | every layout but Stream mode, per database | 8 MiB | none | a new or freed term; the substring index |
@@ -1196,8 +1196,9 @@ reaches them: lists and group sizes are kept for predicates of about 2,000
 triples or more. A server with many large databases should count them for
 each one that is loaded at the same time. Every named graph is an in-memory
 store of its own and has the bounds of the snapshot layout, on every layout.
-In RocksDB, opening a transaction for reading (`/begin`) copies the store
-into memory; the copy has them, too.
+In RocksDB, every transaction opened with `/begin` copies the default graph
+into memory for its reads; until it ends that copy has the bounds of the
+snapshot layout, too.
 
 On top comes what a single query needs while it runs: up to 32 MiB to put a
 predicate's values in order, up to 8 MiB for a list of terms or a bitmap.
@@ -1206,7 +1207,8 @@ The **substring index** is the largest part, where it is built: by the query
 that brings the fourth different constant to `CONTAINS`, `STRSTARTS`,
 `STRENDS` or a plain `REGEX` over a dictionary of 65,536 terms or more (by
 the first over a smaller one). The queries before read the dictionary's texts
-once each. A server on which such filters are rare keeps that memory free.
+once each. Constants of one or two bytes do not count: they use neither. A
+server on which such filters are rare keeps that memory free.
 
 **The first runs of a query are not the ones it settles at.** After a start,
 after `load`, and in Stream mode and on RocksDB after every write, what is
@@ -1216,8 +1218,9 @@ and up to three times where it reads a long list on RocksDB. A single slow
 run between fast ones is that, not a fault. The query result cache is
 separate and does more for identical texts: it answers them in 0.1 to 0.2 ms
 from the second run on, until the next write. To have a server warm before
-its users arrive, send it the queries that matter two or three times, with
-different constants or with `query_cache_size=0`, as a repeated text is
+its users arrive, send it the queries that matter two or three times with
+different constants, or while `query_cache_size` is `0` in the configuration
+(`refreshconf` applies a change to the loaded databases): a repeated text is
 answered from the result cache and warms nothing. A database that is written
 to before every query gains little from any of this; it is not slower for it
 but for the cases listed in the [`CHANGELOG`](../CHANGELOG.md) under
@@ -1229,10 +1232,12 @@ but for the cases listed in the [`CHANGELOG`](../CHANGELOG.md) under
   its default graph and its named graphs side by side when they are large
   (from about a million terms and triples beside the longest of them), with
   one more thread, seldom two. A snapshot reads its files side by side when
-  they have more than 64 MiB beside the largest, with one to three more. At
-  most four threads load such databases in one process, those that open them
-  included: past that, an open goes on alone. RocksDB, Stream mode and small
-  databases take one thread. There is no setting.
+  they have 64 MiB or more beside the largest, with one to three more. While
+  four threads of the process are loading, or as many as there are cores, no
+  other is started and an open goes on alone. It is the free cores that make
+  such an open faster (the kit's database in Materialize mode: 3.8 s with
+  one thread, 3.0 s with two), for up to a fifth more CPU time. RocksDB,
+  Stream mode and small databases take one thread. There is no setting.
 * **Memory.** The peak of an open grows by a few per cent at most. A process
   that opens and closes a large snapshot again and again with three or four
   threads can keep more freed memory than before (the allocator's areas of
