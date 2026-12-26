@@ -99,6 +99,10 @@ const STEPS_PER_PAIR: u64 = 4;
 const LEAST_PIECE: u64 = 1 << 12;
 const MOST_PIECE: usize = 1 << 20;
 
+/// The part of the lists' budget, one in so many, that a pair list may take
+/// which is read for its subjects ([`KeptLists::takes_pairs`]).
+const PART_FOR_SUBJECTS: usize = 8;
+
 /// The most memory that a list may take while it is made in pieces.
 const MOST_MAKING: usize = 64 << 20;
 
@@ -1202,6 +1206,23 @@ impl KeptLists {
             CachedList::Run(run) => Some(run),
             _ => None,
         }
+    }
+
+    /// Whether a reader that has to read all `pairs` pairs of `pred` for its
+    /// subjects is to keep them as the pair list: where that takes a small part
+    /// of what the lists may, and the place of none. Or that list is here.
+    pub(crate) fn takes_pairs(&self, epoch: u64, pred: PredId, pairs: u64) -> bool {
+        let mut cache = self.cache();
+        if !cache.is_of(epoch) {
+            return false;
+        }
+        if cache.holds(ListKey::SoByP(pred)) {
+            return true;
+        }
+        let taken = cache.lists.bytes + cache.being_gathered();
+        let left = cache.lists.budget.saturating_sub(taken);
+        let most = left.min(cache.lists.budget / PART_FOR_SUBJECTS);
+        kept_bytes(pred, pairs).is_some_and(|bytes| bytes <= most)
     }
 
     /// The list of `key` if it is here, for a reader that uses it now.

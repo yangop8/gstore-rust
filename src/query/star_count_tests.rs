@@ -1265,7 +1265,8 @@ fn two_walks_by_object_are_merged_in_blocks() {
         {
             for keeps in [false, true] {
                 priced.keeps = keeps;
-                (priced.moves.take(), priced.blocks.take());
+                priced.moves.take();
+                priced.blocks.take();
                 let q = format!("SELECT {counts} {{ {pattern} }}");
                 let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
                 let ctx = format!("{q}, {block} at once");
@@ -1297,7 +1298,8 @@ fn two_walks_by_object_are_merged_in_blocks() {
             .star_merge_steps
     });
     assert!(steps[1] < steps[0] / 4, "{steps:?}");
-    (priced.moves.take(), priced.blocks.take());
+    priced.moves.take();
+    priced.blocks.take();
     let q = "SELECT (COUNT(*) AS ?n) { ?c :all ?a ; :more ?a ; :few ?a }";
     let (got, _) = eval(&dict, &priced, q, TopKOptions::ALL);
     assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);

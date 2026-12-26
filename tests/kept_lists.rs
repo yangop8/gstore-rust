@@ -251,8 +251,8 @@ fn stores_that_keep_lists_answer_like_ones_that_do_not() {
 
 /// Twelve thousand things, more than enough for a list to be kept, with ids far
 /// apart: a label each, something they are made of and something they are seen
-/// with (the same for one in four), and a note, which is a literal. One in a
-/// hundred is picked, and one in sixty is liked.
+/// with (the same for one in four), a note, which is a literal, and three tags.
+/// One in a hundred is picked, one in sixty is liked, and one in twenty is loved.
 fn things() -> String {
     let mut t = String::from("@prefix : <http://ex/> .\n");
     for x in 0..3000 {
@@ -267,6 +267,17 @@ fn things() -> String {
         };
         write!(t, ":i{i} :label \"L{i}\" ; :note \"n{}\" ; ", i % 50).unwrap();
         writeln!(t, ":made :x{made} ; :seen :x{seen} .").unwrap();
+        writeln!(
+            t,
+            ":i{i} :tag :x{}, :x{}, :x{} .",
+            i % 7,
+            i % 9 + 7,
+            i % 4 + 16
+        )
+        .unwrap();
+        if i % 20 == 3 {
+            writeln!(t, ":i{i} :love :yes .").unwrap();
+        }
         if i % 100 == 0 {
             writeln!(t, ":i{i} :pick :yes .").unwrap();
         }
@@ -281,8 +292,10 @@ fn things() -> String {
 /// of them costs is spent on looking them up.
 const LABELS: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :label ?l }";
 const NOTES: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :note ?l }";
-/// The labels of the liked: a little more than two fifths of what the list costs.
+/// The labels of the liked, and the tags of the loved: a little more than two
+/// fifths of what the list costs.
 const LIKED: &str = "SELECT ?i ?l WHERE { ?i :like :yes ; :label ?l }";
+const LOVED: &str = "SELECT ?i ?l WHERE { ?i :love :yes ; :tag ?l }";
 /// Counted in a walk through the two predicates in the order of their objects:
 /// that is sooner done than reading both lists, but not than going through them.
 const SHARED: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?i :made ?x ; :seen ?x }";
@@ -318,7 +331,10 @@ fn queries_that_come_again_buy_their_lists_once() {
         for (q, lists, on_disk) in [
             (LABELS, 1, 0),
             (NOTES, 1, 0),
-            (LIKED, 1, 1),
+            // (The labels were read with their subjects, the first time: there is
+            // one for each. Of the tags there are more.)
+            (LIKED, 1, 0),
+            (LOVED, 1, 1),
             (SHARED, 2, 0),
             (APART, 0, 0),
         ] {
@@ -414,7 +430,12 @@ fn queries_that_do_without_a_list_make_it_in_pieces() {
     for layout in LAYOUTS {
         let dir = TempDir::new("kept_lists_pieces");
         let mut db = with_things(layout, dir.path());
-        for (queries, lists) in [(&[LABELS][..], 1), (&[NOTES, LABELS, APART], 2)] {
+        for (queries, lists) in [
+            (&[LABELS][..], 1),
+            (&[NOTES, LABELS], 2),
+            // (The last one reads the notes with their subjects at once.)
+            (&[NOTES, LABELS, APART], 1),
+        ] {
             room(&db, 64 << 20);
             let first: Vec<_> = queries.iter().map(|q| rows(&mut db, q)).collect();
             let before = counts(&db);
