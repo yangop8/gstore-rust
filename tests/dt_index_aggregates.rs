@@ -17,6 +17,8 @@
 //!   `so_by_p`, `object_counts` and `subject_runs`, on the stores that answer
 //!   them, are the predicate's pairs counted by object and by subject, and
 //!   `by_object` hands them out in the order of their objects.
+//! * Counts over the triples that long predicates have in common are those of
+//!   the evaluation, whatever earlier walks by object have left in memory.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1049,6 +1051,120 @@ fn random_counts_of_shared_objects_answer_as_without_the_rule_on_every_store() {
     ] {
         assert!(n.get() > 50, "counted {what}: {} times", n.get());
     }
+}
+
+/// Predicates long enough for a store to keep them, whose triples lie by object
+/// in many ways: `b0` and `b1` close together, `b2` from the middle of those on,
+/// `b3` at their start only, `b4` with five objects, `b5` far apart. Each has some
+/// triples of `b0`.
+fn by_object_data(seed: u64) -> String {
+    let mut rng = Rng(seed);
+    let mut of_b0: Vec<(u32, u32)> = Vec::new();
+    let mut out = String::new();
+    // (The first object, how many there are, and the triples.)
+    let shapes = [
+        (0, 4000, 9000),
+        (0, 4000, 9000),
+        (2000, 6000, 7000),
+        (0, 700, 5000),
+        (0, 5, 5000),
+        (0, 9000, 200),
+    ];
+    // The objects' ids ascend, and so do the subjects'.
+    for i in 0..9000 {
+        let (s, p, o) = (iri(&format!("b{i}")), iri("own"), iri(&format!("o{i}")));
+        out += &format!("{s} {p} {o} .\n");
+    }
+    for (p, (first, objects, triples)) in shapes.into_iter().enumerate() {
+        for i in 0..triples {
+            let own = (rng.below(3000), first + rng.below(objects));
+            let (s, o) = match i % 7 {
+                0 if p > 0 => of_b0[rng.below(of_b0.len() as u32) as usize],
+                _ => own,
+            };
+            if p == 0 {
+                of_b0.push((s, o));
+            }
+            let (s, o) = (iri(&format!("b{s}")), iri(&format!("o{o}")));
+            out += &format!("{s} {} {o} .\n", iri(&format!("b{p}")));
+        }
+    }
+    out
+}
+
+/// Counts of the triples that long predicates have in common are those of the
+/// evaluation, whatever the walks before them have left in memory: of other
+/// predicates and of the same ones, while triples are written, committed and
+/// rolled back in between. A store that walks by object keeps what it has read.
+#[test]
+fn counts_of_long_predicates_by_object_answer_as_without_the_rule_between_writes() {
+    let seed = Cell::new(0xB10C);
+    let walks = Cell::new(0);
+    let nt = by_object_data(0x0B);
+    let tmp = TempDir::new("twin");
+    let file = tmp.path().join("data.nt");
+    fs::write(&file, &nt).unwrap();
+    each_layout("long", &nt, &|name, mut db, _| {
+        // The evaluation asks another store: it would leave its lists in this one.
+        let mut twin = Database::build_from_files("twin", &[&file]).unwrap();
+        seed.set(seed.get() + 1);
+        let mut rng = Rng(seed.get());
+        let (mut left, mut again) = (0, 0);
+        for step in 0..60 {
+            match rng.below(10) {
+                0 if !db.in_transaction() => {
+                    db.begin().unwrap();
+                    twin.begin().unwrap();
+                }
+                0 | 1 if db.in_transaction() => {
+                    db.rollback().unwrap();
+                    twin.rollback().unwrap();
+                }
+                2 if db.in_transaction() => {
+                    db.commit().unwrap();
+                    twin.commit().unwrap();
+                }
+                3 | 4 => {
+                    let what = ["INSERT", "DELETE"][rng.below(2) as usize];
+                    let (s, o, p) = (rng.below(3000), rng.below(4000), rng.below(6));
+                    let triple = format!("<http://ex/b{s}> <http://ex/b{p}> <http://ex/o{o}>");
+                    let change = format!("{what} DATA {{ {triple} }}");
+                    db.query(&change).unwrap();
+                    twin.query(&change).unwrap();
+                }
+                _ => {}
+            }
+            let of = ["*", "DISTINCT ?a", "DISTINCT ?c"];
+            let mut wanted = String::new();
+            for i in 0..1 + rng.below(2) {
+                wanted += &format!(" (COUNT({}) AS ?n{i})", of[rng.below(3) as usize]);
+            }
+            let mut body = String::new();
+            for _ in 0..2 + rng.below(5) / 4 {
+                body += &format!("?c <http://ex/b{}> ?a . ", rng.below(6));
+            }
+            let q = format!("SELECT{wanted} WHERE {{ {body} }}");
+            let (full, _) = answer(&twin, twin.backend(), &q, TopKOptions::NONE);
+            let gathered = |db: &Database| match db.backend() {
+                Backend::Disk(disk) => disk.kept_list_counts().gathered,
+                _ => 0,
+            };
+            for round in 1..=3 {
+                let before = gathered(&db);
+                let (got, stats) = answer(&db, db.backend(), &q, TopKOptions::ALL);
+                let ctx = format!("{name}, step {step}, round {round}: {q}");
+                assert!(got == full, "{ctx}\n got {got}\nwant {full}");
+                walks.set(walks.get() + stats.star_walks);
+                left += gathered(&db) - before;
+                again += u64::from(round == 3 && gathered(&db) > before);
+            }
+        }
+        if name == "disk/stream" {
+            assert!(left > 10, "{name}: {left} times");
+            assert_eq!(again, 0, "{name}: what was read is there");
+        }
+    });
+    assert!(walks.get() > 50, "{} times", walks.get());
 }
 
 // ---- the group sizes a store keeps ---------------------------------------------------

@@ -501,7 +501,7 @@ pub trait TripleSource {
     /// that has them so and can be entered at any triple; `None` (the
     /// default) on a store without one, or where another way to read the
     /// predicate is better. A reader that looks for the triples two
-    /// predicates have in common walks through both with it, and holds
+    /// predicates have in common walks through both with it, and needs
     /// neither's list.
     fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
         let _ = pred;
@@ -656,6 +656,39 @@ pub trait ByObject {
         &mut self,
         from: (EntityLiteralId, EntityLiteralId),
     ) -> Option<(EntityLiteralId, EntityLiteralId)>;
+    /// The same walk for a reader that means to go through all of the
+    /// predicate, or as much of it as another one has objects for: many triples
+    /// at once. `None` (the default) where it goes from triple to triple only.
+    /// A reader takes one of the two ways, from the first triple on.
+    fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
+        None
+    }
+}
+
+/// The triples of one predicate by object, many at once
+/// ([`ByObject::in_blocks`]).
+pub trait BlocksByObject {
+    /// The triples from `from` on that lie ready in memory, as
+    /// `(object, subject)`, ascending: at least one, unless there is none — or
+    /// after a read error, which is reported as the store's other reads report
+    /// theirs, or once the reader is `cancelled`. `from` must not be smaller
+    /// than in the call before. What was handed out and lies from `from` on is
+    /// so again.
+    ///
+    /// The reader says how many of the triples of the call before it had a use for
+    /// (`used`), or may have had. Where those are few the walk had better search
+    /// for the next one than read all that lies between.
+    fn block(
+        &mut self,
+        from: (EntityLiteralId, EntityLiteralId),
+        used: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> &[(EntityLiteralId, EntityLiteralId)];
+    /// The reader is at its end. A store that keeps lists may keep what the walk
+    /// has read. The answer is what the walk would have cost with nothing kept, in
+    /// the unit of [`TripleSource::pair_list_cost`], and whether the next one like
+    /// it will find what it needs in memory.
+    fn end(&mut self) -> (u64, bool);
 }
 
 /// The visitor of a lazy scan of ids ([`TripleSource::for_each_o_by_sp`],

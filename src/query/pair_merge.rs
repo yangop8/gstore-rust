@@ -64,17 +64,28 @@ fn key(p: Pair) -> u64 {
 /// with no pair where none was found, or none can be told yet: a caller that
 /// may be cancelled looks at its flag there.
 pub(crate) fn common_pairs(
+    a: &[Pair],
+    b: &[Pair],
+    work: &mut MergeWork,
+    found: &mut dyn FnMut(&[Pair]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    common_pairs_in(&mut Vec::new(), a, b, work, found)
+}
+
+/// [`common_pairs`] for a caller that has the two lists piece by piece: `kept`
+/// is the room it takes, which is empty at first.
+pub(crate) fn common_pairs_in(
+    kept: &mut Vec<Pair>,
     mut a: &[Pair],
     mut b: &[Pair],
     work: &mut MergeWork,
     found: &mut dyn FnMut(&[Pair]) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    let mut kept = Vec::new();
     while !a.is_empty() && !b.is_empty() {
         let (leaps, skipped) = leap(&mut a, &mut b, found)?;
         work.leaps += leaps as u64;
         if skipped < SKIPPED * leaps {
-            merge_block(&mut a, &mut b, &mut kept, work, found)?;
+            merge_block(&mut a, &mut b, kept, work, found)?;
         }
     }
     ControlFlow::Continue(())

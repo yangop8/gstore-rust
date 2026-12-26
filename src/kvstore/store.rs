@@ -1947,6 +1947,31 @@ impl DiskStore {
         most: usize,
         into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
     ) -> io::Result<bool> {
+        self.pass_triples(p, from, most, into, |object, subject| (subject, object))
+    }
+
+    /// The same triples as pairs `(obj, sub)`.
+    pub(super) fn try_pairs_of_objects(
+        &self,
+        p: PredId,
+        from: (EntityLiteralId, EntityLiteralId),
+        most: usize,
+        into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
+    ) -> io::Result<bool> {
+        self.pass_triples(p, from, most, into, |object, subject| (object, subject))
+    }
+
+    /// See [`try_pairs_by_object`](Self::try_pairs_by_object): `pair` of the
+    /// object and the subject of each triple.
+    #[inline(always)]
+    fn pass_triples<T>(
+        &self,
+        p: PredId,
+        from: (EntityLiteralId, EntityLiteralId),
+        most: usize,
+        into: &mut Vec<T>,
+        pair: impl Fn(EntityLiteralId, EntityLiteralId) -> T,
+    ) -> io::Result<bool> {
         let (pager, key) = (self.read_pager(), key3(p, from.0, from.1));
         io(self.pos.pass_keys(&pager, &key, &be32(p), most, |entries| {
             // POS key = (p, o, s), between the lengths of the key and the value.
@@ -1955,7 +1980,7 @@ impl DiskStore {
                     .iter()
                     .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
                         let triple = u64::from_be_bytes(triple);
-                        (triple as u32, (triple >> 32) as u32)
+                        pair((triple >> 32) as u32, triple as u32)
                     }),
             );
         }))

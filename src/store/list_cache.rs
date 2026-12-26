@@ -30,6 +30,14 @@
 //! A store makes one list at a time, of its committed triples. It is dropped
 //! when the store changes; nothing of it is seen by anybody before it is
 //! finished and let in as a list that was read.
+//!
+//! # What a walk by object leaves
+//!
+//! A reader that goes through a predicate in the order of its objects
+//! ([`TripleSource::by_object`](super::TripleSource::by_object)) reads its triples
+//! in the order of a list, which nobody has to sort or to pay for: it may leave
+//! here what it came past ([`KeptLists::gather`]), a [`ByObjectRun`], and the next
+//! one goes through that in memory. It is let in like any list, by use.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -100,6 +108,8 @@ pub(crate) enum ListKey {
     SByPo(PredId, EntityLiteralId),
     PsByO(EntityLiteralId),
     SoByP(PredId),
+    /// The same by object, or a part of them ([`ByObjectRun`]).
+    OsByP(PredId),
     SubsByP(PredId),
     ObjsByP(PredId),
     /// The entities with these predicate bits
@@ -112,6 +122,25 @@ pub(crate) enum ListKey {
 pub(crate) enum CachedList {
     Ids(Arc<Vec<u32>>),
     Pairs(Arc<Vec<(u32, u32)>>),
+    Run(Arc<ByObjectRun>),
+}
+
+/// The triples of a predicate from one on to another, in the order of their
+/// objects: what a walk that reads them so has come past.
+pub(crate) struct ByObjectRun {
+    /// `(object, subject)`, ascending: all that the predicate has from `from` on
+    /// up to the last one here, or, if they are `to_end`, all from there on.
+    pub(crate) pairs: Vec<(u32, u32)>,
+    pub(crate) from: (u32, u32),
+    pub(crate) to_end: bool,
+}
+
+impl ByObjectRun {
+    /// Whether the first triple from `from` on, or that there is none, is known
+    /// here.
+    pub(crate) fn covers(&self, from: (u32, u32)) -> bool {
+        self.from <= from && (self.to_end || self.pairs.last().is_some_and(|&last| from <= last))
+    }
 }
 
 impl CachedList {
@@ -120,6 +149,7 @@ impl CachedList {
             + match self {
                 CachedList::Ids(v) => v.capacity() * 4,
                 CachedList::Pairs(v) => v.capacity() * 8,
+                CachedList::Run(v) => v.pairs.capacity() * 8,
             }
     }
 }
@@ -137,7 +167,7 @@ impl Entry for u32 {
     fn lent(list: CachedList) -> Option<Arc<Vec<u32>>> {
         match list {
             CachedList::Ids(list) => Some(list),
-            CachedList::Pairs(_) => None,
+            CachedList::Pairs(_) | CachedList::Run(_) => None,
         }
     }
 }
@@ -149,7 +179,7 @@ impl Entry for (u32, u32) {
     fn lent(list: CachedList) -> Option<Arc<Vec<(u32, u32)>>> {
         match list {
             CachedList::Pairs(list) => Some(list),
-            CachedList::Ids(_) => None,
+            CachedList::Ids(_) | CachedList::Run(_) => None,
         }
     }
 }
@@ -184,6 +214,8 @@ pub struct KeptListCounts {
     /// Long lists read by one reader, because they were not held; of those of a
     /// full scan and of merges with a transaction's changes nothing is known.
     pub read: u64,
+    /// How often a walk by object has left here what it had read.
+    pub gathered: u64,
     /// Lists and sets that came to stay, since the store was opened.
     pub kept: u64,
     /// Lists and sets held now, and the bytes they are charged.
@@ -417,16 +449,22 @@ impl Shelf {
         due
     }
 
-    /// `list`, which is not here, was read at a cost of `price`, or `made` in
-    /// pieces for it. Whether it was let in.
-    fn put(&mut self, key: ListKey, list: CachedList, price: u64, made: bool) -> bool {
-        let bytes = list.bytes();
-        let is_let_in = self.bytes + bytes <= self.budget
+    /// Whether the list of `key`, of so many `bytes`, is let in if it is read
+    /// now, at a cost of `price`, or was `made` in pieces for it.
+    fn lets_in(&self, key: ListKey, bytes: usize, price: u64, made: bool) -> bool {
+        self.bytes + bytes <= self.budget
             || (self.due(key, price).is_some()
                 && match made {
                     true => self.had_place(key, bytes),
                     false => self.has_place(key, bytes).0,
-                });
+                })
+    }
+
+    /// `list`, which is not here, was read at a cost of `price`, or `made` in
+    /// pieces for it. Whether it was let in.
+    fn put(&mut self, key: ListKey, list: CachedList, price: u64, made: bool) -> bool {
+        let bytes = list.bytes();
+        let is_let_in = self.lets_in(key, bytes, price, made);
         if !is_let_in {
             if made || self.wanted.get(&key).is_some_and(|w| w.offered) {
                 // It had a place, and its reader used what was in that.
@@ -462,6 +500,20 @@ impl Shelf {
             price,
         };
         self.lists.insert(key, held);
+        true
+    }
+
+    /// `list` in the place of the one of `key`, which is here and shorter, if
+    /// there is room for it: whether there is.
+    fn replace(&mut self, key: ListKey, list: CachedList) -> bool {
+        let Some(held) = self.lists.get_mut(&key) else {
+            return false;
+        };
+        let bytes = self.bytes - held.list.bytes() + list.bytes();
+        if bytes > self.budget {
+            return false;
+        }
+        (self.bytes, held.list) = (bytes, list);
         true
     }
 
@@ -543,11 +595,16 @@ impl Shelf {
     }
 
     /// The store has changed: nothing here is of any use any more. What was
-    /// bought for more than it has spared its readers has to wait longer.
+    /// bought for more than it has spared its readers has to wait longer, and so
+    /// has what a walk has left and no other one has used.
     fn clear(&mut self) {
         let lists = std::mem::take(&mut self.lists);
-        for (key, old) in lists.into_iter().filter(|(_, old)| old.rent > 0) {
-            self.learn(key, !old.has_paid_off());
+        for (key, old) in lists {
+            if matches!(key, ListKey::OsByP(_)) {
+                self.learn(key, old.uses == 0);
+            } else if old.rent > 0 {
+                self.learn(key, !old.has_paid_off());
+            }
         }
         self.wanted.clear();
         self.order.clear();
@@ -573,8 +630,12 @@ struct ListCache {
     guest: Option<Guest>,
     accounts: ListAccounts,
     making: Option<Unfinished>,
+    /// The predicates whose triples walks are gathering now, and what each of
+    /// them may take.
+    gathering: Vec<(PredId, usize)>,
     /// See [`KeptLists::counts`].
     read: u64,
+    gathered: u64,
     kept: u64,
     pieces: u64,
     steps: u64,
@@ -608,6 +669,35 @@ pub(crate) struct Piece {
     steps: usize,
 }
 
+/// The right to gather the triples of a predicate by object, which are let in if
+/// they come soon ([`KeptLists::gather`]): one walk at a time has it, and what
+/// all of them may gather counts like what is held already.
+pub(crate) struct Gathering<'a> {
+    lists: &'a KeptLists,
+    epoch: u64,
+    pred: PredId,
+}
+
+impl Gathering<'_> {
+    /// Keep `run`, in the place of what was kept of the predicate if that is
+    /// shorter. Whether as much is kept now.
+    pub(crate) fn keep(self, mut run: ByObjectRun) -> bool {
+        run.pairs.shrink_to_fit();
+        let len = run.pairs.len();
+        let price = (len as u64).saturating_mul(self.lists.per_pair);
+        let list = CachedList::Run(Arc::new(run));
+        // (`self`, and with it the room it has, goes after the lock.)
+        let mut cache = self.lists.cache();
+        cache.is_of(self.epoch) && cache.keep_run(self.pred, len, list, price)
+    }
+}
+
+impl Drop for Gathering<'_> {
+    fn drop(&mut self) {
+        self.lists.cache().stop_gathering(self.pred);
+    }
+}
+
 /// The last list that was read and not [let in](Shelf), or asked for again
 /// since. It takes nobody's place, but goes when another one comes, or when the
 /// lists and sets leave it no room in what both may hold together: queries that
@@ -629,7 +719,9 @@ impl ListCache {
             guest: None,
             accounts: ListAccounts::default(),
             making: None,
+            gathering: Vec::new(),
             read: 0,
+            gathered: 0,
             kept: 0,
             pieces: 0,
             steps: 0,
@@ -706,6 +798,11 @@ impl ListCache {
         if !is_let_in && !matches!(key, ListKey::Entities(_)) {
             self.guest = Some(Guest { key, list, price });
         }
+        self.keep_to_room();
+    }
+
+    /// The guest goes where the lists and the sets leave no room for it.
+    fn keep_to_room(&mut self) {
         let room = self.lists.budget + self.sets.budget;
         let left = room - (self.lists.bytes + self.sets.bytes);
         self.guest.take_if(|guest| guest.list.bytes() > left);
@@ -765,6 +862,40 @@ impl ListCache {
             owed: 0,
             is_awaited: false,
         })
+    }
+
+    /// See [`Gathering::keep`].
+    fn keep_run(&mut self, pred: PredId, len: usize, list: CachedList, price: u64) -> bool {
+        if len < LIST_CACHE_MIN_LEN {
+            return false;
+        }
+        let key = ListKey::OsByP(pred);
+        self.guest.take_if(|guest| guest.key == key);
+        let part = match self.lists.lists.get(&key).map(|held| &held.list) {
+            Some(CachedList::Run(run)) => Some(run.pairs.len()),
+            _ => None,
+        };
+        match part {
+            Some(kept) if kept >= len => return true,
+            Some(_) => {
+                if !self.lists.replace(key, list) {
+                    return false;
+                }
+                self.keep_to_room();
+            }
+            None => self.put(key, list, price, false),
+        }
+        self.gathered += 1;
+        self.holds(key)
+    }
+
+    /// The most that the lists being gathered may take, all together.
+    fn being_gathered(&self) -> usize {
+        self.gathering.iter().map(|&(_, bytes)| bytes).sum()
+    }
+
+    fn stop_gathering(&mut self, pred: PredId) {
+        self.gathering.retain(|&(of, _)| of != pred);
     }
 
     /// Whether `list` is the one in the making.
@@ -1021,6 +1152,58 @@ impl KeptLists {
         }
     }
 
+    /// The right to keep what a walk by object reads of `pred`, which has `pairs`
+    /// triples, if all of them would be let in now, or have room beside the other
+    /// lists where a part is here already. If they would not, this walk counts as
+    /// one that has read them: so the next one may take the place of lists that
+    /// nobody has asked for by then. Where the store has changed before what a walk
+    /// left was of use, some walks more have to come by before one is to gather
+    /// again: it takes a tenth of its time, for the memory.
+    pub(crate) fn gather(&self, epoch: u64, pred: PredId, pairs: u64) -> Option<Gathering<'_>> {
+        let bytes = kept_bytes(pred, pairs)?;
+        let price = pairs.saturating_mul(self.per_pair);
+        let key = ListKey::OsByP(pred);
+        let mut cache = self.cache();
+        if !cache.is_of(epoch) || cache.gathering.iter().any(|&(of, _)| of == pred) {
+            return None;
+        }
+        let others = cache.being_gathered();
+        let has_room = match cache.lists.lists.get(&key) {
+            Some(part) => {
+                let more = bytes.saturating_sub(part.list.bytes());
+                cache.lists.bytes + others + more <= cache.lists.budget
+            }
+            // (Also where there is room: not after it was kept in vain.)
+            None => {
+                cache.lists.due(key, price).is_some()
+                    && cache.lists.lets_in(key, bytes + others, price, false)
+            }
+        };
+        if !has_room {
+            cache.lists.pay(key, bytes, price, price, 0);
+            return None;
+        }
+        cache.gathering.push((pred, bytes));
+        Some(Gathering {
+            lists: self,
+            epoch,
+            pred,
+        })
+    }
+
+    /// What is kept of the triples of `pred` by object, for a reader that uses it
+    /// now.
+    pub(crate) fn by_object(&self, epoch: u64, pred: PredId) -> Option<Arc<ByObjectRun>> {
+        let mut cache = self.cache();
+        if !cache.is_of(epoch) {
+            return None;
+        }
+        match cache.get(ListKey::OsByP(pred))? {
+            CachedList::Run(run) => Some(run),
+            _ => None,
+        }
+    }
+
     /// The list of `key` if it is here, for a reader that uses it now.
     pub(crate) fn at_hand<T: Entry>(&self, epoch: u64, key: ListKey) -> Option<Arc<Vec<T>>> {
         let mut cache = self.cache();
@@ -1133,6 +1316,7 @@ impl KeptLists {
         let guest = cache.guest.as_ref().map_or(0, |guest| guest.list.bytes());
         KeptListCounts {
             read: cache.read,
+            gathered: cache.gathered,
             kept: cache.kept,
             held: cache.lists.lists.len() + cache.sets.lists.len() + usize::from(guest > 0),
             bytes: cache.lists.bytes + cache.sets.bytes + guest,
@@ -2183,6 +2367,52 @@ mod tests {
         );
         assert_eq!(lists.price(2, 1, 5000), 0);
         check(&lists);
+    }
+
+    /// A walk by object may leave what it reads where a list of that length would
+    /// be let in, and in the place of a shorter one it left before. Once a store
+    /// has changed before anybody used that, others have to come by first.
+    #[test]
+    fn what_a_walk_leaves_is_let_in_by_use() {
+        let lists = KeptLists::in_pieces(20, 8);
+        const LEN: usize = 3000;
+        lists.start_with(3 * (LEN * 8 + LIST_ENTRY_OVERHEAD));
+        let run = |len: usize| ByObjectRun {
+            pairs: vec![(1, 1); len],
+            from: (0, 0),
+            to_end: false,
+        };
+        let walk = |epoch: u64, pred: PredId, len: usize| {
+            let right = lists.gather(epoch, pred, LEN as u64);
+            let is_kept = right.map(|right| right.keep(run(len)));
+            check(&lists);
+            is_kept
+        };
+        let kept = |epoch| lists.by_object(epoch, 1).map_or(0, |run| run.pairs.len());
+        assert_eq!(walk(0, 1, 10), Some(false), "not worth it");
+        assert_eq!((walk(0, 1, 2500), kept(0)), (Some(true), 2500));
+        assert_eq!((walk(0, 1, 2400), kept(0)), (Some(true), 2500));
+        assert_eq!((walk(0, 1, LEN), kept(0)), (Some(true), LEN));
+        assert_eq!(lists.counts().gathered, 2);
+        // It was of use: the next epoch's first walk leaves its list, too. Then two
+        // that nobody has used, one after the other.
+        for (epoch, before) in [(1, 0), (2, 2), (3, 8)] {
+            for _ in 0..before {
+                assert_eq!(walk(epoch, 1, LEN), None, "epoch {epoch}");
+            }
+            assert_eq!(walk(epoch, 1, LEN), Some(true), "epoch {epoch}");
+        }
+        assert_eq!(kept(3), LEN);
+        assert_eq!(walk(4, 1, LEN), Some(true));
+        // Two others leave no room for a fourth one while they are in use.
+        assert_eq!((walk(4, 2, LEN), walk(4, 3, LEN)), (Some(true), Some(true)));
+        for _ in 0..5 {
+            assert_eq!(walk(4, 4, LEN), None);
+            (1..4).for_each(|pred| assert!(lists.by_object(4, pred).is_some()));
+        }
+        assert_eq!(walk(4, 4, LEN), None);
+        assert_eq!(walk(4, 4, LEN), Some(true), "nobody has asked for 1 since");
+        assert_eq!(kept(4), 0);
     }
 
     /// Neither a list that a failed read cut short, nor a set made of one, is
