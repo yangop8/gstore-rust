@@ -1404,11 +1404,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// Whether to read the pair list of the predicate of `link` for a pass over
     /// it, rather than to look up the subjects of `ids`, objects, for `cost`:
     /// because it costs no more, or the look-ups of the sets before have paid
-    /// for it ([`TripleSource::note_lookups`]).
-    fn buys_list(&self, ids: &[u32], link: Link, cost: u64) -> bool {
+    /// for it ([`TripleSource::note_lookups`]). A set that is made `instead` of
+    /// look-ups in this list, and would not be with the list at hand, pays for it
+    /// as well: they would have, and the plan is quicker with the list.
+    fn buys_list(&self, ids: &[u32], link: Link, cost: u64, instead: bool) -> bool {
         let store = self.ev.store;
         link.from_object
-            && pass_is_quicker(ids, store.pred_card(link.pred) as u64)
+            && (instead || pass_is_quicker(ids, store.pred_card(link.pred) as u64))
             && store
                 .pair_list_cost(link.pred)
                 .is_some_and(|list| self.ev.reads_list(link.pred, list, cost))
@@ -1509,6 +1511,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         // Of the rows that could be saved, the share that is not in the set.
         let kept = u128::from(worth) * u128::from(n) / u128::from(all.max(1));
         let saved = worth.saturating_sub(u64::try_from(kept).unwrap_or(u64::MAX));
+        // Made in place of look-ups only, which pay for the pair list.
+        let instead = cost > saved && !self.always;
         let saved = saved.max(self.spared_by_pairs(at, link, cost));
         if cost > saved.min(self.early_reads(all, n)) && !self.always {
             return Ok(None);
@@ -1518,7 +1522,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             // (As the steps of a plan count look-ups, which is what they take
             // out of core.)
             let lookups = (ids.len() as u64).saturating_mul(list_step::FAR);
-            self.buys_list(ids, link, cost.max(lookups))
+            let cost = if instead {
+                cost.saturating_mul(READ / NEIGHBOUR)
+            } else {
+                cost.max(lookups)
+            };
+            self.buys_list(ids, link, cost, instead)
         };
         let room = self.pairs.room(at);
         let before = self.cands.get(&to).map(|set| set.as_slice());

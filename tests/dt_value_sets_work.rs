@@ -83,6 +83,8 @@ struct Asked {
     lent: u64,
     /// How often the objects of a subject were looked up, by predicate.
     looked_up: BTreeMap<PredId, u64>,
+    /// What was paid for the pair list of a predicate that is not at hand.
+    paid: BTreeMap<PredId, u64>,
     /// All calls that read a list or a count.
     calls: u64,
     /// Statistics asked for: sizes of the store and of its predicates. (A
@@ -248,6 +250,9 @@ impl TripleSource for Probe<'_> {
         let pairs = TripleSource::pred_card(self.inner, p) as u64;
         self.out_of_core.map(|_| pairs * 1_000_000)
     }
+    fn note_lookups(&self, p: PredId, cost: u64, _cancelled: &dyn Fn() -> bool) {
+        *self.asked.borrow_mut().paid.entry(p).or_default() += cost;
+    }
     fn for_each_s_by_po(
         &self,
         p: PredId,
@@ -287,6 +292,12 @@ impl Went {
     fn looked_up(&self, data: &Data, pred: &str) -> u64 {
         let pred = data.dict.predicate_id(&iri(pred).dict_key()).unwrap();
         self.asked.looked_up.get(&pred).copied().unwrap_or(0)
+    }
+
+    /// What was paid for the pair list of `pred`.
+    fn paid(&self, data: &Data, pred: &str) -> u64 {
+        let pred = data.dict.predicate_id(&iri(pred).dict_key()).unwrap();
+        self.asked.paid.get(&pred).copied().unwrap_or(0)
     }
 }
 
@@ -553,6 +564,9 @@ fn triples_are_read_in_place_of_look_ups_out_of_core() {
             assert!(plain.asked.longest < 1000, "{q}: {plain:?}");
             let looked_up = out.looked_up(&data, "mark");
             assert_eq!(looked_up == 0, spared, "{q}: {out:?}");
+            // With the list of the marks at hand neither would be done, so both
+            // pay for it: else a query that is repeated would never have it.
+            assert!(out.paid(&data, "mark") > 0, "{q}: {out:?}");
             // (Counted or not, the marks add little to the tests of the years.)
             assert!(out.work < plain.work + 50_000, "{q}: {out:?} vs {plain:?}");
         }
