@@ -50,19 +50,25 @@
 //! * from an index of the **subjects with their counts**, where the store
 //!   has one ([`TripleSource::subject_runs`]) and the objects do not matter:
 //!   it, too, says which subject comes next, and nothing is read whole;
-//! * by a **lookup** per subject reached (its objects by `o_by_sp`, or an
-//!   `exists` per value of a shared object), charged [`LOOKUP_COST`] list
-//!   entries each. The first pattern asked hears of every subject of the
-//!   walk, and the one after it of those the first one has. Where their
-//!   number is known beforehand — the walk follows the first pattern, or a
-//!   candidate set of the entities with every predicate — a list is read at
-//!   once when the lookups would cost more than it. A pattern that hears
+//! * by a **lookup** per subject reached: its objects by `o_by_sp`, charged
+//!   [`TripleSource::lookup_cost`], or an `exists` per value of a shared
+//!   object, charged [`LOOKUP_COST`]. The first pattern asked hears of every
+//!   subject of the walk, and the one after it of those the first one has.
+//!   Where their number is known beforehand — the walk follows the first
+//!   pattern, or a candidate set of the entities with every predicate — a list
+//!   is read at once when the lookups would cost more than it. A pattern that hears
 //!   only of the subjects the ones before it leave, or of the candidates of
 //!   a constant object that have a triple of the first pattern, may hear of
 //!   any part of them. Its list is read when its lookups *have* cost as much
 //!   and, by the part of the walk they were made in, the rest would cost as
 //!   much again: at most about twice the cheaper way whatever the data, and
 //!   over evenly spread subjects no more than its lookups would cost.
+//!
+//! The patterns are asked from the shortest one on, with one exception: those
+//! that share their object's variable come first where the shortest of them has
+//! not many more triples than the shortest of all ([`NOT_MANY_MORE`]). Few
+//! subjects may have an object in common under all of them, and the others hear
+//! of these only.
 //!
 //! What lookups have cost at the end the store hears
 //! ([`TripleSource::note_lookups`]), and may name less for the list the next
@@ -161,6 +167,11 @@ const PAIR_ROOM: u64 = 8;
 /// the store, so each one is a level of the stack.
 const MAX_PATTERNS: usize = 64;
 
+/// Patterns that share their object's variable are asked first when the shortest
+/// of them has at most one in so many triples more than the shortest of all: so
+/// little more is walked if they thin nothing out.
+const NOT_MANY_MORE: u64 = 4;
+
 /// How many subjects of the shortest predicate are looked up in the others
 /// before a walk by object, at most, and one for how many of its triples: where
 /// one in ten has them all, some of 32 have in 97 of 100 cases.
@@ -255,19 +266,20 @@ enum Access<'l> {
         pairs: &'l [(u32, u32)],
         run: Range<usize>,
     },
-    /// Subject by subject; `spent` is what the lookups have cost. The list
-    /// may become due when they cost more than `budget`.
-    Lookup { spent: u64, budget: u64 },
+    /// Subject by subject; `spent` is what the lookups have cost, `each` what
+    /// one does. The list may become due when they cost more than `budget`.
+    Lookup { spent: u64, budget: u64, each: u64 },
 }
 
 impl Access<'_> {
-    /// Lookups in place of a list that costs `list`, when `asked` subjects
-    /// are known to be looked up: the list is due at the first of them where
-    /// they would cost as much, else when they have.
-    fn lookups(asked: u64, list: u64) -> Self {
-        let at_once = asked.saturating_mul(LOOKUP_COST) >= list;
+    /// Lookups that cost `each` in place of a list that costs `list`, when
+    /// `asked` subjects are known to be looked up: the list is due at the first
+    /// of them where they would cost as much, else when they have.
+    fn lookups(asked: u64, each: u64, list: u64) -> Self {
+        let at_once = asked.saturating_mul(each) >= list;
         Access::Lookup {
             spent: 0,
+            each,
             budget: if at_once { 0 } else { list },
         }
     }
@@ -278,8 +290,11 @@ struct Arm<'l> {
     pred: PredId,
     /// What the predicate's list costs.
     cost: u64,
-    /// How many subjects it will be asked about, as far as is known.
+    /// How many subjects it will be asked about, as far as is known, and what
+    /// one lookup costs: of a subject's objects for the first predicate of a
+    /// factor, of a triple with one of them for the others.
     asked: u64,
+    each: u64,
     access: Access<'l>,
 }
 
@@ -401,8 +416,8 @@ struct Walked {
 
 /// Whether walking `preds`, the shortest first, in the order of their objects
 /// costs no more than walking their subjects, of which `candidates` may be
-/// known. (Not when every list is at hand.)
-fn walk_pays(preds: &[Walked], candidates: Option<u64>) -> bool {
+/// known, at `lookup` for the objects of one. (Not when every list is at hand.)
+fn walk_pays(preds: &[Walked], candidates: Option<u64>, lookup: u64) -> bool {
     let [first, rest @ ..] = preds else {
         return false;
     };
@@ -416,20 +431,22 @@ fn walk_pays(preds: &[Walked], candidates: Option<u64>) -> bool {
             first.triples.saturating_mul(first.step),
             u64::saturating_add,
         );
-    preds.iter().any(|p| p.list > 0) && by_object <= by_subject(preds, candidates)
+    preds.iter().any(|p| p.list > 0) && by_object <= by_subject(preds, candidates, lookup)
 }
 
 /// What walking the subjects of `preds` costs, the shortest first, of which
-/// `candidates` may be known: the lists or the lookups.
-fn by_subject(preds: &[Walked], candidates: Option<u64>) -> u64 {
+/// `candidates` may be known: the lists or the lookups, at `lookup` for the
+/// objects of one subject.
+fn by_subject(preds: &[Walked], candidates: Option<u64>, lookup: u64) -> u64 {
     let [first, rest @ ..] = preds else {
         return 0;
     };
-    let lookups = |n: u64| n.saturating_mul(LOOKUP_COST);
     let asked = candidates.unwrap_or(first.triples);
-    let start = candidates.map_or(u64::MAX, lookups).min(first.list);
+    let start = candidates
+        .map_or(u64::MAX, |n| n.saturating_mul(lookup))
+        .min(first.list);
     rest.iter()
-        .map(|p| p.list.min(lookups(asked)))
+        .map(|p| p.list.min(asked.saturating_mul(LOOKUP_COST)))
         .fold(start, u64::saturating_add)
 }
 
@@ -614,7 +631,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// a predicate, or there are too many solutions.
     fn count_star(&self, star: &Star<'_>, layout: &VarLayout) -> Option<Vec<u64>> {
         // Per factor its predicates, the shortest first; the required factors
-        // before the OPTIONALs, the one with the shortest predicate first.
+        // before the OPTIONALs, the one with the shortest predicate first, or
+        // one of a shared object that is hardly longer.
         let mut factors: Vec<(usize, Vec<Offer<'_>>)> = Vec::new();
         for (f, factor) in star.factors.iter().enumerate() {
             let only_counted = factor.preds.len() == 1 && !factor.distinct;
@@ -639,6 +657,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             let optional = star.factors[*f].optional;
             (optional, shortest.triples, shortest.cost, shortest.pred)
         });
+        let least = factors.first().map_or(0, |(_, offers)| offers[0].triples);
+        let near = least.saturating_add(least / NOT_MANY_MORE);
+        let shared_first = factors.iter().position(|(f, offers)| {
+            offers.len() > 1 && !star.factors[*f].optional && offers[0].triples <= near
+        });
+        if let Some(at) = shared_first {
+            factors[..=at].rotate_right(1);
+        }
 
         // The number of subjects of a predicate, if the store can tell; at
         // most the number of its triples.
@@ -681,12 +707,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             .then(|| self.by_shared_object(shared))
             .flatten();
         let mut probed = false;
+        let lookup = self.store.lookup_cost();
         let mut walk = |candidates: Option<u64>| {
             let (preds, walks) = by_object.as_mut()?;
             if candidates.is_none() && !self.subjects_meet(preds) {
                 return None;
             }
-            if walk_pays(preds, candidates) {
+            if walk_pays(preds, candidates, lookup) {
                 if probed {
                     // They only go forward.
                     (*preds, *walks) = self.by_shared_object(shared)?;
@@ -696,7 +723,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if std::mem::replace(&mut probed, true) {
                 return None;
             }
-            let steps = probe_steps(preds, by_subject(preds, candidates));
+            let steps = probe_steps(preds, by_subject(preds, candidates, lookup));
             self.count_shared(star, (preds, walks), steps)
         };
         if !seeded {
@@ -760,13 +787,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     }
                     _ => 0,
                 };
+                let each = if at == start { lookup } else { LOOKUP_COST };
                 arms.push(Arm {
                     pred: offer.pred,
                     cost: offer.cost,
                     asked,
+                    each,
                     access: match offer.index {
                         Some(index) => Access::Index(index),
-                        None => Access::lookups(asked, offer.cost),
+                        None => Access::lookups(asked, each, offer.cost),
                     },
                 });
             }
@@ -1029,7 +1058,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     // may have dropped it for one the walk has read since.
                     arm.cost = self.store.pair_list_cost(pred).unwrap_or(u64::MAX);
                     if arm.cost > 0 {
-                        arm.access = Access::lookups(arm.asked, arm.cost);
+                        arm.access = Access::lookups(arm.asked, arm.each, arm.cost);
                         continue;
                     }
                 }
@@ -1199,8 +1228,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 tally.values[f].clear();
                 tally.values[f].extend(pairs[run.clone()].iter().map(|p| p.1));
             }
-            Access::Lookup { spent, budget } => {
-                if !charge(spent, *budget, LOOKUP_COST, walked) {
+            Access::Lookup {
+                spent,
+                budget,
+                each,
+            } => {
+                if !charge(spent, *budget, *each, walked) {
                     return Runs::Due(start);
                 }
                 tally.lookups += 1;
@@ -1232,8 +1265,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     Runs::Some(_) => self.keep_common(tally, &mut values, &pairs[run.clone()]),
                     runs => return runs,
                 },
-                Access::Lookup { spent, budget } => {
-                    let step = LOOKUP_COST.saturating_mul(values.len() as u64);
+                Access::Lookup {
+                    spent,
+                    budget,
+                    each,
+                } => {
+                    let step = each.saturating_mul(values.len() as u64);
                     if !charge(spent, *budget, step, walked) {
                         return Runs::Due(i);
                     }

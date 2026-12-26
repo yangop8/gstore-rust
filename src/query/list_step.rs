@@ -48,7 +48,9 @@
 //! What a look-up costs depends on the one before it. A subject next to the
 //! last one is found a few keys further on in the same page, while one far
 //! from it takes a search from the root of the index and, out of core, a page
-//! of its own: ten times as long and more ([`NEAR`], [`FAR`]).
+//! of its own: ten times as long and more ([`NEAR`], [`FAR`]). Where `?o` is
+//! bound, too, the look-up is an `exists`, which a store may answer far sooner
+//! ([`TripleSource::exists_cost`]: RocksDB, by a bloom filter).
 //!
 //! # By object
 //!
@@ -425,11 +427,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The predicate whose pair list is to be read for the step `plan` of
     /// `rows`; `None`: each row is looked up (see the module docs).
     fn list_to_read(&self, rows: &[Binding], plan: &PatPlan) -> Option<PredId> {
-        let (Slot::Var(s), &Slot::Const(p), Slot::Var(_)) = (&plan.s, &plan.p, &plan.o) else {
+        let (Slot::Var(s), &Slot::Const(p), Slot::Var(o)) = (&plan.s, &plan.p, &plan.o) else {
             return None;
         };
         let mode = MODE.try_with(Cell::get).unwrap_or(StepLists::Auto);
-        rows.first()?[*s]?;
+        let first = rows.first()?;
+        first[*s]?;
         if mode == StepLists::Off || plain_plans() {
             return None;
         }
@@ -448,9 +451,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             None if rows.len() < MANY_ROWS => return None,
             None => self.store.count_so_by_p(p).saturating_mul(GATHERED_PAIR),
         };
-        let subjects = rows.iter().map(|row| row[*s]);
-        self.reads_list(p, cost, self.seeks_cost(subjects, cost))
-            .then_some(p)
+        let exists = first[*o].and_then(|_| self.store.exists_cost());
+        let lookups = match exists {
+            Some(each) => each.saturating_mul(rows.len() as u64),
+            None => self.seeks_cost(rows.iter().map(|row| row[*s]), cost),
+        };
+        self.reads_list(p, cost, lookups).then_some(p)
     }
 
     /// Whether the pair list of `p`, which costs `cost`, is read rather than

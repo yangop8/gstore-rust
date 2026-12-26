@@ -34,13 +34,15 @@
 //! Costs are counted in entries of a posting list handed out (a store lookup
 //! is [`LOOKUP_COST`] of them). What sets can save is the scans the plan
 //! starts with ([`Starts::cost`]): their rows, and for a variable bound later
-//! a lookup for each row. Preparing the sets of a query may cost half of that,
-//! and one step of it a part of what is still to save then, less the share of
-//! the rows that the step lets pass. A plan that starts with few rows is left
-//! alone. Before the neighbours of a set are read they are counted with a limit
-//! ([`TripleSource::count_s_by_po_within`]): a value most subjects have costs
-//! no more than one few have. Stores over shards decline these counts, and list
-//! no objects: there only an equality with one value is used, at the end of a
+//! the lookups of those rows, too. Preparing the sets of either may cost half of
+//! that, and one step of it a part of what is still to save then, less the share
+//! of the rows that the step lets pass. A plan that starts with few rows is left
+//! alone, and so are the values of variables bound later when a set of the scan's
+//! own values is known to leave it few ([`StartScan::left`]). Before the
+//! neighbours of a set are read they are counted with a limit
+//! ([`TripleSource::count_s_by_po_within`]): a value most subjects have costs no
+//! more than one few have. Stores over shards decline these counts, and list no
+//! objects: there only an equality with one value is used, at the end of a
 //! pattern the plan starts with.
 //!
 //! The subjects of many objects are read off the predicate's pair list where the
@@ -69,6 +71,12 @@
 //! that most of them have a row there, and the reader must not be a top-k heap
 //! that drops the scan's rows by their key once it is full.
 //!
+//! A bushy plan runs the right operand of a join only when the left one has a
+//! solution, and is over when either has none. So left operands whose scans are
+//! a small part of the plan ([`OPERANDS_PART`]) are asked for their first solution
+//! before any set is made: without one the scans that the sets would have cut
+//! are never run.
+//!
 //! A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) may need a few rows
 //! of the start only: what sets cost for all such readers of a query together
 //! is bounded ([`EARLY_WORK`], and a start row for every solution wanted), so
@@ -82,9 +90,9 @@ use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
-use super::filter_push::BgpFilter;
+use super::filter_push::{BgpFilter, Schedule};
 use super::term_test::TermTests;
-use super::topk::PreparedBgp;
+use super::topk::{BgpPlan, PreparedBgp, Sink};
 use super::*;
 use crate::kvstore::ivarray::SLOTS_PER_DIR;
 
@@ -141,11 +149,18 @@ fn mode() -> ValueSets {
 
 /// The cost of a row of the plan's first scan: read, bound, checked.
 pub(super) const ROW: u64 = 8;
-/// What a row of the first scan costs that a conjunct of the variables bound
-/// there drops, and one that is looked up in the next pattern first.
-const ROWS: [u64; 2] = [ROW, ROW + LOOKUP_COST];
+/// What a row of the first scan costs that a set of a variable bound later
+/// spares: it is looked up in the next pattern as well.
+const LATE_ROW: u64 = ROW + LOOKUP_COST;
+/// A step for a variable bound later may cost a quarter of what looking up all
+/// rows of the first scan costs ([`Reduction::step`]), but no more than looking
+/// up those that are [left](StartScan::left): these count so many times.
+const LEFT_COUNTS: f64 = 4.0;
 /// The cost of one distinct value read from the dictionary and tested.
 pub(super) const DECODE: u64 = 128;
+/// The cost of comparing it with one of the members of a list that is not
+/// compiled ([`compiles`]).
+const COMPARED: u64 = 16;
 /// The cost of using one member of a set: its neighbours counted, then read.
 const MEMBER: u64 = 2 * LOOKUP_COST;
 /// A plan whose first scans cost less is left alone.
@@ -166,6 +181,9 @@ pub(super) const PASSED: u64 = 2;
 const MOST_NEIGHBOURS: u64 = 1 << 24;
 /// The cost of testing one of many values in the order of the dictionary.
 pub(super) const VISIT: u64 = 16;
+/// The most members of an `IN` list that is compiled before the values it is to
+/// test are listed.
+const SHORT_LIST: usize = 16;
 /// How many objects are looked at to see whether the rows of the first scan
 /// lead to most of them, and how many objects or subjects of each at most.
 const REACH_SAMPLE: usize = 32;
@@ -175,11 +193,18 @@ const REACH_DEPTH: usize = 64;
 const DENSE: usize = 4;
 /// About how many strings that cache holds at least (64 MiB as a default).
 const CACHED_STRINGS: usize = 1 << 18;
+/// Left operands in a bushy plan are asked for their first solution as long as
+/// their scans together cost at most one in so many of what all of the plan do:
+/// one that has a solution is run twice, with the joins in it.
+const OPERANDS_PART: u64 = 10;
 /// "No limit" ([`ValueSets::Always`]), with room for sums.
 const NO_LIMIT: u64 = u64::MAX / 16;
 /// The most FILTERs remembered as not worth another try; past them nothing
 /// new is tried.
 const GIVEN_UP: usize = 1024;
+/// The most members of a list that are part of the key such a FILTER is
+/// remembered by ([`attempt`]).
+const KEY_MEMBERS: usize = 8;
 
 /// The ids of the values a variable can have in the solutions a FILTER keeps,
 /// ascending, by the variable's slot: a solution with any other value fails
@@ -266,12 +291,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         // `EXISTS` comes here for each solution, a `GRAPH ?g` for each graph,
         // and a store over shards asks all of them.)
         let starts = Starts::of(&plan.plans, &plan.exec, self.store);
-        let cost = starts.cost(ROW, &plan.cands);
+        let cost = starts.cost(Of::Start, &plan.cands);
         if cost < LEAST_START && !always {
             return PreparedBgp::Plan(plan);
         }
 
-        let whole = ROWS.map(|row| starts.cost(row, &plan.cands));
+        if let (Some(tree), false) = (&plan.exec.tree, always) {
+            let sched = bf.schedule(&plan.plans, &plan.exec, &plan.known, layout);
+            let mut left = cost / OPERANDS_PART;
+            if self.has_empty_operand(tree, &plan, &starts, &mut left, &sched, layout) {
+                return PreparedBgp::Empty;
+            }
+        }
+        let whole = [Of::Start, Of::Later].map(|of| starts.cost(of, &plan.cands));
         let left_deep = plan.exec.tree.is_none();
         let mut r = Reduction {
             ev: self,
@@ -282,8 +314,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             known: &mut plan.known,
             whole,
             most,
-            spent: 0,
+            spent: [0; 2],
             visited: 0,
+            weighed: Vec::new(),
             starts,
             wanted: wanted.filter(|_| !always),
             bound,
@@ -292,7 +325,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             second: plan.exec.order.get(1).filter(|_| left_deep).copied(),
         };
         let stop = r.run(&tested).err();
-        let (spent, cut) = (r.spent, r.starts.cost(ROW, r.cands) < cost);
+        let (spent, cut) = (r.spent(), r.starts.cost(Of::Start, r.cands) < cost);
         let visited = r.visited;
         self.bump(|s| {
             let work = spent.saturating_add(visited.saturating_mul(VISIT));
@@ -314,6 +347,43 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             None => {}
         }
         PreparedBgp::Plan(plan)
+    }
+
+    /// Whether the bushy plan `tree`, or an operand in one, is known to have no
+    /// solution that passes the conjuncts pushed (`sched`), as a left operand in
+    /// it has none. In the order the plan runs them, each one whose own scans
+    /// cost no more than what is `left` to spend is asked for its first
+    /// solution, or else the left operands in it are. (Not one of a single
+    /// pattern: the scan of that is what the join does first.) A join runs its
+    /// right operand after its left one has a solution, and as a whole.
+    fn has_empty_operand(
+        &self,
+        tree: &JoinTree,
+        plan: &BgpPlan,
+        starts: &Starts<'_>,
+        left: &mut u64,
+        sched: &Schedule<'_>,
+        layout: &VarLayout,
+    ) -> bool {
+        let JoinTree::Join(first, second) = tree else {
+            return false;
+        };
+        let mut leaves = Vec::new();
+        filter_push::tree_leaf_list(first, &mut leaves);
+        let scans = starts.cost_of(|s| leaves.contains(&s.at), Of::Start, &plan.cands);
+        let empty = if leaves.len() == 1 {
+            false
+        } else if let Some(rest) = left.checked_sub(scans) {
+            *left = rest;
+            self.bump(|s| s.operand_probes += 1);
+            let _first = self.wanting(Some(1));
+            let sink: &mut Sink<'_> = &mut |_| ControlFlow::Break(());
+            let found = self.stream_join_tree(first, plan, Some(sched), None, layout, sink);
+            found.is_continue() && !self.cancelled()
+        } else {
+            self.has_empty_operand(first, plan, starts, left, sched, layout)
+        };
+        empty || self.has_empty_operand(second, plan, starts, left, sched, layout)
     }
 
     /// The members of `ids` on which all of `tests`, conjuncts of the one
@@ -347,6 +417,20 @@ pub(super) struct Starts<'p> {
     scans: Vec<StartScan<'p>>,
 }
 
+/// Of which variable a set of values spares rows of the scans a plan starts
+/// with ([`StartScan::cost`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Of {
+    /// One that they bind.
+    Start,
+    /// One that is bound later.
+    Later,
+    /// One that is bound later and has an equality: few values are left of it,
+    /// so where few are of the scan's own, too, the plan starts with those rows
+    /// that have both.
+    LaterEqual,
+}
+
 struct StartScan<'p> {
     /// Which pattern of the plan it is.
     at: usize,
@@ -356,17 +440,30 @@ struct StartScan<'p> {
     card: Option<u64>,
     /// The triples that have a candidate as their object, once counted.
     counted: Option<u64>,
+    /// Which part of its rows is left to look up in the next pattern, about,
+    /// once the values of its object variable were tested on the conjuncts of
+    /// that: the part of the rows that have one that passes, if these were
+    /// counted, else the part of the values that pass; all of the rows if those
+    /// are too many to start from.
+    left: f64,
 }
 
 impl StartScan<'_> {
-    /// What the scan costs at least under the candidates `cands`, at `row` a
-    /// row: a row per triple, or a lookup and a row per candidate where that
-    /// is less. A pattern with a constant end hands out the candidates of its
-    /// variable; one without a variable end is not counted.
-    fn cost(&self, row: u64, cands: &Candidates) -> u64 {
+    /// What the scan costs at least under the candidates `cands`, for a conjunct
+    /// of its own variables ([`ROW`]) or of a later one: a row per triple, or a
+    /// lookup and a row per candidate where that is less. A pattern with a
+    /// constant end hands out the candidates of its variable; one without a
+    /// variable end is not counted.
+    fn cost(&self, of: Of, cands: &Candidates) -> u64 {
         let members = |slot: &Slot| slot_candidates(slot, cands).map(|c| c.len() as u64);
         let (s, o) = (members(&self.pattern.s), members(&self.pattern.o));
-        let rows = |n: u64| n.saturating_mul(row);
+        // (With candidates of its object the rows are fewer already.)
+        let (row, part) = match (of, o) {
+            (Of::Start, _) => (ROW, 1.0),
+            (Of::LaterEqual, _) | (_, Some(_)) => (LATE_ROW, 1.0),
+            (Of::Later, None) => (LATE_ROW, (LEFT_COUNTS * self.left).min(1.0)),
+        };
+        let rows = |n: u64| (n.saturating_mul(row) as f64 * part).ceil() as u64;
         let Some(card) = self.card else {
             return rows(s.or(o).unwrap_or(0));
         };
@@ -425,6 +522,7 @@ impl<'p> Starts<'p> {
                 pattern,
                 card,
                 counted: None,
+                left: 1.0,
             }
         };
         Starts {
@@ -432,16 +530,34 @@ impl<'p> Starts<'p> {
         }
     }
 
-    /// What the scans cost at least under the candidates `cands`, at `row` a
-    /// row ([`StartScan::cost`]).
-    pub(super) fn cost(&self, row: u64, cands: &Candidates) -> u64 {
-        self.cost_of(|_| true, row, cands)
+    /// Of `all` values of the variable of slot `v`, `passing` pass its
+    /// conjuncts.
+    fn note_passing(&mut self, v: usize, passing: usize, all: usize) {
+        for scan in &mut self.scans {
+            if matches!(scan.pattern.o, Slot::Var(o) if o == v) {
+                scan.left = passing as f64 / all.max(1) as f64;
+            }
+        }
+    }
+
+    /// Of the `all` rows of the scan of pattern `at`, `rows` have a value that
+    /// passes.
+    fn note_rows(&mut self, at: usize, rows: u64, all: u64) {
+        for scan in self.scans.iter_mut().filter(|s| s.at == at) {
+            scan.left = rows as f64 / all.max(1) as f64;
+        }
+    }
+
+    /// What the scans cost at least under the candidates `cands`
+    /// ([`StartScan::cost`]).
+    pub(super) fn cost(&self, of: Of, cands: &Candidates) -> u64 {
+        self.cost_of(|_| true, of, cands)
     }
 
     /// [`cost`](Self::cost) of the scans `which` picks.
-    fn cost_of(&self, which: impl Fn(&StartScan<'_>) -> bool, row: u64, cands: &Candidates) -> u64 {
+    fn cost_of(&self, which: impl Fn(&StartScan<'_>) -> bool, of: Of, cands: &Candidates) -> u64 {
         let scans = self.scans.iter().filter(|s| which(s));
-        scans.fold(0, |sum, s| sum.saturating_add(s.cost(row, cands)))
+        scans.fold(0, |sum, s| sum.saturating_add(s.cost(of, cands)))
     }
 
     /// Per slot, how many patterns with a constant predicate lie between the
@@ -514,13 +630,18 @@ struct Reduction<'r, 'a, S: TripleSource> {
     /// The plan's candidate sets: only finished sets are put there.
     cands: &'r mut Candidates,
     known: &'r mut KnownValues,
-    /// What the start of the plan cost before, by [`ROWS`].
+    /// What the start of the plan cost before: for a conjunct of a variable that
+    /// it binds, and for a late one.
     whole: [u64; 2],
     /// What may be spent at most, whatever there is to save.
     most: u64,
-    spent: u64,
+    /// What was spent of either.
+    spent: [u64; 2],
     /// The values tested in place of the rows ([`Self::objects_passing`]).
     visited: u64,
+    /// The sets that were weighed before they are carried, each with its
+    /// variable and the pattern ([`Self::count_rows`]).
+    weighed: Vec<(usize, usize, Weighed)>,
     /// After how many solutions the reader may stop, if it may
     /// (`None` in [`ValueSets::Always`]).
     wanted: Option<usize>,
@@ -577,6 +698,17 @@ struct Weight {
     by_pass: bool,
 }
 
+/// What [`Reduction::weigh`] finds.
+#[derive(Clone, Copy)]
+enum Weighed {
+    /// The neighbours may be worth reading.
+    Few(Weight),
+    /// They are not: they were counted past what that is worth.
+    Many,
+    /// They were not counted: the members are too many for that.
+    Uncounted,
+}
+
 impl<S: TripleSource> Reduction<'_, '_, S> {
     /// Make the sets of the variables `tested` (each with its conjuncts) and
     /// carry them towards the start of the plan.
@@ -593,10 +725,20 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             }
         }
         self.carry(sets)?;
+        // The values that the first scans bind themselves come first: where few
+        // of them pass, few rows are looked up for the others. (Not for a reader
+        // that may stop early: once many values of one variable pass, the others
+        // are not tested for it, though none of theirs may.)
+        if self.wanted.is_none() {
+            others.sort_by_key(|&(v, _)| self.distance[v] != 0);
+        }
         let (mut sets, mut many) = (Vec::new(), Vec::new());
         for (v, tests) in others {
-            if !self.always && self.starts.cost(ROW, self.cands) < LEAST_START {
+            if !self.always && self.starts.cost(Of::Start, self.cands) < LEAST_START {
                 return Ok(());
+            }
+            if self.distance[v] != 0 {
+                self.count_rows(&sets)?;
             }
             match self.tested_values(v, tests)? {
                 Some(ids) => sets.push((v, ids)),
@@ -608,6 +750,33 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         for (v, tests) in many {
             if let Some(ids) = self.objects_passing(v, tests)? {
                 self.carry(vec![(v, ids)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Count the rows of the first scans that have one of the values `sets`
+    /// leaves their objects: a few values may be those of most rows. What a set
+    /// of a later variable is worth goes by the rows ([`StartScan::left`]).
+    fn count_rows(&mut self, sets: &[(usize, Vec<u32>)]) -> Made<()> {
+        if self.always || !self.weighed.is_empty() {
+            return Ok(());
+        }
+        let plans = self.plans;
+        for (v, ids) in sets {
+            for (at, pattern) in plans.iter().enumerate() {
+                let link = Link::from(*v, pattern).filter(|link| link.from_object);
+                let Some(link) = link.filter(|_| self.starts_at(at)) else {
+                    continue;
+                };
+                let weighed = self.weigh(ids, at, link)?;
+                self.weighed.push((*v, at, weighed));
+                match weighed {
+                    Weighed::Few(w) if !w.by_pass => self.starts.note_rows(at, w.found, w.all),
+                    // (The first values may be those of the fewest rows.)
+                    Weighed::Many => self.starts.note_rows(at, 1, 1),
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -631,7 +800,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                     if to != 0 && to >= self.distance[*v] {
                         continue;
                     }
-                    if let Some(weight) = self.weigh(ids, at, link)? {
+                    let before = self.weighed.iter().position(|w| (w.0, w.1) == (*v, at));
+                    let weighed = match before {
+                        Some(i) => self.weighed.swap_remove(i).2,
+                        None => self.weigh(ids, at, link)?,
+                    };
+                    if let Weighed::Few(weight) = weighed {
                         steps.push((weight, at, link, ids.as_slice()));
                     }
                 }
@@ -652,8 +826,14 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         Ok(())
     }
 
-    fn charge(&mut self, units: u64) {
-        self.spent = self.spent.saturating_add(units);
+    /// Note `units` spent for sets of the variable of slot `v`.
+    fn charge(&mut self, v: usize, units: u64) {
+        let spent = &mut self.spent[usize::from(self.distance[v] != 0)];
+        *spent = spent.saturating_add(units);
+    }
+
+    fn spent(&self) -> u64 {
+        self.spent[0].saturating_add(self.spent[1])
     }
 
     /// What a step along `link`, pattern `at`, may cost at most ([`Self::step`]).
@@ -673,15 +853,33 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if self.always {
             return NO_LIMIT;
         }
-        let late = usize::from(self.distance[v] != 0);
+        let of = self.kind(v);
         let save = if self.distance[to] == 0 {
             let binds = |s: &StartScan<'_>| s.binds(to);
-            self.starts.cost_of(binds, ROWS[late], self.cands)
+            self.starts.cost_of(binds, of, self.cands)
         } else {
-            self.starts.cost(ROWS[late], self.cands)
+            self.starts.cost(of, self.cands)
         };
-        let most = (self.whole[late] / 2).min(self.most);
-        (save / part).min(most.saturating_sub(self.spent))
+        (save / part).min(self.left(of))
+    }
+
+    /// What the variable of slot `v` is to the first scans.
+    fn kind(&self, v: usize) -> Of {
+        if self.distance[v] == 0 {
+            Of::Start
+        } else if self.filter.estimates.has_equality(v) {
+            Of::LaterEqual
+        } else {
+            Of::Later
+        }
+    }
+
+    /// What all further steps for sets of a variable that is `of` this kind may
+    /// cost together.
+    fn left(&self, of: Of) -> u64 {
+        let late = usize::from(of != Of::Start);
+        let most = (self.whole[late] / 2).saturating_sub(self.spent[late]);
+        most.min(self.most.saturating_sub(self.spent()))
     }
 
     /// The values of the variable of slot `v` that all of `tests`, its
@@ -698,7 +896,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             };
             match ids {
                 Some((_, ids)) => {
-                    self.charge(lookups);
+                    self.charge(v, lookups);
                     match &mut equal {
                         Some(both) => retain_sorted(both, &ids),
                         None => equal = Some(ids),
@@ -721,17 +919,37 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// it has, if they are few enough to look up. `None` when no such set is
     /// known.
     fn tested_values(&mut self, v: usize, tests: &[&Expr]) -> Made<Option<Vec<u32>>> {
-        let Some(ids) = self.values_to_test(v) else {
-            // (Candidates of a substring index, or of other patterns.)
-            let most = self.step(v, v, 4) / MEMBER;
+        let Some(ids) = self.values_to_test(v, tests) else {
+            // (Candidates of a substring index, or of other patterns. Those of a
+            // later variable are weighed against the rows left, or against one
+            // pass over all pairs, before their neighbours are read.)
+            let most = match self.kind(v) {
+                Of::Start => self.step(v, v, 4),
+                of => self.left(of),
+            };
+            let most = most / MEMBER;
             let few = self.cands.get(&v).filter(|c| c.len() as u64 <= most);
             return Ok(few.map(|c| c.to_vec()));
         };
         let all = ids.len();
         let ids = self.keep_passing(v, ids, tests)?;
+        self.starts.note_passing(v, ids.len(), all);
         let enough = self.early_reads(all as u64, ids.len() as u64);
-        self.most = self.most.min(self.spent.saturating_add(enough));
+        self.most = self.most.min(self.spent().saturating_add(enough));
         Ok(Some(ids))
+    }
+
+    /// What testing one of all values of the variable of slot `v` on `tests`,
+    /// conjuncts of it, costs: a list that has no compiled form is walked for
+    /// each. (It is walked no less often without a set where the reader takes all
+    /// rows and the first scan binds the variable: every value is one of some
+    /// row's, and its verdict is remembered there.)
+    fn test_cost(&self, v: usize, tests: &[&Expr]) -> u64 {
+        if self.wanted.is_none() && self.distance[v] == 0 {
+            return DECODE;
+        }
+        let walked = |test: &&Expr| if compiles(test) { 0 } else { listed(test) };
+        DECODE + COMPARED * tests.iter().map(walked).sum::<u64>()
     }
 
     /// What a reader that may stop early is likely to pay without sets where
@@ -749,7 +967,8 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         let ids = if untested.is_empty() {
             ids
         } else {
-            self.charge((ids.len() as u64).saturating_mul(DECODE));
+            let cost = self.test_cost(v, untested);
+            self.charge(v, (ids.len() as u64).saturating_mul(cost));
             self.ev.values_passing(ids, v, untested, self.layout)?
         };
         if ids.is_empty() {
@@ -759,12 +978,20 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         Ok(ids)
     }
 
-    /// Every value of the variable of slot `v`, if testing them all is cheap:
-    /// its candidates, or the objects of a predicate it is an object of.
-    fn values_to_test(&mut self, v: usize) -> Option<Vec<u32>> {
+    /// Every value of the variable of slot `v`, if testing them all on `tests`,
+    /// its conjuncts, is cheap: its candidates, or the objects of a predicate it
+    /// is an object of. (Walking a list for each is not cheap, but must fit into
+    /// what is left to spend.)
+    fn values_to_test(&mut self, v: usize, tests: &[&Expr]) -> Option<Vec<u32>> {
         let store = self.ev.store;
         let worth = self.step(v, v, 4);
-        let affordable = usize::try_from(worth / DECODE).unwrap_or(usize::MAX);
+        let left = if self.always {
+            NO_LIMIT
+        } else {
+            self.left(self.kind(v))
+        };
+        let affordable = (worth / DECODE).min(left / self.test_cost(v, tests));
+        let affordable = usize::try_from(affordable).unwrap_or(usize::MAX);
         let candidates = self.cands.get(&v).map(|c| c.len());
         // (The statistic is not asked for: a store over shards would gather
         // the list for it, and list nothing.)
@@ -776,7 +1003,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             }
             let budget = worth / 2;
             if let Some(objects) = store.objs_by_p_within(link.pred, most, budget) {
-                self.charge((store.pred_card(link.pred) as u64).min(budget) / 4);
+                self.charge(v, (store.pred_card(link.pred) as u64).min(budget) / 4);
                 most = objects.len().saturating_sub(1);
                 fewest = Some(objects);
             }
@@ -827,11 +1054,14 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if few_wanted || (self.others_test(v, &bound) && !always) {
             return Ok(None);
         }
-        // (The other conjuncts are left for the values that pass these.)
+        // (The other conjuncts are left for the values that pass these, and so
+        // is a long list: whether there will be any is not known yet.)
         let mut compiled = Vec::new();
         let mut untested = Vec::new();
         for &test in tests {
-            match ev.term_tests(test, self.layout) {
+            let long = matches!(test, Expr::In { list, .. } if list.len() > SHORT_LIST);
+            let compile = (always || !long).then(|| ev.term_tests(test, self.layout));
+            match compile.flatten() {
                 Some(test) => compiled.push(test),
                 None => untested.push(test),
             }
@@ -990,36 +1220,32 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     }
 
     /// How many neighbours `ids` have along `link`, pattern `at`, with
-    /// duplicates: counted no further than reading them is worth, and `None`
-    /// past that.
-    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Option<Weight>> {
+    /// duplicates: counted no further than reading them is worth.
+    fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Weighed> {
         let members = (ids.len() as u64).saturating_mul(MEMBER);
         let worth = self.worth(at, link);
         let passes = |&all: &u64| pass_is_quicker(ids, all);
         if let Some(all) = self.pairs_at_hand(link).filter(passes) {
-            return Ok((all / PASSED <= worth).then_some(Weight {
+            if all / PASSED > worth {
+                return Ok(Weighed::Uncounted);
+            }
+            return Ok(Weighed::Few(Weight {
                 found: (ids.len() as u64).min(all / 2),
                 all,
                 by_pass: true,
             }));
         }
         if members > worth {
-            return Ok(None);
+            return Ok(Weighed::Uncounted);
         }
-        let (weight, counted) = self.count(ids, at, link, worth - members)?;
+        let (weighed, counted) = self.count(ids, at, link, worth - members)?;
         self.note_lookups(ids, link, counted);
-        Ok(weight)
+        Ok(weighed)
     }
 
     /// [`weigh`](Self::weigh) by counting the neighbours of each of `ids`, which
     /// leaves `worth` for what is done with them. With how many it has counted.
-    fn count(
-        &mut self,
-        ids: &[u32],
-        at: usize,
-        link: Link,
-        worth: u64,
-    ) -> Made<(Option<Weight>, usize)> {
+    fn count(&mut self, ids: &[u32], at: usize, link: Link, worth: u64) -> Made<(Weighed, usize)> {
         let store = self.ev.store;
         let start = self.starts.scans.iter().find(|s| s.at == at);
         let all = start.and_then(|s| s.card);
@@ -1039,7 +1265,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             if i % SCAN_POLL == SCAN_POLL - 1 && self.ev.cancelled() {
                 return Err(Stop::Cancelled);
             }
-            self.charge(LOOKUP_COST);
+            self.charge(link.from, LOOKUP_COST);
             let limit = most - total;
             let n = if link.from_object {
                 store.count_s_by_po_within(link.pred, id, limit)
@@ -1052,11 +1278,11 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 if let (true, true, &[_]) = (link.from_object, self.starts_at(at), ids) {
                     self.cut(link.from, ids)?;
                 }
-                return Ok((None, i + 1));
+                return Ok((Weighed::Uncounted, i + 1));
             };
-            self.charge(n);
+            self.charge(link.from, n);
             if n > limit {
-                return Ok((None, i + 1));
+                return Ok((Weighed::Many, i + 1));
             }
             total += n;
         }
@@ -1065,7 +1291,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             all,
             by_pass: false,
         };
-        Ok((Some(weight), ids.len()))
+        Ok((Weighed::Few(weight), ids.len()))
     }
 
     /// The subjects of `looked_up` of `ids`, objects, along `link` were counted:
@@ -1175,7 +1401,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         if cost > saved.min(self.early_reads(all, n)) && !self.always {
             return Ok(None);
         }
-        self.charge(cost);
+        self.charge(link.from, cost);
         let bought = !weight.by_pass && {
             // (As the steps of a plan count look-ups, which is what they take
             // out of core.)
@@ -1270,6 +1496,29 @@ fn pass_is_quicker(ids: &[u32], pairs: u64) -> bool {
         && members::are_quick(ids, usize::try_from(pairs).unwrap_or(0))
 }
 
+/// Whether a conjunct with lists in it has a compiled form (see
+/// [`Evaluator::term_tests`]), which does not walk them.
+fn compiles(e: &Expr) -> bool {
+    match e {
+        Expr::And(a, b) | Expr::Or(a, b) => compiles(a) && compiles(b),
+        Expr::In { list, .. } => list.iter().all(|e| matches!(e, Expr::Const(_))),
+        e => listed(e) == 0,
+    }
+}
+
+/// How many members the `IN` lists of `e` have.
+fn listed(e: &Expr) -> u64 {
+    match e {
+        Expr::In { expr, list, .. } => listed(expr) + list.len() as u64,
+        Expr::Not(a) | Expr::Unary(_, a) => listed(a),
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
+            listed(a) + listed(b)
+        }
+        Expr::Builtin(_, args) => args.iter().map(listed).sum(),
+        _ => 0,
+    }
+}
+
 /// How many constants `e` holds where [`Evaluator::equal_ids`] looks them up.
 pub(super) fn constants(e: &Expr) -> u64 {
     match e {
@@ -1284,7 +1533,9 @@ pub(super) fn constants(e: &Expr) -> u64 {
 /// A key for trying the FILTER conjuncts `tested` over the patterns `plans`.
 /// For a reader that may stop `early` the constants do not count: an `EXISTS`
 /// asked for each solution has that solution's values in its patterns and
-/// conjuncts.
+/// conjuncts. A `GRAPH ?g` makes the key for each graph, so a long list is told
+/// by its length and its first [`KEY_MEMBERS`]: FILTERs that differ only
+/// further on share what was learned of one of them.
 fn attempt(plans: &[PatPlan], tested: &[(usize, Vec<&Expr>)], early: bool) -> u64 {
     let mut h = FxHasher::default();
     early.hash(&mut h);
@@ -1339,7 +1590,7 @@ fn hash_expr(e: &Expr, constants: bool, h: &mut FxHasher) {
             negated.hash(h);
             hash_expr(expr, constants, h);
             list.len().hash(h);
-            for e in list {
+            for e in list.iter().take(KEY_MEMBERS) {
                 hash_expr(e, constants, h);
             }
         }
@@ -1356,5 +1607,30 @@ fn hash_expr(e: &Expr, constants: bool, h: &mut FxHasher) {
         | Expr::Aggregate { .. }
         | Expr::GraphFn { .. }
         | Expr::Pfn { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key of a FILTER takes no longer for a longer list: it is made once
+    /// for each named graph.
+    #[test]
+    fn a_long_list_is_told_by_its_first_members() {
+        let key = |n: usize, changed: usize| {
+            let member = |i| Term::plain_literal(format!("m{}", if i == changed { n } else { i }));
+            let list = Expr::In {
+                expr: Box::new(Expr::Var("v".into())),
+                list: (0..n).map(|i| Expr::Const(member(i))).collect(),
+                negated: false,
+            };
+            attempt(&[], &[(0, vec![&list])], false)
+        };
+        let same = |n: usize, at: usize| key(n, at) == key(n, usize::MAX);
+        assert!(!same(5, 0) && !same(5, 4), "every member of a short one");
+        assert!(!same(900, 0) && !same(900, KEY_MEMBERS - 1));
+        assert!(same(900, KEY_MEMBERS) && same(900, 899));
+        assert_ne!(key(900, usize::MAX), key(901, usize::MAX), "the length");
     }
 }

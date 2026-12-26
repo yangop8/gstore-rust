@@ -303,6 +303,12 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn scan_per_lookup(&self) -> usize {
         self.inner.scan_per_lookup()
     }
+    fn lookup_cost(&self) -> u64 {
+        self.inner.lookup_cost()
+    }
+    fn exists_cost(&self) -> Option<u64> {
+        self.inner.exists_cost()
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +477,12 @@ mod tests {
         fn scan_per_lookup(&self) -> usize {
             17
         }
+        fn lookup_cost(&self) -> u64 {
+            19
+        }
+        fn exists_cost(&self) -> Option<u64> {
+            Some(18)
+        }
         fn for_each_so_by_p_early(
             &self,
             p: u32,
@@ -540,6 +552,8 @@ mod tests {
             assert_eq!(wrapper.objs_by_p_within(3, 8, 70), Some(vec![3, 8, 70]));
             assert_eq!(wrapper.objs_by_p_within(4, 8, 70), None);
             assert_eq!(wrapper.scan_per_lookup(), 17);
+            assert_eq!(wrapper.exists_cost(), Some(18));
+            assert_eq!(wrapper.lookup_cost(), 19);
             let reader = EarlyReader {
                 after: 70,
                 cancelled: &|| false,

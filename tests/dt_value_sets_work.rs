@@ -260,6 +260,7 @@ struct Went {
     visited: u64,
     checks: u64,
     passes: u64,
+    probes: u64,
     asked: Asked,
 }
 
@@ -277,7 +278,7 @@ impl std::fmt::Debug for Went {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {} passes, {:?}",
+            "{} rows, {} scanned, {} cut, work {}, {} visited, {} checks, {} passes, {} probes, {:?}",
             self.rows.len(),
             self.scanned,
             self.value_sets,
@@ -285,6 +286,7 @@ impl std::fmt::Debug for Went {
             self.visited,
             self.checks,
             self.passes,
+            self.probes,
             self.asked
         )
     }
@@ -320,6 +322,7 @@ fn go(data: &Data, q: &str, mode: ValueSets, streaming: bool, like: Like) -> Wen
         visited: stats.values_visited,
         checks: stats.term_checks,
         passes: stats.value_set_passes,
+        probes: stats.operand_probes,
         asked,
     }
 }
@@ -834,6 +837,8 @@ fn a_text_test_of_all_rows_goes_through_the_objects() {
     let title = |test: &str| format!("{{ ?f :title ?t FILTER({test}) }}");
     let some = title("CONTAINS(?t, \"77\")");
     let late = "{ ?f :year ?y . ?f :title ?t FILTER(?y > 1 && CONTAINS(?t, \"77\")) }";
+    let twenty: Vec<String> = (0..20).map(|i| format!("\"T{i}\"")).collect();
+    let or_listed = format!("CONTAINS(?t, \"77\") || ?t IN ({})", twenty.join(", "));
     for (q, rows) in [
         // Selected, counted and sorted; few pass, none or all.
         (format!("SELECT * WHERE {some}"), 560),
@@ -859,6 +864,8 @@ fn a_text_test_of_all_rows_goes_through_the_objects() {
             ),
             18,
         ),
+        // A text test beside a list in one conjunct, however long.
+        (format!("SELECT * WHERE {}", title(&or_listed)), 580),
         // Bound by a look-up for each film, none of them dropped before.
         (format!("SELECT * WHERE {late}"), 560),
     ] {
@@ -867,7 +874,7 @@ fn a_text_test_of_all_rows_goes_through_the_objects() {
             assert_eq!((off.visited, on.visited), (0, all), "{q}: {on:?}");
             // (And the hundred years, tested once.)
             assert!(on.checks <= all + 100, "{q}: {on:?}");
-            assert!(off.checks + 10 >= all, "{q}: {off:?}");
+            assert!(off.checks + 20 >= all, "{q}: {off:?}");
         });
     }
 }
@@ -1074,4 +1081,345 @@ fn strings_far_apart_are_read_through_the_cache() {
         assert_eq!(cached >= objects, kept, "{p}: {cached}");
         assert!(kept || cached < objects / 10, "{p}: {cached}");
     }
+}
+
+/// A bushy plan is over when an operand of it has no solution: left operands
+/// that are a small part of it are asked for one before sets are made for the
+/// scans of the others.
+#[test]
+fn an_empty_operand_is_seen_before_sets_are_made() {
+    const FILMS: usize = 3000;
+    const PERSONS: usize = 2000;
+    let mut triples = Vec::new();
+    for f in 0..FILMS {
+        let film = iri(&format!("f{f}"));
+        for k in 0..3 {
+            let person = iri(&format!("p{}", (f * 7 + k * 31) % PERSONS));
+            triples.push((film.clone(), "actor", person));
+        }
+        if matches!(f % 14, 4 | 5 | 11) {
+            triples.push((iri(&format!("p{}", f % PERSONS)), "wrote", film.clone()));
+        }
+        if f % 2 == 1 {
+            triples.push((film.clone(), "part", iri(&format!("t{}", f % 14))));
+        }
+    }
+    for c in 0..4 * FILMS {
+        let series = iri(&format!("g{}", c % 500));
+        if c < 500 {
+            triples.push((series.clone(), "label", lit(&format!("A{c}"))));
+        }
+        triples.push((iri(&format!("c{c}")), "of", series));
+    }
+    for p in 0..PERSONS {
+        let person = iri(&format!("p{p}"));
+        triples.push((person.clone(), "born", int(1900 + p % 100)));
+        triples.push((person.clone(), "name", lit(&format!("N{p}"))));
+        if p % 3 == 0 {
+            triples.push((person, "alias", lit(&format!("A{}", p % 500))));
+        }
+    }
+    let data = Data::new(triples);
+    let q = |year: usize| {
+        format!(
+            "SELECT * WHERE {{ ?f :actor ?p . ?p :name ?n . ?w :wrote ?f . \
+             ?w :born {year} . ?f :part :t5 FILTER(CONTAINS(?n, \"1\")) }}"
+        )
+    };
+    let bushy = gstore::query::optimizer::bushy_plans_on_this_thread;
+    let whole = (3 * FILMS) as u64;
+    // Films of an odd number have a part, and a writer born in an odd year.
+    let before = bushy();
+    compare(&data, &q(1912), |off, on| {
+        assert!(on.rows.is_empty());
+        assert!(off.scanned > whole, "the actors are joined first: {off:?}");
+        assert_eq!((on.probes, on.work, on.checks), (1, 0, 0), "{on:?}");
+        assert!(on.scanned < whole / 50, "{on:?}");
+    });
+    assert!(bushy() > before, "a bushy plan");
+    // Every scan of a plan with solutions is run as before, and the first
+    // operand twice at most.
+    compare(&data, &q(1903), |off, on| {
+        assert!(!on.rows.is_empty() && on.work > 0, "{on:?}");
+        assert_eq!(on.probes, 1, "{on:?}");
+        assert!(on.scanned <= off.scanned + off.scanned / 10, "{on:?}");
+    });
+    // A left operand of one pattern is not asked: the plan reads it first.
+    let before = bushy();
+    let q = "SELECT * WHERE { ?f :actor ?p . ?p :name ?n . ?w :wrote ?f . ?w :born ?y . \
+             ?f :part :t5 FILTER(CONTAINS(?n, \"1\")) }";
+    compare(&data, q, |_, on| assert_eq!(on.probes, 0, "{on:?}"));
+    assert!(bushy() > before, "a bushy plan");
+    // The first operand has a solution, and the second one is a join whose left
+    // operand has none.
+    let before = bushy();
+    let q = "SELECT * WHERE { ?w :wrote ?f . ?w :born 1903 . ?f :part :t5 . ?w :alias ?n . \
+             ?g :label ?n . ?c :of ?g FILTER(CONTAINS(?n, \"z\")) }";
+    compare(&data, q, |off, on| {
+        assert!(on.rows.is_empty());
+        assert_eq!((on.probes, on.work), (2, 0), "{on:?}");
+        assert!(on.scanned <= off.scanned, "{on:?} {off:?}");
+    });
+    assert!(bushy() > before, "a bushy plan");
+}
+
+/// A reader of ten rows: that most marks pass, those of the scan the plan
+/// starts with, does not keep the years from being tested, none of which does.
+#[test]
+fn a_reader_that_may_stop_early_learns_that_nothing_passes() {
+    let data = Data::new((0..12_000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        // (One mark of twenty is that of nineteen films in twenty.)
+        let mark = if f % 20 == 7 { f / 20 % 19 + 1 } else { 0 };
+        [
+            (film.clone(), "year", int(1900 + f % 100)),
+            (film, "mark", int(mark)),
+        ]
+    }));
+    let q = "SELECT * WHERE { ?f :year ?y . ?f :mark ?m \
+             FILTER(REGEX(STR(?y), \"^3\") && ?m IN (0, 1)) } LIMIT 10";
+    compare(&data, q, |off, on| {
+        assert!(off.scanned >= 20_000, "{off:?}");
+        assert_eq!(on.scanned, 0, "{on:?}");
+    });
+}
+
+/// Two years of a hundred may be those of many films: what a set of a later
+/// variable spares goes by the films, not by the years.
+#[test]
+fn sets_of_later_variables_are_priced_by_rows_not_values() {
+    const FILMS: usize = 12_000;
+    // Of so many films in sixty the years are the last two.
+    let films = |popular: usize| {
+        Data::new((0..FILMS).flat_map(|f| {
+            let film = iri(&format!("f{f}"));
+            let year = if f / 199 % 60 < popular {
+                1998 + f % 2
+            } else {
+                1900 + f % 98
+            };
+            [
+                (film.clone(), "year", int(year)),
+                (film, "votes", int(f % 199)),
+            ]
+        }))
+    };
+    let q = |years: &str| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v \
+             FILTER({years} && ?v != 3 && ?v != 5) }}"
+        )
+    };
+    // Testing the votes pays from about 350 films on. (The most films there are
+    // of two years are not counted to the end.)
+    let both = (100 + 199) * 128;
+    for (popular, tested) in [(1, false), (3, true), (45, true)] {
+        let data = films(popular);
+        compare(&data, &q("?y > 1997"), |_, on| {
+            assert_eq!(on.work >= both, tested, "{popular}: {on:?}");
+        });
+        compare(&data, &q("?y < 1902"), |_, on| {
+            assert_eq!(on.value_sets, 1, "{popular}: {on:?}");
+            assert!(on.work < both, "{popular}: {on:?}");
+        });
+    }
+}
+
+/// How many titles have a needle is known before any set is made: the films
+/// that have one are looked up where this spares looking up most films of the
+/// years, and not where these are few.
+#[test]
+fn titles_with_a_needle_are_used_beside_a_set_of_years() {
+    let data = films();
+    let q = |year: usize, needle: &str| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :title ?t \
+             FILTER(?y > {year} && CONTAINS(?t, \"{needle}\")) }}"
+        )
+    };
+    for (year, needle, used) in [
+        // Too many years: as if all films were left.
+        (1910, "T12", true),
+        // The films of three years are five times as many as these titles.
+        (1996, "T77", true),
+        // Those of five years are fewer.
+        (1994, "T12", false),
+    ] {
+        let titles = (0..FILMS).filter(|f| format!("T{f}").contains(needle));
+        let titles = titles.count() as u64;
+        compare(&data, &q(year, needle), |_, on| {
+            assert_eq!(on.asked.counts >= titles, used, "{year}: {on:?}");
+        });
+    }
+    // One pass over a pair list at hand finds the films of any number of titles.
+    let on = go(
+        &data,
+        &q(1996, "T12"),
+        ValueSets::Auto,
+        false,
+        Like::Lending,
+    );
+    let off = go(&data, &q(1996, "T12"), ValueSets::Off, false, Like::Lending);
+    assert_eq!(on.rows, off.rows);
+    assert_eq!(on.passes, 1, "{on:?}");
+}
+
+/// Sets for a variable of the second pattern spare the lookups of the rows that
+/// the first scan's own conjunct keeps. Where its values were tested, that is
+/// known; else all rows count: an equality may keep most of them.
+#[test]
+fn sets_of_later_variables_are_priced_by_the_rows_left() {
+    const FILMS: usize = 12_000;
+    let films = |n: usize| {
+        let mut triples = Vec::new();
+        for f in 0..n {
+            let film = iri(&format!("f{f}"));
+            triples.push((film.clone(), "year", int(1900 + f % 100)));
+            triples.push((film.clone(), "votes", int(f % 199)));
+            triples.push((film.clone(), "code", int(f / 2)));
+            if f % 2 == 0 {
+                triples.push((film, "score", int(f / 2 % 60)));
+            }
+        }
+        Data::new(triples)
+    };
+    let data = films(FILMS);
+    let q = |years: &str| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :votes ?v \
+             FILTER({years} && ?v != 3 && ?v != 5) }}"
+        )
+    };
+    // One year of a hundred: the years are tested, the votes are not.
+    compare(&data, &q("?y = 1912"), |_, on| {
+        assert_eq!(on.value_sets, 1, "{on:?}");
+        assert!((100 * 128..199 * 128).contains(&on.work), "{on:?}");
+    });
+    // Most of them: the votes are tested once each, not for each row.
+    compare(&data, &q("?y > 1912"), |_, on| {
+        assert!(on.work >= 299 * 128, "{on:?}");
+    });
+    // Two scores of 60 are left and two years of 100: the plan starts with the
+    // few films that have both, not with all that have the score, each of which
+    // is looked up.
+    let both =
+        "SELECT * WHERE { ?f :score ?v . ?f :year ?y FILTER(?v > 57 && ?y IN (1912, 1914)) }";
+    compare(&data, both, |off, on| {
+        assert!(on.work > 160 * 128, "{on:?}");
+        assert!(off.asked.calls >= 200 && on.asked.calls < 20, "{on:?}");
+    });
+    // Too many codes to test each, and few pass; one film in twenty is of the
+    // years. Their set spares the tests of the codes of all others.
+    let q = "SELECT * WHERE { ?f :code ?c . ?f :year ?y FILTER(?c IN (7, 77, 777) && ?y > 1994) }";
+    compare(&data, q, |off, on| {
+        assert!(off.checks > FILMS as u64 / 2, "{off:?}");
+        assert_eq!(on.value_sets, 1, "{on:?}");
+        assert!(on.checks < off.checks / 10, "{on:?}");
+    });
+}
+
+/// How many rows an equality keeps is not known where its variable has too many
+/// values to test them: a set of a later variable is made whether it keeps one
+/// film in a hundred or half of them, and the plan starts from its few rows.
+#[test]
+fn an_equality_that_was_not_tested_promises_nothing() {
+    let data = Data::new((0..3000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let year = if f % 2 == 0 { 1900 } else { 1901 + f / 2 % 99 };
+        [
+            (film.clone(), "year", int(year)),
+            (film, "rating", int(f % 97)),
+        ]
+    }));
+    for year in [1900, 1950] {
+        let q = format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :rating ?r FILTER(?y = {year} && ?r > 95) }}"
+        );
+        compare(&data, &q, |off, on| {
+            assert_eq!(on.value_sets, 1, "{on:?}");
+            assert!(on.scanned * 10 < off.scanned, "{on:?} {off:?}");
+        });
+    }
+}
+
+/// What the values of a later variable cost does not count against the sets of
+/// the first scan's own: one that leaves it few rows is used, though those of the
+/// other were tested in vain.
+#[test]
+fn a_later_variable_leaves_the_first_scan_its_budget() {
+    let data = Data::new((0..12_000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        // (One film in twenty has the mark 7.)
+        let mark = if f % 20 == 3 { 7 } else { 8 + f % 149 };
+        [
+            (film.clone(), "mark", int(mark)),
+            (film, "votes", int(f % 187)),
+        ]
+    }));
+    let q = "SELECT * WHERE { ?f :mark ?m . ?f :votes ?v FILTER(?m < 8 && ?v != 3 && ?v != 5) }";
+    compare(&data, q, |off, on| {
+        assert!(on.work > (150 + 187) * 128, "both were tested: {on:?}");
+        assert_eq!(on.value_sets, 1, "{on:?}");
+        assert!(on.scanned * 5 < off.scanned, "{on:?} {off:?}");
+    });
+}
+
+/// A list that has more than constants is walked for each value. A long one is
+/// not worth that for all values where the reader may stop before most of them
+/// come, or where few rows ask for a variable bound later. A reader of all rows
+/// has it walked for each value of the first scan in any case.
+#[test]
+fn values_are_priced_with_the_list_they_are_compared_with() {
+    const FILMS: usize = 24_000;
+    let data = Data::new((0..FILMS).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        [
+            (film.clone(), "year", int(1900 + f % 100)),
+            (film.clone(), "votes", int(f % 199)),
+            (film, "flag", int(f % 2)),
+        ]
+    }));
+    // (There are 29 such votes: some members are walked in vain.)
+    let list = |n: usize| {
+        let list: Vec<String> = (0..n).map(|i| (i * 7).to_string()).collect();
+        format!("?v IN ({}, 1/0)", list.join(", "))
+    };
+    let all = |n: usize| format!("SELECT * WHERE {{ ?f :votes ?v FILTER({}) }}", list(n));
+    let auto = |q: &str, streaming| go(&data, q, ValueSets::Auto, streaming, Like::Plain);
+    for n in [2, 60, 400] {
+        // (The streaming executor is told of a limit, however high.)
+        let on = auto(&all(n), false);
+        assert!(on.work >= 199 * 128, "every value is tested: {on:?}");
+        assert_eq!(
+            on.rows,
+            go(&data, &all(n), ValueSets::Off, false, Like::Plain).rows
+        );
+    }
+    for (n, tested) in [(2, true), (60, false)] {
+        let on = auto(&format!("{} LIMIT 3", all(n)), true);
+        assert_eq!(on.rows.len(), 3);
+        assert_eq!(on.work >= 199 * 128, tested, "{n}: {on:?}");
+    }
+    let late = |n: usize| {
+        format!(
+            "SELECT * WHERE {{ ?f :flag ?g . ?f :votes ?v FILTER(?g > 0 && {}) }}",
+            list(n)
+        )
+    };
+    for (n, tested) in [(2, true), (400, false)] {
+        compare(&data, &late(n), |_, on| {
+            assert_eq!(on.work >= 199 * 128, tested, "{n}: {on:?}");
+        });
+    }
+    // `IN` behind a `!` is `NOT IN`, and has a compiled form if its list is one of
+    // constants.
+    let q = |test: &str| format!("SELECT * WHERE {{ ?f :votes ?v FILTER({test}) }}");
+    let constants: Vec<String> = (0..60).map(|i| (i * 7).to_string()).collect();
+    let constants = constants.join(", ");
+    let not_in = auto(&q(&format!("?v NOT IN ({constants})")), true);
+    compare(&data, &q(&format!("!(?v IN ({constants}))")), |_, on| {
+        assert_eq!(on.rows, not_in.rows);
+        assert_eq!((on.work, on.checks), (not_in.work, not_in.checks));
+        assert!(on.checks >= 199, "{on:?}");
+    });
 }

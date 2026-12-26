@@ -458,14 +458,15 @@ fn a_list_of_constants_is_a_look_up() {
     }
 }
 
-/// A long list is sorted for a look-up only once as many values were compared
-/// with it as pay for that: a pattern may be matched many times, each time with
-/// a few of them (once for each named graph).
+/// A long list is sorted for a look-up only where there are as many values to
+/// compare with it as pay for that: a pattern may be matched many times, each
+/// time with a few of them (once for each named graph). They are at hand here,
+/// so the first is looked up already.
 #[test]
 fn a_long_list_is_not_sorted_for_few_values() {
     let mut dict = Dictionary::new();
     let mut triples = Vec::new();
-    for (p, n) in [("few", 60), ("many", 2000)] {
+    for (p, n) in [("few", 30), ("some", 60), ("many", 2000)] {
         let p = dict.intern_predicate(&Term::iri(format!("http://ex/{p}")).dict_key());
         for i in 0..n {
             let s = dict.intern_term(&Term::iri(format!("http://ex/s{i}")));
@@ -477,12 +478,14 @@ fn a_long_list_is_not_sorted_for_few_values() {
     store.bulk_load(triples);
     let list = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     for (p, listed, checks) in [
-        ("few", 3, 52..=52),
-        ("few", 64, 28..=28),
-        ("few", 1000, 0..=0),
-        ("many", 1000, 1800..=1900),
+        ("few", 3, 30),
+        ("few", 64, 0),
+        ("few", 1000, 0),
+        ("some", 64, 60),
+        ("some", 1000, 60),
+        ("many", 1000, 2000),
     ] {
-        for (not, rows) in [("", listed.min(60)), ("NOT ", 60 - listed.min(60))] {
+        for (not, rows) in [("", listed.min(30)), ("NOT ", 30 - listed.min(30))] {
             let list = list(listed);
             let q =
                 format!("{PREFIXES}SELECT * WHERE {{ ?s :{p} ?o FILTER(?o {not}IN ({list})) }}");
@@ -491,7 +494,7 @@ fn a_long_list_is_not_sorted_for_few_values() {
                 panic!("a SELECT");
             };
             let checked = ev.stats().term_checks;
-            assert!(checks.contains(&checked), "{p}, {listed}: {checked}");
+            assert_eq!(checked, checks, "{p}, {listed}");
             if p == "few" {
                 assert_eq!(got.rows.len(), rows, "{p}, {not}{listed}");
             }

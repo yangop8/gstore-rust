@@ -68,7 +68,7 @@ use std::ops::Range;
 
 use super::key_bound::{Bound, StepBound};
 use super::topk::{BgpPlan, Flow, Sink};
-use super::value_sets::{constants, Starts, DECODE, LEAST_START, PASSED, ROW, VISIT};
+use super::value_sets::{constants, Of, Starts, DECODE, LEAST_START, PASSED, ROW, VISIT};
 use super::*;
 use crate::query::value::{datetime_instant, order_key_tuple, OrdF64, OrderKey};
 use crate::store::read_scope::{note_read_error, ReadScope};
@@ -514,7 +514,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// candidates looked up in ascending order, whichever is less. (A look-up of
     /// an attempt costs several times that of the next subject: these lie apart.)
     fn least_cost(&self, plan: &BgpPlan) -> u64 {
-        let scan = Starts::of(&plan.plans, &plan.exec, self.store).cost(ROW, &plan.cands);
+        let scan = Starts::of(&plan.plans, &plan.exec, self.store).cost(Of::Start, &plan.cands);
         let first = plan.exec.order.first().map(|&i| &plan.plans[i]);
         let Some(&PatPlan {
             s: Slot::Var(s),

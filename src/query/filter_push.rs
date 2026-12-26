@@ -569,15 +569,23 @@ impl IdSet {
 /// After how many evaluations a pushed conjunct is compiled: a schedule that
 /// sees a few solutions only (a BGP run once per solution of an `EXISTS`)
 /// must not pay for it — [`Check::Is`] looks its constants up in the
-/// dictionary. (And see [`terms_after`].)
+/// dictionary. (And see [`compile_after`] and [`READ_WHOLE`].)
 const COMPILE_AFTER: u32 = 8;
 
-/// After how many evaluations [`Check::Terms`] of `conjunct` pays: more than
-/// [`COMPILE_AFTER`] for a long `IN` list, which is read and sorted for it. An
-/// evaluation compares with a constant in a tenth of the time that takes, and
-/// `n` values found in the list are at `n` different places of it, `n / 2`
-/// from its start on average.
-fn terms_after(conjunct: &Expr) -> u32 {
+/// After how many evaluations that compared with every constant of a conjunct it
+/// is compiled, however long it is. An evaluation compares with a constant in a
+/// tenth of the time it takes to look that up or to sort it in, so a conjunct
+/// that is evaluated no more often than this costs a third more for it at most.
+/// (The solutions may be those of one small named graph out of many.)
+const READ_WHOLE: u32 = 32;
+
+/// After how many evaluations the compiled form of `conjunct` pays: more than
+/// [`COMPILE_AFTER`] for a long `IN` list, each constant of which is looked up
+/// or sorted for it. An evaluation compares with a constant in a tenth of the
+/// time that takes, and `n` values found in the list are at `n` different places
+/// of it, `n / 2` from its start on average. (Values that are not in it:
+/// [`READ_WHOLE`].)
+fn compile_after(conjunct: &Expr) -> u32 {
     fn listed(e: &Expr) -> usize {
         match e {
             Expr::In { list, .. } => list.len(),
@@ -588,12 +596,41 @@ fn terms_after(conjunct: &Expr) -> u32 {
     COMPILE_AFTER.max(4 * listed(conjunct).isqrt() as u32)
 }
 
-/// The [`Check`] of a pushed conjunct, made at its [`COMPILE_AFTER`]th
-/// evaluation or [later](terms_after).
+/// For more values than this, known to come, `conjunct` is compiled before it is
+/// evaluated on the first: whether they are in its lists is not known.
+fn compile_for(conjunct: &Expr) -> usize {
+    compile_after(conjunct).min(READ_WHOLE) as usize
+}
+
+/// The [`Check`] of a pushed conjunct, made once it was evaluated so often that
+/// it pays ([`compile_after`], [`READ_WHOLE`]).
 #[derive(Default)]
 struct LazyCheck {
     evaluated: Cell<u32>,
+    /// The evaluations that compared with every constant.
+    read_whole: Cell<u32>,
     check: OnceCell<Check>,
+}
+
+impl LazyCheck {
+    /// Whether the check of `conjunct` is to be made now.
+    fn is_due(&self, conjunct: &Expr) -> bool {
+        self.evaluated.get() >= COMPILE_AFTER
+            && (self.read_whole.get() >= READ_WHOLE
+                || self.evaluated.get() >= compile_after(conjunct))
+    }
+
+    /// `conjunct` was evaluated, and `holds` or not.
+    fn note(&self, conjunct: &Expr, holds: bool) {
+        self.evaluated.set(self.evaluated.get() + 1);
+        // (`IN` ends at the constant it finds.)
+        let found = match conjunct {
+            Expr::In { negated, .. } => holds != *negated,
+            _ => holds,
+        };
+        self.read_whole
+            .set(self.read_whole.get() + u32::from(!found));
+    }
 }
 
 /// How many new rows of a left-deep step the materializing pipeline
@@ -823,15 +860,43 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn check_holds(&self, sched: &Schedule<'_>, c: usize, b: &Binding) -> bool {
         let conjunct = sched.filter.pushed[c].0;
         let lazy = &sched.checks[c];
-        if lazy.check.get().is_none() {
-            let evaluated = lazy.evaluated.get();
-            lazy.evaluated.set(evaluated + 1);
-            if let Some(check) = self.compile_check(conjunct, evaluated, sched.layout) {
-                let _ = lazy.check.set(check);
-            }
+        if lazy.check.get().is_none() && lazy.is_due(conjunct) {
+            let _ = lazy.check.set(self.compile_check(conjunct, sched.layout));
         }
-        let check = lazy.check.get().unwrap_or(&Check::General);
-        self.holds_by(check, conjunct, b, sched.layout)
+        if let Some(check) = lazy.check.get() {
+            return self.holds_by(check, conjunct, b, sched.layout);
+        }
+        let holds = self.holds_by(&Check::General, conjunct, b, sched.layout);
+        lazy.note(conjunct, holds);
+        holds
+    }
+
+    /// Compile the first conjunct of `which` before it is evaluated on any of
+    /// `rows`, if they have so many values that it would be after some of them.
+    /// (The others see only the rows that pass it.)
+    fn compile_first(&self, rows: &[Binding], sched: &Schedule<'_>, which: &[usize]) {
+        let Some(&c) = which.first() else {
+            return;
+        };
+        let (lazy, conjunct) = (&sched.checks[c], sched.filter.pushed[c].0);
+        let enough = compile_for(conjunct);
+        if lazy.evaluated.get() > 0 || rows.len() <= enough || lazy.check.get().is_some() {
+            return;
+        }
+        let Verdicts::By(v, _) = sched.verdicts.borrow()[c] else {
+            return;
+        };
+        let mut values: HashSet<u32, FxBuildHasher> = HashSet::default();
+        // (Many rows of few values: not counted to the end.)
+        let sampled = rows.iter().take(8 * enough).filter_map(|b| b[v]);
+        if sampled
+            .map(|id| values.insert(id))
+            .filter(|&new| new)
+            .nth(enough)
+            .is_some()
+        {
+            let _ = lazy.check.set(self.compile_check(conjunct, sched.layout));
+        }
     }
 
     /// Whether `conjunct` holds on `b`, by its `check`.
@@ -853,9 +918,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &'t VarLayout,
     ) -> impl Fn(&Binding) -> bool + 't {
         let compiled = |&c: &&'t Expr| {
-            let is = (n > COMPILE_AFTER as usize).then(|| self.is_check(c, layout));
-            let check = is.flatten().or_else(|| {
-                let tests = (n > terms_after(c) as usize).then(|| self.term_tests(c, layout));
+            let pays = n > compile_for(c);
+            let is = pays.then(|| self.is_check(c, layout)).flatten();
+            let check = is.or_else(|| {
+                let tests = pays.then(|| self.term_tests(c, layout));
                 tests.flatten().map(Check::Terms)
             });
             (c, check.unwrap_or(Check::General))
@@ -867,22 +933,16 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
     }
 
-    /// The compiled form of a pushed conjunct over solutions of `layout` once it
-    /// was evaluated on `evaluated` of them; `None` where that does not pay yet.
-    fn compile_check(&self, conjunct: &Expr, evaluated: u32, layout: &VarLayout) -> Option<Check> {
-        if evaluated == COMPILE_AFTER {
-            if let Some(check) = self.is_check(conjunct, layout) {
-                return Some(check);
-            }
-        }
-        if evaluated < terms_after(conjunct) {
-            return None;
+    /// The compiled form of a pushed conjunct over solutions of `layout`.
+    fn compile_check(&self, conjunct: &Expr, layout: &VarLayout) -> Check {
+        if let Some(check) = self.is_check(conjunct, layout) {
+            return check;
         }
         // (The query keeps the values it reads of an out-of-core dictionary for
         // the next time they are compared.)
         let kept = |tests: &TermTests| self.dict.is_disk_backed() && tests.few_numbers();
         let tests = self.term_tests(conjunct, layout).filter(|t| !kept(t));
-        Some(tests.map_or(Check::General, Check::Terms))
+        tests.map_or(Check::General, Check::Terms)
     }
 
     /// [`Check::Is`] of a pushed conjunct over solutions of `layout`, if it is
@@ -967,6 +1027,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if which.is_empty() {
             return;
         }
+        self.compile_first(&rows[from..], sched, which);
         let mut seen = 0usize;
         let mut stopped = false;
         retain_tail(rows, from, |b| {
@@ -1459,5 +1520,115 @@ fn note_estimate(c: &Expr, layout: &VarLayout, est: &mut FilterEstimates) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict::Dictionary;
+    use crate::parser::sparql::ast::Query;
+    use crate::parser::sparql::parse;
+    use crate::store::TripleStore;
+
+    /// After how many of `values`, one to a solution, the FILTER `filter` of a
+    /// variable `?v` is compiled (`None`: it is not), for solutions that come
+    /// one by one and for all of them at once; each verdict is that of the
+    /// expression.
+    fn compiled_after(filter: &str, values: &[&str]) -> [Option<usize>; 2] {
+        let mut dict = Dictionary::new();
+        let ids: Vec<u32> = (values.iter())
+            .map(|v| dict.intern_term(&Term::plain_literal(*v)))
+            .collect();
+        let store = TripleStore::new();
+        let ev = Evaluator::new(&dict, &store);
+        let query = format!("SELECT * {{ ?s <p> ?v FILTER({filter}) }}");
+        let Query::Select(query) = parse(&query).unwrap() else {
+            panic!("a SELECT");
+        };
+        let GraphPattern::Filter(filters, _) = &query.pattern else {
+            panic!("a FILTER: {:?}", query.pattern);
+        };
+        let [filter] = &filters[..] else {
+            panic!("one conjunct: {filters:?}");
+        };
+        let layout = VarLayout::from_vars(vec!["v".into()], vec![false]);
+        let bf = BgpFilter {
+            pushed: vec![(filter, vec![0])],
+            rest: Rest::Groups(Vec::new()),
+            estimates: FilterEstimates::default(),
+        };
+        let order = vec![0];
+        let exec = ExecPlan { order, tree: None };
+        let plans = [PatPlan {
+            s: Slot::Const(0),
+            p: Slot::Const(0),
+            o: Slot::Var(0),
+        }];
+        let row = |&id: &u32| {
+            let mut row = Binding::unbound(1);
+            row[0] = Some(id);
+            row
+        };
+        let rows: Vec<Binding> = ids.iter().map(row).collect();
+        let holds = |b: &Binding| ev.eval_ebv(filter, b, &layout) == Some(true);
+        [false, true].map(|at_once| {
+            let sched = bf.schedule(&plans, &exec, &Vec::new(), &layout);
+            let mut passed = rows.clone();
+            if at_once {
+                ev.retain_pushed(&mut passed, 0, &sched, &[0]);
+            } else {
+                passed.retain(|b| ev.pushed_holds(&sched, 0, b));
+            }
+            let passing: Vec<Binding> = rows.iter().filter(|b| holds(b)).cloned().collect();
+            assert_eq!(passed, passing);
+            let lazy = &sched.checks[0];
+            (lazy.check.get()).map(|_| lazy.evaluated.get() as usize)
+        })
+    }
+
+    /// The constants of a long `IN` list are looked up (or sorted) once the
+    /// solutions tested have cost as much: a small step — that of one small
+    /// named graph out of many — evaluates the list, and where the values are
+    /// found soon it does so for more of them. Not one is evaluated where the
+    /// solutions at hand have more values than that.
+    #[test]
+    fn a_long_list_is_compiled_when_its_evaluations_cost_as_much() {
+        let names: Vec<String> = (0..2000).map(|i| format!("n{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let list = |n: usize| {
+            let quoted: Vec<String> = names[..n].iter().map(|v| format!("\"{v}\"")).collect();
+            quoted.join(", ")
+        };
+        let (short, long) = (list(4), list(900));
+        for (filter, others, listed) in [
+            // One constant, and a short list: as early as any conjunct.
+            ("?v = \"n1\"".to_owned(), Some(8), Some(8)),
+            (format!("?v IN ({short})"), Some(8), Some(8)),
+            (format!("?v NOT IN ({short})"), Some(8), Some(8)),
+            // Values that are not in it are compared with all 900 constants.
+            (format!("?v IN ({long})"), Some(32), Some(120)),
+            (format!("?v NOT IN ({long})"), Some(32), Some(120)),
+        ] {
+            let what = &filter[..filter.len().min(30)];
+            let at_once = Some(0);
+            assert_eq!(
+                compiled_after(&filter, &names[1000..]),
+                [others, at_once],
+                "{what}"
+            );
+            assert_eq!(
+                compiled_after(&filter, &names[..900]),
+                [listed, at_once],
+                "{what}"
+            );
+            // Few solutions, or many of few values, are no reason to compile it
+            // early. (Whether the values are in the list is not known then.)
+            let few = &names[1000..1000 + others.unwrap_or(0)];
+            let [one_by_one, at_once] = compiled_after(&filter, few);
+            assert_eq!(one_by_one, at_once, "{what}");
+            let same = few[..5].repeat(200);
+            assert_eq!(compiled_after(&filter, &same), [None, None], "{what}");
+        }
     }
 }

@@ -1235,6 +1235,14 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         self.base.scan_per_lookup()
     }
 
+    fn lookup_cost(&self) -> u64 {
+        self.base.lookup_cost()
+    }
+
+    fn exists_cost(&self) -> Option<u64> {
+        self.base.exists_cost()
+    }
+
     /// The base's list with the changes merged in. A removed triple can take
     /// its object off the list: whether a triple with that object is left is
     /// a count of the base that stops after as many as were removed. All of
