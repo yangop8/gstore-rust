@@ -1562,23 +1562,22 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
 
     /// The cost of each of up to `n` neighbours that a set of `lists` members
     /// has in pattern `at`: read, and sorted when they come from more than one
-    /// list — both once more by the scan, if the plan starts with that pattern
-    /// and they are too many to be kept for it ([`KnownPairs`]). Those that are
-    /// kept take the place of rows of the scan, so what reading one costs in
-    /// this store counts ([`TripleSource::scan_per_lookup`]).
+    /// list — both once more by the scan, if the plan starts with that pattern.
+    ///
+    /// Those that are few enough to be kept for the plan ([`KnownPairs`]) take
+    /// the place of rows of the scan, so they cost what reading one takes in this
+    /// store ([`TripleSource::scan_per_lookup`]), and are read once; but no more
+    /// than if they were not kept, or a set would be missing that pays for itself.
     fn per_neighbour(&self, lists: usize, n: u64, at: usize) -> u64 {
-        let kept = n <= self.pairs.room(at) as u64;
-        let sorted = match kept {
-            _ if lists <= 1 => 0,
-            true => SORTED,
-            false => u64::from(n.max(1).ilog2()) / 2,
-        };
-        if kept {
-            let rows = self.ev.store.scan_per_lookup().max(1) as u64;
-            return NEIGHBOUR * (LOOKUP_COST / rows).max(1) + sorted;
-        }
+        let several = lists > 1;
+        let sorted = |cost: u64| if several { cost } else { 0 };
         let times = 1 + u64::from(self.starts_at(at));
-        times * (NEIGHBOUR + sorted)
+        let each = times * (NEIGHBOUR + sorted(u64::from(n.max(1).ilog2()) / 2));
+        if n > self.pairs.room(at) as u64 {
+            return each;
+        }
+        let rows = self.ev.store.scan_per_lookup().max(1) as u64;
+        each.min(NEIGHBOUR * (LOOKUP_COST / rows).max(1) + sorted(SORTED))
     }
 
     /// Whether the plan starts with a scan of pattern `at`.

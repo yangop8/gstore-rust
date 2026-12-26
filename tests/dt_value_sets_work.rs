@@ -559,6 +559,39 @@ fn triples_are_read_in_place_of_look_ups_out_of_core() {
     }
 }
 
+/// Where a look-up is worth few triples of a scan, the set of a second value is
+/// still made if it pays for itself: without it that value is looked up for every
+/// candidate of the first.
+#[test]
+fn a_set_that_pays_is_made_where_a_look_up_is_worth_few_triples() {
+    // A tenth of the films has a mark, by which the plan starts, and another tenth
+    // is of a year that passes.
+    let data = Data::new((0..20_000).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        let mark = (f % 5 != 0).then(|| (film.clone(), "mark", int(f % 10)));
+        [
+            (film.clone(), "year", int(1000 + f / 10 % 40)),
+            (film, "title", lit(&format!("T{f}"))),
+        ]
+        .into_iter()
+        .chain(mark)
+    }));
+    let q = "SELECT * WHERE { ?f :mark ?m . ?f :year ?y . ?f :title ?t \
+             FILTER(?m > 8 && ?y < 1004) }";
+    for streaming in [false, true] {
+        let plain = go(&data, q, ValueSets::Auto, streaming, Like::Plain);
+        assert_eq!(plain.rows.len(), 200, "{plain:?}");
+        for per_lookup in [4, 16, 32, 64] {
+            let like = Like::OutOfCore(per_lookup);
+            let out = go(&data, q, ValueSets::Auto, streaming, like);
+            assert_eq!(out.rows, plain.rows, "{per_lookup}");
+            let of = |pred| out.looked_up(&data, pred);
+            let looked_up = [of("mark"), of("year"), of("title")];
+            assert_eq!(looked_up, [0, 0, 200], "{per_lookup}: {out:?}");
+        }
+    }
+}
+
 /// Where a good share of the values passes, reading and sorting their subjects
 /// costs more than the rows it spares: they are counted, up to that share, and
 /// the plan is left as it is.
