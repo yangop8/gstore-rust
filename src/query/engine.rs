@@ -2154,25 +2154,38 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         is_pred: &[bool],
         out: &mut Vec<Vec<Option<String>>>,
     ) {
+        let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        // The ids, each with the number of its cell.
         let (mut ids, mut pids) = (Vec::new(), Vec::new());
-        for r in rows {
+        for (k, r) in rows.iter().enumerate() {
             for (i, id) in r.iter().enumerate() {
                 match *id {
                     Some(id) if !is_synth(id) => {
+                        let cell = (id, (k * width + i) as u32);
                         if is_pred.get(i).copied().unwrap_or(false) {
-                            pids.push(id);
+                            pids.push(cell);
                         } else {
-                            ids.push(id);
+                            ids.push(cell);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        for v in [&mut ids, &mut pids] {
-            v.sort_unstable();
-            v.dedup();
-        }
+        // Per cell, which of the distinct ids of its space it has.
+        let mut places = vec![0u32; rows.len() * width];
+        let mut distinct = |mut cells: Vec<(u32, u32)>| {
+            candidates::sort_by_subject(&mut cells);
+            let mut ids: Vec<u32> = Vec::new();
+            for (id, cell) in cells {
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
+                places[cell as usize] = ids.len() as u32 - 1;
+            }
+            ids
+        };
+        let (ids, pids) = (distinct(ids), distinct(pids));
         let resolve = |space: Space, ids: &[u32]| match self.dict.resolve_sorted(space, ids) {
             Ok(v) => v,
             Err(e) => {
@@ -2185,23 +2198,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut terms = resolve(Space::Entity, &ids[..split]);
         terms.extend(resolve(Space::Literal, &ids[split..]));
         let preds = resolve(Space::Predicate, &pids);
-        let find = |list: &[u32], found: &[Option<TermStr<'_>>], id: u32| {
-            list.binary_search(&id)
-                .ok()
-                .and_then(|i| found[i].as_deref().map(str::to_owned))
-        };
-        out.extend(rows.iter().map(|r| {
+        out.extend(rows.iter().enumerate().map(|(k, r)| {
             r.iter()
                 .enumerate()
                 .map(|(i, &id)| {
                     let id = id?;
                     if is_synth(id) {
-                        self.resolve_string(Some(id), false)
-                    } else if is_pred.get(i).copied().unwrap_or(false) {
-                        find(&pids, &preds, id)
-                    } else {
-                        find(&ids, &terms, id)
+                        return self.resolve_string(Some(id), false);
                     }
+                    let found = match is_pred.get(i) {
+                        Some(true) => &preds,
+                        _ => &terms,
+                    };
+                    let place = places[k * width + i] as usize;
+                    found[place].as_deref().map(str::to_owned)
                 })
                 .collect::<Vec<_>>()
         }));

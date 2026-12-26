@@ -352,6 +352,48 @@ pub(super) fn sorted_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+/// Sort `pairs` by their first ids; those with the same one keep their order. A
+/// radix sort: most often two or three passes, each a few machine instructions a
+/// pair, where a comparison sort takes one for each bit of the length.
+pub(super) fn sort_by_subject(pairs: &mut Vec<(u32, u32)>) {
+    /// The most bits sorted by in one pass: the ends of so many buckets are in
+    /// the CPU's nearest cache.
+    const DIGIT: u32 = 11;
+    /// Fewer are sorted by comparison: the buckets take longer to clear.
+    const FEW: usize = 256;
+    if pairs.len() < FEW {
+        return pairs.sort_by_key(|&(s, _)| s);
+    }
+    let (least, most) = pairs.iter().fold((u32::MAX, 0), |(least, most), &(s, _)| {
+        (least.min(s), most.max(s))
+    });
+    let bits = u32::BITS - most.saturating_sub(least).leading_zeros();
+    if bits == 0 {
+        return;
+    }
+    let passes = bits.div_ceil(DIGIT);
+    let each = bits.div_ceil(passes);
+    let mut sorted = vec![(0, 0); pairs.len()];
+    let mut starts = vec![0; 1 << each];
+    for pass in 0..passes {
+        let digit = |s: u32| ((s - least) >> (pass * each)) as usize & ((1 << each) - 1);
+        starts.fill(0);
+        for &(s, _) in pairs.iter() {
+            starts[digit(s)] += 1;
+        }
+        let mut start = 0;
+        for bucket in &mut starts {
+            start += std::mem::replace(bucket, start);
+        }
+        for &pair in pairs.iter() {
+            let at = &mut starts[digit(pair.0)];
+            sorted[*at] = pair;
+            *at += 1;
+        }
+        std::mem::swap(pairs, &mut sorted);
+    }
+}
+
 /// The first position from `at` on where `before` does not hold (it holds up
 /// to some position and nowhere after it): steps that double, then a binary
 /// search, so a near position is found at once and a far one in logarithmic
@@ -632,6 +674,35 @@ mod tests {
         assert_eq!(sorted_intersect(&small, &a), vec![0, 15, 990, 999]);
         assert_eq!(sorted_intersect(&a, &small), vec![0, 15, 990, 999]);
         assert!(sorted_intersect(&[], &a).is_empty());
+    }
+
+    #[test]
+    fn pairs_are_sorted_by_subject_and_keep_their_order() {
+        let mut x = 7u64;
+        let mut random = move |n: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((x >> 33) % n) as u32
+        };
+        for (from, range) in [
+            (0, 1),
+            (5, 300),
+            (1 << 31, 1 << 11),
+            (9, 1 << 17),
+            (0, 1 << 32),
+        ] {
+            for n in [0, 1, 2, 255, 256, 257, 5_000] {
+                let mut pairs: Vec<(u32, u32)> = (0..n)
+                    .map(|i| ((from + u64::from(random(range))) as u32, i))
+                    .collect();
+                if n > 256 && range == 1 << 32 {
+                    (pairs[3].0, pairs[9].0) = (u32::MAX, 0);
+                }
+                let mut want = pairs.clone();
+                want.sort_unstable();
+                sort_by_subject(&mut pairs);
+                assert!(pairs == want, "{n} from {from} on, below {range} more");
+            }
+        }
     }
 
     #[test]
