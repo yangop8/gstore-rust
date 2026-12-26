@@ -1247,9 +1247,9 @@ but for the cases listed in the [`CHANGELOG`](../CHANGELOG.md) under
   `read_ahead_kb` of the block device says. With a cold page cache this makes
   the first queries after a start much faster. On a store thirty times the
   block cache, look-ups scattered over it were as fast as with the advice or
-  faster, but where the page cache had room for a part of the store only they
-  read 1.7 times the bytes from the device. If a server on a slow device
-  reads far more than its queries need, lower `read_ahead_kb`.
+  faster, but where the page cache had room for a fraction of the blocks in
+  use only, they read 1.7 times the bytes from the device. If a server on a
+  slow device reads far more than its queries need, lower `read_ahead_kb`.
 
 ### Latency after very large queries (glibc malloc)
 
