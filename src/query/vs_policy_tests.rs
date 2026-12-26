@@ -465,7 +465,65 @@ fn retain_sorted_equals_a_binary_search_filter() {
     }
 }
 
-/// Check [`Evaluator::bit_class_members`] (each of the store's sorted lists
+/// The bits of a long list tell its members as a search does: close together
+/// and far apart, in clusters, up to the last id, and for lists that begin or
+/// end elsewhere.
+#[test]
+fn long_lists_are_intersected_by_their_bits() {
+    let mut rng = Rng(77);
+    let mut by_bits = [0, 0];
+    for round in 0..240 {
+        // (The ids lie so far apart at most, in runs of so many.)
+        let (gap, run) = [(1, 1), (3, 1), (40, 1), (400, 1), (200, 60)][round % 5];
+        let mut list = |most: usize| -> Vec<u32> {
+            let len = rng.below(most);
+            let first = [0, 5000, u32::MAX - 100_000][round % 3] + rng.below(3000) as u32;
+            let mut ids: Vec<u32> = Vec::new();
+            let mut at = first;
+            while ids.len() < len {
+                ids.push(at);
+                let far = rng.below(run) == 0;
+                let step = 1 + if far { rng.below(gap) as u32 } else { 0 };
+                match at.checked_add(step) {
+                    Some(next) => at = next,
+                    None => break,
+                }
+            }
+            ids
+        };
+        let (set, members) = (list(6000), list([6000, 300][round / 3 % 2]));
+        let want: Vec<u32> = set
+            .iter()
+            .copied()
+            .filter(|x| members.binary_search(x).is_ok())
+            .collect();
+        assert_eq!(in_both(&set, &members), want, "round {round}");
+        assert_eq!(in_both(&members, &set), want, "round {round}");
+        let bits = IdBits::of(&members, &set);
+        by_bits[usize::from(bits.is_some())] += 1;
+        if let Some(bits) = bits {
+            assert!(set
+                .iter()
+                .all(|&x| bits.holds(x) == members.binary_search(&x).is_ok()));
+            assert!(bits.words.len() <= (set.len() + members.len()) / 2);
+        }
+        let mut kept = set;
+        retain_sorted(&mut kept, &members);
+        assert_eq!(kept, want, "round {round}");
+    }
+    assert!(by_bits.iter().all(|&n| n > 40), "{by_bits:?}");
+    assert_eq!(in_both(&[], &[1]), vec![]);
+}
+
+/// What [`Evaluator::with_class_members`] lends for `class`.
+fn class_members<S: TripleSource>(ev: &Evaluator<'_, S>, class: &BitClass) -> Vec<u32> {
+    let mut lent = Vec::new();
+    ev.with_class_members(class, &mut |members| lent.push(members.to_vec()));
+    assert_eq!(lent.len(), 1, "lent once");
+    lent.remove(0)
+}
+
+/// Check [`Evaluator::with_class_members`] (each of the store's sorted lists
 /// cut at its first literal id) against a filter of every id of the lists,
 /// then a sort. Returns whether the filter dropped an id and whether the
 /// class has several predicates.
@@ -486,7 +544,7 @@ fn check_class_members<S: TripleSource>(
     want.sort_unstable();
     want.dedup();
     let what = format!("{what} {:?} {:?}", class.dir, class.preds);
-    assert_eq!(ev.bit_class_members(class), want, "{what}");
+    assert_eq!(class_members(ev, class), want, "{what}");
     (want.len() < listed.len(), class.preds.len() > 1)
 }
 
@@ -642,8 +700,8 @@ fn bit_class_members_cut_at_the_first_literal_id() {
             card: 0,
         };
         let what = format!("{dir:?} {preds:?}");
-        assert_eq!(one.bit_class_members(&class), want, "{what}");
-        assert_eq!(shards.bit_class_members(&class), want, "{what}");
+        assert_eq!(class_members(&one, &class), want, "{what}");
+        assert_eq!(class_members(&shards, &class), want, "{what}");
         check_class_members(&one, &class, &what);
     }
 }

@@ -209,7 +209,10 @@ use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::{self, note_read_error};
-use crate::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
+use crate::store::{
+    EarlyReader, GroupSide, IdListVisitor, IdVisitor, PairVisitor, TripleSource, TripleStore,
+    TripleVisitor,
+};
 
 use super::candidates::{self, Candidates, MergeCursor, SubstringConstraints};
 use super::count_memo::CountMemo;
@@ -445,7 +448,8 @@ impl SeedOccurrences {
 
 /// Keep the members of `set` that `members` holds (both sorted, distinct):
 /// a binary search per member of the one that is much smaller than the other,
-/// else one merge pass over both.
+/// else one pass over both, by the bits of `members` where they lie close
+/// together.
 fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     let (n, m) = (set.len(), members.len());
     let searches = |of: usize, among: usize| {
@@ -469,6 +473,16 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
         set.truncate(kept);
         return;
     }
+    if let Some(bits) = IdBits::of(members, set) {
+        let mut kept = 0;
+        for i in 0..n {
+            let x = set[i];
+            set[kept] = x;
+            kept += usize::from(bits.holds(x));
+        }
+        set.truncate(kept);
+        return;
+    }
     let mut j = 0;
     set.retain(|&x| {
         while j < m && members[j] < x {
@@ -478,12 +492,75 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
     });
 }
 
+/// The ids in both `a` and `b` (both sorted, distinct), as [`retain_sorted`]
+/// finds them.
+fn in_both(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let depth = (usize::BITS - many.len().leading_zeros()) as usize;
+    if few.len().saturating_mul(depth) >= few.len() + many.len() {
+        if let Some(bits) = IdBits::of(many, few) {
+            let (mut both, mut kept) = (vec![0; few.len()], 0);
+            for &x in few {
+                both[kept] = x;
+                kept += usize::from(bits.holds(x));
+            }
+            both.truncate(kept);
+            return both;
+        }
+    }
+    candidates::sorted_intersect(a, b)
+}
+
+/// The members of a set of ids within a range, a bit for each. To test every
+/// id of a list by it takes no branch that depends on the ids, which a merge of
+/// two lists does for each: where neither list foretells the other, it guesses
+/// about every other one wrong.
+struct IdBits {
+    /// The first id with a bit, a multiple of 64.
+    first: u32,
+    words: Vec<u64>,
+}
+
+impl IdBits {
+    /// The members of `set` from the first id of `ids` to the last (both sorted,
+    /// distinct); `None` for two short lists, and where the bits would take more
+    /// room than the lists.
+    fn of(set: &[u32], ids: &[u32]) -> Option<IdBits> {
+        let (&first, &last) = (ids.first()?, ids.last()?);
+        let first = first - first % 64;
+        let words = (last.checked_sub(first)? / 64) as usize + 1;
+        let listed = set.len() + ids.len();
+        if listed < 1024 || words > listed / 2 {
+            return None;
+        }
+        let mut bits = IdBits {
+            first,
+            words: vec![0; words],
+        };
+        for &x in &set[set.partition_point(|&x| x < first)..] {
+            let at = x - first;
+            match bits.words.get_mut(at as usize / 64) {
+                Some(word) => *word |= 1 << (at % 64),
+                None => break,
+            }
+        }
+        Some(bits)
+    }
+
+    /// Whether `id`, one of the range, is a member.
+    #[inline]
+    fn holds(&self, id: u32) -> bool {
+        let at = id - self.first;
+        self.words[at as usize / 64] >> (at % 64) & 1 != 0
+    }
+}
+
 /// [`retain_sorted`] for a candidate set. One the store keeps is left as it
 /// is; the variable gets the members in both as a set of its own.
 fn narrow(set: &mut Arc<Vec<u32>>, members: &[u32]) {
     match Arc::get_mut(set) {
         Some(own) => retain_sorted(own, members),
-        None => *set = Arc::new(candidates::sorted_intersect(set, members)),
+        None => *set = Arc::new(in_both(set, members)),
     }
 }
 
@@ -5322,38 +5399,38 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         bound
     }
 
-    /// The members of one bit class: the entities with an edge in the
-    /// class's direction whose predicate is one of the class's (sorted,
+    /// Hand the members of one bit class to `f`: the entities with an edge in
+    /// the class's direction whose predicate is one of the class's (sorted,
     /// distinct).
-    fn bit_class_members(&self, class: &BitClass) -> Vec<u32> {
+    fn with_class_members(&self, class: &BitClass, f: &mut IdListVisitor<'_>) {
+        let side = match class.dir {
+            EdgeDir::Out => GroupSide::Subject,
+            EdgeDir::In => GroupSide::Object,
+        };
         // The entities of one predicate's list. The list is ascending and
         // duplicate-free (TripleSource's ordering contract) and the entities
         // are exactly the ids below LITERAL_FIRST_ID, so they are a prefix:
         // cut the list there instead of testing every id (a subject list has
         // nothing to drop).
-        let entities = |p: PredId| {
-            let mut list = match class.dir {
-                EdgeDir::Out => self.store.subs_by_p(p),
-                EdgeDir::In => self.store.objs_by_p(p),
-            };
+        fn entities(list: &[u32]) -> &[u32] {
             debug_assert!(list.windows(2).all(|w| w[0] < w[1]));
-            list.truncate(list.partition_point(|&x| is_entity_id(x)));
-            list
-        };
-        match class.preds.as_slice() {
-            // The store's list itself, without a copy.
-            [p] => entities(*p),
-            // Only the entities of each list are merged and sorted.
-            preds => {
-                let mut members: Vec<u32> = Vec::new();
-                for &p in preds {
-                    members.extend(entities(p));
-                }
-                members.sort_unstable();
-                members.dedup();
-                members
-            }
+            &list[..list.partition_point(|&x| is_entity_id(x))]
         }
+        if let [p] = class.preds.as_slice() {
+            // The store's list itself, without a copy.
+            return self
+                .store
+                .with_ids_by_p(*p, side, &mut |list| f(entities(list)));
+        }
+        // Only the entities of each list are merged and sorted.
+        let mut members: Vec<u32> = Vec::new();
+        for &p in &class.preds {
+            self.store
+                .with_ids_by_p(p, side, &mut |list| members.extend(entities(list)));
+        }
+        members.sort_unstable();
+        members.dedup();
+        f(&members)
     }
 
     /// The entities whose signature, as the store's edges give it, has every
@@ -5369,9 +5446,13 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let Some((first, rest)) = classes.split_first() else {
             return Vec::new();
         };
-        let mut set = self.bit_class_members(first);
-        self.retain_with_classes(&mut set, rest);
-        set
+        let mut both = Vec::new();
+        self.with_class_members(first, &mut |members| {
+            let mut set = Cow::Borrowed(members);
+            self.retain_with_classes(&mut set, rest);
+            both = set.into_owned();
+        });
+        both
     }
 
     /// What [`entities_with_predicate_bits`](Self::entities_with_predicate_bits)
@@ -5415,7 +5496,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return;
         }
         match self.predicate_bit_classes(residual) {
-            Some(classes) => self.retain_with_classes(existing, &classes),
+            Some(classes) => {
+                let mut set = Cow::Owned(std::mem::take(existing));
+                self.retain_with_classes(&mut set, &classes);
+                *existing = set.into_owned();
+            }
             None => existing.clear(),
         }
     }
@@ -5426,7 +5511,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// counts make cheaper; both give the same set, so the choice only
     /// changes the work. The out-direction classes left for lookups are
     /// tested together, one `po_by_s` per member.
-    fn retain_with_classes(&self, set: &mut Vec<u32>, classes: &[BitClass]) {
+    fn retain_with_classes(&self, set: &mut Cow<'_, [u32]>, classes: &[BitClass]) {
         // Out-direction bits still to be tested by looking members up.
         let mut out_bits = Signature::new();
         let out_degree = self.out_degree();
@@ -5436,8 +5521,12 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
             let lookups = class_lookups(class, set.len() as u64, out_degree);
             if prefer_lists(class.card, lookups) {
-                let members = self.bit_class_members(class);
-                retain_sorted(set, &members);
+                self.with_class_members(class, &mut |members| match set {
+                    Cow::Borrowed(all) => {
+                        *set = Cow::Owned(in_both(all, members));
+                    }
+                    Cow::Owned(own) => retain_sorted(own, members),
+                });
                 continue;
             }
             match class.dir {
@@ -5446,7 +5535,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     bit.encode_query_edge(Some(class.preds[0]), None, EdgeDir::Out);
                     out_bits.union_with(&bit);
                 }
-                EdgeDir::In => set.retain(|&x| {
+                EdgeDir::In => set.to_mut().retain(|&x| {
                     class
                         .preds
                         .iter()
@@ -5455,7 +5544,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             }
         }
         if !out_bits.is_empty() && !set.is_empty() {
-            set.retain(|&x| {
+            set.to_mut().retain(|&x| {
                 let mut have = Signature::new();
                 for (p, _) in self.store.po_by_s(x) {
                     have.encode_query_edge(Some(p), None, EdgeDir::Out);

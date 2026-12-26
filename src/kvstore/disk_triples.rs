@@ -80,9 +80,9 @@ use crate::store::list_making::STEP_NANOS;
 use crate::store::read_scope::note_read_error;
 use crate::store::value_order::ValueOrders;
 use crate::store::{
-    visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
-    KeptOrder, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor,
-    PairVisitor, TripleSource, TripleVisitor,
+    visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide,
+    IdListVisitor, IdVisitor, KeptOrder, MutableStore, ObjectCounts, Overlay, OverlayChanges,
+    OverlayView, PairListVisitor, PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
@@ -1743,6 +1743,22 @@ impl TripleSource for DiskTriples {
             }
             None => f(self.listed_so_by_p(pred).as_slice()),
         }
+    }
+    /// The list `subs_by_p` or `objs_by_p` gives, lent as
+    /// [`with_so_by_p`](TripleSource::with_so_by_p) lends the pairs.
+    fn with_ids_by_p(&self, pred: PredId, side: GroupSide, f: &mut IdListVisitor<'_>) {
+        if !self.readable() {
+            return f(&[]);
+        }
+        let base = DiskSource::new(&self.store);
+        if let Some(overlay) = self.overlay_of(pred) {
+            return OverlayView::new(&base, overlay).with_ids_by_p(pred, side, f);
+        }
+        let list = match side {
+            GroupSide::Subject => self.listed(ListKey::SubsByP(pred), || base.subs_by_p(pred)),
+            GroupSide::Object => self.listed(ListKey::ObjsByP(pred), || base.objs_by_p(pred)),
+        };
+        f(list.as_slice())
     }
     /// A list that is kept, if no transaction may have changed it. Neither its
     /// price nor its place is touched by asking for one that is not there.

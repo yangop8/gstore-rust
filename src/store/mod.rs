@@ -243,9 +243,10 @@ pub enum DistinctStat {
 /// occurs in it when the store can tell without reading the list. A store
 /// that wraps another one should forward both: their defaults are correct,
 /// but copy the list and decline. The same goes for
-/// [`pair_list_cost`](Self::pair_list_cost), which says what lending the list
-/// takes — the engine asks for the list of a predicate it could also look up
-/// subject by subject only where that says it may — for
+/// [`with_ids_by_p`](Self::with_ids_by_p), which lends the subjects or the
+/// objects, for [`pair_list_cost`](Self::pair_list_cost), which says what
+/// lending the list takes — the engine asks for the list of a predicate it
+/// could also look up subject by subject only where that says it may — for
 /// [`note_lookups`](Self::note_lookups), which hears of the others, for
 /// [`with_so_by_p_for_lookups`](Self::with_so_by_p_for_lookups), which such
 /// a reader may take the list with, for
@@ -433,6 +434,15 @@ pub trait TripleSource {
     /// list pushes out others does not depend on what it is read for.)
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.with_so_by_p(pred, f)
+    }
+    /// Lend the list of [`subs_by_p`](Self::subs_by_p), or of
+    /// [`objs_by_p`](Self::objs_by_p), to `f`, which is called once: as
+    /// [`with_so_by_p`](Self::with_so_by_p) does with the pairs.
+    fn with_ids_by_p(&self, pred: PredId, side: GroupSide, f: &mut IdListVisitor<'_>) {
+        f(&match side {
+            GroupSide::Subject => self.subs_by_p(pred),
+            GroupSide::Object => self.objs_by_p(pred),
+        })
     }
     /// Lend the list of [`so_by_p`](Self::so_by_p) to `f` if the store has it
     /// at hand — whole, in memory, as of now — and say whether it did: `f` is
@@ -667,6 +677,8 @@ pub type IdVisitor<'a> = dyn FnMut(u32) -> ControlFlow<()> + 'a;
 pub type PairVisitor<'a> = dyn FnMut(u32, u32) -> ControlFlow<()> + 'a;
 /// What [`TripleSource::with_so_by_p`] lends its list of pairs to.
 pub type PairListVisitor<'a> = dyn FnMut(&[(EntityLiteralId, EntityLiteralId)]) + 'a;
+/// What [`TripleSource::with_ids_by_p`] lends its list of ids to.
+pub type IdListVisitor<'a> = dyn FnMut(&[EntityLiteralId]) + 'a;
 /// The visitor of [`TripleSource::for_each_triple`].
 pub type TripleVisitor<'a> = dyn FnMut(IdTriple) -> ControlFlow<()> + 'a;
 

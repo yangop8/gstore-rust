@@ -12,8 +12,8 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 use super::{
-    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
-    MutableStore, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdListVisitor, IdVisitor,
+    KeptOrder, MutableStore, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
     TripleStore, TripleVisitor,
 };
 
@@ -239,6 +239,9 @@ impl TripleSource for Backend {
     }
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         backend_dispatch!(self, s, TripleSource::with_so_by_p_for_lookups(s, pred, f))
+    }
+    fn with_ids_by_p(&self, pred: PredId, side: GroupSide, f: &mut IdListVisitor<'_>) {
+        backend_dispatch!(self, s, TripleSource::with_ids_by_p(s, pred, side, f))
     }
     fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
         backend_dispatch!(self, s, TripleSource::with_pairs_at_hand(s, pred, f))

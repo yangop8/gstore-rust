@@ -57,9 +57,9 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 use super::{
-    read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
-    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
-    TripleVisitor,
+    read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdListVisitor,
+    IdVisitor, KeptOrder, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
+    TripleStore, TripleVisitor,
 };
 
 /// The net changes of an [`Overlay`] (see [`Overlay::drain`]): each list in
@@ -1117,6 +1117,16 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return self.base.with_so_by_p_for_lookups(pred, f);
         }
         f(&self.so_by_p(pred))
+    }
+
+    fn with_ids_by_p(&self, pred: PredId, side: GroupSide, f: &mut IdListVisitor<'_>) {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.with_ids_by_p(pred, side, f);
+        }
+        f(&match side {
+            GroupSide::Subject => self.subs_by_p(pred),
+            GroupSide::Object => self.objs_by_p(pred),
+        })
     }
 
     /// The base's for a predicate no change concerns; none for another one.
