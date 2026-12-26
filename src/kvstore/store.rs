@@ -57,6 +57,8 @@ use crate::parser::nquads::Quad;
 use crate::parser::{import, sparql};
 use crate::query::{Evaluator, QueryResult};
 use crate::store::list_account::Walk;
+use crate::store::list_cache::LIST_CACHE_MIN_LEN;
+use crate::store::list_making::Making;
 use crate::store::read_scope::ReadScope;
 use crate::store::{MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource, TripleStore};
 
@@ -332,7 +334,8 @@ pub(crate) const PAIR_READ_COST: u64 = 20;
 /// for it. One takes about a microsecond when its page is in memory: a query
 /// that needs few of them would pay for a list of millions of pairs by its
 /// fourth to sixth run, and that run would take several times as long as the
-/// others to spare the ones after it little.
+/// others to spare the ones after it little. (When they have paid all of it, they
+/// [make it in pieces](crate::store::list_cache).)
 pub(crate) const PAIR_LEFT_COST: u64 = 8;
 
 /// What [`DiskStore::try_walk_so_by_p`] spends, in the same unit (measured
@@ -1905,6 +1908,19 @@ impl DiskStore {
 
     /// `? p ?` → `(sub, obj)` pairs, sorted.
     pub fn try_so_by_p(&self, p: PredId) -> io::Result<Vec<(EntityLiteralId, EntityLiteralId)>> {
+        let pairs = self.stat(p).0 as usize;
+        if pairs >= MADE_MIN {
+            // A long list is read and sorted faster as one that is made in
+            // pieces. (Where that fails, the reader below says why; and it does
+            // not mind statistics that are wrong.)
+            let mut list = Making::new(pairs);
+            let made = list.work(usize::MAX, &mut |from, most, into| {
+                Ok((self.try_pairs_by_object(p, from, most, into)?, 0))
+            });
+            if let Ok(true) = made {
+                return Ok(list.into_list());
+            }
+        }
         // POS key = (p, o, s): the scan yields (o, s) order; sort to (s, o).
         let mut keys = with_hint(self.stat(p).0.into());
         io(scan_keys(
@@ -1917,6 +1933,32 @@ impl DiskStore {
             },
         ))?;
         Ok(sorted_pairs(keys))
+    }
+
+    /// The pairs `(sub, obj)` of `p` in the order of the POS tree, by object, from
+    /// `from`, an object and a subject, on: `most` of them and those that follow
+    /// in the same leaf, put behind the ones in `into`. Whether there may be
+    /// more. The pages are read past the page cache, which a long list would
+    /// fill: what it holds is as it was.
+    pub(crate) fn try_pairs_by_object(
+        &self,
+        p: PredId,
+        from: (EntityLiteralId, EntityLiteralId),
+        most: usize,
+        into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
+    ) -> io::Result<bool> {
+        let (pager, key) = (self.read_pager(), key3(p, from.0, from.1));
+        io(self.pos.pass_keys(&pager, &key, &be32(p), most, |entries| {
+            // POS key = (p, o, s), between the lengths of the key and the value.
+            into.extend(
+                entries
+                    .iter()
+                    .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
+                        let triple = u64::from_be_bytes(triple);
+                        (triple as u32, (triple >> 32) as u32)
+                    }),
+            );
+        }))
     }
 
     /// Distinct subjects of predicate `p`, ascending.
@@ -3136,6 +3178,12 @@ pub(crate) type TriplePass = (
 /// Lists shorter than this are sorted by comparison; longer ones by radix.
 const RADIX_MIN: usize = 512;
 
+/// The list of a predicate of at least so many pairs is [made](Making) in one
+/// go: one that a store keeps. (Measured, that takes a half to two thirds of the
+/// time, whether its pages are cached or not. The pages of shorter ones, which
+/// are read again and again, stay in the page cache.)
+const MADE_MIN: usize = LIST_CACHE_MIN_LEN;
+
 /// Sort `keys` ascending: a least-significant-digit radix sort over bytes,
 /// skipping every byte position all keys share (ids are dense, so most high
 /// bytes are), for long lists; the comparison sort below [`RADIX_MIN`]. The
@@ -3290,6 +3338,41 @@ mod tests {
     impl Drop for Files {
         fn drop(&mut self) {
             cleanup(&self.0);
+        }
+    }
+
+    /// A predicate's list is all its pairs, by subject, then object: with fewer
+    /// pairs than it takes for the list to be made and with more, with ids above
+    /// those of the dictionary, and also where the statistics are wrong.
+    #[test]
+    fn a_long_list_is_all_pairs_of_the_predicate() {
+        let path = tmp("made_list");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 32).unwrap();
+        let mut rng = Rng(11);
+        let lens = [0, 1, 600, MADE_MIN - 1, MADE_MIN, MADE_MIN + 1, 7000];
+        let mut want = Vec::new();
+        for (p, len) in lens.into_iter().enumerate() {
+            let mut pairs = std::collections::BTreeSet::new();
+            while pairs.len() < len {
+                let above = if p % 2 == 0 { 0 } else { u32::MAX - 3000 };
+                pairs.insert((above + rng.below(3000), rng.below(1 << 32)));
+            }
+            for &(s, o) in &pairs {
+                st.insert_ids(IdTriple::new(s, p as u32, o)).unwrap();
+            }
+            want.push(pairs.into_iter().collect::<Vec<_>>());
+        }
+        for wrong in [0, 1, u32::MAX] {
+            for (p, want) in want.iter().enumerate() {
+                if let Some(stat) = st.stats.get_mut(p) {
+                    stat.0 = stat.0.wrapping_add(wrong);
+                }
+                assert!(st.try_so_by_p(p as u32).unwrap() == *want, "{p}, {wrong}");
+                if let Some(stat) = st.stats.get_mut(p) {
+                    stat.0 = stat.0.wrapping_sub(wrong);
+                }
+            }
         }
     }
 

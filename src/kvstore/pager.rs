@@ -285,6 +285,21 @@ struct HeaderState {
     roots: [u64; NROOTS],
 }
 
+/// How many pages [`Pager::read_passing`] reads at once at most.
+const MOST_AHEAD: PageId = 16;
+
+/// Pages that a pass over many of them has read ahead from the file
+/// ([`Pager::read_passing`]). They are what the file holds as long as the guard
+/// lives under which they were read, so it must not outlive that.
+#[derive(Default)]
+pub(crate) struct Passing {
+    buf: Vec<u8>,
+    /// Which pages `buf` holds, and how many were asked for.
+    first: PageId,
+    pages: PageId,
+    ahead: PageId,
+}
+
 /// A paged file with a write-back CLOCK cache (see the module docs).
 ///
 /// ## Concurrency
@@ -678,6 +693,67 @@ impl Pager {
         }
         cache.insert_clean(id, Arc::clone(&data), self.capacity);
         Ok(data)
+    }
+
+    /// Read page `id` for a pass over many pages that nobody will want again
+    /// soon: from the cache, whose order of use is left alone, else through
+    /// `pass`, and not into the cache. So a pass over more pages than the cache
+    /// holds leaves the pages there that others live off.
+    pub(crate) fn read_passing<R>(
+        &self,
+        id: PageId,
+        pass: &mut Passing,
+        f: impl FnOnce(&Page) -> Result<R>,
+    ) -> Result<R> {
+        // Always asked first: a page that was changed is in the cache only,
+        // whatever was read of the file (and stays there while this pager is
+        // shared: a commit marks its pages clean when it has it for itself).
+        let cached = {
+            let cache = self.cache();
+            cache
+                .map
+                .get(&id)
+                .map(|&i| Arc::clone(&cache.frames[i].data))
+        };
+        if let Some(page) = cached {
+            return f(&page);
+        }
+        if id < pass.first || id - pass.first >= pass.pages {
+            self.read_ahead(id, pass)?;
+        }
+        let at = (id - pass.first) as usize * PAGE_SIZE;
+        let page = pass.buf.get(at..).and_then(|b| b.first_chunk());
+        f(page.ok_or_else(|| GStoreError::Database("a page read ahead is missing".into()))?)
+    }
+
+    /// Read page `id` into `pass`, and some that follow it in the file: twice as
+    /// many as the last time where it is the one behind those.
+    fn read_ahead(&self, id: PageId, pass: &mut Passing) -> Result<()> {
+        let follows = pass.pages > 0 && id.checked_sub(pass.first) == Some(pass.pages);
+        let most = if follows { pass.ahead * 2 } else { 1 };
+        pass.ahead = most.min(MOST_AHEAD);
+        pass.pages = 0;
+        pass.buf.resize(MOST_AHEAD as usize * PAGE_SIZE, 0);
+        let mut read = 0;
+        #[cfg(unix)]
+        if pass.ahead > 1 {
+            use std::os::unix::fs::FileExt;
+            let pages = pass.ahead.min(self.page_count.saturating_sub(id));
+            let buf = &mut pass.buf[..pages as usize * PAGE_SIZE];
+            // Fewer pages than asked for, or an error, say nothing about this
+            // one: the file may end before the last page that is in the cache.
+            let bytes = self.file.read_at(buf, u64::from(id) * PAGE_SIZE as u64);
+            read = bytes.unwrap_or(0) / PAGE_SIZE;
+        }
+        if read == 0 {
+            let page = pass.buf.first_chunk_mut();
+            let page = page.ok_or_else(|| GStoreError::Database("no room for a page".into()))?;
+            self.read_from_file(id, page)?;
+            read = 1;
+        }
+        FILE_READS.with(|n| n.set(n.get().wrapping_add(read as u64)));
+        (pass.first, pass.pages) = (id, read as PageId);
+        Ok(())
     }
 
     /// How many pages this thread has read from a file because they were not
@@ -1701,6 +1777,68 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(wal_path_for(&p));
         p
+    }
+
+    /// A pass reads what `read` does — also pages that were changed and are in
+    /// the cache only, some of them behind the end of the file —, leaves the cache
+    /// and its order of use as it was, and reads ahead where the pages follow
+    /// each other; a page that is not there is an error.
+    #[test]
+    fn a_pass_leaves_the_cache_alone() {
+        let path = tmp("passing");
+        let _files = Files(path.clone());
+        let page = |i: u32, round: u8| {
+            let mut page = [round; PAGE_SIZE];
+            page[..4].copy_from_slice(&i.to_le_bytes());
+            page
+        };
+        let mut pg = Pager::open(&path, 16).unwrap();
+        for i in 1..=200 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &page(i, 0)).unwrap();
+        }
+        pg.flush().unwrap();
+        for i in 201..=210 {
+            assert_eq!(pg.alloc().unwrap(), i);
+        }
+        for i in (3..=210).filter(|i| i % 40 == 3 || *i > 200) {
+            pg.write_page(i, &page(i, 1)).unwrap();
+        }
+        let order_of_use = |pg: &Pager| {
+            let cache = pg.cache();
+            let frames = cache.frames.iter().map(|f| (f.id, f.dirty, f.referenced));
+            (cache.hand, frames.collect::<Vec<_>>())
+        };
+        let before = order_of_use(&pg);
+        let round = |i: u32| u8::from(i % 40 == 3 || i > 200);
+        let read = |i: u32, pass: &mut Passing| {
+            let right = pg.read_passing(i, pass, |p| Ok(*p == page(i, round(i))));
+            assert!(right.unwrap(), "page {i}");
+        };
+        let cached = before.1.iter().filter(|(id, ..)| *id > 0).count() as u64;
+        // In a row: each page is read once, but for those that are read ahead
+        // and are in the cache, as they are now.
+        let reads = Pager::file_reads();
+        let mut pass = Passing::default();
+        (1..=210).for_each(|i| read(i, &mut pass));
+        let reads = Pager::file_reads() - reads;
+        assert!((200 - cached..=200).contains(&reads), "{reads}");
+        // Here and there: no more than what is asked for.
+        let reads = Pager::file_reads();
+        (1..=200).rev().step_by(3).for_each(|i| read(i, &mut pass));
+        assert!(Pager::file_reads() - reads <= 67);
+        for i in [
+            5, 6, 7, 8, 9, 10, 11, 190, 191, 192, 193, 6, 210, 199, 200, 201,
+        ] {
+            read(i, &mut pass);
+        }
+        assert_eq!(order_of_use(&pg), before);
+        // A file that has become shorter.
+        pg.file.set_len(50 * PAGE_SIZE as u64).unwrap();
+        let mut pass = Passing::default();
+        let mut reads = |i| pg.read_passing(i, &mut pass, |p| Ok(p[0])).is_ok();
+        assert!((44..50).all(&mut reads));
+        assert!(!reads(50) && !reads(51) && reads(49));
     }
 
     /// The bit-at-a-time CRC-32 the log used before (review disk#10), as

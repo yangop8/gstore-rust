@@ -251,8 +251,8 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     fn pair_list_cost(&self, pred: PredId) -> Option<u64> {
         self.inner.pair_list_cost(pred)
     }
-    fn note_lookups(&self, pred: PredId, cost: u64) {
-        self.inner.note_lookups(pred, cost)
+    fn note_lookups(&self, pred: PredId, cost: u64, cancelled: &dyn Fn() -> bool) {
+        self.inner.note_lookups(pred, cost, cancelled)
     }
     fn listed_entities(
         &self,
@@ -428,8 +428,8 @@ mod tests {
         fn pair_list_cost(&self, p: u32) -> Option<u64> {
             Some(u64::from(p) + 40)
         }
-        fn note_lookups(&self, p: u32, cost: u64) {
-            self.heard.set((p, cost));
+        fn note_lookups(&self, p: u32, cost: u64, cancelled: &dyn Fn() -> bool) {
+            self.heard.set((p, if cancelled() { cost } else { 0 }));
         }
         fn listed_entities(&self, _: &Signature, _: &mut dyn FnMut() -> Vec<u32>) -> Arc<Vec<u32>> {
             Arc::new(vec![99])
@@ -523,7 +523,7 @@ mod tests {
             assert_eq!(lent, [[(7, 7)], [(7, 8)], [(7, 9)]]);
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
             src.heard.set((0, 0));
-            wrapper.note_lookups(3, 70);
+            wrapper.note_lookups(3, 70, &|| true);
             assert_eq!(src.heard.get(), (3, 70));
             let list = &mut || vec![1];
             assert_eq!(*wrapper.listed_entities(&Signature::new(), list), [99]);
@@ -592,7 +592,7 @@ mod tests {
         // (The base's list, which is empty but costs 43, and the change.)
         assert_eq!(view.pair_list_cost(3), Some(44));
         src.heard.set((0, 0));
-        view.note_lookups(3, 70);
+        view.note_lookups(3, 70, &|| true);
         assert_eq!(src.heard.get(), (0, 0));
         assert!(view.subject_runs(3).is_none());
         assert!(view.by_object(3).is_none());

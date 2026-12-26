@@ -23,7 +23,7 @@
 //!   and it costs [`LIST_LIMIT`] at most. Look-ups that cost less
 //!   are reported ([`TripleSource::note_lookups`]): a store that keeps lists
 //!   may name less for this one then, until the steps of one query after the
-//!   other have paid for it.
+//!   other have paid for it, or have a part of it made each time.
 //! * It is 0 and the store reads the predicate's index
 //!   ([`TripleSource::by_object`]): an on-disk store has the list in its cache.
 //!   It is used from [`MIN_ROWS`] rows on, as moving on in it is a few
@@ -469,11 +469,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         false
     }
 
-    /// The store hears that `cost` was spent on `pred` for want of its list.
+    /// The store hears that `cost` is spent on `pred` for want of its list,
+    /// unless the query is cancelled: it may do a part of that much work on a
+    /// list in return, until it is.
     pub(super) fn pay_rent(&self, pred: PredId, cost: u64) {
         if cost > 0 {
             self.bump(|s| s.list_rent = s.list_rent.saturating_add(cost));
-            self.store.note_lookups(pred, cost);
+            if !self.cancelled() {
+                self.store.note_lookups(pred, cost, &|| self.cancelled());
+            }
         }
     }
 
