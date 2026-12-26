@@ -157,8 +157,15 @@ optimizer and a VS-tree signature filter.
 * **Top-K and early termination** — `LIMIT` / `ASK` / `EXISTS` stop as soon as
   they have their answer (reading each pattern's triples lazily, so they read
   only as far as they go; `ASK { ?s ?p ?o }` answers from the triple count),
-  `ORDER BY … LIMIT` uses a bounded heap or upstream's DP-B enumeration, with
-  exactly the rows of a full evaluation.
+  `ORDER BY … LIMIT` uses a bounded heap, the predicate's values in order or
+  upstream's DP-B enumeration, with exactly the rows of a full evaluation.
+* **Counts, groups and FILTERs from the indexes** — counts over one pattern
+  or around one subject, and `GROUP BY` over one pattern, are read from the
+  indexes without building the solutions; a FILTER with constants decides
+  where a plan starts reading. What such a query worked out about a predicate
+  is kept, within fixed bounds, for the next one
+  ([`docs/DESIGN.md`](docs/DESIGN.md) §10,
+  [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) §10.3).
 * **RDF input formats** — N-Triples, Turtle, N-Quads, TriG, RDF/XML, and
   (dependency-free, common-subset) **JSON-LD** and **RDFa**; detected by file
   extension, read by one streaming import pipeline with upstream's tolerant
@@ -364,9 +371,11 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   default graph in milliseconds (the named graphs are read whole at open,
   linear in their quads: [`docs/PHASE6_PLAN.md`](docs/PHASE6_PLAN.md) §8
   D11) and keeps only the named graphs, the per-predicate statistics
-  and bounded caches in memory; Materialize stays the default because Stream
-  is still slower on queries with large results (see
-  [Performance](#performance)). Both modes read and write the same
+  and bounded caches in memory (up to about 200 MiB with the default keys,
+  half of it what queries leave for later ones:
+  [`docs/DEPLOY.md`](docs/DEPLOY.md#memory-a-database-keeps-for-its-queries));
+  Materialize stays the default because Stream is still slower on queries
+  with large results (see [Performance](#performance)). Both modes read and write the same
   `kvstore.kv`, so a directory can be opened in either, in turn. `gadd`
   and `gsub` are the exception: they open an on-disk database in Stream
   mode unless `GSTORE_DISK_QUERY_MODE` names a mode
@@ -393,7 +402,8 @@ then `kvstore.kv`, then the snapshot's `meta.bin`):
   open; a corrupt VList record or a wrong-length RocksDB key fails the
   statement — each with an error naming the file or column family (a
   corrupt VS-tree node met by a query only turns its candidate filtering
-  off). `gcompact --check` also verifies RocksDB's statistics against the
+  off). A write that meets a damaged B+ tree page fails and leaves the file
+  as it was. `gcompact --check` also verifies RocksDB's statistics against the
   data.
 * **Id reclamation** (`[system] id_reclaim=on`, the default): after a delete,
   every term no triple or quad references any more leaves the dictionary and
@@ -456,7 +466,11 @@ triple, into 264 bytes per triple, and answered LUBM Q2 in 144 ms and Q14 in
 generator, hardware and harness. The per-query
 tables, the WatDiv-like workload, the concurrency and mixed read/write
 figures, the comparison's caveats and the Phase 6 exit gates are in
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). These figures are of the end of
+Phase 6. What later rounds changed for joins, filters, counts, groups and
+top-k queries was measured with another kit, over the IMDb data, and is in
+section 10 there, the last round in §10.3; the tables above were not measured
+again for it.
 
 To reproduce the univ 38 file and the tables (from the workspace root;
 `--drop-caches` needs root):
@@ -879,9 +893,10 @@ the body stop at 64 MiB and every upload at 256 MiB; idle transactions are
 rolled back after 10 minutes; `conf.ini` inline comments follow a narrower
 rule (a note glued to its marker is now part of the value);
 `DELETE DATA { <a> <p> _:x }` is a parse error (use the `sameTerm` form
-above); `gbuild` may exit `3`; `gnode cluster` needs `--state-dir` or
-`--ephemeral`; and `gnlqa` reads no `gnlqa.conf` from the working
-directory.
+above); `gbuild` may exit `3`; a loaded database keeps more in memory for
+its queries (up to 40 to 104 MiB, by layout); `gnode cluster` needs
+`--state-dir` or `--ephemeral`; and `gnlqa` reads no `gnlqa.conf` from the
+working directory.
 
 Data an older version loaded with a malformed language tag or blank-node
 label (`"x"@zh_CN`, a JSON-LD `_:a b`) is stored as it was, but the readers
@@ -909,7 +924,7 @@ snapshots included), and `refreshconf` re-applies it to the loaded ones:
 |-----|---------|---------|
 | `integer_division` | `decimal` | `7/2` = `3.5` (SPARQL 1.1); `truncate` = upstream's `7/2` = `3` |
 | `query_cache_size` | `67108864` | per-database read-query cache budget in bytes; `0` = off |
-| `early_termination` | `on` | stop `LIMIT` / `ASK` / `EXISTS` evaluations once enough solutions are found |
+| `early_termination` | `on` | stop `LIMIT` / `ASK` / `EXISTS` evaluations once enough solutions are found, and read counts, groups and the best values from the indexes |
 | `topk_bounded_heap` | `on` | `ORDER BY … LIMIT` keeps the best rows in a bounded heap |
 | `topk_dpb` | `auto` | DP-B Top-K for `ORDER BY <linear expr> LIMIT`: `auto`, `always`, `off` |
 | `gfun_max_output_bytes` | `67108864` | most bytes of JSON the graph-function and `PFN.name` calls of one query may produce together — every call, each `GROUP BY` group and `GRAPH` block included (an embedded `Database` allows 256 MiB) |
@@ -1014,6 +1029,11 @@ query mode it was opened in.
 | `rocksdb_block_cache_mb` | `256` | MiB of the block cache a RocksDB database shares across its column families; `0` = RocksDB's own default (32 MiB per column family) |
 | `rocksdb_bloom` | `10` | bloom-filter bits per key on RocksDB's point-lookup column families; `on` (= 10) or `off` |
 | `rocksdb_max_open_files` | `4096` | the most files a RocksDB database keeps open; `0` = unlimited (RocksDB's default) |
+
+What a database keeps between queries beside these caches (lists, group
+sizes, values in order) has fixed bounds and no key:
+[`docs/DEPLOY.md`](docs/DEPLOY.md#memory-a-database-keeps-for-its-queries)
+has the table.
 
 `[system]` gains `id_reclaim` (`on`, the default, or `off`: ids are then only
 freed by `gcompact --reclaim`; read by `gserver` and `gbuild`, the other
