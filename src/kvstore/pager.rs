@@ -15,7 +15,10 @@
 //! write (a reader holding the old handle keeps the old bytes). Victims are
 //! chosen by CLOCK (second chance). A dirty page never leaves the cache except
 //! through a committed [`flush`](Pager::flush); on Unix a miss is a single
-//! positioned read (`pread`), so readers do not serialize on a file cursor.
+//! positioned read (`pread`), so readers do not serialize on a file cursor. It
+//! goes into the buffer of a page evicted before, if nobody reads that one any
+//! more: once the cache is full, a miss neither asks the allocator for memory
+//! nor clears it.
 //!
 //! ## Operation brackets (no-steal)
 //! A logical write that touches several pages (a term: forward tree + reverse
@@ -170,7 +173,14 @@ struct CacheState {
     hand: usize,
     /// Number of dirty frames.
     dirty: usize,
+    /// Buffers of evicted pages that nobody reads any more, for the pages read
+    /// next: at most [`MOST_SPARE`].
+    spare: Vec<Arc<Page>>,
 }
+
+/// How many buffers of evicted pages the cache keeps: one for each reader that
+/// is likely to miss a page at the same time as others.
+const MOST_SPARE: usize = 8;
 
 impl CacheState {
     fn new() -> CacheState {
@@ -179,6 +189,15 @@ impl CacheState {
             frames: Vec::new(),
             hand: 0,
             dirty: 0,
+            spare: Vec::new(),
+        }
+    }
+
+    /// Keep the buffer of a page that left the cache, if it can be written to
+    /// again (whoever has another handle to it reads on in it).
+    fn keep_buffer(&mut self, mut data: Arc<Page>) {
+        if self.spare.len() < MOST_SPARE && Arc::get_mut(&mut data).is_some() {
+            self.spare.push(data);
         }
     }
 
@@ -221,6 +240,7 @@ impl CacheState {
                 debug_assert!(!old.dirty, "a dirty page must never be evicted");
                 self.map.remove(&old.id);
                 self.map.insert(id, i);
+                self.keep_buffer(old.data);
             }
             None => {
                 self.frames.push(frame);
@@ -673,22 +693,28 @@ impl Pager {
     /// note). A later [`write_page`](Self::write_page) of the same page does
     /// not change the bytes behind a handle already returned.
     pub fn read_page_shared(&self, id: PageId) -> Result<Arc<Page>> {
-        {
+        let spare = {
             let mut cache = self.cache();
             if let Some(&i) = cache.map.get(&id) {
                 let f = &mut cache.frames[i];
                 f.referenced = true;
                 return Ok(Arc::clone(&f.data));
             }
-        }
+            cache.spare.pop()
+        };
         // Miss: read from the file without holding the cache lock.
         FILE_READS.with(|n| n.set(n.get().wrapping_add(1)));
-        let mut data = Arc::new([0u8; PAGE_SIZE]);
-        // (Nothing is cloned: nobody else has it yet.)
+        let mut data = spare.unwrap_or_else(|| {
+            #[cfg(test)]
+            tests::BUFFERS_MADE.with(|n| n.set(n.get() + 1));
+            Arc::new([0u8; PAGE_SIZE])
+        });
+        // (Nothing is cloned: nobody else has it.)
         self.read_from_file(id, Arc::make_mut(&mut data))?;
         let mut cache = self.cache();
         if let Some(&i) = cache.map.get(&id) {
             // A concurrent reader inserted it meanwhile (same bytes).
+            cache.keep_buffer(data);
             return Ok(Arc::clone(&cache.frames[i].data));
         }
         cache.insert_clean(id, Arc::clone(&data), self.capacity);
@@ -1777,6 +1803,71 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(wal_path_for(&p));
         p
+    }
+
+    thread_local! {
+        /// How many buffers this thread has made for pages it read.
+        pub(super) static BUFFERS_MADE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Once the cache is full, a miss reads into the buffer of an evicted page:
+    /// not of one that somebody still reads, whose bytes stay.
+    #[test]
+    fn a_miss_takes_the_buffer_of_an_evicted_page() {
+        let path = tmp("buffers");
+        let _files = Files(path.clone());
+        let page = |i: u32| {
+            let mut page = [i as u8; PAGE_SIZE];
+            page[..4].copy_from_slice(&i.to_le_bytes());
+            page
+        };
+        let mut pg = Pager::open(&path, 16).unwrap();
+        for i in 1..=200 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &page(i)).unwrap();
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 16).unwrap();
+        let made = || BUFFERS_MADE.with(Cell::get);
+        let before = made();
+        for round in 0..3 {
+            for i in 1..=200 {
+                assert_eq!(*pg.read_page_shared(i).unwrap(), page(i), "round {round}");
+            }
+        }
+        // (The first miss with a full cache has no page evicted before it.)
+        assert_eq!(
+            made() - before,
+            17,
+            "one for each place, and one to read into"
+        );
+        // Handles to pages that are evicted meanwhile.
+        let before = made();
+        let mut held = Vec::new();
+        for i in 1..=200 {
+            let read = pg.read_page_shared(i).unwrap();
+            assert_eq!(*read, page(i));
+            if i % 3 == 0 {
+                held.push((i, read));
+            }
+        }
+        assert!(held.iter().all(|(i, read)| **read == page(*i)));
+        assert!(made() - before <= held.len() as u64);
+        drop(held);
+        // Writes take the pages of the cache for themselves, or copies.
+        let mut pg = pg;
+        for i in (1..=200).rev() {
+            let read = pg.read_page_shared(i).unwrap();
+            pg.write_page(i, &page(i + 1000)).unwrap();
+            assert_eq!(*read, page(i));
+            if i % 7 == 0 {
+                pg.flush().unwrap();
+            }
+        }
+        for i in 1..=200 {
+            assert_eq!(*pg.read_page_shared(i).unwrap(), page(i + 1000));
+        }
+        assert!(pg.cache().spare.len() <= MOST_SPARE);
     }
 
     /// A pass reads what `read` does — also pages that were changed and are in
