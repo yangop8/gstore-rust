@@ -527,72 +527,91 @@ RocksDB 上 layout-scan 与 stream-scan 合并后的复核(`a01 a02 a04 a05 q06 
 
 | 布局 | 热:起点 | 第 3 波后 | 第 4 波前半后 | 最终 | 首次:起点 | 第 3 波后 | 第 4 波前半后 | 最终 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 快照 | FINAL-WAVES |
-| 磁盘 Stream | FINAL-WAVES |
-| 磁盘 Materialize | FINAL-WAVES |
-| RocksDB | FINAL-WAVES |
+| 快照 | 4,694 | 386 | 61.4 | 50.8 | 9,086 | 2,325 | 214 | 227 |
+| 磁盘 Stream | 7,348 | 460 | 148 | 138 | 9,696 | 992 | 692 | 733 |
+| 磁盘 Materialize | 4,395 | 361 | 69.9 | 57.3 | 9,409 | 2,589 | 343 | 353 |
+| RocksDB | 11,639 | 962 | 510 | 79.2 | 17,370 | 3,322 | 1,007 | 948 |
 
 第 3 波后快照、Materialize 与 RocksDB 的首次运行之和里,最大的一条是 q18(约 1.8–2 s):它当时要等子串索引建成;第 4 波起前三个常量改为读一遍字典。
 
-**最终汇总**。FINAL-NUMBERS:起点 → 最终代码,方法如上;"几何平均"是单查询热中位数之比(起点 / 最终)的几何平均,"快 ≥ 2× / ≥ 10×"与"慢 > 10%"是查询条数(后者只算起点在 1 ms 以上、三轮都慢的)。
+**最终汇总**。起点 → 最终代码,方法如上;"几何平均"是单查询热中位数之比(起点 / 最终)的几何平均,"快 ≥ 2× / ≥ 10×"与"慢 > 10%"是查询条数(后者只算起点在 1 ms 以上、三轮都慢的)。
 
 | 布局 | 热中位数之和 | 倍数 | 首次运行之和 | 倍数 | 几何平均 | 快 ≥ 2× / ≥ 10× | 慢 > 10% | 答案 OK 起点 / 最终 | 结束时 VmHWM |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---:|
-| 快照 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| 磁盘 Stream | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| 磁盘 Materialize | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| RocksDB | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| 快照 | 4,694 → 50.8 | 92.5× | 9,086 → 227 | 40.0× | 9.31× | 17 / 13 | 0 | 38 / 38 | 3,988 → 2,572 MiB |
+| 磁盘 Stream | 7,348 → 138 | 53.3× | 9,696 → 733 | 13.2× | 9.87× | 18 / 12 | 0 | 38 / 38 | 824 → 149 MiB |
+| 磁盘 Materialize | 4,395 → 57.3 | 76.7× | 9,409 → 353 | 26.6× | 9.40× | 20 / 13 | 0 | 38 / 38 | 3,222 → 2,091 MiB |
+| RocksDB | 11,639 → 79.2 | 147× | 17,370 → 948 | 18.3× | 16.1× | 20 / 15 | 0 | 38 / 38 | 2,750 → 1,254 MiB |
 
-**逐条查询,热中位数**。FINAL-NUMBERS:起点 → 最终代码,ms。
-
-| 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
-|---|---:|---:|---:|---:|
-| q01 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q02 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q03 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q04 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q05 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q06 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q07 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q08 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q09 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q10 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q11 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q12 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q13 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q14 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q15 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q16 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q17 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q18 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q19 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| q20 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| a01 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| a02 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| a03 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| a04 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| a05 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x01 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x02 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x03 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x04 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x05 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x06 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x07 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x08 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x09 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x10 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x11 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x12 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-| x13 | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
-
-**逐条查询,首次运行**。FINAL-NUMBERS:起点 → 最终代码,ms;只列起点或最终代码在某种布局上超过 10 ms 的查询,其余一句话概括。
+**逐条查询,热中位数**。起点 → 最终代码,ms。
 
 | 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
 |---|---:|---:|---:|---:|
-| FINAL-NUMBERS(查询编号) | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS | FINAL-NUMBERS |
+| q01 | 0.28 → 0.17 | 0.24 → 0.21 | 0.23 → 0.27 | 0.25 → 0.24 |
+| q02 | 0.68 → 0.62 | 1.09 → 0.96 | 0.59 → 0.68 | 1.21 → 0.96 |
+| q03 | 0.16 → 0.16 | 0.20 → 0.19 | 0.17 → 0.19 | 0.26 → 0.21 |
+| q04 | 1.51 → 1.25 | 2.01 → 1.53 | 1.51 → 0.98 | 2.54 → 1.75 |
+| q05 | 1.68 → 1.85 | 2.55 → 2.20 | 2.72 → 1.99 | 4.36 → 3.55 |
+| q06 | 41.2 → 1.51 | 120 → 4.16 | 56.4 → 1.72 | 145 → 3.04 |
+| q07 | 104 → 8.16 | 381 → 40.7 | 129 → 8.61 | 729 → 7.74 |
+| q08 | 62.9 → 1.85 | 84.0 → 3.27 | 89.5 → 3.89 | 119 → 4.60 |
+| q09 | 1.19 → 0.81 | 2.12 → 1.12 | 0.72 → 0.82 | 17.5 → 2.60 |
+| q10 | 2.43 → 1.81 | 3.95 → 2.23 | 2.19 → 1.70 | 3.88 → 2.68 |
+| q11 | 475 → 0.20 | 556 → 0.22 | 530 → 0.22 | 787 → 0.20 |
+| q12 | 0.15 → 0.15 | 0.19 → 0.13 | 0.32 → 0.15 | 0.17 → 0.13 |
+| q13 | 88.5 → 0.25 | 106 → 0.29 | 91.4 → 0.22 | 209 → 0.18 |
+| q14 | 150 → 0.81 | 403 → 1.36 | 174 → 0.77 | 681 → 1.54 |
+| q15 | 0.22 → 0.23 | 0.32 → 0.22 | 0.23 → 0.16 | 0.16 → 0.35 |
+| q16 | 1.10 → 0.95 | 1.26 → 1.34 | 0.71 → 0.64 | 15.6 → 1.38 |
+| q17 | 52.7 → 13.2 | 154 → 35.9 | 96.3 → 15.0 | 218 → 30.3 |
+| q18 | 81.4 → 11.4 | 263 → 34.6 | 110 → 13.6 | 238 → 11.2 |
+| q19 | 0.23 → 0.39 | 0.28 → 0.27 | 0.30 → 0.20 | 0.26 → 0.20 |
+| q20 | 0.67 → 0.37 | 0.56 → 0.66 | 0.63 → 0.36 | 0.81 → 0.57 |
+| a01 | 0.14 → 0.16 | 0.16 → 0.23 | 0.20 → 0.13 | 0.21 → 0.24 |
+| a02 | 0.13 → 0.14 | 1.66 → 0.17 | 22.5 → 0.29 | 0.18 → 0.16 |
+| a03 | 0.24 → 0.20 | 0.37 → 0.22 | 0.30 → 0.20 | 0.40 → 0.24 |
+| a04 | 0.13 → 0.13 | 41.2 → 0.14 | 0.14 → 0.13 | 0.15 → 0.13 |
+| a05 | 0.23 → 0.21 | 0.36 → 0.39 | 0.43 → 0.36 | 0.36 → 0.24 |
+| x01 | 0.87 → 0.78 | 2.09 → 1.29 | 1.30 → 0.62 | 2.71 → 1.52 |
+| x02 | 88.2 → 0.18 | 3.56 → 0.19 | 8.43 → 0.32 | 859 → 0.18 |
+| x03 | 182 → 0.12 | 182 → 0.14 | 188 → 0.15 | 312 → 0.14 |
+| x04 | 0.49 → 0.16 | 0.36 → 0.16 | 0.48 → 0.15 | 0.53 → 0.19 |
+| x05 | 68.9 → 0.52 | 66.1 → 0.44 | 78.3 → 0.39 | 154 → 0.36 |
+| x06 | 289 → 0.18 | 541 → 0.27 | 309 → 0.34 | 901 → 0.16 |
+| x07 | 46.5 → 0.15 | 0.75 → 0.16 | 1.32 → 0.17 | 281 → 0.12 |
+| x08 | 0.35 → 0.22 | 0.28 → 0.21 | 0.36 → 0.17 | 0.38 → 0.18 |
+| x09 | 2,196 → 0.56 | 2,446 → 0.56 | 1,829 → 0.74 | 2,362 → 0.45 |
+| x10 | 753 → 0.15 | 1,978 → 0.16 | 667 → 0.18 | 3,589 → 0.12 |
+| x11 | 0.35 → 0.13 | 0.32 → 0.20 | 0.32 → 0.16 | 0.42 → 0.20 |
+| x12 | 0.42 → 0.22 | 0.59 → 0.57 | 0.35 → 0.20 | 0.39 → 0.38 |
+| x13 | 0.44 → 0.46 | 1.08 → 0.71 | 0.42 → 0.41 | 0.88 → 0.83 |
 
-FINAL-NUMBERS(一段):三轮都慢于起点的查询,按布局,连同原因;没有就写"没有"。
+**逐条查询,首次运行**。起点 → 最终代码,ms;只列起点或最终代码在某种布局上超过 10 ms 的查询。其余 18 条(q01–q04、q10、q12、q15、q19、q20、a01、a03、a05、x01、x04、x08、x11–x13)合计:快照 13.8 → 10.4,Stream 28.1 → 21.7,Materialize 14.1 → 10.3,RocksDB 30.4 → 19.0。
+
+| 查询 | 快照 | 磁盘 Stream | 磁盘 Materialize | RocksDB |
+|---|---:|---:|---:|---:|
+| q05 | 2.18 → 2.37 | 12.3 → 10.7 | 3.17 → 2.22 | 8.41 → 10.4 |
+| q06 | 41.5 → 8.54 | 222 → 91.3 | 75.2 → 21.4 | 285 → 29.7 |
+| q07 | 104 → 12.8 | 592 → 39.2 | 151 → 8.46 | 1,083 → 256 |
+| q08 | 66.5 → 2.70 | 138 → 30.1 | 118 → 11.8 | 160 → 103 |
+| q09 | 1.56 → 1.33 | 8.06 → 3.89 | 1.15 → 0.84 | 21.1 → 2.87 |
+| q11 | 478 → 46.0 | 742 → 51.8 | 531 → 40.2 | 900 → 109 |
+| q13 | 94.6 → 5.57 | 158 → 8.90 | 114 → 4.71 | 232 → 0.33 |
+| q14 | 134 → 14.8 | 474 → 44.9 | 173 → 20.0 | 707 → 19.3 |
+| q16 | 1.49 → 1.44 | 7.56 → 1.88 | 0.91 → 0.71 | 19.7 → 1.37 |
+| q17 | 54.0 → 12.0 | 347 → 214 | 101 → 59.0 | 237 → 54.4 |
+| q18 | 4,610 → 102 | 327 → 174 | 4,964 → 134 | 5,210 → 339 |
+| a02 | 0.18 → 0.17 | 9.99 → 6.53 | 19.7 → 19.8 | 0.39 → 0.28 |
+| a04 | 0.14 → 0.13 | 45.8 → 0.19 | 0.21 → 0.16 | 0.28 → 0.20 |
+| x02 | 91.6 → 0.25 | 4.28 → 4.62 | 9.88 → 0.25 | 973 → 0.35 |
+| x03 | 184 → 0.15 | 221 → 0.17 | 202 → 0.18 | 321 → 0.16 |
+| x05 | 62.1 → 4.64 | 77.7 → 7.35 | 75.9 → 4.62 | 153 → 0.58 |
+| x06 | 329 → 0.27 | 1,568 → 19.7 | 301 → 13.4 | 890 → 0.35 |
+| x07 | 48.0 → 0.17 | 14.2 → 0.28 | 1.85 → 0.24 | 318 → 0.18 |
+| x09 | 2,066 → 0.81 | 2,779 → 1.70 | 1,927 → 0.80 | 2,290 → 0.61 |
+| x10 | 704 → 0.30 | 1,920 → 0.22 | 625 → 0.23 | 3,530 → 0.16 |
+
+三轮都比起点慢 10% 以上的查询:没有(热运行不论长短,首次运行看 1 ms 以上的)。按三轮的中位数,152 个(查询,布局)里热运行有 11 个慢 10% 以上,都在 2 ms 以下,至多慢 0.2 ms;1 ms 以上的首次运行有 3 个(Stream 的 x12 1.2 → 1.3,RocksDB 的 q01 0.93 → 1.03 与 q05 8.4 → 10.4 ms)。剩下的时间集中在少数几条:q07、q17、q18 三条占热运行之和的 62–81%;首次运行里还有 q11、q06 与 q08。
 
 哪条查询由什么变快(机制见 `docs/DESIGN.md` §10):
 
@@ -624,6 +643,19 @@ FINAL-NUMBERS(一段):三轮都慢于起点的查询,按布局,连同原因;没�
 
 代价在前面:列表从第 4 轮开始做,在第 5、14、17、26 轮做成;第 4–10 轮各是之前的 1.05–1.10 倍,累计约在第 15 轮持平,26 轮累计 0.8–0.9 倍,60 轮累计 0.71–0.75 倍。只有查找的查询在此期间要 1.1–1.3 倍的时间,最坏 1.5 倍;一条查询若自己就很贵、但又不如列表贵,会接连慢几次,之前只慢一次(合成数据,300 万对的列表:一次 269 ms 加五次 88–107 ms,之前是一次 297 ms;14 次合计是之前的 1.26 倍)。稳定之后 q04 是之前的 1.09–1.15 倍(2.3 → 2.5 ms),q05、x01、q14、q16(都在 4 ms 以下)是 1.02–1.11 倍。`--all` 之后服务器的内存 134 → 194 MiB。每 8 或 60 条查询写一次时没有列表开始做,进程的 CPU 时间仍是 0.91 与 0.80 倍:这来自一次读完一个长列表变快了。
 
+**轮流运行(四种布局)**。同样 38 条查询依次各跑一次为一轮,一个服务器,经 HTTP 计墙钟时间,查询结果缓存关,机器上没有其他作业;三个版本在时间上紧挨着交替(同一版本隔几分钟再测会差到 30%,所以只比相邻的),Stream 四组,其余三组。每轮之和稳定之后的中位数,ms:
+
+| 布局 | 第 3 波后 | 第 4 波前半后 | 最终 | 第 3 波后 / 最终 |
+|---|---:|---:|---:|---|
+| 快照 | 394–413 | 76–85 | 62–66 | 6.0–6.5× |
+| 磁盘 Stream(第 27–50 轮) | 514–574 | 196–213 | 119–122 | 4.2–4.8× |
+| 磁盘 Materialize | 392–432 | 83–86 | 68–76 | 5.2–6.4× |
+| RocksDB | 1006–1164 | 544–595 | 82–89 | 11.3–14.0× |
+
+Stream 的每轮之和在第 3–16 轮是 160–215 ms,第 17 轮起(又有长列表做成)100–155 ms。
+
+**对照最初版本**(`f585d65`,§10.1 的 base;同一次测量,`--warm 1`,每种布局一次,答案全部 OK):38 条的热运行之和快照 68.8、Stream 139、Materialize 65.7、RocksDB 231 s,首次运行 77.8、159、75.8、264 s;最终代码是它的 1/1,356、1/1,009、1/1,147、1/2,918(热)与 1/342、1/216、1/215、1/279(首次)。总和由几条当初要几秒到一两分钟的查询决定;单条查询的几何平均是 417、378、287、616 倍。
+
 **工具包之外**(各包自己的测量,机器上有其他作业,只宜看数量级;起点或该包的基线 → 该包):
 
 | 操作 | 之前 | 之后 |
@@ -640,6 +672,6 @@ FINAL-NUMBERS(一段):三轮都慢于起点的查询,按布局,连同原因;没�
 | 所有人名上两个字母的 `CONTAINS`(`COUNT(*)`),Stream | 7.3 s | 0.3 s |
 | 8 个客户端同时跑 12 条查询的混合各两遍,快照 / Stream / Materialize / RocksDB | 3.9 / 23 / 5.4 / 19 s | 0.7 / 2.2 / 0.6 / 2.4 s |
 
-快照的打开:优先级提高、因此有核可用时 5.6 → 4.2 s;page cache 已清时约 7.3 → 6.2 s;文件在 page cache 里、四个核都忙时看不出差别。FINAL-NUMBERS(可选):在安静机器上重测打开、构建与更新;不重测就删去这一句。
+快照的打开:优先级提高、因此有核可用时 5.6 → 4.2 s;page cache 已清时约 7.3 → 6.2 s;文件在 page cache 里、四个核都忙时看不出差别。
 
 **变慢的和没有帮助的**,连同数字:`CHANGELOG.md`,"Performance round 3" 的 "Accepted trade-offs"。要点:为后面的查询做一次准备的那次运行(值的顺序至多 5 倍;RocksDB 读列表至多 3 倍);每两三条查询之间就有写入时,RocksDB 在时间上没有好处,执行的指令最多多五分之一;一个进程里用到四个或更多不同的子串常量时,除了建索引还要多读三遍字典;约 2 ms 以下的若干形状慢 1.15–2.2 倍。没有做的事:`docs/REFACTOR_BACKLOG.md` 第 L 部分。

@@ -38,8 +38,14 @@ described here as it is now, and the steps are in the history of
 of solutions, with one exception** (below). There is no new option, and no
 change of a file format, the HTTP interfaces or a command.
 
-FINAL-NUMBERS (one sentence: warm sum and first-run sum of the 38 kit
-queries per layout, start of the round against the final code). Method,
+On a quiet machine the 38 kit queries together, run again on a warm server,
+take 51 ms instead of 4.7 s on a snapshot, 57 ms instead of 4.4 s in
+Materialize mode, 138 ms instead of 7.3 s in Stream mode and 79 ms instead
+of 11.6 s on RocksDB; their first runs take 0.23 instead of 9.1 s, 0.35
+instead of 9.4 s, 0.73 instead of 9.7 s and 0.95 instead of 17.4 s. No query
+is more than 10 % slower in each of three rounds of measurement on any
+layout; by the medians, eleven of the 152 pairs of a query and a layout are,
+by 0.2 ms at most. Method,
 tables and the state after each wave: `docs/BENCHMARKS.md` §10.3.
 
 #### What you notice first
