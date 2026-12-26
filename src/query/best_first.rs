@@ -43,6 +43,9 @@
 //! an attempt: [`Evaluator::least_cost`].) Conjuncts on `?v` may spare the full
 //! evaluation most of that scan, where few values are to be tested and few
 //! subjects have one that passes: the share is one of that then ([`Rest`]).
+//! Conjuncts on another variable may have cut that scan by now
+//! (`value_sets`): the rows left are looked up in the next pattern, and the
+//! share is one of these look-ups then ([`Evaluator::least_cost`]).
 //!
 //! Everything is counted before it is done: the values tested, the subjects of
 //! a run of ties (which are not begun when there are too many), the look-ups
@@ -68,7 +71,7 @@ use std::ops::Range;
 
 use super::key_bound::{Bound, StepBound};
 use super::topk::{BgpPlan, Flow, Sink};
-use super::value_sets::{constants, Of, Starts, DECODE, LEAST_START, PASSED, ROW, VISIT};
+use super::value_sets::{constants, Of, Starts, DECODE, LATE_ROW, LEAST_START, PASSED, ROW, VISIT};
 use super::*;
 use crate::query::value::{datetime_instant, order_key_tuple, OrdF64, OrderKey};
 use crate::store::read_scope::{note_read_error, ReadScope};
@@ -416,7 +419,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return FULL;
         };
 
-        let full = self.least_cost(plan);
+        let (full, row) = self.least_cost(plan, v, filter);
         let (budget, at_any_cost) = match mode {
             BestFirst::Always => (u64::MAX - 1, true),
             BestFirst::Within(units) => (units, true),
@@ -433,7 +436,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         // What the evaluation costs without an order: the first scan, and a look
         // at each value.
-        let looks = |full: u64| (full / ROW).min(values as u64).saturating_mul(DECODE);
+        let looks = |full: u64| (full / row).min(values as u64).saturating_mul(DECODE);
         let without = full.saturating_add(looks(full));
         let Some(order) = self.order_for(&kept, values, without, need, at_any_cost) else {
             return FULL;
@@ -513,7 +516,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// the triples without a candidate at an end are only passed over, or the
     /// candidates looked up in ascending order, whichever is less. (A look-up of
     /// an attempt costs several times that of the next subject: these lie apart.)
-    fn least_cost(&self, plan: &BgpPlan) -> u64 {
+    /// Or, where sets of values have cut that scan, what it costs to
+    /// [look up](Self::next_looked_up) the rows left. And what a row of it costs
+    /// then.
+    fn least_cost(&self, plan: &BgpPlan, v: usize, filter: Option<&BgpFilter<'_>>) -> (u64, u64) {
         let scan = Starts::of(&plan.plans, &plan.exec, self.store).cost(Of::Start, &plan.cands);
         let first = plan.exec.order.first().map(|&i| &plan.plans[i]);
         let Some(&PatPlan {
@@ -522,20 +528,66 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             o: Slot::Var(o),
         }) = first
         else {
-            return scan;
+            return (scan, ROW);
         };
         let card = self.store.pred_card(p) as u64;
         let distinct = [
             (s, self.store.pred_distinct_subj(p)),
             (o, self.store.pred_distinct_obj(p)),
         ];
+        let mut rows_left = card;
         let least = distinct.into_iter().filter_map(|(end, distinct)| {
             let members = plan.cands.get(&end)?.len() as u64;
             let rows = members.saturating_mul(card) / (distinct as u64).max(1);
+            rows_left = rows_left.min(rows);
             let found = members.saturating_mul(ROW).min(card / PASSED);
             Some(rows.saturating_mul(ROW).saturating_add(found))
         });
-        least.fold(scan, u64::min)
+        let least = least.fold(scan, u64::min);
+        let next = match self.next_looked_up(plan, v, filter) {
+            Some(next) => next.min(card).saturating_mul(ROW),
+            None => 0,
+        };
+        match next.min(rows_left.saturating_mul(LATE_ROW)) {
+            looked_up if looked_up > least => (looked_up, LATE_ROW),
+            _ => (least, ROW),
+        }
+    }
+
+    /// Where sets of values have cut the first scan of `plan`, `?s <p> ?o`: how
+    /// many triples the next pattern's predicate has, if every row left is looked
+    /// up in it. Nothing may drop one before that: no conjunct of `filter`, but
+    /// for those whose values its candidates are, nor the bound of the heap, which
+    /// needs `?v`. (An attempt spares nearly all of these look-ups, which are most
+    /// of what the evaluation costs: that few rows are left is no reason against
+    /// one. Reading the next pattern through may be less, though.)
+    fn next_looked_up(
+        &self,
+        plan: &BgpPlan,
+        v: usize,
+        filter: Option<&BgpFilter<'_>>,
+    ) -> Option<u64> {
+        let [first, next, ..] = plan.exec.order.as_slice() else {
+            return None;
+        };
+        let (first, next) = (&plan.plans[*first], &plan.plans[*next]);
+        let ends = [first.s.var()?, first.o.var()?];
+        let is_cut =
+            |w: &usize| plan.known.iter().any(|(k, _)| k == w) && plan.cands.contains_key(w);
+        let may_drop = |vars: &[usize]| {
+            vars.iter().all(|w| ends.contains(w)) && !matches!(vars, [w] if is_cut(w))
+        };
+        if plan.known.is_empty()
+            || ends[0] == ends[1]
+            || ends[1] == v
+            || filter.is_some_and(|f| f.pushed_vars().any(may_drop))
+        {
+            return None;
+        }
+        Some(match next.p {
+            Slot::Const(p) => self.store.pred_card(p) as u64,
+            _ => u64::MAX,
+        })
     }
 
     /// The least an attempt has to cost once it is known where to begin: `k`

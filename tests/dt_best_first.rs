@@ -443,6 +443,33 @@ fn the_best_values_are_enough_once_they_are_in_order() {
     assert_eq!(data.both(named).0.best_first_runs, 1);
 }
 
+/// Sets of values that cut the first scan leave the rows whose look-ups the
+/// best values spare: those are what an attempt is held against, not how few
+/// values or rows are left. (Ten values of a hundred have 2,000 rows here.)
+#[test]
+fn sets_of_other_values_leave_the_best_ones_their_turn() {
+    let data = items(20_000);
+    data.warm("SELECT * WHERE { ?x :val ?v ; :name ?n } ORDER BY DESC(?v) LIMIT 10");
+    let top = "SELECT * WHERE { ?x :level ?l ; :val ?v FILTER(?l < 10) } ORDER BY DESC(?v) LIMIT 5";
+    let (work, all) = data.both(top);
+    assert_eq!((work.value_sets, all.value_sets), (1, 1), "{work:?}");
+    assert_eq!(work.best_first_runs, 1, "{work:?}");
+    // (An eighth of a row and a look-up for each.)
+    assert!(work.best_first_work <= 2000 * 72 / 8, "{work:?}");
+    assert!(all.scanned - work.scanned >= 3800, "{work:?} {all:?}");
+    // No attempt for more solutions than that pays for, nor where the rows may
+    // be dropped before the look-up: by the bound of the heap, or by a condition
+    // on more than one variable.
+    for q in [
+        top.replace("LIMIT 5", "LIMIT 10"),
+        top.replace("DESC(?v)", "DESC(?l)"),
+        top.replace("?l < 10", "?l < 10 && STRLEN(STR(?x)) > ?l"),
+    ] {
+        let (work, _) = data.both(&q);
+        assert_eq!((work.value_sets, work.best_first_work), (1, 0), "{q}");
+    }
+}
+
 /// An order lasts until its values change. One that has saved its price by
 /// then, the values looked at included, is made again after as few queries as
 /// the first; one that has not is not. So there are few where the values

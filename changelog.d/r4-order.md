@@ -27,12 +27,13 @@
   counted beforehand in the store's own unit (a look-up costs more on disk than
   in memory): of its first scan, where triples of other subjects than those
   asked for count as next to nothing, or, where conditions on `?v` leave few
-  subjects, of testing the values and looking those subjects up. Where already
-  the least it needs is more, there is none — about one row asked for in 500
-  triples of the predicate in memory, in 650 on RocksDB, in 1,200 on disk. It
-  begins with 64 subjects at most and ends as soon as the solutions still
-  missing would cost more than is left. After that the query runs in full, as if
-  there had been no attempt.
+  subjects, of testing the values and looking those subjects up; where
+  conditions on another variable have left few rows of that scan, of looking
+  these up in the next pattern. Where already the least it needs is more, there
+  is none — about one row asked for in 500 triples of the predicate in memory,
+  in 650 on RocksDB, in 1,200 on disk. It begins with 64 subjects at most and
+  ends as soon as the solutions still missing would cost more than is left.
+  After that the query runs in full, as if there had been no attempt.
 - **When an order is made.** It costs about as much as the query it helps, so
   the first query never makes one: each query that could have used an order is
   counted with what it cost without, and the first one after the price has been
