@@ -62,6 +62,19 @@
 //! of a row above; the others are looked up, and so are all where `?s` has a
 //! candidate set, which may be shorter than an object's subjects.
 //!
+//! # Some thousand rows at a time
+//!
+//! Where a list would have to be read and the look-ups are cheaper, or are to pay
+//! for it first, the subjects of [`BATCH`] rows are looked up in ascending order,
+//! each once ([`TripleSource::for_each_pair_of`]): the next one is most often in
+//! the page of the last one, or in one close to it, whatever order the rows have
+//! them in. The pairs found are a short pair list, from which the rows are
+//! extended in their own order. (What the look-ups are taken to cost is still
+//! what they cost row by row: a store that keeps lists has the list no later for
+//! it.) They are no more than [`MOST_PAIRS`]; the rows of the subjects that
+//! exceed them are looked up one by one. So are those of a step that knows `?o`
+//! as well, and those over shards and in memory.
+//!
 //! # Triples that are known
 //!
 //! The FILTER of a plan may have been turned into sets of values, and those into
@@ -76,6 +89,7 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::*;
+use crate::model::id::INVALID_ENTITY_LITERAL_ID;
 use crate::store::ByObject;
 
 /// The fewest rows a list is asked for: fewer are looked up before the store
@@ -124,6 +138,14 @@ const GATHERED_PAIR: u64 = 64;
 const LOOKUP_POLL: usize = 64;
 const POLL: usize = 1024;
 
+/// How many rows are looked up at a time, their subjects in ascending order, and
+/// the most pairs that are read for them (512 KiB).
+const BATCH: usize = 4096;
+const MOST_PAIRS: usize = 1 << 16;
+
+/// How many subjects in no order are searched for at once ([`firsts`]).
+const GROUP: usize = 32;
+
 /// How far ahead a [`ListCursor`] looks by doubling steps before it searches
 /// the whole list.
 const STEPS: usize = 32;
@@ -139,6 +161,9 @@ pub enum StepLists {
     Auto,
     /// Wherever the pattern allows it, on any store, at any cost.
     Always,
+    /// Never, but the subjects of many rows are looked up together wherever the
+    /// pattern allows it, whatever the store.
+    Batches,
 }
 
 thread_local! {
@@ -211,6 +236,20 @@ impl<'l> ListCursor<'l> {
         &self.pairs[self.run.clone()]
     }
 
+    /// The pairs of `s`, whose first one, if it has any, is at `start`.
+    #[inline]
+    fn run_from(&mut self, s: u32, start: usize) -> &'l [(u32, u32)] {
+        self.run = start..candidates::gallop(self.pairs, start, |p| p.0 == s);
+        self.subject = Some(s);
+        &self.pairs[self.run.clone()]
+    }
+
+    /// Whether none of `subjects` is before the one above it, or the one sought
+    /// last.
+    fn ascend(&self, subjects: &[u32]) -> bool {
+        subjects.is_sorted() && self.subject <= subjects.first().copied()
+    }
+
     /// The first pair from the current run's end on whose subject is not
     /// before `s`, if a few steps come past it.
     #[inline]
@@ -230,6 +269,28 @@ impl<'l> ListCursor<'l> {
             }
         }
         None
+    }
+}
+
+/// The first of `pairs` that is not before each of `subjects`: a binary search
+/// for each, all of them at once, so that the memory accesses of one do not wait
+/// for those of another. In a list that is not in the CPU's caches nearly every
+/// step is one.
+fn firsts(pairs: &[(u32, u32)], subjects: &[u32], starts: &mut [usize; GROUP]) {
+    let starts = &mut starts[..subjects.len()];
+    starts.fill(0);
+    let mut left = pairs.len();
+    while left > 0 {
+        // All before `start` are before the subject, and none from `start + left`
+        // on is.
+        let half = left.div_ceil(2);
+        for (start, &s) in starts.iter_mut().zip(subjects) {
+            let next = *start + half;
+            if pairs[next - 1].0 < s {
+                *start = next;
+            }
+        }
+        left -= half;
     }
 }
 
@@ -270,6 +331,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             self.bump(|s| s.step_walks += 1);
             return self.extend_by_object(rows, plan, cands, checks, walk);
         }
+        if let Some(p) = self.in_batches(rows, plan) {
+            self.bump(|s| s.step_batches += 1);
+            return self.extend_in_batches(rows, plan, cands, checks, p);
+        }
         let mut next = NewRows::new(self, checks);
         let members = Members::default();
         let sets = EndSets::of(plan, cands, || &members).among(known);
@@ -299,8 +364,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         checks: Option<Checks<'_>>,
         pairs: &[(u32, u32)],
     ) -> Option<Vec<Binding>> {
-        let objects = slot_candidates(&plan.o, cands);
         let mut next = NewRows::new(self, checks);
+        self.extend_from_pairs(rows, plan, cands, pairs, &mut next)?;
+        Some(next.finish())
+    }
+
+    /// The same for some of the rows of a step, the new ones added to `next`.
+    fn extend_from_pairs(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        pairs: &[(u32, u32)],
+        next: &mut NewRows<'_, 'a, '_, S>,
+    ) -> Option<()> {
+        let objects = slot_candidates(&plan.o, cands);
         let mut cursor = ListCursor::new(pairs);
         // Rows and pairs looked at.
         let (mut seen, mut scanned) = (0usize, 0usize);
@@ -310,49 +388,144 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             stopped = stopped || (seen.is_multiple_of(POLL) && self.cancelled());
             stopped
         };
-        for row in rows {
-            if poll() {
-                return None;
+        for rows in rows.chunks(GROUP) {
+            let mut subjects = [0; GROUP];
+            for (subject, row) in subjects.iter_mut().zip(rows) {
+                let s = slot_known(&plan.s, row);
+                debug_assert!(s.is_some(), "a row that does not bind the subject");
+                *subject = s.unwrap_or(INVALID_ENTITY_LITERAL_ID);
             }
-            let Some(s) = slot_known(&plan.s, row) else {
-                debug_assert!(false, "a row that does not bind the subject");
-                continue;
-            };
-            let run = cursor.run_of(s);
-            let before = next.rows.len();
-            match slot_known(&plan.o, row) {
-                Some(o) => {
-                    let found = run.binary_search_by_key(&o, |p| p.1).is_ok();
-                    scanned += usize::from(found);
-                    if found && in_candidates(objects, o) {
-                        next.rows.push(row.clone());
-                    }
+            let subjects = &subjects[..rows.len()];
+            let mut starts = [0; GROUP];
+            let ascend = cursor.ascend(subjects);
+            if !ascend {
+                firsts(pairs, subjects, &mut starts);
+            }
+            for ((row, &s), &start) in rows.iter().zip(subjects).zip(&starts) {
+                if poll() {
+                    return None;
                 }
-                None => {
-                    let mut members = objects.map(MergeCursor::new);
-                    for &(_, o) in run {
-                        if poll() {
-                            return None;
+                let run = match ascend {
+                    true => cursor.run_of(s),
+                    false => cursor.run_from(s, start),
+                };
+                let before = next.rows.len();
+                match slot_known(&plan.o, row) {
+                    Some(o) => {
+                        let found = run.binary_search_by_key(&o, |p| p.1).is_ok();
+                        scanned += usize::from(found);
+                        if found && in_candidates(objects, o) {
+                            next.rows.push(row.clone());
                         }
-                        scanned += 1;
-                        match members.as_mut().map_or(Some(true), |m| m.seek(o)) {
-                            Some(true) => {
-                                let mut new = row.clone();
-                                if unify(&mut new, &plan.o, o) {
-                                    next.rows.push(new);
-                                }
+                    }
+                    None => {
+                        let mut members = objects.map(MergeCursor::new);
+                        for &(_, o) in run {
+                            if poll() {
+                                return None;
                             }
-                            Some(false) => {}
-                            // Past the set's last member.
-                            None => break,
+                            scanned += 1;
+                            match members.as_mut().map_or(Some(true), |m| m.seek(o)) {
+                                Some(true) => {
+                                    let mut new = row.clone();
+                                    if unify(&mut new, &plan.o, o) {
+                                        next.rows.push(new);
+                                    }
+                                }
+                                Some(false) => {}
+                                // Past the set's last member.
+                                None => break,
+                            }
                         }
                     }
                 }
+                self.note_bindings(next.rows.len() - before);
+                next.check();
             }
-            self.note_bindings(next.rows.len() - before);
-            next.check();
         }
         self.note_scanned(scanned);
+        Some(())
+    }
+
+    /// The predicate, if the step `plan` of `rows` is to look its rows' subjects
+    /// up some thousand at a time (see the module docs).
+    fn in_batches(&self, rows: &[Binding], plan: &PatPlan) -> Option<PredId> {
+        let (Slot::Var(s), &Slot::Const(p), Slot::Var(o)) = (&plan.s, &plan.p, &plan.o) else {
+            return None;
+        };
+        let first = rows.first()?;
+        let bound = first[*s].is_some() && first[*o].is_none();
+        let mode = MODE.try_with(Cell::get).unwrap_or(StepLists::Auto);
+        if !bound || mode == StepLists::Off || plain_plans() {
+            return None;
+        }
+        let pays = || rows.len() >= MIN_ROWS && self.store.pair_list_cost(p) > Some(0);
+        (mode == StepLists::Batches || pays()).then_some(p)
+    }
+
+    /// [`extend_rows`](Self::extend_rows) by `?s <p> ?o`, whose `?s` alone every
+    /// row binds: the pairs of the subjects of [`BATCH`] rows are read in
+    /// ascending order, and the rows are extended from those, in theirs.
+    fn extend_in_batches(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        checks: Option<Checks<'_>>,
+        p: PredId,
+    ) -> Option<Vec<Binding>> {
+        let mut next = NewRows::new(self, checks);
+        let mut subjects = Vec::new();
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for rows in rows.chunks(BATCH) {
+            subjects.clear();
+            subjects.extend(rows.iter().filter_map(|row| slot_known(&plan.s, row)));
+            if !subjects.is_sorted() {
+                subjects.sort_unstable();
+            }
+            subjects.dedup();
+            pairs.clear();
+            let mut stopped = false;
+            for some in subjects.chunks(LOOKUP_POLL) {
+                if stopped || self.cancelled() {
+                    return None;
+                }
+                let flow = self.store.for_each_pair_of(some, p, &mut |s, o| {
+                    pairs.push((s, o));
+                    stopped = pairs.len().is_multiple_of(POLL) && self.cancelled();
+                    if stopped || pairs.len() == MOST_PAIRS {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                });
+                if flow.is_break() {
+                    break;
+                }
+            }
+            if stopped {
+                return None;
+            }
+            if pairs.len() < MOST_PAIRS {
+                self.extend_from_pairs(rows, plan, cands, &pairs, &mut next)?;
+                continue;
+            }
+            // Too many: the last subject that was read, and those after it, are
+            // looked up row by row.
+            let rest = pairs.last().map(|&(s, _)| s);
+            let members = Members::default();
+            for (i, row) in rows.iter().enumerate() {
+                if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
+                    return None;
+                }
+                if slot_known(&plan.s, row) < rest {
+                    let row = std::slice::from_ref(row);
+                    self.extend_from_pairs(row, plan, cands, &pairs, &mut next)?;
+                } else {
+                    self.extend(row, plan, cands, &members, &mut next.rows);
+                    next.check();
+                }
+            }
+        }
         Some(next.finish())
     }
 
@@ -429,7 +602,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         };
         let few = match MODE.try_with(Cell::get).unwrap_or(StepLists::Auto) {
-            StepLists::Off => return None,
+            StepLists::Off | StepLists::Batches => return None,
             StepLists::Auto => MANY_ROWS,
             StepLists::Always => 1,
         };
@@ -454,7 +627,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mode = MODE.try_with(Cell::get).unwrap_or(StepLists::Auto);
         let first = rows.first()?;
         first[*s]?;
-        if mode == StepLists::Off || plain_plans() {
+        if matches!(mode, StepLists::Off | StepLists::Batches) || plain_plans() {
             return None;
         }
         if mode == StepLists::Always {

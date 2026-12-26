@@ -5876,9 +5876,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 if let Some(subjects) = few_subjects {
                     // Ascending subjects, each with its ascending objects: the
                     // `(s, o)` order of `so_by_p`.
-                    for &s in subjects {
-                        step()?;
-                        self.store.for_each_o_by_sp(s, p, &mut |o| {
+                    let at_once = if wanted.is_none() {
+                        SUBJECTS_AT_ONCE
+                    } else {
+                        1
+                    };
+                    for some in subjects.chunks(at_once) {
+                        some.iter().try_for_each(|_| step())?;
+                        self.store.for_each_pair_of(some, p, &mut |s, o| {
                             step()?;
                             if in_candidates(o_cands, o) {
                                 f(s, p, o)?;
@@ -9887,6 +9892,9 @@ impl<'e, 'a, 'c, S: TripleSource> SliceScan<'e, 'a, 'c, S> {
 /// object, in the time it takes to find the subjects of one object and to begin
 /// to read them; reading and sorting them comes on top.
 const PAIRS_PER_LIST: usize = 128;
+
+/// How many candidate subjects a scan that is read to its end looks up at once.
+const SUBJECTS_AT_ONCE: usize = 64;
 
 /// A pattern's scan ([`Evaluator::scan_candidates`]) polls the cancel flag
 /// at every `SCAN_POLL`-th triple or candidate it looks at.

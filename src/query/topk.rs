@@ -386,6 +386,9 @@ pub struct EvalStats {
     /// Steps of plans that took their triples from those that a value set of a
     /// FILTER had been made of, and read none.
     pub step_pairs: u64,
+    /// Steps of left-deep plans that looked their rows' subjects up in ascending
+    /// order, whatever the order of the rows.
+    pub step_batches: u64,
     /// What look-ups and walks cost that could have been spared by a pair list
     /// the store has not at hand, in the unit of
     /// [`TripleSource::pair_list_cost`]: what it was told

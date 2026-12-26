@@ -161,6 +161,14 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     ) -> ControlFlow<()> {
         self.inner.for_each_o_by_sp(sub, pred, f)
     }
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_pair_of(subs, pred, f)
+    }
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         self.inner.for_each_ps_by_o(obj, f)
     }
@@ -413,6 +421,14 @@ mod tests {
         fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {
             71
         }
+        fn for_each_pair_of(
+            &self,
+            subs: &[u32],
+            p: u32,
+            f: &mut PairVisitor<'_>,
+        ) -> ControlFlow<()> {
+            f(subs.len() as u32, p)
+        }
         fn with_so_by_p(&self, _: u32, f: &mut PairListVisitor<'_>) {
             f(&[(7, 7)])
         }
@@ -564,6 +580,12 @@ mod tests {
                 ControlFlow::Break(())
             });
             assert_eq!((flow.is_break(), seen), (true, vec![(3, 70)]));
+            let mut seen = Vec::new();
+            let flow = wrapper.for_each_pair_of(&[4, 6, 7], 3, &mut |s, o| {
+                seen.push((s, o));
+                ControlFlow::Break(())
+            });
+            assert_eq!((flow.is_break(), seen), (true, vec![(3, 3)]));
         };
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();

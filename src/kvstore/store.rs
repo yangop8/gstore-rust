@@ -1726,13 +1726,22 @@ impl DiskStore {
     /// group), instead of a multi-key prefix scan; it transparently falls back
     /// to the SPO scan for any group not present in the index.
     pub fn try_o_by_sp(&self, s: EntityLiteralId, p: PredId) -> io::Result<Vec<EntityLiteralId>> {
-        let pager = self.read_pager();
+        self.objects_of(&self.read_pager(), s, p)
+    }
+
+    /// [`try_o_by_sp`](Self::try_o_by_sp) through a `pager` that is locked.
+    fn objects_of(
+        &self,
+        pager: &Pager,
+        s: EntityLiteralId,
+        p: PredId,
+    ) -> io::Result<Vec<EntityLiteralId>> {
         // The flag in the shared header, not this struct's copy: a read-only
         // view must see the writer's invalidation at once, as its other reads
         // see the writer's pages.
         if pager.root(ROOT_COMPACTED) != 0 {
-            if let Some(rec) = io(self.sp2o_vlist.get(&pager, &cat(s, p)))? {
-                let bytes = io(materialize_vlist(&pager, &rec))?;
+            if let Some(rec) = io(self.sp2o_vlist.get(pager, &cat(s, p)))? {
+                let bytes = io(materialize_vlist(pager, &rec))?;
                 // review robust#11: a record that does not decode is
                 // corruption, reported like any other read error (contract
                 // C2), not an empty list.
@@ -1745,8 +1754,35 @@ impl DiskStore {
         }
         let (lo, hi) = ((s, p, 0), (s, p, u32::MAX));
         let mut found = Vec::new();
-        self.spo_range(&pager, lo, hi, |(_, _, o)| found.push(o))?;
+        self.spo_range(pager, lo, hi, |(_, _, o)| found.push(o))?;
         Ok(found)
+    }
+
+    /// The objects of each of `subs` under `p` ([`try_o_by_sp`](Self::try_o_by_sp)),
+    /// with the subject, appended to `pairs`, until these are `most` or more after
+    /// a subject. How many of the subjects were read: one at least.
+    pub(super) fn try_pairs_of(
+        &self,
+        subs: &[EntityLiteralId],
+        p: PredId,
+        most: usize,
+        pairs: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
+    ) -> io::Result<usize> {
+        let pager = self.read_pager();
+        let compacted = pager.root(ROOT_COMPACTED) != 0;
+        for (i, &s) in subs.iter().enumerate() {
+            if pairs.len() >= most {
+                return Ok(i);
+            }
+            if compacted {
+                let objects = self.objects_of(&pager, s, p)?;
+                pairs.extend(objects.into_iter().map(|o| (s, o)));
+            } else {
+                let (lo, hi) = ((s, p, 0), (s, p, u32::MAX));
+                self.spo_range(&pager, lo, hi, |(_, _, o)| pairs.push((s, o)))?;
+            }
+        }
+        Ok(subs.len())
     }
 
     /// `s ? o` → predicates linking subject to object, ascending.
