@@ -8,16 +8,18 @@
   fifths of the list at most, because the query that came last had to read and
   sort all of it: paid for in full, that run took up to six times as long as the
   ones before. Now, once the whole price has been spent, the list is begun, and
-  each query that does without it does a *piece* of the work when it is through
-  with its own: at most about half as much again as it has just spent, never
-  more than a million steps. When the last piece is done the list is at hand for everyone.
+  each query that does without it does a *piece* of the work in return: for about
+  a quarter to two fifths of the time that its own look-ups take. When the last
+  piece is done the list is at hand for everyone; that is after they have spent
+  about two and a half times its price more.
   - One list per store is in the making at a time, only one that has a place in
     the cache, and never in the place of lists that are in use. No thread is
     started; an idle store does nothing.
   - A query that needs the list itself while it is half done finishes it, and
     pays for what is left.
-  - A query that was cancelled does no piece. A piece itself is not
-    interrupted: it is bounded by the million steps above, some milliseconds.
+  - A query that was cancelled does no piece. One that has much to do does it a
+    million steps at a time, some 4 ms, and stops after those once it is
+    cancelled, or another query waits for the list.
   - A write, a rollback or closing the store drops an unfinished list. Lists that
     were begun in vain are begun later the next time (three, then nine times the
     price).
@@ -34,12 +36,15 @@
   no such lists. Nothing changes there.
 - Answers, and the order of rows without `ORDER BY`, are the same.
 - API: `KeptListCounts` has the new fields `making`, `making_bytes`, `pieces`,
-  `steps`, `made`, `given_up` and `failed`.
+  `steps`, `made`, `given_up` and `failed`. `TripleSource::note_lookups`, which is
+  new since the last release, takes a third argument: whether the query that
+  reports its look-ups has been cancelled meanwhile.
 - Tests: `tests/kept_lists.rs` (queries that do without a list make it; few are
   made in vain between writes); in the crate, every list lent over 1,500 random
   steps of reads, writes, rollbacks, compactions and reopens against a fresh
   read, eight readers that share the pieces of one list, damaged and truncated
-  files, a store closed with a list half done, cancelled readers.
+  files, a store closed with a list half done, cancelled readers, and readers
+  that stop between two parts of a long piece.
 
 ## GAP_PLAN status line
 
@@ -58,78 +63,94 @@ none
 - The statement for the previous change, that in Stream mode look-ups pay for
   three fifths of a list and the kit gains nothing there, no longer holds.
 - Anyone who measures: in Stream mode a query settles only after its lists have
-  been made, which took 15 rounds of the kit. Before that its runs are up to
-  1.5 times as long. `kept_list_counts()` says whether any are still coming.
+  been made: the ones that matter took 17 rounds of the kit, the last one 26.
+  Before that its runs are up to 1.5 times as long. `kept_list_counts()` says
+  whether any are still coming.
 
 ## Measured numbers
 
 IMDb kit, some 28 million triples, all 38 queries in turn in one process, CPU
 time of the query's thread, query *result* cache off as always in the kit (the
 product has it on). Base: the commit this branch starts from, same compiler
-(1.89). Answers and their order were the same in every run, and the expected ones
-on all four layouts (`devcheck.py --all`).
+(1.89, and 1.99.1 for the figures in lockstep). Answers and their order were the
+same in every run, and the expected ones on all four layouts (`devcheck.py --all`).
 
 The machine was shared, and the same program could be twice as slow a minute
 later. Two processes one after the other therefore say little about a query of a
 few milliseconds. The figures of the next table come from the two sides **in
 lockstep**, a round of one, a round of the other, each on its own copy of the
-database. Four series of 60 rounds, all reported; rounds 21 to 60.
+database. Three series of 60 rounds, all reported; medians of rounds 27 to 60.
 
 | | base ms | branch ms | |
 |---|---|---|---|
-| q07 | 50.5 | 11.7 | 0.18 to 0.25 |
-| q06 | 9.4 | 3.4 | 0.35 to 0.37 |
-| q17 | 37.6 | 22.3 | 0.56 to 0.61 |
-| q10 | 2.9 | 2.3 | 0.78 to 0.83 |
-| q08 | 5.6 | 5.0 | 0.85 to 0.91 |
-| q18 | 38.0 | 37.8 | 0.99 to 1.01 |
-| all 38 | 145 to 167 | 87 to 105 | 0.63, 0.60, 0.63, 0.59 |
+| q07 | 43 to 47 | 7.9 to 8.5 | 0.18, 0.18, 0.18 |
+| q06 | 8.4 to 9.1 | 3.1 to 3.3 | 0.36, 0.36, 0.37 |
+| q17 | 33 to 35 | 19 to 21 | 0.59, 0.56, 0.57 |
+| q10 | 2.4 to 2.6 | 1.9 to 2.1 | 0.82, 0.81, 0.80 |
+| q08 | 4.8 to 5.2 | 4.3 to 4.7 | 0.91, 0.89, 0.89 |
+| q18 | 34 to 37 | 34 to 38 | 1.03, 1.01, 0.97 |
+| all 38 | 142 to 153 | 87 to 95 | 0.62, 0.61, 0.61 |
 
-No query of 1 ms or more settles above 1.06 times its time in the base. The sum
-is above 100 ms in two of the four series, so "below 100 ms" is not claimed.
-Ten earlier pairs, one process after the other and some of them with an earlier
-state of the branch, gave 0.59 to 0.71.
+The sum is below 100 ms in these three. In one of three series with a state
+shortly before this one, while the machine was busier, it was 109 (167 in the
+base), so "below 100 ms" is not claimed.
 
 **What it costs first.** The gain is one of long sessions.
 
-- Lists are begun in round 4 and arrive in rounds 5, 10, 11 and 15; some 22
-  million steps in 167 pieces, none in vain. Rounds 4 to 10 take up to 1.17
-  times as long as in the base. All rounds together are 1.04 times the base's
-  after 10 rounds, even after 12, 0.83 times after 26 and 0.72 times after 60.
+- Lists are begun in round 4 and arrive in rounds 5, 14, 17 and 26; some 52
+  million steps in 328 pieces, none in vain. Rounds 4 to 10 take 1.05 to 1.10
+  times as long as in the base, rounds 11 to 17 0.76 to 0.81 times. All rounds
+  together: 1.03 and 1.06 times the base's after 10, 1.01 and 1.02 after 15, 0.90
+  after 26, 0.75 after 60 (in the first series 0.79, 0.82, 0.79 and 0.71: its first
+  round met a disturbance on the side of the base).
 - A server that is asked each query six times in a row and then the next one
   (`devcheck.py`, one run a side) gains nothing: 1.07 times the base's sum of
-  warm medians.
-- CPU time of the whole process, all rounds and start-up: 0.71 to 0.74 times in
-  60 rounds, 0.81 to 0.93 times in 26.
+  warm medians. (Measured before a pair counted for more steps; now the lists
+  come later still.)
+- CPU time of the whole process, start-up included, 60 rounds: 0.71, 0.75, 0.75
+  times.
 
-**No slow run while lists are made.** From the third run on, none of the runs up
-to the 16th took more than 1.5 times the median of the runs before it. The
-highest was 1.45 times (q04) in lockstep and 1.49 times (x01) in the earlier
-pairs. x01, whose 2.1 ms are followed by a piece of up to 1 ms, stays near 1.4
-times for several rounds. Asked alone, 40 times: q06 at most 1.34, q07
-1.35, q17 1.20 times. On one core: 1.49 times (x01).
+**No slow run while lists are made.** The median of the three series, for each
+query and round up to the 26th, was 1.34 times that of the rounds before at most
+(x01, round 4; in the base 1.35, q04). Of single runs, 6 of 878 were above 1.5 times
+(1.77 at most: q07, 10 → 17 ms, where all pieces of that round together are some
+3 ms), in the base 1 of 841.
 
-After the 16th run 6 of the runs of q07 were above 1.5 times (up to 2 times, 8 →
-16 ms); in the base there was one such run in all, of q04. No list was worked on
-in those rounds: the counters stand still from round 15 on. q07 goes back and
-forth between 7 to 8 and 12 to 13 ms, as it does in the base between 41 to 43 and
-50 to 52. The likely reason is the machine, which a run that now does little but
-read memory feels more; that was not proved.
+A query that is nothing but look-ups feels its pieces most, as they are paid for
+by those. Synthetic data, predicates of 600,000 pairs, 800 rows a step, each run
+next to one of the base, medians of 5 to 7 series: 1.1 to 1.3 times over the
+40 to 80 runs that the lists take, and 1.5 times in the worst four of them (2.6 →
+3.9 ms, three steps), where the pairs begin to be sorted. It was up to 2 times
+while a pair moved by the sort counted for one step only.
 
-**Where it is slower.** Of seven short queries taken by themselves (q02, q04, q05,
-q09, q14, q16, x01; two series of 450 rounds in lockstep) q04 settles at 1.24 and
-1.29 times its time in the base (1.6 → 2.1 ms). q05 (0.77) and x01 (0.6) gain
-more, and the sum is 0.94 and 0.96 times. A third to a half of that is q04 using
-the list where look-ups would be faster in this company; by itself, and among all
-38, the list is the faster way for it. The rest was not explained: it is neither
-page faults nor what x01 leaves in the CPU's caches.
+A query that is dear, but not as dear as the list, pays for it in a few runs in
+a row, where the base has one long one: on a list of 3 million pairs, after many
+small queries, 269 ms and five runs of 88 to 107 ms before it comes down to 30,
+where the base takes 297 ms once. The sum of 14 such runs is 1.26 times that of
+the base; of 12 that cost 170 ms each, 1.11 times.
 
-Other settings, one process after the other, all pairs:
+**Where it is slower.** q04 settles at 1.15, 1.09 and 1.10 times its time in the
+base (2.3 → 2.5 ms); q05, x01, q14 and q16, all under 4 ms, at 1.02 to 1.11; no
+other of 1 ms or more above 1.03. They use lists that are at hand now where
+look-ups were as fast or faster; which of the two it is changes with what else is
+asked. Taken with six other short queries by itself, q04 was at 1.24 and 1.29
+times (1.6 → 2.1 ms), and the sum of the seven at 0.94 and 0.96 times.
 
-- Four clients, 13 rounds each, CPU time of the process: 0.74, 0.70, 0.77 times;
-  the same number of steps as with one, so nothing was read twice.
-- One core: 0.69 and 0.61 times; a third pair met a disturbance (0.27) and does
-  not count.
+Other settings:
+
+- Four clients, 13 rounds each, one process after the other, CPU time of the
+  process: 0.74, 0.67, 0.75, 0.74 times; the same number of steps as with one, so
+  nothing was read twice. Answers and their order as with one client.
+- One core, 40 rounds in lockstep: 0.62 times from round 21 on, CPU time of the
+  process 0.81 times.
+- A write (one triple in, and out again) every 8, 60, 152, 228 and 342 queries, one
+  pair each, CPU time of the process: 0.91, 0.80, 1.03, 0.84, 0.94 times. No list
+  was begun at 8 and 60; two were given up in all. The writes took as long as in
+  the base (median 4 to 8 ms, longest 10).
+
+The rest was measured before pairs counted for more steps and a dear query could
+make several pieces; one process after the other, all pairs:
+
 - Files dropped from the system's page cache before each query, wall time, two
   pairs: 0.74 and 0.66 times. Runs above 1.5 times occur on both sides (up to 3.9
   times in the base, 2.0 in the branch).
@@ -147,7 +168,7 @@ Other settings, one process after the other, all pairs:
 - Materialize, three series in lockstep: 0.98, 0.98, 1.02 times. Memory and
   RocksDB, one `devcheck.py` run a side: 0.96 and 0.95 times. No pieces there.
 
-Memory: in the rotation 99 → 135 MB at the end and 105 → 153 MB at the peak. The
+Memory: in the rotation 99 → 139 MB at the end and 107 → 153 MB at the peak. The
 server after `devcheck.py --all`: 134 → 194 MiB, which is more than the rotation
 shows; RocksDB 1,253 → 1,255 MiB, Materialize and Memory as before.
 
@@ -156,7 +177,7 @@ Reading a list by itself (synthetic data, ns a pair): 2,048 pairs 12.7 → 8.9,
 
 ## Requests/Not yet
 
-- q18 is not helped (0.99 to 1.01 times). What it spends its time on was not
+- q18 is not helped (0.97 to 1.03 times). What it spends its time on was not
   looked into here.
 - When a list is at hand, an on-disk store takes it for any step of eight rows or
   more (`in_reach` in `src/query/list_step.rs`). q04 above suggests that a few
