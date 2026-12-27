@@ -713,12 +713,8 @@ fn a_list_dropped_since_is_priced_again() {
     }
 }
 
-/// Where a predicate has few subjects, the VS-tree is asked for the entities
-/// with every predicate, as when the star is evaluated: they may be hardly
-/// any. Where every predicate has many, it is not, with the runs at hand.
-#[test]
-fn a_star_of_a_small_predicate_starts_from_the_tree() {
-    let (dict, store) = data(40, &["even", "odd"], |p, i| 0..usize::from(i % 2 == p));
+/// The VS-tree of `store`.
+fn tree_of(store: &TripleStore) -> VsTree {
     let mut entries = Vec::new();
     store.for_each_entity_adjacency(|e, outgoing, incoming| {
         let mut sig = Signature::new();
@@ -727,7 +723,16 @@ fn a_star_of_a_small_predicate_starts_from_the_tree() {
         }
         entries.push((e, sig));
     });
-    let tree = VsTree::build(entries);
+    VsTree::build(entries)
+}
+
+/// Where a predicate has few subjects, the VS-tree is asked for the entities
+/// with every predicate, as when the star is evaluated: they may be hardly
+/// any. Where every predicate has many, it is not, with the runs at hand.
+#[test]
+fn a_star_of_a_small_predicate_starts_from_the_tree() {
+    let (dict, store) = data(40, &["even", "odd"], |p, i| 0..usize::from(i % 2 == p));
+    let tree = tree_of(&store);
     for (limit, seeded) in [(20, 1), (19, 0)] {
         let _limit = vs_policy::scoped_seed_limit(limit);
         vs_policy::reset_vs_stats();
@@ -736,6 +741,31 @@ fn a_star_of_a_small_predicate_starts_from_the_tree() {
         assert_eq!(counted(&ev, q), Some(vec![0]));
         let stats = vs_policy::vs_stats();
         assert_eq!((stats.seeded, stats.total()), (seeded, seeded), "{limit}");
+    }
+}
+
+/// Two lists at hand are merged also where the VS-tree was asked for the entities
+/// with both predicates, unless these are few.
+#[test]
+fn many_candidates_with_two_lists_at_hand_are_merged() {
+    const SUBJECTS: usize = 3000;
+    for (each, merges) in [(1, 1), (2, 1), (60, 0)] {
+        // Each has half of the subjects, or somewhat more, and one in `each` both.
+        let (dict, store) = data(SUBJECTS, &["p", "q"], |p, i| {
+            let has = i % 2 == p || i % each == 0;
+            i % (7 + p)..i % (7 + p) + 2 * usize::from(has)
+        });
+        let tree = tree_of(&store);
+        let q = format!("SELECT {SHARED} {{ ?c :p ?a ; :q ?a }}");
+        vs_policy::reset_vs_stats();
+        let ev = Evaluator::with_vstree(&dict, &store, &tree).with_vs_policy(VsPolicy::Auto);
+        let want = counted(&Evaluator::new(&dict, &store), &q);
+        assert!(want.is_some());
+        assert_eq!(counted(&ev, &q), want, "one in {each}");
+        assert_eq!(vs_policy::vs_stats().seeded, 1);
+        let stats = ev.stats();
+        let ways = (stats.star_merges, stats.star_lists);
+        assert_eq!(ways, (merges, 2 * (1 - merges)), "one in {each}");
     }
 }
 

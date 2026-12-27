@@ -129,8 +129,9 @@
 //! (`pair_merge::common_pairs`), which takes a few instructions for a pair, and
 //! by far fewer than that where one list has nothing for long: the pairs they
 //! have in common are the solutions. (A walk goes over them subject by subject,
-//! and has to guess at each one which list goes on.) That is not done where a
-//! small candidate set is to be hoped for, see below.
+//! and has to guess at each one which list goes on.) Where a small candidate set
+//! is to be hoped for, see below, that waits for it: few candidates are sooner
+//! looked up in both lists, many are not.
 //!
 //! The walk goes through every triple, also where hardly a subject has all of
 //! the predicates; the candidate set (below) tells that sooner, but is not made
@@ -186,6 +187,11 @@ const MAX_PATTERNS: usize = 64;
 /// of them has at most one in so many triples more than the shortest of all: so
 /// little more is walked if they thin nothing out.
 const NOT_MANY_MORE: u64 = 4;
+
+/// What it takes to go to a candidate in two pair lists at hand, in steps of a merge
+/// of the two. (Measured where nearly all subjects are candidates; where few are, each
+/// is further from the last one, and takes longer.)
+const CANDIDATE_COST: u64 = 16;
 
 /// How many subjects of the shortest predicate are looked up in the others
 /// before a walk by object, at most, and one for how many of its triples: where
@@ -563,6 +569,13 @@ fn walk_pays(preds: &[Walked], candidates: Option<u64>, lookup: u64) -> bool {
         );
     let by_object = merged_in_memory(preds).unwrap_or(by_object);
     preds.iter().any(|p| p.list > 0) && by_object <= by_subject(preds, candidates, lookup)
+}
+
+/// Whether a merge of two pair lists at hand, so many `triples` long, takes no longer
+/// than going to each of the `candidates` in both; all subjects are, if none are known.
+fn merge_pays(triples: (u64, u64), candidates: Option<u64>) -> bool {
+    let merge = MergeWork::expected(triples.0, triples.1).cost();
+    candidates.is_none_or(|n| merge <= n.saturating_mul(CANDIDATE_COST))
 }
 
 /// What walking the subjects of `preds` costs, the shortest first, of which
@@ -970,7 +983,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         }
         // (Without candidates the answer above stands.)
         if seeded || candidates.is_some() {
-            if let Some(counts) = walk(candidates.as_ref().map(|set| set.len() as u64)) {
+            let known = candidates.as_ref().map(|set| set.len() as u64);
+            if let ([a, b], true) = (shared, lists_at_hand) {
+                if merge_pays((a.triples, b.triples), known) {
+                    if let Some(counts) = self.count_merged(star, a, b) {
+                        return Some(counts);
+                    }
+                }
+            }
+            if let Some(counts) = walk(known) {
                 return Some(counts);
             }
         }

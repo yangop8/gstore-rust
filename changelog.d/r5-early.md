@@ -33,6 +33,11 @@
   that a query has read, also for the first time, unless that is much shorter. A
   list that a write took away before anybody had used it makes the next ones wait
   a few queries, and so does a walk that found it needed little of what it read.
+- **A star count that asks the VS-tree for its candidates merges two pair lists
+  at hand, too**, where the candidates are many. That is so in stores of up to
+  65,536 subjects. Before, it looked up each candidate in both lists; since these
+  are there from the first run on now, that would have taken two to three times as
+  long as the walk by object it was in place of.
 - Where a merge of the two pair lists would be shorter than the one of what the
   walks left, since the subjects in common are neighbours, the lists are still
   made, in pieces and by those who gain from them, as before.
