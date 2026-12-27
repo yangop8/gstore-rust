@@ -26,15 +26,19 @@
 //!
 //! # The table
 //! A fixed number of entries, each for the ids that lead to it, which take it
-//! from each other ([`TextMarks`]): what is forgotten is read again. An entry
-//! names its id, so a mark is never taken for another's. Entries are read and
-//! written without a lock. The table is made in pieces as texts are read.
+//! from each other ([`TextMarks`]): what is forgotten is read again. (So a
+//! string that a mark says enough of need not be cached, but one whose entry was
+//! another's is: queries that take the entries from each other in turn would
+//! read their strings from the pages each time.) An entry names its id, so a mark
+//! is never taken for another's. Entries are read and written without a lock. The
+//! table is made in pieces as texts are read.
 //!
 //! To note a mark takes a good part of the time in which a text is read from its
 //! page. A few texts of solutions are marked when they are read first; but a pass
 //! over all texts of a predicate notes them only if there was such a pass before
-//! ([`TextMarks::passed_before`]): who asks once, or after each time that a term
-//! was freed, pays for nothing.
+//! and if what an earlier one noted is still there ([`TextMarks::notes_pass`]):
+//! who asks once, or after each time that a term was freed, or in turn with a pass
+//! over others that take all entries, pays for nothing.
 //!
 //! An id may be freed and stand for another term later. The table belongs to one
 //! epoch of the dictionary: whoever reads a text takes the table before the
@@ -74,6 +78,13 @@ const LONGEST: usize = 512;
 const MOST_WANTED: usize = 16;
 /// How many passes over many texts are remembered.
 const PASSES: usize = 32;
+/// A pass over texts of which fewer than one in so many still have the mark that
+/// the last one noted would note them for others to take again.
+const LEFT: usize = 4;
+/// How many texts are asked for that.
+const SAMPLE: usize = 256;
+/// After how many passes at most one tries again to note marks.
+const LONGEST_REST: u32 = 16;
 
 /// The mark of a text (see the [module docs](self)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,8 +218,22 @@ pub struct TextMarks {
     pieces: Box<[OnceLock<Box<[AtomicU64]>>]>,
     /// The number of entries, a power of two.
     entries: usize,
-    /// The first and the last id and the number of ids of the last passes.
-    passes: Mutex<VecDeque<(u32, u32, usize)>>,
+    /// The last passes over many texts.
+    passes: Mutex<VecDeque<Pass>>,
+}
+
+/// Passes over the texts of the same ids, or nearly the same: a few more or less
+/// since.
+#[derive(Debug)]
+struct Pass {
+    first: u32,
+    ids: usize,
+    /// Whether the last one noted marks.
+    noted: bool,
+    /// How many that come note none, and after how many it was the last time that
+    /// the marks were gone.
+    wait: u32,
+    rest: u32,
 }
 
 impl std::fmt::Debug for TextMarks {
@@ -248,37 +273,62 @@ impl TextMarks {
         self.entries
     }
 
-    /// Whether there was a pass over the texts of `ids`, ascending, before this
-    /// one (see the [module docs](self)).
-    pub(crate) fn passed_before(&self, ids: &[u32]) -> bool {
-        let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
+    /// Whether a pass over the texts of `ids`, ascending, is to note their marks
+    /// and to use those there are: not the first one, nor those after one whose
+    /// marks others have taken since, twice as many each time (see the
+    /// [module docs](self)).
+    pub(crate) fn notes_pass(&self, ids: &[u32]) -> bool {
+        let Some(&first) = ids.first() else {
             return false;
         };
-        let pass = (first, last, ids.len());
         let mut passes = self.passes.lock().unwrap_or_else(PoisonError::into_inner);
-        if passes.contains(&pass) {
-            return true;
+        let same = |p: &&mut Pass| p.first == first && p.ids.abs_diff(ids.len()) <= ids.len() / 8;
+        let Some(pass) = passes.iter_mut().find(same) else {
+            if passes.len() == PASSES {
+                passes.pop_front();
+            }
+            passes.push_back(Pass {
+                first,
+                ids: ids.len(),
+                noted: false,
+                wait: 0,
+                rest: 1,
+            });
+            return false;
+        };
+        pass.ids = ids.len();
+        if pass.noted && !self.are_left(ids) {
+            pass.rest = (2 * pass.rest).min(LONGEST_REST);
+            pass.wait = pass.rest;
         }
-        if passes.len() == PASSES {
-            passes.pop_front();
-        }
-        passes.push_back(pass);
-        false
+        pass.noted = pass.wait == 0;
+        pass.wait = pass.wait.saturating_sub(1);
+        pass.noted
+    }
+
+    /// Whether enough of `ids`, of a few of them, have a mark.
+    fn are_left(&self, ids: &[u32]) -> bool {
+        let sample = ids.iter().step_by(ids.len().div_ceil(SAMPLE).max(1));
+        let asked = sample.len();
+        let known = sample.filter(|&&id| self.get(Space::of_id(id), id).is_some());
+        known.count() * LEFT >= asked
     }
 
     /// Where the mark of `id` is, and what the entry says of the id; `None` for
-    /// one that has none.
+    /// one that has none. (Entities are counted from the start of the table and
+    /// literals from its end: as long as there is room for all, none takes the
+    /// entry of another.)
     #[inline]
     fn place(&self, space: Space, id: u32) -> Option<(usize, u64)> {
-        let space_bit = match space {
-            Space::Entity => 0,
-            Space::Literal => 1 << TURN_BITS,
-            Space::Predicate => return None,
-        };
         let index = id.checked_sub(space.first_id())? as usize;
         let turn = (index >> self.entries.trailing_zeros()) as u64;
-        let named = turn < 1 << TURN_BITS;
-        named.then_some((index & (self.entries - 1), space_bit | turn))
+        let at = index & (self.entries - 1);
+        let (at, name) = match space {
+            Space::Entity => (at, turn),
+            Space::Literal => (self.entries - 1 - at, 1 << TURN_BITS | turn),
+            Space::Predicate => return None,
+        };
+        (turn < 1 << TURN_BITS).then_some((at, name))
     }
 
     /// The mark of the text of `id`, if it is known.
@@ -291,14 +341,18 @@ impl TextMarks {
     }
 
     /// Note the mark of the text of `id`, read after the table was taken from
-    /// the dictionary.
-    pub(crate) fn set(&self, space: Space, id: u32, Mark(bits): Mark) {
+    /// the dictionary. Returns whether it is likely to be there the next time:
+    /// `false` if the entry was another id's, which may take it back.
+    pub(crate) fn set(&self, space: Space, id: u32, Mark(bits): Mark) -> bool {
         let Some((at, name)) = self.place(space, id) else {
-            return;
+            return false;
         };
         let piece =
             self.pieces[at / PIECE].get_or_init(|| (0..PIECE).map(|_| AtomicU64::new(0)).collect());
-        piece[at % PIECE].store(name << MARK_BITS | bits, Ordering::Relaxed);
+        let entry = &piece[at % PIECE];
+        let before = entry.load(Ordering::Relaxed);
+        entry.store(name << MARK_BITS | bits, Ordering::Relaxed);
+        before == 0 || before >> MARK_BITS == name
     }
 }
 
@@ -440,23 +494,26 @@ mod tests {
         let (entries, first) = (marks.len() as u32, Space::Literal.first_id());
         assert_eq!(entries, 1 << 16);
         let mark = |i: u32| Mark::of_text(&format!("text {i}"));
-        // Those of one entry take it from each other.
+        // Those of one entry take it from each other. (The last literal of a
+        // table's length is at the start of it.)
+        let last = first + entries - 1;
         let ids = [
             (Space::Entity, 5),
-            (Space::Literal, first + 5),
-            (Space::Literal, first + 5 + entries),
+            (Space::Literal, last - 5),
+            (Space::Literal, last - 5 + entries),
             (Space::Entity, 5 + 127 * entries),
         ];
         for (i, &(space, id)) in ids.iter().enumerate() {
             assert_eq!(marks.get(space, id), None);
-            marks.set(space, id, mark(i as u32));
+            assert_eq!(marks.set(space, id, mark(i as u32)), i == 0, "{i}");
+            assert!(marks.set(space, id, mark(i as u32)), "it is its own");
             for (j, &(space, id)) in ids.iter().enumerate() {
                 let known = (i == j).then(|| mark(i as u32));
                 assert_eq!(marks.get(space, id), known, "{i} {j}");
             }
         }
         // Ids that an entry could not tell apart have none.
-        marks.set(Space::Entity, 5 + 128 * entries, mark(9));
+        assert!(!marks.set(Space::Entity, 5 + 128 * entries, mark(9)));
         assert_eq!(marks.get(Space::Entity, 5 + 128 * entries), None);
         assert_eq!(marks.get(Space::Entity, 5 + 127 * entries), Some(mark(3)));
         marks.set(Space::Predicate, 7, mark(9));
@@ -465,23 +522,75 @@ mod tests {
         // A neighbour, in a piece that is there and in one that is not.
         assert_eq!(marks.get(Space::Entity, 6), None);
         assert_eq!(marks.get(Space::Entity, 6 + PIECE as u32), None);
+        // As many entities and literals as there are entries: each has its own.
+        let marks = TextMarks::new(bytes);
+        let entity = |i: u32| (Space::Entity, i);
+        let literal = |i: u32| (Space::Literal, first + i);
+        let ids = (0..entries / 4).map(entity);
+        let ids = ids.chain((0..entries / 4 * 3).map(literal));
+        assert!(ids
+            .clone()
+            .all(|(space, id)| marks.set(space, id, mark(id))));
+        for (space, id) in ids {
+            assert_eq!(marks.get(space, id), Some(mark(id)), "{id}");
+        }
+        assert!(!marks.set(Space::Entity, entries / 4, mark(0)));
     }
 
     #[test]
     fn a_pass_is_known_when_it_comes_again() {
         let marks = TextMarks::new(FEWEST * size_of::<AtomicU64>());
-        assert!(!marks.passed_before(&[]) && !marks.passed_before(&[]));
-        let pass = |i: u32| [i, i + 5, i + 9];
-        assert!(!marks.passed_before(&pass(1)));
-        assert!(marks.passed_before(&pass(1)) && marks.passed_before(&pass(1)));
-        // One of more ids, or up to another one, is another.
-        assert!(!marks.passed_before(&[1, 5, 6, 10]) && !marks.passed_before(&[1, 5, 11]));
+        assert!(!marks.notes_pass(&[]) && !marks.notes_pass(&[]));
+        // (A pass notes what it is told to.)
+        let pass = |first: u32, n: u32| {
+            let ids: Vec<u32> = (first..first + n).collect();
+            let notes = marks.notes_pass(&ids);
+            for &id in ids.iter().filter(|_| notes) {
+                marks.set(Space::Entity, id, Mark::of_text("text"));
+            }
+            notes
+        };
+        assert!(!pass(1, 100));
+        assert!(pass(1, 100) && pass(1, 100));
+        // One of a few more ids is the same, one of many or of others is not.
+        assert!(pass(1, 110) && pass(1, 100));
+        assert!(!pass(1, 50) && !pass(2, 100));
         // More in turn than are remembered: none of them comes again in time.
         for _ in 0..3 {
             for i in 100..=100 + PASSES as u32 {
-                assert!(!marks.passed_before(&pass(i)), "{i}");
+                assert!(!pass(i, 9), "{i}");
             }
         }
         assert_eq!(marks.passes.lock().unwrap().len(), PASSES);
+    }
+
+    /// Two passes that take all entries from each other: soon one of them has them,
+    /// and the other tries again now and then.
+    #[test]
+    fn passes_in_turn_do_not_note_for_each_other() {
+        let marks = TextMarks::new(FEWEST * size_of::<AtomicU64>());
+        let entries = marks.len() as u32;
+        let ids = [0, entries].map(|first| (first..first + entries).collect::<Vec<u32>>());
+        let (mut noted, mut used) = ([0; 2], 0);
+        for _ in 0..100 {
+            for (ids, noted) in ids.iter().zip(&mut noted) {
+                if !marks.notes_pass(ids) {
+                    continue;
+                }
+                let known = ids
+                    .iter()
+                    .filter(|&&id| marks.get(Space::Entity, id).is_some());
+                if known.count() == ids.len() {
+                    used += 1;
+                    continue;
+                }
+                *noted += 1;
+                for &id in ids {
+                    marks.set(Space::Entity, id, Mark::of_text("text"));
+                }
+            }
+        }
+        assert!(noted.iter().all(|&n| (2..=10).contains(&n)), "{noted:?}");
+        assert!(used >= 60, "{used} of 200 had the use of it");
     }
 }

@@ -199,7 +199,8 @@ impl<S: TripleSource> Evaluator<'_, S> {
     /// What the texts of a pass over the terms `ids`, ascending, that `tests`
     /// tests must hold, if the dictionary is to be asked what it remembers of them
     /// and to note what it does not: not for the first such pass, which may be the
-    /// only one ([`TextMarks::passed_before`](crate::dict::TextMarks)).
+    /// only one, nor where others take the marks
+    /// ([`TextMarks::notes_pass`](crate::dict::TextMarks)).
     pub(super) fn pass_sieve(&self, tests: &[TermTests], ids: &[u32]) -> Option<TextSieve> {
         if !self.batches_terms() {
             return None;
@@ -208,7 +209,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
         let sieve = sieve.reduce(|all, sieve| all.and(&sieve))?;
         let marks = self.dict.text_marks()?;
         let kept = ids.len() <= marks.len().saturating_mul(MARKED);
-        (kept && marks.passed_before(ids)).then_some(sieve)
+        (kept && marks.notes_pass(ids)).then_some(sieve)
     }
 
     /// The members of `ids` but those of whose texts the dictionary remembers that

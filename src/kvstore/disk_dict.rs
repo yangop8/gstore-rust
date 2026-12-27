@@ -800,9 +800,9 @@ impl DiskTermSource for DiskDict {
     /// First the marks of the texts, then the term cache if they are to be
     /// `cached`, and the others straight from the `id2*` array in the order of
     /// the ids, as [`visit_sorted`](DiskTermSource::visit_sorted) reads them. With a
-    /// `sieve` the marks of all that are read are noted, and a string goes into
-    /// the cache only if the sieve is for its text: the marks speak for the
-    /// others the next time.
+    /// `sieve` the marks of all that are read are noted, and the string of a text
+    /// that the sieve is not for goes into the cache only if its mark may be gone
+    /// the next time ([`TextMarks::set`]); else the mark speaks for it.
     fn visit_texts(
         &self,
         space: Space,
@@ -820,17 +820,18 @@ impl DiskTermSource for DiskDict {
                 .is_none_or(|mark| sieve.admits(mark)),
             None => true,
         };
-        // The same once the string is read.
+        // The same once the string is read, and whether to cache that.
         let passes = |i: usize, key: &str| match &marks {
-            Some((sieve, marks)) => {
-                let note = || {
+            Some((sieve, marks)) => match marks.get(space, ids[i]) {
+                Some(mark) => (sieve.admits(mark), true),
+                None => {
                     let mark = Mark::of_key(key);
-                    marks.set(space, ids[i], mark);
-                    mark
-                };
-                sieve.admits(marks.get(space, ids[i]).unwrap_or_else(note))
-            }
-            None => true,
+                    let stays = marks.set(space, ids[i], mark);
+                    let passes = sieve.admits(mark);
+                    (passes, passes || !stays)
+                }
+            },
+            None => (true, true),
         };
         // The numbers of the ids whose strings are needed, then of those that are
         // to be read from the pages.
@@ -841,7 +842,7 @@ impl DiskTermSource for DiskDict {
             let of_wanted = wanted.iter().map(|&i| ids[i]);
             let terms = &self.terms;
             terms.get_many_at(space, of_wanted, epoch, &mut missing, &mut |at, key| {
-                if passes(wanted[at], &key) {
+                if passes(wanted[at], &key).0 {
                     f(wanted[at], &key);
                 }
             });
@@ -867,11 +868,15 @@ impl DiskTermSource for DiskDict {
             let text = text_of(v);
             // (Smaller ids name no term, or are done with.)
             while at.next_if(|&&i| ids[i] < id).is_some() {}
-            let Some(&i) = at.next().filter(|&&i| passes(i, &text)) else {
+            let Some(&i) = at.next() else {
                 return;
             };
-            if cached {
+            let (passes, keep) = passes(i, &text);
+            if cached && keep {
                 self.terms.insert_at(space, id, Arc::from(&*text), epoch);
+            }
+            if !passes {
+                return;
             }
             f(i, &text);
             // (An id may be there more than once.)
@@ -1624,6 +1629,44 @@ mod tests {
             eager.visit_texts(&ids, Some(&sieve), cached, f);
             assert_eq!(got, [want.clone(), want.clone()].concat());
             assert!(default.text_marks().is_none() && eager.text_marks().is_none());
+        }
+        drop((dd, ds));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The string of a text that the sieve is not for is cached if its mark took
+    /// the entry of another's, which may come back for it, and only then: who takes
+    /// the marks from whom in turn finds the strings in the cache.
+    #[test]
+    fn a_string_is_cached_when_others_want_the_place_of_its_mark() {
+        let (path, ds) = store("marks_taken", 200);
+        let dd = DiskDict::open_shared(ds.shared_pager()).unwrap();
+        let marks = dd.text_marks().unwrap();
+        let sieve = TextSieve::part("nowhere at all", false, false, false).unwrap();
+        let ids: Vec<u32> = (0..60).collect();
+        // The literals whose marks have the entries of the first entities.
+        let last = LITERAL_FIRST_ID + marks.len() as u32 - 1;
+        let take = |n: u32| {
+            for id in 0..n {
+                marks.set(Space::Literal, last - id, Mark::of_key("\"other\""));
+            }
+        };
+        let visit = || {
+            let none = &mut |_, key: &str| panic!("{key} passes");
+            let spared = dd.visit_texts(Space::Entity, &ids, Some(&sieve), true, none);
+            let stats = dd.cache_stats();
+            (spared.unwrap(), stats.term_entries, stats.misses)
+        };
+        take(20);
+        assert_eq!(visit(), (0, 20, 60));
+        // Each has its mark now.
+        assert_eq!(visit(), (60, 20, 60));
+        take(60);
+        assert_eq!(visit(), (0, 60, 60 + 40));
+        // However often they are taken from now on, no page is read.
+        for _ in 0..3 {
+            take(60);
+            assert_eq!(visit(), (0, 60, 60 + 40));
         }
         drop((dd, ds));
         std::fs::remove_file(&path).ok();
