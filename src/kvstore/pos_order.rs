@@ -6,11 +6,11 @@
 //! out of the pages of the page cache. One that means to go through all of the
 //! predicate ([`ByObject::in_blocks`]) is so at first, too: many a walk is at
 //! its end after a few triples. When it has gone on from leaf to leaf for a while
-//! it is given blocks of many leaves; and those are read past the cache where
-//! there is no room in it for the predicate and the one it is compared with, once
-//! the walk has gone further than most, or where what it reads is to be kept
-//! otherwise. That takes half as long for a triple that is not in the cache, and
-//! what this holds stays there.
+//! it is given blocks of many leaves, which are read ahead: that takes half as
+//! long for a triple that is not in the cache. Where what it reads is to be kept
+//! otherwise, the leaves do not go into the cache, and what this holds stays there.
+//! Else they do, for the next walk, up to half of what the cache holds: there is
+//! to be room for the predicate this one is compared with.
 //!
 //! What such a walk reads in blocks is *gathered*, where the store has
 //! [room](KeptLists::gather) to keep it: the leaves come in the order of the
@@ -43,18 +43,14 @@ type Pair = (EntityLiteralId, EntityLiteralId);
 const LEAST: usize = 16;
 const MOST: usize = 1024;
 
-/// The most triples in a block that is read past the cache: the store is locked
-/// for so long, less than a tenth of a millisecond. And about as many as come out
-/// of the cache at once.
+/// The most triples in a block of leaves: the store is locked for so long, about a
+/// tenth of a millisecond.
 const MOST_BLOCK: usize = 1 << 14;
-const MOST_CACHED: usize = 1 << 12;
 
-/// More triples than a leaf holds: a block ends with one.
+/// More triples than a leaf holds: a block ends with one. And about as many as one
+/// has: more after a build, and fewer where the tree was filled in no order.
 const LEAF: usize = 256;
-
-/// How many triples of a long predicate are read through the page cache first,
-/// two hundred leaves: a walk that ends within them finds them there again.
-const NEAR: usize = 1 << 15;
+const LEAF_FILLED: usize = 200;
 
 /// About as many triples are read in the time of a search: one that needs fewer of
 /// them than one in so many searches for each.
@@ -92,8 +88,7 @@ pub(super) struct PosOrder<'a> {
     unused: Option<(&'a KeptLists, u64)>,
     kept_at: usize,
     in_kept: bool,
-    /// Behind the last triple of `batch` (`None`: not started, or read past the
-    /// cache).
+    /// Behind the last triple of `batch` (`None`: not started, or read as a block).
     cursor: Option<LeafCursor>,
     /// Triples read, and the position in them.
     batch: Vec<Pair>,
@@ -282,12 +277,7 @@ impl<'a> PosOrder<'a> {
         {
             self.batches += 1;
         }
-        let few = match self.in_steps {
-            // (Decoding more than that takes longer than to come here again.)
-            true => self.fresh >= LEAST * self.used.max(1),
-            false => self.in_blocks && self.fresh > FAR * self.used.max(1),
-        };
-        if few {
+        if self.in_blocks && self.fresh > FAR * self.used.max(1) {
             // (What is read from here on is not all that the predicate has there.)
             self.size = LEAST;
             self.stop_gathering();
@@ -300,8 +290,7 @@ impl<'a> PosOrder<'a> {
             if let Some((lists, epoch)) = self.lists.take() {
                 self.start_gathering(lists, epoch, from);
             }
-            let is_past = self.gathered.is_some() || self.read > NEAR && !self.is_small();
-            if is_past && self.fill_block(from, cancelled)? {
+            if self.fill_block(from, cancelled)? {
                 return Ok(());
             }
         }
@@ -332,26 +321,19 @@ impl<'a> PosOrder<'a> {
         self.batch.clear();
         self.at = 0;
         let (batch, ended) = (&mut self.batch, &mut self.ended);
-        // (Not after a search.)
-        let most = match self.in_blocks && self.size > MOST {
-            true => MOST_CACHED,
-            false => 1,
-        };
-        while !*ended && batch.len() < most {
-            let n = cursor.keys_of_leaf(
-                &pager,
-                self.size.min(MOST),
-                |&[a, b, c, d, triple @ ..]: &[u8; 12]| {
-                    if u32::from_be_bytes([a, b, c, d]) == pred {
-                        let triple = u64::from_be_bytes(triple);
-                        batch.push(((triple >> 32) as u32, triple as u32));
-                    } else {
-                        *ended = true;
-                    }
-                },
-            )?;
-            *ended |= n == 0;
-        }
+        let n = cursor.keys_of_leaf(
+            &pager,
+            self.size.min(MOST),
+            |&[a, b, c, d, triple @ ..]: &[u8; 12]| {
+                if u32::from_be_bytes([a, b, c, d]) == pred {
+                    let triple = u64::from_be_bytes(triple);
+                    batch.push(((triple >> 32) as u32, triple as u32));
+                } else {
+                    *ended = true;
+                }
+            },
+        )?;
+        self.ended |= n == 0;
         if let Some(lead) = &mut self.lead {
             lead.extend_from_slice(&self.batch);
         }
@@ -361,16 +343,8 @@ impl<'a> PosOrder<'a> {
         Ok(())
     }
 
-    /// Whether the page cache may have room for the predicate and for another one
-    /// like it: then most of its leaves are there, or will be the next time. (Where
-    /// they are not full, and it has not, they are read as if there were no blocks.)
-    fn is_small(&self) -> bool {
-        let pages = self.store.pos_index().1.capacity();
-        self.store.pred_num(self.pred) / LEAF <= pages / 2
-    }
-
-    /// The same past the page cache, many leaves at once. `false`: `from` is too
-    /// far from the last batch, so it is to be searched for.
+    /// The same, many leaves at once. `false`: `from` is too far from the last
+    /// batch, so it is to be searched for.
     fn fill_block(&mut self, from: Pair, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         self.cursor = None;
         if self.gathered.is_some() {
@@ -383,6 +357,13 @@ impl<'a> PosOrder<'a> {
         self.at = 0;
         self.read_block(Some(from))?;
         Ok(true)
+    }
+
+    /// Whether the leaves of the next block, of `size` triples, are to stay in the
+    /// page cache: for the next walk, if this one keeps nothing.
+    fn leaves_pages(&self, size: usize) -> bool {
+        let pages = self.store.pos_index().1.capacity();
+        self.gathered.is_none() && (self.read + size) / LEAF_FILLED <= pages / 2
     }
 
     /// Whether `from` is not further from the last batch than that is wide: it is
@@ -410,11 +391,11 @@ impl<'a> PosOrder<'a> {
     /// that is before it, or with those before it that the reader was given: if
     /// they may be kept, too.
     fn start_gathering(&mut self, lists: &'a KeptLists, epoch: u64, from: Pair) {
+        let lead = self.lead.take().filter(|_| self.is_near(from));
         let kept = self.kept.as_ref().filter(|run| run.from < from);
         if kept.is_some_and(|run| Self::is_far_behind(run, from)) {
             return;
         }
-        let lead = self.lead.take().filter(|_| self.is_near(from));
         let pairs = self.store.pred_num(self.pred);
         let Some(right) = lists.gather(epoch, self.pred, pairs as u64) else {
             return;
@@ -502,14 +483,17 @@ impl<'a> PosOrder<'a> {
             self.ended = true;
             return Ok(());
         };
-        let (store, batch) = (self.store, &mut self.batch);
-        let more = store.try_pairs_of_objects(self.pred, start, size, batch)?;
+        let (pred, keeps) = (self.pred, self.leaves_pages(size));
+        let more = self
+            .store
+            .try_pairs_of_objects(pred, start, size, keeps, &mut self.batch)?;
         let read = &self.batch[before..];
         self.read += read.len();
         self.ended = !more || read.is_empty();
+        // (As numbers: whether two have the same object is not foreseen.)
         let in_order = read
             .windows(2)
-            .fold(true, |so_far, w| so_far & (w[0] < w[1]));
+            .fold(true, |so_far, w| so_far & (number(w[0]) < number(w[1])));
         if !in_order || read.first().is_some_and(|&p| p < start) {
             let e = "index keys out of order";
             return Err(io::Error::new(io::ErrorKind::InvalidData, e));

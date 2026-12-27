@@ -1947,18 +1947,22 @@ impl DiskStore {
         most: usize,
         into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
     ) -> io::Result<bool> {
-        self.pass_triples(p, from, most, into, |object, subject| (subject, object))
+        let pair = |object, subject| (subject, object);
+        self.pass_triples(p, from, most, false, into, pair)
     }
 
-    /// The same triples as pairs `(obj, sub)`.
+    /// The same triples as pairs `(obj, sub)`; `keeps`: the leaves they are in are
+    /// left in the page cache.
     pub(super) fn try_pairs_of_objects(
         &self,
         p: PredId,
         from: (EntityLiteralId, EntityLiteralId),
         most: usize,
+        keeps: bool,
         into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
     ) -> io::Result<bool> {
-        self.pass_triples(p, from, most, into, |object, subject| (object, subject))
+        let pair = |object, subject| (object, subject);
+        self.pass_triples(p, from, most, keeps, into, pair)
     }
 
     /// See [`try_pairs_by_object`](Self::try_pairs_by_object): `pair` of the
@@ -1969,21 +1973,24 @@ impl DiskStore {
         p: PredId,
         from: (EntityLiteralId, EntityLiteralId),
         most: usize,
+        keeps: bool,
         into: &mut Vec<T>,
         pair: impl Fn(EntityLiteralId, EntityLiteralId) -> T,
     ) -> io::Result<bool> {
         let (pager, key) = (self.read_pager(), key3(p, from.0, from.1));
-        io(self.pos.pass_keys(&pager, &key, &be32(p), most, |entries| {
-            // POS key = (p, o, s), between the lengths of the key and the value.
-            into.extend(
-                entries
-                    .iter()
-                    .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
-                        let triple = u64::from_be_bytes(triple);
-                        pair((triple >> 32) as u32, triple as u32)
-                    }),
-            );
-        }))
+        io(self
+            .pos
+            .pass_keys(&pager, &key, &be32(p), most, keeps, |entries| {
+                // POS key = (p, o, s), between the lengths of the key and the value.
+                into.extend(
+                    entries
+                        .iter()
+                        .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
+                            let triple = u64::from_be_bytes(triple);
+                            pair((triple >> 32) as u32, triple as u32)
+                        }),
+                );
+            }))
     }
 
     /// Distinct subjects of predicate `p`, ascending.

@@ -1359,8 +1359,9 @@ impl BTree {
     /// Hand the keys from `from` (which is not before those that start with
     /// `prefix`) on that start with `prefix` to `f`, for a
     /// reader of many of them, of a tree of 12-byte keys without values: the
-    /// pages are read past the cache ([`Pager::read_passing`]). It ends with the
-    /// leaf in which the `most`th key was handed out. Whether there may be more.
+    /// pages are read ahead, and past the cache unless it `keeps` them there
+    /// ([`Pager::read_passing`]). It ends with the leaf in which the `most`th key
+    /// was handed out. Whether there may be more.
     ///
     /// `f` gets the entries of a leaf together, as they lie in the page: a key
     /// between the two bytes of its length and two of its value's. All of them
@@ -1371,12 +1372,13 @@ impl BTree {
         from: &[u8],
         prefix: &[u8],
         most: usize,
+        keeps: bool,
         mut f: impl FnMut(&[[u8; 16]]),
     ) -> Result<bool> {
         const K: usize = 12;
         const STRIDE: usize = 2 + K + 2;
         let upper = prefix_upper(prefix);
-        let mut pass = Passing::default();
+        let mut pass = Passing::new(keeps);
         let mut next = self.root(pager);
         if next == 0 {
             return Ok(false);
@@ -2523,7 +2525,8 @@ mod tests {
         let t = BTree::with_fixed_shape(0, 12, 0);
         let pass = |pg: &Pager, from: &[u8], prefix: &[u8], most| {
             let mut got: Vec<Vec<u8>> = Vec::new();
-            let more = t.pass_keys(pg, from, prefix, most, |entries| {
+            // (With every other number at a time the pages are to stay in the cache.)
+            let more = t.pass_keys(pg, from, prefix, most, most % 200 == 100, |entries| {
                 got.extend(entries.iter().map(|e| e[2..14].to_vec()));
             });
             more.map(|more| (got, more))
@@ -2622,7 +2625,7 @@ mod tests {
             let other = BTree::new(1);
             pg.set_root(1, 0);
             other.insert(&mut pg, &vec![1; len], value).unwrap();
-            let read = other.pass_keys(&pg, &[], &[], 9, |_| ());
+            let read = other.pass_keys(&pg, &[], &[], 9, false, |_| ());
             assert!(read.is_err(), "{len}, {value:?}");
         }
     }

@@ -293,11 +293,22 @@ const MOST_AHEAD: PageId = 16;
 /// lives under which they were read, so it must not outlive that.
 #[derive(Default)]
 pub(crate) struct Passing {
+    keeps: bool,
     buf: Vec<u8>,
     /// Which pages `buf` holds, and how many were asked for.
     first: PageId,
     pages: PageId,
     ahead: PageId,
+}
+
+impl Passing {
+    /// A pass that `keeps` the pages in the cache, like any other reader, or not.
+    pub(crate) fn new(keeps: bool) -> Passing {
+        Passing {
+            keeps,
+            ..Passing::default()
+        }
+    }
 }
 
 /// A paged file with a write-back CLOCK cache (see the module docs).
@@ -695,10 +706,12 @@ impl Pager {
         Ok(data)
     }
 
-    /// Read page `id` for a pass over many pages that nobody will want again
-    /// soon: from the cache, whose order of use is left alone, else through
-    /// `pass`, and not into the cache. So a pass over more pages than the cache
-    /// holds leaves the pages there that others live off.
+    /// Read page `id` for a pass over many pages: from the cache, else through
+    /// `pass`, which reads ahead. Where nobody will want them again soon they do
+    /// not go into the cache, and its order of use is left alone: so a pass over
+    /// more pages than the cache holds leaves the pages there that others live off.
+    /// A pass that [keeps](Passing::new) them leaves the cache as
+    /// [`read_page_shared`](Self::read_page_shared) does.
     pub(crate) fn read_passing<R>(
         &self,
         id: PageId,
@@ -709,11 +722,13 @@ impl Pager {
         // whatever was read of the file (and stays there while this pager is
         // shared: a commit marks its pages clean when it has it for itself).
         let cached = {
-            let cache = self.cache();
-            cache
-                .map
-                .get(&id)
-                .map(|&i| Arc::clone(&cache.frames[i].data))
+            let mut cache = self.cache();
+            let at = cache.map.get(&id).copied();
+            at.map(|i| {
+                let frame = &mut cache.frames[i];
+                frame.referenced |= pass.keeps;
+                Arc::clone(&frame.data)
+            })
         };
         if let Some(page) = cached {
             return f(&page);
@@ -723,7 +738,17 @@ impl Pager {
         }
         let at = (id - pass.first) as usize * PAGE_SIZE;
         let page = pass.buf.get(at..).and_then(|b| b.first_chunk());
-        f(page.ok_or_else(|| GStoreError::Database("a page read ahead is missing".into()))?)
+        let page =
+            page.ok_or_else(|| GStoreError::Database("a page read ahead is missing".into()))?;
+        if pass.keeps {
+            let data = Arc::new(*page);
+            let mut cache = self.cache();
+            // (A concurrent reader may have inserted it meanwhile, the same bytes.)
+            if !cache.map.contains_key(&id) {
+                cache.insert_clean(id, data, self.capacity);
+            }
+        }
+        f(page)
     }
 
     /// Read page `id` into `pass`, and some that follow it in the file: twice as

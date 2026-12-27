@@ -3211,7 +3211,7 @@ mod tests {
         let mut state = 0x6A9;
         let mut below = move |n: usize| random(&mut state) as usize % n;
         let mut kept = 0;
-        for round in 0..60 {
+        for round in 0..90 {
             if round % 3 == 0 {
                 dt.debug_set_list_budget(LIST_CACHE_BYTES);
             }
@@ -3334,37 +3334,79 @@ mod tests {
         assert_eq!(kept(), want.len());
     }
 
-    /// A reader that has left the blocks since its triples lie apart is given few
-    /// at once, and many again where they lie close together.
+    /// A reader that has left the blocks, whether after the first one or many, since
+    /// its triples lie apart, is given as few at once as one that never took any; and
+    /// many again where they lie close together.
     #[test]
     fn a_walk_that_has_left_the_blocks_decodes_few_triples() {
         let p = tmp("steps");
         let _files = Files(p.clone());
-        let want: Vec<(u32, u32)> = (0..120_000).map(|i| (i, 7)).collect();
+        let want: Vec<(u32, u32)> = (0..180_000).map(|i| (i, 7)).collect();
         let dt = by_object_store(&p, &want);
-        for in_blocks in [true, false] {
+        for in_blocks in [0, 1, 10_000] {
             // (One that may keep what it reads puts no triples aside from then on.)
-            let mut walk = match in_blocks {
-                true => PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch()),
-                false => PosOrder::new(&dt.store, 1),
-            };
-            if in_blocks {
-                walk.in_blocks().unwrap().block((0, 0), 0, &|| false);
+            let mut walk = PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch());
+            let mut at = 0;
+            while at < in_blocks {
+                let n = walk
+                    .in_blocks()
+                    .unwrap()
+                    .block(want[at], 1000, &|| false)
+                    .len();
+                at += n;
             }
-            let far = (0..60_000).step_by(100);
-            let n = far.len();
+            let read = walk.read;
+            let far = (20_000..120_000).step_by(1000);
+            let few = 20 * far.len();
             for o in far {
                 assert_eq!(walk.seek((o, 0)), Some((o, 7)));
             }
-            let each = walk.read / n;
-            assert_eq!(each <= 20, in_blocks, "{each} for each of {n}");
+            // (The size of the last block is that of the next one, too.)
+            let few = if in_blocks > 1 { few + (1 << 15) } else { few };
+            assert!(walk.read - read <= few, "{} of {few}", walk.read - read);
             let (batches, searches) = (walk.batches, walk.searches);
-            for o in 60_000..120_000 {
+            for o in 120_000..180_000 {
                 assert_eq!(walk.seek((o, 7)), Some((o, 7)));
             }
-            assert_eq!(walk.seek((120_000, 0)), None);
+            assert_eq!(walk.seek((180_000, 0)), None);
             let more = (walk.batches - batches, walk.searches - searches);
             assert!(more.0 <= 60_000 / 100 && more.1 <= 1, "{more:?}");
+        }
+    }
+
+    /// A walk that may not keep what it reads leaves the pages in the cache, for
+    /// the next one like it: as long as they take half of that at most. One that
+    /// keeps it leaves the cache alone.
+    #[test]
+    fn a_walk_in_blocks_that_keeps_nothing_leaves_its_pages() {
+        let p = tmp("pages");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i, 7)).collect();
+        drop(by_object_store(&p, &want));
+        let reads = |dt: &DiskTriples, budget: usize| {
+            dt.debug_set_list_budget(budget);
+            let reads = Pager::file_reads();
+            let (_, (_, is_kept)) = blocks(dt, &want, (0, 0), want.len(), &mut |n| n);
+            assert_eq!(is_kept, budget > 0);
+            (Pager::file_reads() - reads) as usize
+        };
+        for (pages, half) in [(2000, false), (200, true)] {
+            let dt = DiskTriples::open(&p, pages).unwrap();
+            // (Those at the start come one by one, through the cache.)
+            let first = reads(&dt, LIST_CACHE_BYTES);
+            let again = reads(&dt, LIST_CACHE_BYTES);
+            assert!(again + 30 > first && first > 200, "{first}, {again}");
+            let through = reads(&dt, 0);
+            assert!(through + 30 > first, "{through} of {first}");
+            let next = reads(&dt, 0);
+            match half {
+                // (The half is one of leaves that are filled as most are.)
+                true => assert!(
+                    (first / 3..first * 5 / 6).contains(&next),
+                    "{next} of {first}"
+                ),
+                false => assert_eq!(next, 0),
+            }
         }
     }
 
