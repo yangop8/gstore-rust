@@ -956,19 +956,24 @@ mod tests {
             missing.sort_unstable();
             assert_eq!((missing, c.len()), (vec![0, 1, 2], left));
         }
-        // What was read so is in use: the next entries take the others' room.
+        // What was read so is in use: the next entries take the others' room. (All
+        // keys are of one shard, which has room for ten: which shard a key is of
+        // differs from cache to cache.)
         let c: ClockCache<u64, Arc<str>> = ClockCache::new(SHARDS * 1000);
-        for i in 0..60 {
-            c.insert(i, Arc::from("used"), 100);
+        let shard = |i: &u64| (c.hasher.hash_one(i) >> 40) as usize % SHARDS;
+        let keys: Vec<u64> = (0..).filter(|i| shard(i) == 0).take(15).collect();
+        let (old, new) = keys.split_at(10);
+        for &i in old {
+            c.insert(i, Arc::from("old"), 100);
         }
-        let used: Vec<u64> = (0..60).filter(|i| i % 4 == 0 && c.contains(i)).collect();
-        assert!(used.len() > 10);
-        c.get_many_at(&used, 0, first, &mut Vec::new(), &mut |_, _| {});
-        for i in 100..160 {
+        // Without the marks these three would be the first to go.
+        c.get_many_at(&old[..3], 0, first, &mut Vec::new(), &mut |_, _| {});
+        for &i in new {
             c.insert(i, Arc::from("new"), 100);
         }
-        assert!(c.counters().2 > 0, "something was evicted");
-        assert!(used.iter().all(|i| c.contains(i)));
+        assert_eq!(c.counters().2, 5, "one goes for each that comes");
+        let left: Vec<u64> = keys.iter().filter(|i| c.contains(i)).copied().collect();
+        assert_eq!(left, [&old[..3], &old[8..], new].concat());
     }
 
     #[test]
