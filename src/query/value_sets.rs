@@ -1072,11 +1072,14 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             return Ok(None);
         }
         self.visited += objects.len() as u64;
-        let sieve = ev.pass_sieve(&compiled, &objects);
+        let mut sieve = ev.pass_sieve(&compiled, &objects);
         let objects = match &sieve {
-            Some(sieve) => ev
-                .not_spared(objects, sieve, &compiled)
-                .ok_or(Stop::Cancelled)?,
+            Some(all) => {
+                let left = ev.not_spared(objects, all, &compiled);
+                let (objects, to_note) = left.ok_or(Stop::Cancelled)?;
+                sieve = sieve.filter(|_| to_note);
+                objects
+            }
             None => objects,
         };
         let mut passing = Vec::new();

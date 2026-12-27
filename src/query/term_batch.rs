@@ -81,6 +81,9 @@ const BATCH: usize = 1024;
 /// Out of how many times as many texts as the dictionary keeps marks of a pass
 /// notes them: of more, the next pass would find few of them left.
 const MARKED: usize = 3;
+/// The texts of a pass are noted if the dictionary does not remember more than one
+/// in so many of those that are read.
+const UNKNOWN: usize = 8;
 /// After so many texts in a row that a constant may be in, for all that the
 /// dictionary remembers of them, one after the other is read without asking: most
 /// have it.
@@ -222,23 +225,27 @@ impl<S: TripleSource> Evaluator<'_, S> {
     }
 
     /// The members of `ids` but those of whose texts the dictionary remembers that
-    /// `sieve`, that of `tests`, is not for them; `None` once the query is
-    /// cancelled.
+    /// `sieve`, that of `tests`, is not for them, and whether it is to be asked
+    /// again when they are read: only if there is something to note, that is, it
+    /// does not remember a good part of these. (Else it has said all it knows, and
+    /// where most texts hold a constant they are read as if there were no marks.)
+    /// `None` once the query is cancelled.
     pub(super) fn not_spared(
         &self,
         mut ids: Vec<u32>,
         sieve: &TextSieve,
         tests: &[TermTests],
-    ) -> Option<Vec<u32>> {
+    ) -> Option<(Vec<u32>, bool)> {
         let Some(marks) = self.dict.text_marks() else {
-            return Some(ids);
+            return Some((ids, false));
         };
         let all = ids.len();
-        let (mut seen, mut stopped) = (0usize, false);
+        let (mut seen, mut unknown, mut stopped) = (0usize, 0usize, false);
         ids.retain(|&id| {
             seen += 1;
             stopped = stopped || (seen.is_multiple_of(BATCH) && self.cancelled());
             let mark = marks.get(Space::of_id(id), id);
+            unknown += usize::from(mark.is_none());
             !stopped && mark.is_none_or(|mark| sieve.admits(mark))
         });
         if stopped {
@@ -248,6 +255,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
         if let Some(first) = tests.first() {
             self.note_batch(first, spared, 0, spared);
         }
-        Some(ids)
+        let to_note = unknown * UNKNOWN > ids.len();
+        Some((ids, to_note))
     }
 }

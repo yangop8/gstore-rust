@@ -643,6 +643,18 @@ fn the_objects_of_a_predicate_are_not_read_again_for_another_constant() {
                 "{needle}: {later:?}"
             );
         }
+        // A constant of all titles: the marks say nothing of any, and the strings are
+        // read as if there were none.
+        let q =
+            format!("{PREFIXES}SELECT ?i WHERE {{ ?i :title ?t FILTER(CONTAINS(?t, \"the\")) }}");
+        let (stats, found, _) = asked(&db, &q, TermBatches::Auto);
+        assert_eq!(found, 6000 - round, "{stats:?}");
+        assert_eq!(stats.term_checks, stats.values_visited, "{stats:?}");
+        assert_eq!(
+            (stats.batched_checks, stats.texts_spared),
+            (0, 0),
+            "{round}: {stats:?}"
+        );
         // The last title, of winter, which none of these looks for.
         db.query(&format!("{PREFIXES}DELETE WHERE {{ :i5999 :title ?t }}"))
             .unwrap();
