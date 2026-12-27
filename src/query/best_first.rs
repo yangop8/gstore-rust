@@ -389,6 +389,37 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         *v == bound.var() && !tests.iter().any(is_equality)
     }
 
+    /// What `bound` seeks in the BGP `plan` under `filter`, with the variable and
+    /// the predicate of its values and their order, where the conditions for an
+    /// attempt hold (see the [module docs](self)), whatever that may cost.
+    fn sought<'b>(
+        &self,
+        plan: &BgpPlan,
+        layout: &VarLayout,
+        filter: Option<&BgpFilter<'_>>,
+        bound: Bound<'b>,
+    ) -> Option<(&'b Seek, usize, PredId, KeptOrder<'a>)> {
+        let seek = bound.seek()?;
+        let mode = MODE.try_with(Cell::get).unwrap_or(BestFirst::Off);
+        if mode == BestFirst::Off || plain_plans() || filter.is_some_and(BgpFilter::has_rest) {
+            return None;
+        }
+        let (x, pred) = start_of(plan, bound.var(), layout)?;
+        Some((seek, x, pred, self.store.value_order(pred)?))
+    }
+
+    /// Whether [`best_first`](Self::best_first) may evaluate the BGP `plan`
+    /// under `filter`.
+    pub(super) fn may_seek(
+        &self,
+        plan: &BgpPlan,
+        layout: &VarLayout,
+        filter: &BgpFilter<'_>,
+        bound: Option<Bound<'_>>,
+    ) -> bool {
+        bound.is_some_and(|b| self.sought(plan, layout, Some(filter), b).is_some())
+    }
+
     /// Evaluate the BGP `plan` for the best values of the first `ORDER BY` key
     /// only, where that is expected to be enough (see the
     /// [module docs](self)): `Break` when it was, or the query was cancelled;
@@ -404,20 +435,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         sink: &mut Sink<'_>,
     ) -> ControlFlow<Flow> {
         const FULL: ControlFlow<Flow> = ControlFlow::Continue(());
-        let Some((bound, seek)) = bound.and_then(|b| Some((b, b.seek()?))) else {
+        let Some(bound) = bound else {
+            return FULL;
+        };
+        let Some((seek, x, pred, kept)) = self.sought(plan, layout, filter, bound) else {
             return FULL;
         };
         let mode = MODE.try_with(Cell::get).unwrap_or(BestFirst::Off);
-        if mode == BestFirst::Off || plain_plans() || filter.is_some_and(BgpFilter::has_rest) {
-            return FULL;
-        }
         let v = bound.var();
-        let Some((x, pred)) = start_of(plan, v, layout) else {
-            return FULL;
-        };
-        let Some(kept) = self.store.value_order(pred) else {
-            return FULL;
-        };
 
         let (full, row) = self.least_cost(plan, v, filter);
         let (budget, at_any_cost) = match mode {

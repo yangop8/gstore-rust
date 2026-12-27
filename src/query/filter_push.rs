@@ -123,6 +123,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use super::key_bound::{Bound, Derived};
 use super::term_test::{term_slot, TermTests};
 use super::topk::{Flow, Sink};
+use super::value_sets::Reader;
 use super::*;
 
 /// How FILTERs are pushed into BGPs on this thread
@@ -1259,7 +1260,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         bf: &BgpFilter<'_>,
     ) -> PreparedBgp {
         let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
-        self.cut_to_values(prepared, bf, layout, None, None)
+        self.cut_to_values(prepared, bf, layout, Reader::default())
     }
 
     /// [`prepare_filtered_bgp`](Self::prepare_filtered_bgp) for the reader of
@@ -1288,8 +1289,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 below = below.map(Bound::in_full);
             }
         }
-        let key = bound.map(|b| b.var());
-        let prepared = self.cut_to_values(prepared, bf, layout, self.wanted(), key);
+        let reader = Reader {
+            wanted: self.wanted(),
+            bound: bound.map(|b| b.var()),
+            seeks: match &prepared {
+                PreparedBgp::Plan(plan) => self.may_seek(plan, layout, bf, below),
+                _ => false,
+            },
+        };
+        let prepared = self.cut_to_values(prepared, bf, layout, reader);
         self.stream_prepared_bgp(prepared, layout, Some(bf), below, sink)
     }
 
@@ -1561,7 +1569,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
         let prepared = self.prepare_bgp_restricted(tps, layout, &cons, &bf.estimates, r);
         // (After `r`: a small set of it leaves nothing to save.)
-        let prepared = self.cut_to_values(prepared, &bf, layout, None, None);
+        let prepared = self.cut_to_values(prepared, &bf, layout, Reader::default());
         let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
         self.retain_rest(&mut rows, &bf, layout);
         rows

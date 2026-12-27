@@ -156,6 +156,33 @@ impl TripleSource for DiskSource<'_> {
     fn o_by_sp(&self, sub: EntityLiteralId, pred: PredId) -> Vec<EntityLiteralId> {
         or_report(self.store.try_o_by_sp(sub, pred))
     }
+    /// Some subjects at a time, so that the pager is locked neither for each of
+    /// them nor while `f` runs.
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        /// The subjects read at once, and the pairs after which no further one is.
+        const SUBJECTS: usize = 64;
+        const PAIRS: usize = 1024;
+        let mut pairs = Vec::new();
+        let mut left = subs;
+        while !left.is_empty() {
+            pairs.clear();
+            let some = &left[..left.len().min(SUBJECTS)];
+            match self.store.try_pairs_of(some, pred, PAIRS, &mut pairs) {
+                Ok(read) => left = &left[read..],
+                Err(e) => {
+                    report(e);
+                    return ControlFlow::Continue(());
+                }
+            }
+            visit_pairs(pairs.iter().copied(), f)?;
+        }
+        ControlFlow::Continue(())
+    }
     fn p_by_so(&self, sub: EntityLiteralId, obj: EntityLiteralId) -> Vec<PredId> {
         or_report(self.store.try_p_by_so(sub, obj))
     }
@@ -1635,6 +1662,15 @@ impl TripleSource for DiskTriples {
     }
     fn o_by_sp(&self, sub: EntityLiteralId, pred: PredId) -> Vec<EntityLiteralId> {
         read!(self, Vec::new(), |s| s.o_by_sp(sub, pred))
+    }
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        read!(self, ControlFlow::Continue(()), |s| s
+            .for_each_pair_of(subs, pred, f))
     }
     fn p_by_so(&self, sub: EntityLiteralId, obj: EntityLiteralId) -> Vec<PredId> {
         read!(self, Vec::new(), |s| s.p_by_so(sub, obj))

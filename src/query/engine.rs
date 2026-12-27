@@ -2178,25 +2178,38 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         is_pred: &[bool],
         out: &mut Vec<Vec<Option<String>>>,
     ) {
+        let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        // The ids, each with the number of its cell.
         let (mut ids, mut pids) = (Vec::new(), Vec::new());
-        for r in rows {
+        for (k, r) in rows.iter().enumerate() {
             for (i, id) in r.iter().enumerate() {
                 match *id {
                     Some(id) if !is_synth(id) => {
+                        let cell = (id, (k * width + i) as u32);
                         if is_pred.get(i).copied().unwrap_or(false) {
-                            pids.push(id);
+                            pids.push(cell);
                         } else {
-                            ids.push(id);
+                            ids.push(cell);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        for v in [&mut ids, &mut pids] {
-            v.sort_unstable();
-            v.dedup();
-        }
+        // Per cell, which of the distinct ids of its space it has.
+        let mut places = vec![0u32; rows.len() * width];
+        let mut distinct = |mut cells: Vec<(u32, u32)>| {
+            candidates::sort_by_subject(&mut cells);
+            let mut ids: Vec<u32> = Vec::new();
+            for (id, cell) in cells {
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
+                places[cell as usize] = ids.len() as u32 - 1;
+            }
+            ids
+        };
+        let (ids, pids) = (distinct(ids), distinct(pids));
         let resolve = |space: Space, ids: &[u32]| match self.dict.resolve_sorted(space, ids) {
             Ok(v) => v,
             Err(e) => {
@@ -2209,23 +2222,20 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mut terms = resolve(Space::Entity, &ids[..split]);
         terms.extend(resolve(Space::Literal, &ids[split..]));
         let preds = resolve(Space::Predicate, &pids);
-        let find = |list: &[u32], found: &[Option<TermStr<'_>>], id: u32| {
-            list.binary_search(&id)
-                .ok()
-                .and_then(|i| found[i].as_deref().map(str::to_owned))
-        };
-        out.extend(rows.iter().map(|r| {
+        out.extend(rows.iter().enumerate().map(|(k, r)| {
             r.iter()
                 .enumerate()
                 .map(|(i, &id)| {
                     let id = id?;
                     if is_synth(id) {
-                        self.resolve_string(Some(id), false)
-                    } else if is_pred.get(i).copied().unwrap_or(false) {
-                        find(&pids, &preds, id)
-                    } else {
-                        find(&ids, &terms, id)
+                        return self.resolve_string(Some(id), false);
                     }
+                    let found = match is_pred.get(i) {
+                        Some(true) => &preds,
+                        _ => &terms,
+                    };
+                    let place = places[k * width + i] as usize;
+                    found[place].as_deref().map(str::to_owned)
                 })
                 .collect::<Vec<_>>()
         }));
@@ -4622,7 +4632,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
         filter: Option<&BgpFilter<'_>>,
     ) -> Vec<Binding> {
-        let (plans, candidates, plan, known) = match prepared {
+        let p = match prepared {
             PreparedBgp::Empty => return Vec::new(),
             PreparedBgp::Identity => {
                 let identity = Binding::unbound(layout.len());
@@ -4632,18 +4642,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 }
                 return vec![identity];
             }
-            PreparedBgp::Plan(p) => (p.plans, p.cands, p.exec, p.known),
+            PreparedBgp::Plan(p) => p,
         };
+        let (plans, plan) = (&p.plans, &p.exec);
 
         // A mixed variable in predicate position (see `VarLayout::pred_alias`)
         // joins across id spaces: run the left-deep order with translation.
         // (The streaming executor in `topk` does the same, depth first.)
         // Nothing is pushed into such a BGP (`filter_push` leaves a FILTER
         // over it whole); were a conjunct pushed, it is checked here.
-        let mixed = mixed_slots(&plans, layout);
+        let mixed = mixed_slots(plans, layout);
         if !mixed.is_empty() {
-            let mut rows =
-                self.eval_mixed_pipeline(&plans, &plan.order, &candidates, layout, &mixed);
+            let mut rows = self.eval_mixed_pipeline(plans, &plan.order, &p.cands, layout, &mixed);
             if let Some(f) = filter.filter(|f| !f.is_inert()) {
                 rows.retain(|b| self.all_pushed_hold(f, b, layout));
             }
@@ -4652,11 +4662,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
         let sched = filter
             .filter(|f| !f.is_inert())
-            .map(|f| f.schedule(&plans, &plan, &known, layout));
+            .map(|f| f.schedule(plans, plan, &p.known, layout));
         if let Some(tree) = &plan.tree {
             // Bushy execution: build each side independently, then hash-join.
-            let (sols, _vars) =
-                self.eval_join_tree(tree, &plans, &candidates, layout, sched.as_ref());
+            let (sols, _vars) = self.eval_join_tree(tree, &p, layout, sched.as_ref());
             return sols;
         }
 
@@ -4671,7 +4680,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             // The pushed conjuncts this step binds the last variable of are
             // checked on its rows.
             let checks = sched.as_ref().map(|s| (s, s.at_step(k)));
-            match self.extend_rows(&solutions, &plans[pi], &candidates, checks) {
+            match self.extend_rows(&solutions, &plans[pi], &p.cands, p.pairs.of(pi), checks) {
                 Some(next) => solutions = next,
                 None => return Vec::new(),
             }
@@ -4847,6 +4856,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             cands: candidates,
             exec: plan,
             known: Vec::new(),
+            pairs: Default::default(),
             members: Default::default(),
         })
     }
@@ -5004,28 +5014,27 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     fn eval_join_tree(
         &self,
         tree: &JoinTree,
-        plans: &[PatPlan],
-        cands: &Candidates,
+        p: &topk::BgpPlan,
         layout: &VarLayout,
         sched: Option<&Schedule<'_>>,
     ) -> (Vec<Binding>, Vec<usize>) {
         match tree {
             JoinTree::Leaf(i) => {
-                let plan = &plans[*i];
+                let plan = &p.plans[*i];
                 let empty = Binding::unbound(layout.len());
                 let mut out = Vec::new();
-                self.extend(&empty, plan, cands, &Members::default(), &mut out);
+                self.extend_within(&empty, plan, &p.end_sets(*i), &mut out);
                 if let Some(sched) = sched {
                     self.retain_at_node(&mut out, sched, filter_push::tree_mask(tree));
                 }
                 (out, optimizer::plan_vars(plan))
             }
             JoinTree::Join(l, r) => {
-                let (lb, lv) = self.eval_join_tree(l, plans, cands, layout, sched);
+                let (lb, lv) = self.eval_join_tree(l, p, layout, sched);
                 if lb.is_empty() {
                     return (Vec::new(), lv);
                 }
-                let (rb, rv) = self.eval_join_tree(r, plans, cands, layout, sched);
+                let (rb, rv) = self.eval_join_tree(r, p, layout, sched);
                 let mut joined = join_sets(&lb, &lv, &rb, &rv);
                 self.note_bindings(joined.len());
                 if let Some(sched) = sched {
@@ -5557,13 +5566,24 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         members: &Members,
         out: &mut Vec<Binding>,
     ) {
-        let before = out.len();
         // The subject's / object's candidate sets, looked up once per call.
         let sets = EndSets::of(plan, cands, || members);
+        self.extend_within(binding, plan, &sets, out);
+    }
+
+    /// [`extend`](Self::extend) with the candidate `sets` of the pattern's ends.
+    pub(super) fn extend_within(
+        &self,
+        binding: &Binding,
+        plan: &PatPlan,
+        sets: &EndSets<'_>,
+        out: &mut Vec<Binding>,
+    ) {
+        let before = out.len();
         // The scan polls the cancel flag (review robust#5): the caller turns
         // the cut-short output into Cancelled. It hands out candidates only,
         // and is read to its end here.
-        let _ = self.scan_candidates(binding, plan, &sets, None, &mut |s, p, o| {
+        let _ = self.scan_candidates(binding, plan, sets, None, &mut |s, p, o| {
             let mut nb = binding.clone();
             if unify(&mut nb, &plan.s, s)
                 && unify(&mut nb, &plan.p, p)
@@ -5609,6 +5629,10 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ///   scan of the predicate through the store, and in place of the look-ups
     ///   of few subjects ([`in_reach`](Self::in_reach)), or the lists of few
     ///   objects ([`PAIRS_PER_LIST`]), where these take longer.
+    /// * Where the triples of the pattern that a pushed FILTER can keep are known
+    ///   ([`EndSets::among`]), they are taken from there for a pattern whose
+    ///   subject is known, or neither end; what the FILTER would drop is not
+    ///   handed out then.
     /// * A list ascending in a variable with a set is merged with the set,
     ///   and left at the set's last member.
     /// * Any other triple is tested against the sets.
@@ -5709,6 +5733,25 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     ) -> ControlFlow<()> {
         const DONE: ControlFlow<()> = ControlFlow::Continue(());
         let (s_cands, o_cands) = (sets.subjects, sets.objects.map(|(set, _)| set));
+        if let (Some(pairs), &Slot::Const(p), false) = (sets.pairs, &plan.p, plain_plans()) {
+            match (slot_known(&plan.s, binding), slot_known(&plan.o, binding)) {
+                (None, None) => {
+                    self.bump(|s| s.step_pairs += 1);
+                    return self.scan_pairs(p, pairs, sets, f);
+                }
+                (Some(s), known) => {
+                    let first = (s, known.unwrap_or(0));
+                    let start = pairs.partition_point(|&pair| pair < first);
+                    let run = pairs[start..]
+                        .iter()
+                        .take_while(|pair| pair.0 == s && known.is_none_or(|o| pair.1 == o));
+                    let list =
+                        |visit: &mut IdVisitor<'_>| run.copied().try_for_each(|(_, o)| visit(o));
+                    return merge_list((s, s_cands), o_cands, list, step, &mut |o| f(s, p, o));
+                }
+                (None, Some(_)) => {}
+            }
+        }
         if (s_cands.is_none() && o_cands.is_none()) || plain_plans() {
             return self.scan_triples(binding, plan, wanted, &mut |s, p, o| {
                 step()?;
@@ -5864,9 +5907,14 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 if let Some(subjects) = few_subjects {
                     // Ascending subjects, each with its ascending objects: the
                     // `(s, o)` order of `so_by_p`.
-                    for &s in subjects {
-                        step()?;
-                        self.store.for_each_o_by_sp(s, p, &mut |o| {
+                    let at_once = if wanted.is_none() {
+                        SUBJECTS_AT_ONCE
+                    } else {
+                        1
+                    };
+                    for some in subjects.chunks(at_once) {
+                        some.iter().try_for_each(|_| step())?;
+                        self.store.for_each_pair_of(some, p, &mut |s, o| {
                             step()?;
                             if in_candidates(o_cands, o) {
                                 f(s, p, o)?;
@@ -9603,6 +9651,8 @@ pub(super) struct EndSets<'c> {
     /// The objects' set, with what the tests against it have in common in all
     /// scans by the pattern.
     objects: Option<(&'c [u32], &'c Members)>,
+    /// See [`among`](Self::among).
+    pairs: Option<&'c [(u32, u32)]>,
 }
 
 impl<'c> EndSets<'c> {
@@ -9617,7 +9667,16 @@ impl<'c> EndSets<'c> {
         EndSets {
             subjects: slot_candidates(&plan.s, cands),
             objects: slot_candidates(&plan.o, cands).map(|set| (set, members())),
+            pairs: None,
         }
+    }
+
+    /// The same for a pattern all of whose triples that a solution can have, the
+    /// ones that a FILTER over it drops left out, are among `pairs`, ascending by
+    /// subject, then object (`None`: they are not known).
+    #[inline(always)]
+    pub(super) fn among(self, pairs: Option<&'c [(u32, u32)]>) -> EndSets<'c> {
+        EndSets { pairs, ..self }
     }
 }
 
@@ -9864,6 +9923,9 @@ impl<'e, 'a, 'c, S: TripleSource> SliceScan<'e, 'a, 'c, S> {
 /// object, in the time it takes to find the subjects of one object and to begin
 /// to read them; reading and sorting them comes on top.
 const PAIRS_PER_LIST: usize = 128;
+
+/// How many candidate subjects a scan that is read to its end looks up at once.
+const SUBJECTS_AT_ONCE: usize = 64;
 
 /// A pattern's scan ([`Evaluator::scan_candidates`]) polls the cancel flag
 /// at every `SCAN_POLL`-th triple or candidate it looks at.

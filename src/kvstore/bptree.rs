@@ -44,6 +44,9 @@ use crate::error::{GStoreError, Result};
 
 use super::pager::{Page, PageId, Pager, PAGE_SIZE};
 
+#[path = "key_walk.rs"]
+pub(super) mod key_walk;
+
 /// Deepest descent a read accepts before declaring the tree corrupt (a cycle
 /// of child pointers would otherwise loop forever). A 4 KiB-page tree of
 /// 12-byte keys is 5 levels deep at a billion entries.
@@ -676,9 +679,8 @@ impl LeafCursor {
     }
 
     /// Move forward, within the current leaf, to its first remaining entry
-    /// whose key is `>= key`, by a binary search (a uniform leaf; the per-
-    /// thread SPO cursor of a disk store can use it instead of stepping
-    /// entry by entry). `Ok(true)`: the next [`next_entry`](Self::next_entry)
+    /// whose key is `>= key`, by a binary search (a uniform leaf) instead of
+    /// stepping entry by entry. `Ok(true)`: the next [`next_entry`](Self::next_entry)
     /// returns that entry (the cursor never moves backwards: if its next
     /// entry is already `>= key` it stays). `Ok(false)`: the leaf cannot
     /// answer — every remaining entry is `< key`, the cursor is exhausted or

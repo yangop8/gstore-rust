@@ -273,24 +273,51 @@ pub(crate) fn json_str(s: &str) -> String {
 /// boundary.)
 fn push_json_str(s: &str, out: &mut String) {
     out.push('"');
-    let mut from = 0;
-    for (i, c) in s.bytes().enumerate() {
-        if c >= 0x20 && c != b'"' && c != b'\\' {
+    let bytes = s.as_bytes();
+    let (mut from, mut at) = (0, 0);
+    while at < bytes.len() {
+        let next = bytes[at..].first_chunk();
+        if next.is_some_and(|&next| !any_escaped(next)) {
+            at += WORD;
             continue;
         }
-        out.push_str(&s[from..i]);
-        from = i + 1;
-        match c {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            c => out.push_str(&format!("\\u{c:04x}")),
+        let end = bytes.len().min(at + WORD);
+        for (i, &c) in (at..end).zip(&bytes[at..end]) {
+            if c >= 0x20 && c != b'"' && c != b'\\' {
+                continue;
+            }
+            out.push_str(&s[from..i]);
+            from = i + 1;
+            match c {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                c => out.push_str(&format!("\\u{c:04x}")),
+            }
         }
+        at = end;
     }
     out.push_str(&s[from..]);
     out.push('"');
+}
+
+/// How many bytes [`any_escaped`] looks at.
+const WORD: usize = 8;
+
+/// Whether one of `bytes` needs an escape in a JSON string: a control character,
+/// a quote or a backslash. (All of them at once: hardly any text has one.)
+#[inline]
+fn any_escaped(bytes: [u8; WORD]) -> bool {
+    const EACH: u64 = 0x0101_0101_0101_0101;
+    let word = u64::from_ne_bytes(bytes);
+    // The high bit of a byte below `least`, up to 128, is set by this; one of a
+    // byte that is not may be only where a byte below it is.
+    let below =
+        |word: u64, least: u8| word.wrapping_sub(EACH * u64::from(least)) & !word & (EACH << 7);
+    let is = |c: u8| below(word ^ (EACH * u64::from(c)), 1);
+    (below(word, 0x20) | is(b'"') | is(b'\\')) != 0
 }
 
 // --- XML ---------------------------------------------------------------------
@@ -900,6 +927,35 @@ mod tests {
                 }
             };
             term.dict_key()
+        }
+    }
+
+    /// Every byte that needs an escape, and those next to them that do not, at each
+    /// place of a word, before, after and between text of more than one byte a
+    /// character.
+    #[test]
+    fn json_strings_are_escaped_wherever_the_byte_is() {
+        let escaped = |c: char| match c {
+            '"' => "\\\"".to_string(),
+            '\\' => "\\\\".to_string(),
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\t' => "\\t".to_string(),
+            c if c < ' ' => format!("\\u{:04x}", c as u32),
+            c => c.to_string(),
+        };
+        let all = (0..0x180).filter_map(char::from_u32);
+        for (i, c) in all.enumerate() {
+            for at in 0..=2 * WORD {
+                let mut s = "\u{e9}\u{4e2d}abcdefgh\u{1f600}ijklmnopq".to_string();
+                let at = (0..=at).rev().find(|&at| s.is_char_boundary(at)).unwrap();
+                s.insert(at, c);
+                s.push_str(&"xyz\u{0}w"[..i % 5]);
+                let mut out = String::from("before");
+                push_json_str(&s, &mut out);
+                let want: String = s.chars().map(escaped).collect();
+                assert_eq!(out, format!("before\"{want}\""));
+            }
         }
     }
 

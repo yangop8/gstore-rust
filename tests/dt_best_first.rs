@@ -470,6 +470,28 @@ fn sets_of_other_values_leave_the_best_ones_their_turn() {
     }
 }
 
+/// No set of a good share of the rows is made first, though it costs a reader of
+/// all rows less than what it spares: the best values may well spare nearly all.
+#[test]
+fn a_set_that_spares_a_part_is_not_made_before_the_best_values() {
+    let data = items(20_000);
+    data.warm("SELECT * WHERE { ?x :val ?v ; :name ?n } ORDER BY DESC(?v) LIMIT 10");
+    for below in [20, 25, 30] {
+        let top = format!(
+            "SELECT * WHERE {{ ?x :val ?v ; :level ?l FILTER(?l < {below}) }} \
+             ORDER BY DESC(?v) LIMIT 5"
+        );
+        let (work, all) = data.both(&top);
+        assert_eq!((work.value_sets, all.value_sets), (0, 1), "{top}: {work:?}");
+        assert_eq!(work.best_first_runs, 1, "{top}: {work:?}");
+        assert!(work.scanned <= 100, "{top}: {work:?}");
+        assert!(
+            work.value_set_work < all.value_set_work,
+            "{top}: {work:?} {all:?}"
+        );
+    }
+}
+
 /// An order lasts until its values change. One that has saved its price by
 /// then, the values looked at included, is made again after as few queries as
 /// the first; one that has not is not. So there are few where the values

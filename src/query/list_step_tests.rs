@@ -36,7 +36,7 @@ struct Priced<'c> {
     asked: Cell<u64>,
     /// What it heard the look-ups in place of a list cost.
     heard: Cell<u64>,
-    /// Raised when a list is lent.
+    /// Raised when a list is lent, and when a subject is looked up.
     flag: Option<Arc<AtomicBool>>,
 }
 
@@ -78,6 +78,9 @@ impl TripleSource for Priced<'_> {
     }
     fn o_by_sp(&self, s: u32, p: u32) -> Vec<u32> {
         add_one(&self.lookups);
+        if let Some(flag) = &self.flag {
+            flag.store(true, Ordering::SeqCst);
+        }
         TripleSource::o_by_sp(self.store, s, p)
     }
     fn with_so_by_p(&self, p: u32, f: &mut PairListVisitor<'_>) {
@@ -226,6 +229,7 @@ struct Went {
     lookups: u64,
     asked: u64,
     heard: u64,
+    batches: u64,
 }
 
 fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel: bool) -> Went {
@@ -247,7 +251,7 @@ fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel
         o: Slot::Var(1),
     };
     let _mode = step_lists_on_this_thread(mode);
-    let rows = ev.extend_rows(rows, &plan, &Candidates::default(), None);
+    let rows = ev.extend_rows(rows, &plan, &Candidates::default(), None, None);
     assert_eq!(ev.stats().step_lists, priced.lists.get());
     assert_eq!(ev.stats().list_rent, priced.heard.get());
     Went {
@@ -256,6 +260,7 @@ fn go(store: &TripleStore, kind: Kind, rows: &[Binding], mode: StepLists, cancel
         lookups: priced.lookups.get(),
         asked: priced.asked.get(),
         heard: priced.heard.get(),
+        batches: ev.stats().step_batches,
     }
 }
 
@@ -319,7 +324,7 @@ fn a_list_is_read_where_it_costs_less_than_the_look_ups() {
                     want,
                     "{what}, {n} rows, far apart {spread}: lists and look-ups"
                 );
-                assert!(auto.asked <= 2, "{what}: asked {} times", auto.asked);
+                assert!(auto.asked <= 3, "{what}: asked {} times", auto.asked);
                 let each = if spread { FAR } else { NEAR };
                 let heard = match kind.cost {
                     Some(0) => 0,
@@ -395,6 +400,89 @@ fn a_step_from_a_list_stops_when_cancelled() {
     }
 }
 
+/// Rows in any order, some with the same subject, whose store would have to read a
+/// list that is too dear: each subject is looked up once for some thousand of
+/// them, and the rows are those of a look-up for each, in the same order. A
+/// subject with very many objects is left to its rows.
+#[test]
+fn rows_are_looked_up_in_batches() {
+    let dear = Kind {
+        index: true,
+        cost: Some(LIST_LIMIT + 1),
+        exists: None,
+    };
+    let of = |s: u32| (0..s % 4).map(move |o| (s, o * 5));
+    let some = store((0..3_000).flat_map(of));
+    let hub = (0..MOST_PAIRS as u32 + 7).map(|o| (1_500, o));
+    let with_hub = store((0..3_000).filter(|&s| s != 1_500).flat_map(of).chain(hub));
+    let mixed = |n: u32| (0..n).map(|i| i * 7_919 % 3_100);
+    let near_hub = |n: u32| (0..n).map(|i| 1_500 - 3 + i * 3 % 7);
+    for (what, store, rows, lookups) in [
+        ("mixed", &some, rows(mixed(3_100)), 3_100),
+        (
+            "each twice",
+            &some,
+            rows(mixed(2_000).flat_map(|s| [s, s])),
+            2_000,
+        ),
+        (
+            "two batches",
+            &some,
+            rows((0..5_000).map(|i| i % 500)),
+            1_000,
+        ),
+        ("just enough", &some, rows(mixed(MIN_ROWS as u32)), 8),
+        // Four subjects, three of them again for the rows from the hub on.
+        ("a hub", &with_hub, rows(near_hub(14)), 4 + 2 * 4),
+    ] {
+        let off = go(store, dear, &rows, StepLists::Off, false);
+        assert_eq!((off.batches, off.lookups), (0, rows.len() as u64), "{what}");
+        let auto = go(store, dear, &rows, StepLists::Auto, false);
+        assert_eq!((auto.batches, auto.lists), (1, 0), "{what}");
+        assert_eq!(auto.lookups, lookups, "{what}");
+        assert!(auto.rows.is_some() && auto.rows == off.rows, "{what}");
+        // The first look-up raises the flag: seen before the next ones, and among
+        // the many pairs of one.
+        if lookups > LOOKUP_POLL as u64 || what == "a hub" {
+            let cut = go(store, dear, &rows, StepLists::Auto, true);
+            assert!(cut.rows.is_none(), "{what}: the step ran to its end");
+            assert!(cut.lookups <= LOOKUP_POLL as u64, "{what}: {}", cut.lookups);
+        }
+    }
+    let few = rows(mixed(MIN_ROWS as u32 - 1));
+    assert_eq!(go(&some, dear, &few, StepLists::Auto, false).batches, 0);
+    // A store in memory finds each at once.
+    let rows = rows(mixed(3_000));
+    let rare = store([(1, 1)]);
+    for kind in [MEMORY, Kind { cost: None, ..dear }] {
+        assert_eq!(go(&rare, kind, &rows, StepLists::Auto, false).batches, 0);
+    }
+}
+
+/// The many searches of [`firsts`] find what one search each does.
+#[test]
+fn subjects_searched_for_at_once_are_found() {
+    let mut x = 0x9e37_79b9u32;
+    let mut random = move |n: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x % n
+    };
+    for len in (0..40).chain([1023, 1024, 1025, 5000]) {
+        let mut pairs: Vec<(u32, u32)> = (0..len).map(|o| (random(len), o)).collect();
+        pairs.sort_unstable();
+        for n in [0, 1, 7, GROUP] {
+            let subjects: Vec<u32> = (0..n).map(|_| random(len + 2)).collect();
+            let mut starts = [7; GROUP];
+            firsts(&pairs, &subjects, &mut starts);
+            for (&s, &start) in subjects.iter().zip(&starts) {
+                assert_eq!(start, pairs.partition_point(|p| p.0 < s), "{s} of {len}");
+            }
+        }
+    }
+}
+
 /// A store may work on a list in return for what it is told; so it is not told
 /// what a query has spent that is cancelled.
 #[test]
@@ -447,7 +535,7 @@ fn a_walk_by_object_follows_the_rows_that_ascend() {
         };
         let ev = Evaluator::new(&dict, &priced).with_cancel(flag);
         let _mode = step_lists_on_this_thread(mode);
-        let rows = ev.extend_rows(&rows(objects.iter().copied()), &plan, cands, None);
+        let rows = ev.extend_rows(&rows(objects.iter().copied()), &plan, cands, None, None);
         let walks = ev.stats().step_walks;
         (rows, walks, priced.lookups.get(), priced.moves.get())
     };
@@ -494,7 +582,8 @@ fn a_walk_by_object_follows_the_rows_that_ascend() {
 }
 
 /// The cursor finds every subject's pairs whatever the order they are sought
-/// in: ascending, close by and far ahead, descending, repeated, absent.
+/// in: ascending, close by and far ahead, descending, repeated, absent; and so
+/// where those of some rows are searched for together.
 #[test]
 fn the_cursor_finds_each_subjects_run() {
     let mut x = 0x9e37_79b9u32;
@@ -520,14 +609,24 @@ fn the_cursor_finds_each_subjects_run() {
         let strides: Vec<u32> = (0..most).step_by(97).collect();
         let descending: Vec<u32> = (0..most).rev().collect();
         let mixed: Vec<u32> = (0..2000).map(|_| random(most)).collect();
-        for order in [ascending, strides, descending, mixed] {
+        // Stretches that ascend, shorter than a group and longer.
+        let stretches: Vec<u32> = (0..2000)
+            .map(|i| i * 3 % [7, 90, 400][i as usize / 700] % most)
+            .collect();
+        for order in [ascending, strides, descending, mixed, stretches] {
             let mut cursor = ListCursor::new(&pairs);
-            for s in order.into_iter().flat_map(|s| [s, s]) {
+            let rows: Vec<u32> = order.into_iter().flat_map(|s| [s, s]).collect();
+            for &s in &rows {
                 let run = cursor.run_of(s);
                 assert!(run.iter().all(|p| p.0 == s));
                 let want = runs.get(&s).copied().unwrap_or(0);
                 assert_eq!(run.len(), want, "subject {s} of {len}");
                 *(if want == 0 { &mut absent } else { &mut present }) += 1;
+            }
+            let mut by_row = ListCursor::new(&pairs);
+            for (i, &s) in rows.iter().enumerate() {
+                let run = by_row.run_of_row(i, s, |i| rows.get(i).copied());
+                assert_eq!(run, cursor.run_of(s), "subject {s} of {len}, row {i}");
             }
         }
     }

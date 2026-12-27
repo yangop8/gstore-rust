@@ -343,6 +343,14 @@ impl TripleSource for Backend {
     ) -> ControlFlow<()> {
         backend_dispatch!(self, s, TripleSource::for_each_o_by_sp(s, sub, pred, f))
     }
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_pair_of(s, subs, pred, f))
+    }
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         backend_dispatch!(self, s, TripleSource::for_each_ps_by_o(s, obj, f))
     }

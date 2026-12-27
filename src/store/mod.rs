@@ -569,6 +569,21 @@ pub trait TripleSource {
     ) -> ControlFlow<()> {
         visit_ids(self.o_by_sp(sub, pred), f)
     }
+    /// The pairs of [`so_by_p`](Self::so_by_p) whose subject is one of `subs`,
+    /// ascending and distinct, visited in its order until `f` breaks: the
+    /// [`o_by_sp`](Self::o_by_sp) of one after the other. A store that finds the
+    /// next one faster from where the last one was overrides it.
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        for &sub in subs {
+            self.for_each_o_by_sp(sub, pred, &mut |obj| f(sub, obj))?;
+        }
+        ControlFlow::Continue(())
+    }
     /// [`ps_by_o`](Self::ps_by_o), visited in order until `f` breaks.
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         visit_pairs(self.ps_by_o(obj), f)

@@ -62,6 +62,7 @@ use crate::store::list_making::Making;
 use crate::store::read_scope::ReadScope;
 use crate::store::{MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource, TripleStore};
 
+use super::bptree::key_walk::{Key, KeyWalk};
 use super::bptree::{be32, check_entries, none_odd, oddity, BTree, KeyEntry, LeafCursor, Reach};
 use super::disk_dict::{self, DiskDict};
 use super::disk_triples::DiskSource;
@@ -259,75 +260,27 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 /// A key of the SPO tree as ids.
 type SpoKey = (u32, u32, u32);
 
-/// Where a [`SpoWalk`]'s cursor stands: every key below the bound has been
-/// passed, and the cursor's next entry is the smallest key at or above it.
-#[derive(Clone, Copy)]
-enum Floor {
-    /// Keys `< k` are behind the cursor.
-    AtLeast(SpoKey),
-    /// Keys `<= k` are behind the cursor.
-    After(SpoKey),
-}
-
-impl Floor {
-    /// Whether the cursor can serve a read starting at `lo` (nothing at or
-    /// above `lo` is behind it).
-    fn admits(self, lo: SpoKey) -> bool {
-        match self {
-            Floor::AtLeast(k) => lo >= k,
-            Floor::After(k) => lo > k,
-        }
-    }
-}
-
-/// A forward cursor over the SPO tree kept per thread, so point reads of the
-/// default graph (`exists`, `o_by_sp`, `po_by_s`) in ascending key order —
-/// the query engine probes its sorted candidates that way — step a few
-/// entries forward instead of descending the tree for each read. A read
-/// behind the cursor, or one more than [`SPO_WALK_STEPS`] entries ahead,
-/// starts a fresh cursor (one descent, as a read without it). A locality
-/// score follows the recent reads (a step-forward read raises it, a fresh
-/// cursor lowers it): while it is low the reads skip stepping and start
-/// fresh cursors at once, trying a step every [`SPO_WALK_RETRY`]th read, so
-/// a thread whose access pattern turns local again picks stepping up within
-/// a few dozen reads. Valid for one store instance and version, and for one
-/// [write generation](Pager::write_generation) of the pager: the cursor holds
-/// a copy of its leaf and the link to the next one, which a write through
-/// any store sharing the pager (a read-only view's writer) makes stale.
+/// The place in the SPO tree where the last point read of the default graph
+/// (`exists`, `o_by_sp`, `po_by_s`) on this thread ended ([`KeyWalk`]), for the
+/// next one: the query engine asks for the triples of its subjects in ascending
+/// order more often than not. Valid for one store instance and version, and for
+/// one [write generation](Pager::write_generation) of the pager: the walk holds
+/// copies of pages, which a write through any store sharing the pager (a
+/// read-only view's writer) makes stale.
 #[derive(Default)]
 struct SpoWalk {
     instance: u64,
     version: u64,
     pager_gen: u64,
-    cursor: Option<LeafCursor>,
-    floor: Option<Floor>,
-    /// The cursor's next entry (`None`: at the end of the tree).
-    next: Option<SpoKey>,
-    /// Recent locality, `0..=SPO_WALK_SCORE_MAX`.
-    score: u32,
-    /// Reads since the score fell low (for the retries).
-    reads: u32,
+    walk: KeyWalk,
 }
-
-/// How many entries a [`SpoWalk`] steps forward before it gives up and
-/// starts a fresh cursor.
-const SPO_WALK_STEPS: u32 = 48;
-/// While the locality score is low, a read tries stepping every this-many'th time.
-const SPO_WALK_RETRY: u32 = 16;
-/// The locality score's ceiling, what a step-forward read adds and what a
-/// fresh cursor takes away; stepping is tried while it is at least
-/// [`SPO_WALK_SCORE_ON`].
-const SPO_WALK_SCORE_MAX: u32 = 256;
-const SPO_WALK_HIT: u32 = 32;
-const SPO_WALK_MISS: u32 = 16;
-const SPO_WALK_SCORE_ON: u32 = 48;
 
 /// What a pair of a predicate's list costs in the unit of
 /// [`TripleSource::pair_list_cost`]: the key is read from the POS range, the
 /// pair copied out and sorted by subject. Measured, a pair took a third of
-/// the time of a lookup where the subjects are neighbours, whose keys the
-/// [`SpoWalk`] steps over, and an eighth or less where each one is a descent
-/// of its own.
+/// the time of a lookup where the subjects are neighbours, whose keys lie in the
+/// leaf at which the [`SpoWalk`] is, and an eighth or less where each one is in a
+/// leaf of its own.
 pub(crate) const PAIR_READ_COST: u64 = 20;
 
 /// What of that a list costs its reader at least while look-ups alone have paid
@@ -384,56 +337,20 @@ fn next_spo(cursor: &mut LeafCursor, pager: &Pager) -> Result<Option<SpoKey>> {
 }
 
 impl SpoWalk {
-    /// Collect the keys in `[lo, hi]` into `out`, stepping the cursor forward
-    /// when it stands at most [`SPO_WALK_STEPS`] entries before `lo` (and
-    /// `try_step`), else from a fresh cursor at `lo`.
-    fn collect(
+    /// Hand the keys in `[lo, hi]` to `f`, in order.
+    #[inline]
+    fn keys(
         &mut self,
         tree: &BTree,
         pager: &Pager,
         lo: SpoKey,
         hi: SpoKey,
-        try_step: bool,
-        out: &mut Vec<SpoKey>,
-    ) -> Result<bool> {
-        let mut stepped = false;
-        // Taken out while in use: a read error leaves no cursor behind.
-        let mut cursor = self.cursor.take();
-        if let (true, Some(c), Some(floor)) = (try_step, cursor.as_mut(), self.floor) {
-            if floor.admits(lo) {
-                let mut steps = 0;
-                loop {
-                    match self.next {
-                        Some(k) if k < lo && steps < SPO_WALK_STEPS => {
-                            steps += 1;
-                            self.next = next_spo(c, pager)?;
-                            self.floor = Some(Floor::After(k));
-                        }
-                        Some(k) if k < lo => break,
-                        _ => {
-                            stepped = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let mut c = match (stepped, cursor) {
-            (true, Some(c)) => c,
-            _ => {
-                let mut c = tree.cursor_ge(pager, &key3(lo.0, lo.1, lo.2))?;
-                self.next = next_spo(&mut c, pager)?;
-                self.floor = Some(Floor::AtLeast(lo));
-                c
-            }
-        };
-        while let Some(k) = self.next.filter(|&k| k <= hi) {
-            out.push(k);
-            self.next = next_spo(&mut c, pager)?;
-            self.floor = Some(Floor::After(k));
-        }
-        self.cursor = Some(c);
-        Ok(stepped)
+        mut f: impl FnMut(SpoKey),
+    ) -> Result<()> {
+        let number = |(s, p, o): SpoKey| Key::from(s) << 64 | Key::from(p) << 32 | Key::from(o);
+        self.walk.keys(tree, pager, number(lo), number(hi), |k| {
+            f(((k >> 64) as u32, (k >> 32) as u32, k as u32));
+        })
     }
 }
 
@@ -1747,69 +1664,38 @@ impl DiskStore {
     }
 
     /// The SPO keys in `[lo, hi]`, read through this thread's [`SpoWalk`]
-    /// (see there). Equal to a prefix scan of the tree over the same range.
-    fn spo_range(&self, pager: &Pager, lo: SpoKey, hi: SpoKey) -> io::Result<Vec<SpoKey>> {
+    /// (see there), handed to `f`. Equal to a prefix scan of the tree over the
+    /// same range. (`f` must not read the store.)
+    fn spo_range(
+        &self,
+        pager: &Pager,
+        lo: SpoKey,
+        hi: SpoKey,
+        mut f: impl FnMut(SpoKey),
+    ) -> io::Result<()> {
         let version = self.version.load(Ordering::Acquire);
         let pager_gen = pager.write_generation();
-        let mut out = Vec::new();
-        let walked = SPO_WALK.try_with(|cell| -> Option<io::Result<()>> {
+        let walked = SPO_WALK.try_with(|cell| {
             let mut walk = cell.try_borrow_mut().ok()?;
-            if walk.instance != self.instance
-                || walk.version != version
-                || walk.pager_gen != pager_gen
+            if (walk.instance, walk.version, walk.pager_gen) != (self.instance, version, pager_gen)
             {
                 *walk = SpoWalk {
                     instance: self.instance,
                     version,
                     pager_gen,
-                    // Optimistic: the first reads try stepping.
-                    score: SPO_WALK_SCORE_ON,
-                    ..SpoWalk::default()
+                    walk: KeyWalk::default(),
                 };
             }
-            let try_step = if walk.score >= SPO_WALK_SCORE_ON {
-                walk.reads = 0;
-                true
-            } else {
-                walk.reads = walk.reads.wrapping_add(1);
-                walk.reads % SPO_WALK_RETRY == 0
-            };
-            let stepped = walk.collect(&self.spo, pager, lo, hi, try_step, &mut out);
-            Some(io(stepped.map(|stepped| {
-                // Only a read that tried stepping tells about locality.
-                if try_step {
-                    walk.score = if stepped {
-                        (walk.score + SPO_WALK_HIT).min(SPO_WALK_SCORE_MAX)
-                    } else {
-                        walk.score.saturating_sub(SPO_WALK_MISS)
-                    };
-                }
-            })))
+            let done = walk.keys(&self.spo, pager, lo, hi, &mut f);
+            if done.is_err() {
+                *walk = SpoWalk::default();
+            }
+            Some(io(done))
         });
         match walked {
-            Ok(Some(done)) => {
-                if done.is_err() {
-                    // A failed read leaves no cursor behind.
-                    let _ = SPO_WALK.try_with(|cell| {
-                        if let Ok(mut walk) = cell.try_borrow_mut() {
-                            *walk = SpoWalk::default();
-                        }
-                    });
-                }
-                done.map(|()| out)
-            }
-            // No thread-local storage (thread teardown) or re-entered: scan.
-            _ => {
-                let mut out = Vec::new();
-                let mut cursor = io(self.spo.cursor_ge(pager, &key3(lo.0, lo.1, lo.2)))?;
-                while let Some(k) = io(next_spo(&mut cursor, pager))? {
-                    if k > hi {
-                        break;
-                    }
-                    out.push(k);
-                }
-                Ok(out)
-            }
+            Ok(Some(done)) => done,
+            // No thread-local storage (thread teardown) or re-entered.
+            _ => io(SpoWalk::default().keys(&self.spo, pager, lo, hi, f)),
         }
     }
 
@@ -1821,14 +1707,17 @@ impl DiskStore {
         o: EntityLiteralId,
     ) -> io::Result<bool> {
         let k = (s, p, o);
-        Ok(!self.spo_range(&self.read_pager(), k, k)?.is_empty())
+        let mut found = false;
+        self.spo_range(&self.read_pager(), k, k, |_| found = true)?;
+        Ok(found)
     }
 
     /// `s ? ?` → `(pred, obj)` pairs, sorted.
     pub fn try_po_by_s(&self, s: EntityLiteralId) -> io::Result<Vec<(PredId, EntityLiteralId)>> {
         let (lo, hi) = ((s, 0, 0), (s, u32::MAX, u32::MAX));
-        let keys = self.spo_range(&self.read_pager(), lo, hi)?;
-        Ok(keys.into_iter().map(|(_, p, o)| (p, o)).collect())
+        let mut found = Vec::new();
+        self.spo_range(&self.read_pager(), lo, hi, |(_, p, o)| found.push((p, o)))?;
+        Ok(found)
     }
 
     /// `s p ?` → objects, ascending. When the store has been
@@ -1837,13 +1726,22 @@ impl DiskStore {
     /// group), instead of a multi-key prefix scan; it transparently falls back
     /// to the SPO scan for any group not present in the index.
     pub fn try_o_by_sp(&self, s: EntityLiteralId, p: PredId) -> io::Result<Vec<EntityLiteralId>> {
-        let pager = self.read_pager();
+        self.objects_of(&self.read_pager(), s, p)
+    }
+
+    /// [`try_o_by_sp`](Self::try_o_by_sp) through a `pager` that is locked.
+    fn objects_of(
+        &self,
+        pager: &Pager,
+        s: EntityLiteralId,
+        p: PredId,
+    ) -> io::Result<Vec<EntityLiteralId>> {
         // The flag in the shared header, not this struct's copy: a read-only
         // view must see the writer's invalidation at once, as its other reads
         // see the writer's pages.
         if pager.root(ROOT_COMPACTED) != 0 {
-            if let Some(rec) = io(self.sp2o_vlist.get(&pager, &cat(s, p)))? {
-                let bytes = io(materialize_vlist(&pager, &rec))?;
+            if let Some(rec) = io(self.sp2o_vlist.get(pager, &cat(s, p)))? {
+                let bytes = io(materialize_vlist(pager, &rec))?;
                 // review robust#11: a record that does not decode is
                 // corruption, reported like any other read error (contract
                 // C2), not an empty list.
@@ -1855,8 +1753,36 @@ impl DiskStore {
             }
         }
         let (lo, hi) = ((s, p, 0), (s, p, u32::MAX));
-        let keys = self.spo_range(&pager, lo, hi)?;
-        Ok(keys.into_iter().map(|(_, _, o)| o).collect())
+        let mut found = Vec::new();
+        self.spo_range(pager, lo, hi, |(_, _, o)| found.push(o))?;
+        Ok(found)
+    }
+
+    /// The objects of each of `subs` under `p` ([`try_o_by_sp`](Self::try_o_by_sp)),
+    /// with the subject, appended to `pairs`, until these are `most` or more after
+    /// a subject. How many of the subjects were read: one at least.
+    pub(super) fn try_pairs_of(
+        &self,
+        subs: &[EntityLiteralId],
+        p: PredId,
+        most: usize,
+        pairs: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
+    ) -> io::Result<usize> {
+        let pager = self.read_pager();
+        let compacted = pager.root(ROOT_COMPACTED) != 0;
+        for (i, &s) in subs.iter().enumerate() {
+            if pairs.len() >= most {
+                return Ok(i);
+            }
+            if compacted {
+                let objects = self.objects_of(&pager, s, p)?;
+                pairs.extend(objects.into_iter().map(|o| (s, o)));
+            } else {
+                let (lo, hi) = ((s, p, 0), (s, p, u32::MAX));
+                self.spo_range(&pager, lo, hi, |(_, _, o)| pairs.push((s, o)))?;
+            }
+        }
+        Ok(subs.len())
     }
 
     /// `s ? o` → predicates linking subject to object, ascending.
@@ -5656,11 +5582,10 @@ mod tests {
         cleanup(&path);
     }
 
-    /// A read-only view's per-thread SPO cursor (`SpoWalk`) holds a copy of
-    /// its leaf: a write through the writer sharing the pager must make it
-    /// start over — stepping the old copy answered without the writer's
-    /// insert, and with its delete undone. (Every number of earlier reads,
-    /// so that some read tries a step whatever the locality score says.)
+    /// A read-only view's per-thread place in the SPO tree (`SpoWalk`) holds
+    /// copies of its nodes: a write through the writer sharing the pager must
+    /// make it start over — the old copies answered without the writer's
+    /// insert, and with its delete undone.
     #[test]
     fn a_view_steps_no_leaf_copy_older_than_the_writers_writes() {
         let path = tmp("view_spo_walk");
@@ -5668,7 +5593,7 @@ mod tests {
         let a = ds.term_id(&Term::iri("a")).unwrap().unwrap();
         let c = ds.term_id(&Term::iri("c")).unwrap().unwrap();
         let p = ds.predicate_id("<p>").unwrap().unwrap();
-        for n in 0..=2 * SPO_WALK_RETRY + 1 {
+        for n in 0..4 {
             let o = format!("<e{n}>");
             let view = DiskStore::from_shared_pager(ds.shared_pager()).unwrap();
             for _ in 0..n {
