@@ -1315,8 +1315,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 store.pred_card(link.pred),
                 store.pred_distinct_obj(link.pred),
             );
-            let about = ids.len().saturating_mul(all / objects.max(1)) as u64;
-            if about / UNEVEN <= spared / self.per_neighbour(ids.len(), 1, at) {
+            let average = (all / objects.max(1)) as u64;
+            let about = (ids.len() as u64).saturating_mul(average) / UNEVEN;
+            if about <= spared / self.per_neighbour(ids.len(), about, at) {
                 worth = spared;
             }
         }

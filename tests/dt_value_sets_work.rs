@@ -558,17 +558,27 @@ fn triples_are_read_in_place_of_look_ups_out_of_core() {
         );
         for streaming in [false, true] {
             let plain = go(&data, &q, ValueSets::Auto, streaming, Like::Plain);
-            let out = go(&data, &q, ValueSets::Auto, streaming, Like::OutOfCore(32));
-            assert_eq!(out.rows, plain.rows, "{q}");
             // For the set alone the films with such a mark are not read.
             assert!(plain.asked.longest < 1000, "{q}: {plain:?}");
-            let looked_up = out.looked_up(&data, "mark");
-            assert_eq!(looked_up == 0, spared, "{q}: {out:?}");
-            // With the list of the marks at hand neither would be done, so both
-            // pay for it: else a query that is repeated would never have it.
-            assert!(out.paid(&data, "mark") > 0, "{q}: {out:?}");
-            // (Counted or not, the marks add little to the tests of the years.)
-            assert!(out.work < plain.work + 50_000, "{q}: {out:?} vs {plain:?}");
+            // (From 40 on the plan would scan the marks rather than look them up.)
+            for per_lookup in [16, 32] {
+                let like = Like::OutOfCore(per_lookup);
+                let out = go(&data, &q, ValueSets::Auto, streaming, like);
+                assert_eq!(out.rows, plain.rows, "{per_lookup} {q}");
+                // Where a look-up is worth fewer triples of a scan, more look-ups
+                // are needed to be worth the set.
+                let looked_up = out.looked_up(&data, "mark");
+                let read = spared && per_lookup > 16;
+                assert_eq!(looked_up == 0, read, "{per_lookup} {q}: {out:?}");
+                // With the list of the marks at hand neither would be done, so both
+                // pay for it: else a query that is repeated would never have it.
+                assert!(out.paid(&data, "mark") > 0, "{per_lookup} {q}: {out:?}");
+                // (Counted or not, the marks add little to the tests of the years.)
+                assert!(
+                    out.work < plain.work + 50_000,
+                    "{per_lookup} {q}: {out:?} vs {plain:?}"
+                );
+            }
         }
     }
 }
