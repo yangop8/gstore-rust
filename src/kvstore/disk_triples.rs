@@ -3297,6 +3297,37 @@ mod tests {
         assert_eq!(scope.take_error(), None);
     }
 
+    /// The same where a reader goes from triple to triple first and takes blocks
+    /// from there on.
+    #[test]
+    fn blocks_that_come_after_steps_leave_no_gap() {
+        let p = tmp("steps_first");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i / 3, i)).collect();
+        let dt = by_object_store(&p, &want);
+        for steps in [0, 1, 40, 3000] {
+            // (Empties the cache.)
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            let mut walk = dt.by_object(1).unwrap();
+            for &t in &want[..steps] {
+                assert_eq!(walk.seek(t), Some(t));
+            }
+            let blocks = walk.in_blocks().unwrap();
+            let (mut at, mut used) = (steps, 0);
+            while at < want.len() {
+                let block = blocks.block(want[at], used, &|| false);
+                assert!(!block.is_empty() && want[at..].starts_with(block));
+                (at, used) = (at + block.len(), block.len());
+            }
+            blocks.end();
+            drop(walk);
+            let run = dt.lists.by_object(dt.epoch(), 1).unwrap();
+            let from = want.partition_point(|&t| t < run.from);
+            assert!(from <= steps + 2048, "{steps}: {from}");
+            assert!(run.to_end && run.pairs == want[from..], "{steps}: a gap");
+        }
+    }
+
     /// A walk through a predicate leaves what it reads: the next one reads the
     /// first triples only. It costs no page more, and the page cache holds what it
     /// held. A walk that ends early leaves a part, which the next one adds to.
