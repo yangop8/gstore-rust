@@ -802,7 +802,7 @@ impl DiskTermSource for DiskDict {
     /// the ids, as [`visit_sorted`](DiskTermSource::visit_sorted) reads them. With a
     /// `sieve` the marks of all that are read are noted, and the string of a text
     /// that the sieve is not for goes into the cache only if its mark may be gone
-    /// the next time ([`TextMarks::set`]); else the mark speaks for it.
+    /// the next time (its entry was another's); else the mark speaks for it.
     fn visit_texts(
         &self,
         space: Space,
