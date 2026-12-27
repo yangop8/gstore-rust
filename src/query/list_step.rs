@@ -86,6 +86,7 @@
 //! keeps its look-ups; it gives the same sequence.
 
 use std::cell::Cell;
+use std::hint::select_unpredictable;
 use std::ops::Range;
 
 use super::*;
@@ -326,9 +327,10 @@ fn firsts(pairs: &[(u32, u32)], subjects: &[u32], starts: &mut [usize; GROUP]) {
         let half = left.div_ceil(2);
         for (start, &s) in starts.iter_mut().zip(subjects) {
             let next = *start + half;
-            if pairs[next - 1].0 < s {
-                *start = next;
-            }
+            // (Without a jump: a CPU that has to guess which way every other step
+            // goes takes three times as long, also where all pairs are in its
+            // caches.)
+            *start = select_unpredictable(pairs[next - 1].0 < s, next, *start);
         }
         left -= half;
     }

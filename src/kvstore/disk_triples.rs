@@ -1464,24 +1464,11 @@ impl DiskTriples {
         })
     }
 
-    /// The subjects of `pred` from its pair list, where that is kept, or as soon
-    /// read as they are and [may be](KeptLists::takes_pairs): a query that asks
-    /// for them as a rule goes on to their objects, and has the list then. Not
-    /// where the list has many pairs for each of them.
+    /// The subjects of `pred` from its pair list, where that is kept: to read them
+    /// in the index takes several times as long.
     fn subjects_of_pairs(&self, pred: PredId) -> Option<Vec<EntityLiteralId>> {
-        if !self.readable() || self.overlay_of(pred).is_some() {
-            return None;
-        }
-        let (pairs, subjects) = (
-            self.store.pred_num(pred),
-            self.store.pred_subject_count(pred),
-        );
-        let epoch = self.epoch();
-        if pairs / 2 > subjects || !self.lists.takes_pairs(epoch, pred, pairs as u64) {
-            return None;
-        }
-        let list = self.listed_so_by_p(pred);
-        let mut found = Vec::with_capacity(subjects);
+        let list = self.lists.at_hand(self.epoch(), ListKey::SoByP(pred))?;
+        let mut found = Vec::with_capacity(self.store.pred_subject_count(pred));
         for &(subject, _) in list.as_slice() {
             if found.last() != Some(&subject) {
                 found.push(subject);
@@ -3613,11 +3600,10 @@ mod tests {
         assert!(run.from > want[90_000] && run.to_end);
     }
 
-    /// The subjects of a predicate with about one triple each are read as its pair
-    /// list, which stays for the reader's next step; not where that is long, or has
-    /// many triples a subject, or would take the place of another list.
+    /// The subjects of a predicate are read alone, and leave no pair list; where
+    /// that is kept they are taken from it, and nothing is read.
     #[test]
-    fn subjects_are_read_with_their_objects() {
+    fn subjects_are_taken_from_the_pair_list_that_is_there() {
         let p = tmp("subjects");
         let _files = Files(p.clone());
         let mut dt = seeded(&p, 4);
@@ -3626,36 +3612,30 @@ mod tests {
             .unwrap();
         dt.insert_many((0..n).map(|i| IdTriple::new(i % 90, 2, i)))
             .unwrap();
-        dt.insert_many((0..100).map(|i| IdTriple::new(i, 3, 1)))
-            .unwrap();
         let subjects: Vec<u32> = (0..n).collect();
         let held = |dt: &DiskTriples, pred| {
             let keys = [ListKey::SoByP(pred), ListKey::SubsByP(pred)];
             keys.map(|key| dt.lists.holds(dt.epoch(), key))
         };
-        for _ in 0..2 {
-            assert_eq!(dt.subs_by_p(1), subjects);
-            assert_eq!(held(&dt, 1), [true, true]);
-            assert_eq!(dt.kept_list_counts().read, 2);
+        for (pred, subjects) in [(1, &subjects[..]), (2, &subjects[..90])] {
+            let long = subjects.len() >= LIST_CACHE_MIN_LEN;
+            for pairs in [false, true] {
+                // (Nothing of it is in memory.)
+                dt.close().unwrap();
+                dt = DiskTriples::open(&p, 64).unwrap();
+                if pairs {
+                    dt.with_so_by_p(pred, &mut |list| assert_eq!(list.len(), n as usize));
+                }
+                assert_eq!(held(&dt, pred), [pairs, false]);
+                let reads = Pager::file_reads();
+                assert_eq!(dt.subs_by_p(pred), subjects);
+                assert_eq!(Pager::file_reads() == reads, pairs, "{pred}, {pairs}");
+                assert_eq!(held(&dt, pred), [pairs, long]);
+            }
         }
-        assert_eq!(dt.pair_list_cost(1), Some(0));
-        assert_eq!(dt.subs_by_p(2), subjects[..90]);
-        assert_eq!(dt.subs_by_p(3), subjects[..100]);
-        assert_eq!(dt.kept_list_counts().held, 2);
-        // Its bytes, and the eighth of the room that it may take.
-        let bytes = 8 * n as usize + LIST_ENTRY_OVERHEAD;
-        for (budget, pairs) in [(8 * bytes - 8, false), (8 * bytes, true)] {
-            dt.debug_set_list_budget(budget);
-            assert_eq!(dt.subs_by_p(1), subjects);
-            assert_eq!(held(&dt, 1), [pairs, true], "{budget}");
-        }
-        dt.debug_set_list_budget(8 * bytes);
-        let other = 8 * bytes - bytes / 2 - 4 * n as usize;
-        dt.listed(ListKey::PsByO(1), || vec![0u32; other / 4]);
-        assert_eq!(dt.subs_by_p(1), subjects);
-        assert_eq!(held(&dt, 1), [false, true], "in the room that is left");
         // In a transaction, of what it does not change.
         dt.debug_set_list_budget(LIST_CACHE_BYTES);
+        dt.with_so_by_p(1, &mut |_| ());
         dt.begin().unwrap();
         assert!(dt.insert_triple(IdTriple::new(1, 2, 0)).unwrap());
         assert_eq!(dt.subs_by_p(1), subjects);

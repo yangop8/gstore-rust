@@ -398,9 +398,7 @@ fn queries_that_come_again_buy_their_lists_once() {
         for (q, lists, on_disk) in [
             (LABELS, 1, 0),
             (NOTES, 1, 0),
-            // (The labels were read with their subjects, the first time: there is
-            // one for each. Of the tags there are more.)
-            (LIKED, 1, 0),
+            (LIKED, 1, 1),
             (LOVED, 1, 1),
             (SHARED, 2, 0),
             (APART, 0, 0),
@@ -497,12 +495,7 @@ fn queries_that_do_without_a_list_make_it_in_pieces() {
     for layout in LAYOUTS {
         let dir = TempDir::new("kept_lists_pieces");
         let mut db = with_things(layout, dir.path());
-        for (queries, lists) in [
-            (&[LABELS][..], 1),
-            (&[NOTES, LABELS], 2),
-            // (The last one reads the notes with their subjects at once.)
-            (&[NOTES, LABELS, APART], 1),
-        ] {
+        for (queries, lists) in [(&[LABELS][..], 1), (&[NOTES, LABELS, APART], 2)] {
             room(&db, 64 << 20);
             let first: Vec<_> = queries.iter().map(|q| rows(&mut db, q)).collect();
             let before = counts(&db);
