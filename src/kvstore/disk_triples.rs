@@ -1655,10 +1655,10 @@ impl TripleSource for DiskTriples {
         }
     }
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, ListKey::SubsByP(pred), |s| s.subs_by_p(pred))
+        self.ids_by_p(pred, GroupSide::Subject).into_vec()
     }
     fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, ListKey::ObjsByP(pred), |s| s.objs_by_p(pred))
+        self.ids_by_p(pred, GroupSide::Object).into_vec()
     }
     fn subject_keys(&self) -> Vec<EntityLiteralId> {
         read!(self, Vec::new(), |s| s.subject_keys())
@@ -1744,7 +1744,9 @@ impl TripleSource for DiskTriples {
             None => f(self.listed_so_by_p(pred).as_slice()),
         }
     }
-    /// The list `subs_by_p` or `objs_by_p` gives, lent where it is kept.
+    /// The list `subs_by_p` or `objs_by_p` gives, lent where it is kept: through
+    /// the overlay while a transaction holds changes that may concern the
+    /// predicate, like the pairs above.
     fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
         if !self.readable() {
             return Vec::new().into();
@@ -2516,8 +2518,7 @@ mod tests {
     }
 
     /// A list that its readers make in pieces is the one that reading it gives,
-    /// and a reader that needs it finishes it, without reading a page twice. The
-    /// page cache holds what it held.
+    /// and a reader that needs it finishes it, without reading a page twice.
     #[test]
     fn readers_make_a_list_in_pieces() {
         let p = tmp("pieces");
