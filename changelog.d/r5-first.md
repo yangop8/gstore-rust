@@ -2,7 +2,7 @@
 
 ## Changelog
 
-- **First runs in Stream mode take about half the time.** What most of them
+- **First runs in Stream mode take a third to a half less time.** What most of them
   shared was reading the subjects or the objects of whole predicates, for the
   sets of entities that can be the answer. Of a predicate of a million triples
   the store read some 4,400 pages one by one, each into a new buffer and through
@@ -16,7 +16,9 @@
   - its subjects are **marked in a bit map** of the entities instead of sorted,
     where that takes no more memory than the numbers did;
   - its objects, and how often each occurs, are taken from all entries of a page
-    together, without a branch for each;
+    together, without a branch for each; where an object has 32 triples or more on
+    average, the end of each one's is found by growing steps, as before, so that few
+    of them are looked at;
   - the list is **lent** to the query where the store keeps it, not copied.
 
   Most of this shows on a database whose signature index is in use, as it is
@@ -27,13 +29,14 @@
 - **A page that is not in the page cache is read into the buffer of the page it
   puts out**, unless somebody still reads that one. A miss of a full cache takes
   0.8 µs instead of 1.1, and the server asks the system for less memory.
-- The server needs less memory for its first queries: 116 MiB at most instead of
-  144 after every query of the benchmark kit was asked six times in a row, 183
+- The server needs less memory for its first queries: some 120 MiB at most instead
+  of 148 after every query of the benchmark kit was asked six times in a row, 183
   instead of 248 when they are asked in turn.
 - Queries that stop early or ask for one subject read the same pages as before
   (one more where two long predicates that are read lie next to each other in the
   index: the leaf they share is read for each).
-  Later runs, which find the lists in memory, take the same time.
+  Later runs, which find the lists in memory, take the same time; lists of fewer
+  than 2,048 ids are not kept, and reading one again takes as long as before or less.
 - Answers, plans and the order of rows without `ORDER BY` are the same.
 - API: `TripleSource::ids_by_p(pred, side)`, new, with a default: the list of
   `subs_by_p` or `objs_by_p`, not copied if the store keeps it. A store that
@@ -44,8 +47,10 @@
   for the other, give the same rows in the same order between writes and in
   transactions. In the crate: the ids of a predicate are those of its pairs for
   predicates of all shapes, also with wrong statistics; a long list leaves the
-  page cache to others and reads exactly the pages of a scan (counted); a miss
-  makes no new buffer (counted).
+  page cache to others and reads exactly the pages of a scan (counted), several at
+  a time to the end, also where leaves are not full (counted); of an object with
+  many triples few are looked at (counted); a miss makes no new buffer (counted);
+  the wrappers forward `ids_by_p`.
 
 ## GAP_PLAN status line
 
@@ -91,8 +96,17 @@ a query finds what the queries before it left), ms, five runs:
 | q13 | 12 | 5 |
 | most memory of the server, MiB | 144–148 | 113–116 |
 
-Later runs, which find the lists in memory, are the same work; their times
-differ by the noise of the machine only.
+Later runs, which find the lists in memory, are the same work: within 1.5 % of
+the instructions (q04, q06, q12, q15, a02, x02, x03), but q07 with a third fewer.
+
+The last state, in which an object's many triples are not all looked at and a pass
+reads its last pages together too, measured again on a busier machine, medians of
+three runs: first runs of all 38 queries 1036 → 696 ms, q17 281 → 150, q18 261 →
+220, q06 126 → 51, q11 75 → 35, q08 42 → 33, q14 68 → 61, q13 14 → 4; most memory
+148–152 → 120–123 MiB.
+
+Reading a list of few objects, which is not kept, again and again: 100,000 triples
+of 200 objects 0.075 → 0.046 ms, 130,000 of 1,000 objects 0.21 → 0.10 ms.
 
 A server of its own for each query, nothing in its memory; CPU time in ms, calls
 that read a file, page faults, and the memory it grew by in MiB, five runs:
@@ -137,10 +151,11 @@ Synthetic worst shapes, a store just built:
   of its pages in the page cache the second time: 15,000 pages instead of 12,400
   in 73 ms instead of 84. They come from the page cache of the system; from the
   disk no more is read;
-- a predicate of between an eighth of the page cache and all of it, grouped by its
-  object again and again **with a write before each query**, which drops what the
-  store keeps: 1.8 ms instead of 1.7, as its 1,000 pages are read from the file
-  each time;
+- a predicate of between an eighth of the page cache and all of it, with few objects,
+  counted by its object again and again **with nothing kept in between** (a write
+  before each query drops it): 500,000 triples of 1,000 objects take 0.8 ms as
+  before, though their 2,200 pages are read from the file each time; with 900,000
+  the two are within 20 % of each other, either way;
 - `LIMIT 10` over two long predicates, for which whole lists are read as before:
   47 → 10 ms, 3,496 pages instead of 3,495.
 
