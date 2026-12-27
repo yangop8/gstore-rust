@@ -225,8 +225,7 @@ const ENTRY_KEY: usize = 12;
 pub(crate) type KeyEntry = [u8; 2 + ENTRY_KEY + 2];
 
 /// An error if one of `entries` is not a [`KeyEntry`] by the lengths it holds.
-/// (No branch for each: the entries of a leaf are checked in a tenth of a
-/// microsecond.)
+/// (No branch for each: the entries of a leaf take about 0.15 microseconds.)
 pub(crate) fn check_entries(entries: &[KeyEntry]) -> Result<()> {
     let odd = entries.iter().fold(0, |odd, &[a, b, .., c, d]| {
         let (klen, vlen) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
