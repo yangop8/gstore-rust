@@ -42,6 +42,7 @@ use crate::signature::Signature;
 use super::list_account::{ListAccounts, PairList, Walk};
 use super::list_making::{Making, ReadPairs};
 use super::read_scope::noting_failure;
+use super::LentIds;
 
 /// Lists with at least this many entries are kept: a shorter one is read in
 /// the time of a few look-ups.
@@ -172,6 +173,15 @@ impl<T: Copy> Listed<T> {
         match self {
             Listed::Cached(list) => list.to_vec(),
             Listed::Read(list) => list,
+        }
+    }
+}
+
+impl From<Listed<EntityLiteralId>> for LentIds {
+    fn from(list: Listed<EntityLiteralId>) -> LentIds {
+        match list {
+            Listed::Cached(list) => list.into(),
+            Listed::Read(list) => list.into(),
         }
     }
 }

@@ -81,8 +81,8 @@ use crate::store::read_scope::note_read_error;
 use crate::store::value_order::ValueOrders;
 use crate::store::{
     visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
-    KeptOrder, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor,
-    PairVisitor, TripleSource, TripleVisitor,
+    KeptOrder, LentIds, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView,
+    PairListVisitor, PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
@@ -1655,10 +1655,10 @@ impl TripleSource for DiskTriples {
         }
     }
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, ListKey::SubsByP(pred), |s| s.subs_by_p(pred))
+        self.ids_by_p(pred, GroupSide::Subject).into_vec()
     }
     fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, ListKey::ObjsByP(pred), |s| s.objs_by_p(pred))
+        self.ids_by_p(pred, GroupSide::Object).into_vec()
     }
     fn subject_keys(&self) -> Vec<EntityLiteralId> {
         read!(self, Vec::new(), |s| s.subject_keys())
@@ -1743,6 +1743,23 @@ impl TripleSource for DiskTriples {
             }
             None => f(self.listed_so_by_p(pred).as_slice()),
         }
+    }
+    /// The list `subs_by_p` or `objs_by_p` gives, lent where it is kept: through
+    /// the overlay while a transaction holds changes that may concern the
+    /// predicate, like the pairs above.
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        if !self.readable() {
+            return Vec::new().into();
+        }
+        let base = DiskSource::new(&self.store);
+        if let Some(overlay) = self.overlay_of(pred) {
+            return OverlayView::new(&base, overlay).ids_by_p(pred, side);
+        }
+        let list = match side {
+            GroupSide::Subject => self.listed(ListKey::SubsByP(pred), || base.subs_by_p(pred)),
+            GroupSide::Object => self.listed(ListKey::ObjsByP(pred), || base.objs_by_p(pred)),
+        };
+        list.into()
     }
     /// A list that is kept, if no transaction may have changed it. Neither its
     /// price nor its place is touched by asking for one that is not there.
@@ -2501,8 +2518,7 @@ mod tests {
     }
 
     /// A list that its readers make in pieces is the one that reading it gives,
-    /// and a reader that needs it finishes it, without reading a page twice. The
-    /// page cache holds what it held.
+    /// and a reader that needs it finishes it, without reading a page twice.
     #[test]
     fn readers_make_a_list_in_pieces() {
         let p = tmp("pieces");

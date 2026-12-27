@@ -25,7 +25,7 @@ use gstore::kvstore::{DiskReadView, DiskSource, DiskStore, DiskTriples, ViewErro
 use gstore::model::id::{EntityLiteralId, LITERAL_FIRST_ID};
 use gstore::query::{Evaluator, QueryResult};
 use gstore::store::read_scope::ReadScope;
-use gstore::store::{Overlay, TripleSource, TripleStore};
+use gstore::store::{GroupSide, Overlay, TripleSource, TripleStore};
 use gstore::{IdTriple, MutableStore};
 
 // ---- helpers -----------------------------------------------------------------
@@ -119,6 +119,14 @@ fn check_same<A: TripleSource, B: TripleSource>(got: &A, want: &B, ctx: &str) {
         assert_eq!(got.so_by_p(p), want.so_by_p(p), "{ctx}: so_by_p({p})");
         assert_eq!(got.subs_by_p(p), want.subs_by_p(p), "{ctx}: subs_by_p({p})");
         assert_eq!(got.objs_by_p(p), want.objs_by_p(p), "{ctx}: objs_by_p({p})");
+        for (side, ids) in [
+            (GroupSide::Subject, want.subs_by_p(p)),
+            (GroupSide::Object, want.objs_by_p(p)),
+        ] {
+            let lent = got.ids_by_p(p, side);
+            assert_eq!(lent[..], ids, "{ctx}: ids_by_p({p}, {side:?})");
+            assert_eq!(lent.into_vec(), ids);
+        }
         assert_eq!(got.pred_card(p), want.pred_card(p), "{ctx}: pred_card({p})");
         assert_eq!(
             got.pred_distinct_subj(p),

@@ -209,7 +209,10 @@ use crate::parser::sparql::ast::*;
 use crate::parser::sparql::{builtins, rs_function_name, RS_NAMESPACE};
 use crate::signature::{EdgeDir, Signature, VsTree};
 use crate::store::read_scope::{self, note_read_error};
-use crate::store::{EarlyReader, IdVisitor, PairVisitor, TripleSource, TripleStore, TripleVisitor};
+use crate::store::{
+    EarlyReader, GroupSide, IdVisitor, LentIds, PairVisitor, TripleSource, TripleStore,
+    TripleVisitor,
+};
 
 use super::candidates::{self, Candidates, MergeCursor, SubstringConstraints};
 use super::count_memo::CountMemo;
@@ -483,6 +486,20 @@ fn retain_sorted(set: &mut Vec<u32>, members: &[u32]) {
         }
         j < m && members[j] == x
     });
+}
+
+/// The ids in both lists (sorted, distinct), in the room of one of them that is
+/// not the store's, if there is one.
+fn in_both(a: LentIds, b: LentIds) -> LentIds {
+    let (mut own, other) = match (a.try_into_vec(), b) {
+        (Ok(a), b) => (a, b),
+        (Err(a), b) => match b.try_into_vec() {
+            Ok(b) => (b, a),
+            Err(b) => return candidates::sorted_intersect(&a, &b).into(),
+        },
+    };
+    retain_sorted(&mut own, &other);
+    own.into()
 }
 
 /// [`retain_sorted`] for a candidate set. One the store keeps is left as it
@@ -5332,17 +5349,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The members of one bit class: the entities with an edge in the
     /// class's direction whose predicate is one of the class's (sorted,
     /// distinct).
-    fn bit_class_members(&self, class: &BitClass) -> Vec<u32> {
+    fn bit_class_members(&self, class: &BitClass) -> LentIds {
+        let side = match class.dir {
+            EdgeDir::Out => GroupSide::Subject,
+            EdgeDir::In => GroupSide::Object,
+        };
         // The entities of one predicate's list. The list is ascending and
         // duplicate-free (TripleSource's ordering contract) and the entities
         // are exactly the ids below LITERAL_FIRST_ID, so they are a prefix:
         // cut the list there instead of testing every id (a subject list has
         // nothing to drop).
         let entities = |p: PredId| {
-            let mut list = match class.dir {
-                EdgeDir::Out => self.store.subs_by_p(p),
-                EdgeDir::In => self.store.objs_by_p(p),
-            };
+            let mut list = self.store.ids_by_p(p, side);
             debug_assert!(list.windows(2).all(|w| w[0] < w[1]));
             list.truncate(list.partition_point(|&x| is_entity_id(x)));
             list
@@ -5354,11 +5372,11 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             preds => {
                 let mut members: Vec<u32> = Vec::new();
                 for &p in preds {
-                    members.extend(entities(p));
+                    members.extend_from_slice(&entities(p));
                 }
                 members.sort_unstable();
                 members.dedup();
-                members
+                members.into()
             }
         }
     }
@@ -5376,9 +5394,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let Some((first, rest)) = classes.split_first() else {
             return Vec::new();
         };
-        let mut set = self.bit_class_members(first);
-        self.retain_with_classes(&mut set, rest);
-        set
+        self.retain_with_classes(self.bit_class_members(first), rest)
     }
 
     /// What [`entities_with_predicate_bits`](Self::entities_with_predicate_bits)
@@ -5422,29 +5438,31 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return;
         }
         match self.predicate_bit_classes(residual) {
-            Some(classes) => self.retain_with_classes(existing, &classes),
+            Some(classes) => {
+                let set = std::mem::take(existing).into();
+                *existing = self.retain_with_classes(set, &classes);
+            }
             None => existing.clear(),
         }
     }
 
-    /// Keep the members of `set` (sorted entity ids) that belong to every
-    /// class of `classes`. Per class it either looks each member's edges up
+    /// The members of `set` (sorted entity ids) that belong to every class of
+    /// `classes`. Per class it either looks each member's edges up
     /// or merges the class's posting lists, whichever the store's exact
     /// counts make cheaper; both give the same set, so the choice only
     /// changes the work. The out-direction classes left for lookups are
     /// tested together, one `po_by_s` per member.
-    fn retain_with_classes(&self, set: &mut Vec<u32>, classes: &[BitClass]) {
+    fn retain_with_classes(&self, mut set: LentIds, classes: &[BitClass]) -> Vec<u32> {
         // Out-direction bits still to be tested by looking members up.
         let mut out_bits = Signature::new();
         let out_degree = self.out_degree();
         for class in classes {
             if set.is_empty() {
-                return;
+                return Vec::new();
             }
             let lookups = class_lookups(class, set.len() as u64, out_degree);
             if prefer_lists(class.card, lookups) {
-                let members = self.bit_class_members(class);
-                retain_sorted(set, &members);
+                set = in_both(set, self.bit_class_members(class));
                 continue;
             }
             match class.dir {
@@ -5453,14 +5471,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     bit.encode_query_edge(Some(class.preds[0]), None, EdgeDir::Out);
                     out_bits.union_with(&bit);
                 }
-                EdgeDir::In => set.retain(|&x| {
-                    class
-                        .preds
-                        .iter()
-                        .any(|&p| self.store.count_s_by_po(p, x) > 0)
-                }),
+                EdgeDir::In => {
+                    let mut own = set.into_vec();
+                    own.retain(|&x| {
+                        class
+                            .preds
+                            .iter()
+                            .any(|&p| self.store.count_s_by_po(p, x) > 0)
+                    });
+                    set = own.into();
+                }
             }
         }
+        let mut set = set.into_vec();
         if !out_bits.is_empty() && !set.is_empty() {
             set.retain(|&x| {
                 let mut have = Signature::new();
@@ -5470,6 +5493,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 have.contains(&out_bits)
             });
         }
+        set
     }
 
     /// The predicate id of a constant-IRI predicate position, if resolvable.

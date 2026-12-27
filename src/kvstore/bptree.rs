@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use crate::error::{GStoreError, Result};
 
-use super::pager::{Page, PageId, Pager, Passing, PAGE_SIZE};
+use super::pager::{Page, PageId, Pager, PAGE_SIZE};
 
 /// Deepest descent a read accepts before declaring the tree corrupt (a cycle
 /// of child pointers would otherwise loop forever). A 4 KiB-page tree of
@@ -217,6 +217,44 @@ impl Slot {
     }
 }
 
+/// The bytes of a key in a tree whose leaves are read by [`BTree::pass_keys`].
+const ENTRY_KEY: usize = 12;
+
+/// An entry of such a leaf: the key between the two bytes of its length and two
+/// of its value's, which is empty.
+pub(crate) type KeyEntry = [u8; 2 + ENTRY_KEY + 2];
+
+/// An error if one of `entries` is not a [`KeyEntry`] by the lengths it holds.
+/// (No branch for each: the entries of a leaf take about 0.15 microseconds.)
+pub(crate) fn check_entries(entries: &[KeyEntry]) -> Result<()> {
+    none_odd(entries.iter().fold(0, |odd, e| odd | oddity(e)))
+}
+
+/// 0 if `entry` is a [`KeyEntry`] by the lengths it holds.
+#[inline]
+pub(crate) fn oddity(&[a, b, .., c, d]: &KeyEntry) -> u16 {
+    let (klen, vlen) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    (klen ^ ENTRY_KEY as u16) | vlen
+}
+
+/// An error if `odd`, the [oddities](oddity) of some entries together, is not 0.
+pub(crate) fn none_odd(odd: u16) -> Result<()> {
+    match odd {
+        0 => Ok(()),
+        _ => Err(odd_entry()),
+    }
+}
+
+/// How much a pass over the leaves of a tree reads ([`BTree::pass_leaves`]),
+/// which decides whether it goes through the page cache.
+#[derive(Clone, Copy)]
+pub(crate) struct Reach {
+    /// About how many keys, for this reader and those that go on where it stops.
+    pub(crate) keys: u64,
+    /// Nothing that is made of them is kept: who wants it again passes again.
+    pub(crate) again: bool,
+}
+
 /// The bytes of a leaf entry.
 fn leaf_entry_len(key: &[u8], val: &[u8]) -> usize {
     2 + key.len() + 2 + val.len()
@@ -360,45 +398,6 @@ impl<'a> NodeView<'a> {
             &self.page[at + 2..at + 2 + klen],
             &self.page[at + 4 + klen..at + 4 + klen + vlen],
         ))
-    }
-
-    /// Leaf: the first index in `from + 1 .. to` whose key does not share the
-    /// first `LEN` bytes of the key at `from` (`to` when all do). The keys of
-    /// a node ascend, so those that share them follow each other: the end is
-    /// found by doubling steps and a binary search, in about twice the
-    /// logarithm of the run's length. (`LEN` is a constant so that the
-    /// comparison is two loads and not a call of `memcmp`.)
-    fn run_end<const LEN: usize>(
-        &self,
-        stride: usize,
-        klen: usize,
-        from: usize,
-        to: usize,
-    ) -> Result<usize> {
-        let head = &self.ukey(stride, klen, from)?[..LEN];
-        let shares = |i: usize| -> Result<bool> { Ok(&self.ukey(stride, klen, i)?[..LEN] == head) };
-        // `lo` shares the bytes; `hi` does not, or is `to`.
-        let (mut lo, mut step) = (from, 1);
-        let mut hi = loop {
-            let next = lo.saturating_add(step);
-            if next >= to {
-                break to;
-            }
-            if !shares(next)? {
-                break next;
-            }
-            lo = next;
-            step *= 2;
-        };
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if shares(mid)? {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(hi)
     }
 
     /// The first position whose key is `> key` (`past_equal`) or `>= key`.
@@ -1357,47 +1356,56 @@ impl BTree {
     }
 
     /// Hand the keys from `from` (which is not before those that start with
-    /// `prefix`) on that start with `prefix` to `f`, for a
-    /// reader of many of them, of a tree of 12-byte keys without values: the
-    /// pages are read past the cache ([`Pager::read_passing`]). It ends with the
-    /// leaf in which the `most`th key was handed out. Whether there may be more.
+    /// `prefix`) on that start with `prefix` to `f`, of a tree of 12-byte keys
+    /// without values. There are about `keys` of them, for this reader and those
+    /// that go on where it stops: the leaves of many are read past the cache
+    /// ([`Pager::pass_over`]), all but the first, which is read like the path to
+    /// it. It ends with the leaf in which the `most`th key was handed out.
+    /// Whether there may be more.
     ///
-    /// `f` gets the entries of a leaf together, as they lie in the page: a key
-    /// between the two bytes of its length and two of its value's. All of them
-    /// were looked at before, and an odd one is an error. Read-only.
+    /// `f` gets the entries of a leaf together, as they lie in the page (see
+    /// [`KeyEntry`]). All of them were looked at before, and an odd one is an
+    /// error. Read-only.
     pub(crate) fn pass_keys(
         &self,
         pager: &Pager,
         from: &[u8],
         prefix: &[u8],
+        keys: u64,
         most: usize,
-        mut f: impl FnMut(&[[u8; 16]]),
+        mut f: impl FnMut(&[KeyEntry]),
     ) -> Result<bool> {
-        const K: usize = 12;
-        const STRIDE: usize = 2 + K + 2;
+        let reach = Reach { keys, again: false };
+        self.pass_leaves(pager, from, prefix, reach, most, |entries| {
+            check_entries(entries)?;
+            f(entries);
+            Ok(())
+        })
+    }
+
+    /// [`pass_keys`](Self::pass_keys) for a reader that does not look at every
+    /// entry: `f` has to [check](check_entries) those it looks at. An error it
+    /// returns ends the pass.
+    pub(crate) fn pass_leaves(
+        &self,
+        pager: &Pager,
+        from: &[u8],
+        prefix: &[u8],
+        Reach { keys, again }: Reach,
+        most: usize,
+        mut f: impl FnMut(&[KeyEntry]) -> Result<()>,
+    ) -> Result<bool> {
+        const STRIDE: usize = size_of::<KeyEntry>();
+        /// The keys of a full leaf.
+        const FULL: u64 = ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64;
         let upper = prefix_upper(prefix);
-        let mut pass = Passing::default();
-        let mut next = self.root(pager);
-        if next == 0 {
+        let mut pass = pager.pass_over(keys / FULL, again);
+        let Some((mut next, _)) = self.leaf_for(pager, from)? else {
             return Ok(false);
-        }
-        let mut depth = 0;
-        while let Some(child) = pager.read_passing(next, &mut pass, |page| {
-            let view = self.view(page)?;
-            if view.is_leaf() {
-                return Ok(None);
-            }
-            view.child_for(from).map(Some)
-        })? {
-            depth += 1;
-            if depth >= MAX_DEPTH {
-                return Err(corrupt("tree deeper than the depth limit (a cycle?)"));
-            }
-            next = child;
-        }
+        };
         let (mut seen, mut hops) = (0, 0u64);
         loop {
-            let (n, link) = pager.read_passing(next, &mut pass, |page| {
+            let (n, link) = pass.read(next, |page| {
                 let view = self.view(page)?;
                 if !view.is_leaf() {
                     return Err(corrupt("leaf chain reaches an internal node"));
@@ -1417,19 +1425,12 @@ impl BTree {
                 let n = to.saturating_sub(start.idx);
                 match view.layout {
                     Layout::Uniform {
-                        klen: K, vlen: 0, ..
+                        klen: ENTRY_KEY,
+                        vlen: 0,
+                        ..
                     } => {
                         let run = &page[start.off..start.off + n * STRIDE];
-                        let (entries, _) = run.as_chunks::<STRIDE>();
-                        let odd = entries.iter().fold(0, |odd, e| {
-                            let klen = u16::from_le_bytes([e[0], e[1]]);
-                            let vlen = u16::from_le_bytes([e[STRIDE - 2], e[STRIDE - 1]]);
-                            odd | (klen ^ K as u16) | vlen
-                        });
-                        if odd != 0 {
-                            return Err(odd_entry());
-                        }
-                        f(entries);
+                        f(run.as_chunks::<STRIDE>().0)?;
                     }
                     _ if n == 0 => {}
                     _ => return Err(odd_entry()),
@@ -1448,52 +1449,9 @@ impl BTree {
             if hops > u64::from(pager.page_count()) {
                 return Err(corrupt("cyclic leaf chain"));
             }
+            pass.expect(keys.saturating_sub(seen as u64).div_ceil(FULL));
             next = link;
         }
-    }
-
-    /// Visit the entries whose key starts with `prefix` as runs of keys that
-    /// share their first `LEN` bytes, in key order: `f(key, n)` for `n`
-    /// entries that follow each other, `key` the first of them. A run comes
-    /// in several pieces, one after the other, where it crosses a leaf (and,
-    /// on a leaf whose entries vary in size, entry by entry): the caller adds
-    /// up the pieces whose keys share the bytes. On a uniform leaf (every
-    /// fixed-width tree) only a few entries of a long run are looked at. A key
-    /// shorter than `LEN` is an error, as is an error `f` returns. Read-only.
-    pub(crate) fn scan_runs_with<const LEN: usize>(
-        &self,
-        pager: &Pager,
-        prefix: &[u8],
-        mut f: impl FnMut(&[u8], usize) -> Result<()>,
-    ) -> Result<()> {
-        let short = || corrupt("a key is shorter than the runs asked for");
-        self.for_each_run_leaf(pager, prefix, |view, from, to| {
-            if let Layout::Uniform { stride, klen, .. } = view.layout {
-                if klen < LEN {
-                    return Err(short());
-                }
-                let mut i = from.idx;
-                while i < to {
-                    let end = view.run_end::<LEN>(stride, klen, i, to)?;
-                    f(view.ukey(stride, klen, i)?, end - i)?;
-                    i = end;
-                }
-                return Ok(ControlFlow::Continue(()));
-            }
-            let mut failed = None;
-            let flow = view.visit(from, to, &mut |k, _| match if k.len() < LEN {
-                Err(short())
-            } else {
-                f(k, 1)
-            } {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(e) => {
-                    failed = Some(e);
-                    ControlFlow::Break(())
-                }
-            })?;
-            failed.map_or(Ok(flow), Err)
-        })
     }
 
     /// The first entry whose key starts with `prefix` (owned copies). Read-only.
@@ -2521,9 +2479,16 @@ mod tests {
         let mut pg = Pager::open(&path, 32).unwrap();
         let mut rng = Rng(5);
         let t = BTree::with_fixed_shape(0, 12, 0);
+        // (Every other one through the cache.)
+        let many = std::cell::Cell::new(false);
         let pass = |pg: &Pager, from: &[u8], prefix: &[u8], most| {
             let mut got: Vec<Vec<u8>> = Vec::new();
-            let more = t.pass_keys(pg, from, prefix, most, |entries| {
+            let keys = if many.replace(!many.get()) {
+                u64::MAX
+            } else {
+                0
+            };
+            let more = t.pass_keys(pg, from, prefix, keys, most, |entries| {
                 got.extend(entries.iter().map(|e| e[2..14].to_vec()));
             });
             more.map(|more| (got, more))
@@ -2622,91 +2587,9 @@ mod tests {
             let other = BTree::new(1);
             pg.set_root(1, 0);
             other.insert(&mut pg, &vec![1; len], value).unwrap();
-            let read = other.pass_keys(&pg, &[], &[], 9, |_| ());
+            let read = other.pass_keys(&pg, &[], &[], 1, 9, |_| ());
             assert!(read.is_err(), "{len}, {value:?}");
         }
-    }
-
-    /// The pieces of `scan_runs_with`, added up, are the runs of the keys a
-    /// plain scan gives - with runs of one key, of a few and of many leaves,
-    /// a run that ends with its leaf, after deletes, and on a tree whose
-    /// entries vary in size.
-    #[test]
-    fn scan_runs_with_counts_the_runs_of_a_scan() {
-        type OnRun<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<()>;
-        let runs = |t: &BTree, pg: &Pager, prefix: &[u8], len: usize, f: OnRun<'_>| match len {
-            4 => t.scan_runs_with::<4>(pg, prefix, f),
-            8 => t.scan_runs_with::<8>(pg, prefix, f),
-            12 => t.scan_runs_with::<12>(pg, prefix, f),
-            _ => t.scan_runs_with::<13>(pg, prefix, f),
-        };
-        let path = tmp("scan_runs");
-        let mut pg = Pager::open(&path, 32).unwrap();
-        let mut rng = Rng(77);
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        for a in 0..4u32 {
-            for b in 0..40u32 {
-                let n = match (a, b % 5) {
-                    (3, 0) => 3000,
-                    (_, 0) => 700,
-                    (_, 1) => 1,
-                    (_, 2) => 150 + rng.below(80),
-                    _ => 1 + rng.below(12),
-                };
-                for c in 0..n as u32 {
-                    keys.push([be32(a), be32(b), be32(c * 3)].concat());
-                }
-            }
-        }
-        let fixed = BTree::with_fixed_shape(0, 12, 0);
-        let varied = BTree::new(1);
-        for k in &keys {
-            fixed.insert(&mut pg, k, &[]).unwrap();
-            let v = vec![7u8; k[11] as usize % 3];
-            varied.insert(&mut pg, k, &v).unwrap();
-        }
-        for round in 0..2 {
-            for t in [&fixed, &varied] {
-                let all = t.scan_prefix(&pg, &[]).unwrap();
-                for prefix in [vec![], be32(1).to_vec(), be32(3).to_vec(), be32(9).to_vec()] {
-                    for len in [4, 8, 12] {
-                        let mut want: Vec<(Vec<u8>, usize)> = Vec::new();
-                        for (k, _) in all.iter().filter(|(k, _)| k.starts_with(&prefix)) {
-                            match want.last_mut() {
-                                Some((head, n)) if head[..len] == k[..len] => *n += 1,
-                                _ => want.push((k.clone(), 1)),
-                            }
-                        }
-                        let mut got: Vec<(Vec<u8>, usize)> = Vec::new();
-                        runs(t, &pg, &prefix, len, &mut |k, n| {
-                            match got.last_mut() {
-                                Some((head, m)) if head[..len] == k[..len] => *m += n,
-                                _ => got.push((k.to_vec(), n)),
-                            }
-                            Ok(())
-                        })
-                        .unwrap();
-                        assert_eq!(got, want, "round {round}, {prefix:?}, {len} bytes");
-                    }
-                }
-                // Longer than a key: an error, not a panic.
-                assert!(runs(t, &pg, &[], 13, &mut |_, _| Ok(())).is_err());
-                // An error of the visitor ends the scan.
-                let mut calls = 0;
-                let stopped = runs(t, &pg, &[], 4, &mut |_, _| {
-                    calls += 1;
-                    Err(corrupt("enough"))
-                });
-                assert!(stopped.is_err() && calls == 1);
-            }
-            if round == 0 {
-                for k in keys.iter().filter(|_| rng.below(3) == 0) {
-                    assert!(fixed.delete(&mut pg, k).unwrap());
-                    assert!(varied.delete(&mut pg, k).unwrap());
-                }
-            }
-        }
-        std::fs::remove_file(&path).ok();
     }
 
     /// Removes a tree's files, also when an assertion fails.

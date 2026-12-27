@@ -58,7 +58,7 @@ use crate::signature::Signature;
 
 use super::{
     read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
-    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
+    LentIds, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
     TripleVisitor,
 };
 
@@ -1117,6 +1117,16 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return self.base.with_so_by_p_for_lookups(pred, f);
         }
         f(&self.so_by_p(pred))
+    }
+
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.ids_by_p(pred, side);
+        }
+        match side {
+            GroupSide::Subject => self.subs_by_p(pred).into(),
+            GroupSide::Object => self.objs_by_p(pred).into(),
+        }
     }
 
     /// The base's for a predicate no change concerns; none for another one.

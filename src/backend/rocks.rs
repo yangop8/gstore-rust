@@ -288,8 +288,8 @@ use crate::store::list_cache::{KeptListCounts, KeptLists, ListKey, Listed};
 use crate::store::read_scope::note_read_error;
 use crate::store::value_order::ValueOrders;
 use crate::store::{
-    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, MutableStore,
-    ObjectCounts, ObjectRun, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
+    visit_pairs, ByObject, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, LentIds,
+    MutableStore, ObjectCounts, ObjectRun, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
     TripleVisitor,
 };
 
@@ -2796,19 +2796,13 @@ impl TripleSource for RocksStore {
     /// Distinct subjects of a predicate: its `x|p` counter keys, ascending.
     /// Kept when they are many.
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        let subjects = self.pred_counts(pred).subjects;
-        let read = || self.ids_under_pred(T_PS, pred, subjects);
-        let key = ListKey::SubsByP(pred);
-        self.lists.list(self.epoch(), key, read).into_vec()
+        self.listed_ids(pred, GroupSide::Subject).into_vec()
     }
 
     /// Distinct objects of a predicate: its `y|p` counter keys, ascending.
     /// Kept when they are many.
     fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        let objects = self.pred_counts(pred).objects;
-        let read = || self.ids_under_pred(T_PO, pred, objects);
-        let key = ListKey::ObjsByP(pred);
-        self.lists.list(self.epoch(), key, read).into_vec()
+        self.listed_ids(pred, GroupSide::Object).into_vec()
     }
 
     /// Every subject: the `s|` counter keys, ascending.
@@ -2920,6 +2914,12 @@ impl TripleSource for RocksStore {
     /// The list of [`so_by_p`](TripleSource::so_by_p), lent where it is kept.
     fn with_so_by_p(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         f(self.listed_so_by_p(pred).as_slice())
+    }
+
+    /// The list of [`subs_by_p`](TripleSource::subs_by_p) or
+    /// [`objs_by_p`](TripleSource::objs_by_p), lent where it is kept.
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        self.listed_ids(pred, side).into()
     }
 
     /// A list that is kept.
@@ -3369,6 +3369,19 @@ impl RocksStore {
     fn listed_so_by_p(&self, pred: PredId) -> Listed<(EntityLiteralId, EntityLiteralId)> {
         let read = || self.read_so_by_p(pred);
         self.lists.list(self.epoch(), ListKey::SoByP(pred), read)
+    }
+
+    /// The list of [`subs_by_p`](TripleSource::subs_by_p) or
+    /// [`objs_by_p`](TripleSource::objs_by_p): as
+    /// [`listed_so_by_p`](Self::listed_so_by_p) has the pairs.
+    fn listed_ids(&self, pred: PredId, side: GroupSide) -> Listed<EntityLiteralId> {
+        let counts = self.pred_counts(pred);
+        let (tag, ids, key) = match side {
+            GroupSide::Subject => (T_PS, counts.subjects, ListKey::SubsByP(pred)),
+            GroupSide::Object => (T_PO, counts.objects, ListKey::ObjsByP(pred)),
+        };
+        let read = || self.ids_under_pred(tag, pred, ids);
+        self.lists.list(self.epoch(), key, read)
     }
 
     /// The list of [`so_by_p`](TripleSource::so_by_p), read.

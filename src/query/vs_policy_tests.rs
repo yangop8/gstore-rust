@@ -465,6 +465,49 @@ fn retain_sorted_equals_a_binary_search_filter() {
     }
 }
 
+/// Two lists meet in the same ids whichever of them is the store's, also where
+/// only their first ids count; one that the store keeps stays as it is.
+#[test]
+fn lent_lists_meet_in_the_ids_of_both() {
+    let mut rng = Rng(77);
+    for round in 0..120 {
+        let gap = [2, 40, 400][round % 3];
+        let mut list = |most: usize| -> Vec<u32> {
+            let mut at = 0;
+            let ids = (0..rng.below(most) + 1).map(|_| {
+                at += 1 + rng.below(gap) as u32;
+                at
+            });
+            ids.collect()
+        };
+        let (a, b) = (list(900), list([900, 12][round / 3 % 2]));
+        let (n, m) = (a.len() - round % 2, b.len() - round % 4 / 3);
+        let among = &b[..m];
+        let want: Vec<u32> = a[..n]
+            .iter()
+            .copied()
+            .filter(|x| among.contains(x))
+            .collect();
+        let forms = |ids: &Vec<u32>, len: usize| -> [LentIds; 2] {
+            let mut forms = [ids.clone().into(), Arc::new(ids.clone()).into()];
+            forms
+                .iter_mut()
+                .for_each(|ids: &mut LentIds| ids.truncate(len));
+            forms
+        };
+        for (i, x) in forms(&a, n).into_iter().enumerate() {
+            for (j, y) in forms(&b, m).into_iter().enumerate() {
+                let both = in_both(x.clone(), y.clone());
+                assert_eq!(both[..], want, "round {round}, {i} {j}");
+                assert_eq!(in_both(y, x.clone()).into_vec(), want);
+                assert!(both.try_into_vec().is_ok());
+            }
+            assert_eq!(x.clone().try_into_vec().is_ok(), i == 0);
+            assert_eq!(x.into_vec(), a[..n]);
+        }
+    }
+}
+
 /// Check [`Evaluator::bit_class_members`] (each of the store's sorted lists
 /// cut at its first literal id) against a filter of every id of the lists,
 /// then a sort. Returns whether the filter dropped an id and whether the
@@ -486,7 +529,7 @@ fn check_class_members<S: TripleSource>(
     want.sort_unstable();
     want.dedup();
     let what = format!("{what} {:?} {:?}", class.dir, class.preds);
-    assert_eq!(ev.bit_class_members(class), want, "{what}");
+    assert_eq!(ev.bit_class_members(class)[..], want, "{what}");
     (want.len() < listed.len(), class.preds.len() > 1)
 }
 
@@ -642,8 +685,8 @@ fn bit_class_members_cut_at_the_first_literal_id() {
             card: 0,
         };
         let what = format!("{dir:?} {preds:?}");
-        assert_eq!(one.bit_class_members(&class), want, "{what}");
-        assert_eq!(shards.bit_class_members(&class), want, "{what}");
+        assert_eq!(one.bit_class_members(&class)[..], want, "{what}");
+        assert_eq!(shards.bit_class_members(&class)[..], want, "{what}");
         check_class_members(&one, &class, &what);
     }
 }
