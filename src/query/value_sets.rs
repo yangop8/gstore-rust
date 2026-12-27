@@ -54,14 +54,14 @@
 //! objects: there only an equality with one value is used, at the end of a
 //! pattern the plan starts with.
 //!
-//! Where an index is out of core or remote, the triples of a set can be worth more
-//! than the set: a further conjunct may leave most of the subjects that others
-//! have left, and yet spare a look-up for each of them, which takes as long as
-//! reading some hundred neighbours. For a reader of all rows half of what these
-//! look-ups are taken to cost may be spent on its set, too
-//! ([`Reduction::spared_by_pairs`]). The store is told of that as it would have
-//! been of the look-ups ([`TripleSource::note_lookups`]): with the predicate's pair
-//! list at hand there is no need of either.
+//! Where the index is out of core, the triples of a set can be worth more than the
+//! set: a further conjunct may leave most of the subjects that others have left,
+//! and yet spare a look-up for each of them, which takes as long as reading some
+//! hundred neighbours. For a reader of all rows half of what these look-ups are
+//! taken to cost may be spent on its set, too ([`Reduction::spared_by_pairs`]; not
+//! over shards, which have no price for a list). The store is told of that as it
+//! would have been of the look-ups ([`TripleSource::note_lookups`]): with the
+//! predicate's pair list at hand there is no need of either.
 //!
 //! The subjects of many objects are read off the predicate's pair list where the
 //! store has it at hand ([`TripleSource::with_pairs_at_hand`]), in one pass that
