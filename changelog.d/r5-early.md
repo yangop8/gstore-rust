@@ -16,11 +16,13 @@
   to triple by searches as before. A walk whose list is kept leaves the page cache
   alone; one that may keep nothing, as a rule since the store changes all the time,
   leaves its pages there for the next one, up to half of the cache.
-- **Stream mode: the subjects of a predicate are read together with their
-  objects** where the predicate has about one triple a subject and its pair list
-  takes at most an eighth of the room for lists and nobody's place. That costs no
-  more than reading the subjects alone did, and the pair list is there for the
-  look-ups that usually follow.
+- Stream mode: the subjects of a predicate are taken from its pair list where that
+  is in memory. (The package read that list for them, too, if there was none, as it
+  would be of use later. That went when the packages came together, since the
+  subjects alone are marked in a bit map now: the first runs of the kit take a
+  fifth less without it. q18 and q17, which do look up the pairs, had more of it:
+  the first run of q18 takes 124 ms in place of 93, and q17 settles after some
+  thirty runs in place of the second. Both stay below the base.)
 - **Star counts: a walk by object over predicates that are in memory is priced as
   the merge in memory that it is**, not as a walk on disk. Before, a query could
   take twenty times as long from the run on in which the shorter of two pair
@@ -35,9 +37,8 @@
   a few queries, and so does a walk that found it needed little of what it read.
 - **A star count that asks the VS-tree for its candidates merges two pair lists
   at hand, too**, where the candidates are many. That is so in stores of up to
-  65,536 subjects. Before, it looked up each candidate in both lists; since these
-  are there from the first run on now, that would have taken two to three times as
-  long as the walk by object it was in place of.
+  65,536 subjects. Before, it looked up each candidate in both lists, which took
+  two to three times as long as the walk by object it was in place of.
 - Where a merge of the two pair lists would be shorter than the one of what the
   walks left, since the subjects in common are neighbours, the lists are still
   made, in pieces and by those who gain from them, as before.
