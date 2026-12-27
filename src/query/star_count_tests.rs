@@ -1310,6 +1310,45 @@ fn two_walks_by_object_are_merged_in_blocks() {
     assert!(priced.moves.get() > 0 && priced.blocks.get() == 0);
 }
 
+/// Where only the objects are counted the rest of one is skipped, if a step comes
+/// past many triples; it does not where others lie between those with many in
+/// common, and those are merged but for a try.
+#[test]
+fn objects_are_skipped_where_a_step_comes_past_many_triples() {
+    let (dict, store) = data(6000, &["a", "b", "many", "most"], |p, i| {
+        // Eight in common, then an object with two of each and none in common.
+        let (object, within) = (i / 12 * 2, i % 12);
+        match (p, within) {
+            (0 | 1, 0..8) => object..object + 1,
+            (0, 8..10) | (1, 10..12) => object + 1..object + 2,
+            (0 | 1, _) => 0..0,
+            (3, 7) => 0..0,
+            _ => i / 60..i / 60 + 1,
+        }
+    });
+    let mut priced = Priced::new(TripleStore::new(), |_| Some(LIST_LIMIT));
+    priced.store.bulk_load(store.iter_all());
+    priced.objects = true;
+    priced.block = Some(500);
+    for (pattern, skips) in [
+        ("?c :a ?x ; :b ?x", false),
+        ("?c :many ?x ; :most ?x", true),
+    ] {
+        let [all, objects] = ["*", "DISTINCT ?x"].map(|of| {
+            let q = format!("SELECT (COUNT({of}) AS ?n) {{ {pattern} }}");
+            let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+            assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+            assert_eq!(stats.star_walks, 1, "{q}");
+            stats.star_merge_steps
+        });
+        assert_eq!(
+            objects < all * 3 / 4,
+            skips,
+            "{pattern}: {objects} of {all}"
+        );
+    }
+}
+
 /// Two walks in blocks go on from triple to triple where next to nothing lies
 /// next to what they ask for, wherever that begins, and count the same; where
 /// there is something to be merged they do not.

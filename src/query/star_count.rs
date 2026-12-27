@@ -210,10 +210,12 @@ const LEAF: u64 = 256;
 /// Where one triple of an object is as good as all: how many triples of both walks
 /// are merged before it is decided how to go on, and how many they have to have in
 /// common for each object to skip to the next one. That goes on as long as a step
-/// comes past [`SKIPPED`] triples, else merging them takes less time.
+/// comes past [`SKIPPED`] triples, else merging them takes less time: measured,
+/// where the CPU cannot foresee how far a step goes one took 20 ns, and merging a
+/// triple 1.2.
 const ROUND: usize = 1 << 15;
 const MANY_IN_COMMON: u64 = 8;
-const SKIPPED: usize = 6;
+const SKIPPED: usize = 16;
 /// Two walks in blocks go on from triple to triple once so many blocks in a row
 /// had no more triples next to each other than so many each on average: what a
 /// block costs beside its triples is a fifth of a search.
@@ -326,12 +328,18 @@ impl SharedCount {
     /// The triples `pairs` are solutions; the subjects count if they are to be
     /// `distinct`.
     fn note(&mut self, pairs: &[(u32, u32)], distinct: bool) {
+        let (Some(first), Some(end)) = (pairs.first(), pairs.last()) else {
+            return;
+        };
         self.solutions += pairs.len() as u64;
-        for &(o, s) in pairs {
-            self.note_object(o);
-            if distinct {
-                self.subjects += u64::from(self.seen.insert(s));
-            }
+        // (Without a branch: a third of the time of a merge went into this.)
+        let others = pairs.windows(2).map(|w| u64::from(w[0].0 != w[1].0));
+        self.note_object(first.0);
+        self.objects += others.sum::<u64>();
+        self.last = Some(end.0);
+        if distinct {
+            let new = |p: &(u32, u32)| u64::from(self.seen.insert(p.1));
+            self.subjects += pairs.iter().map(new).sum::<u64>();
         }
     }
 
@@ -593,9 +601,10 @@ impl Spread {
         }
     }
 
-    /// The triples `pairs` are in common.
+    /// The triples `pairs` are in common. (Some of them say as much as all.)
     fn found(&mut self, pairs: &[(u32, u32)]) {
-        for &(_, s) in pairs {
+        let each = pairs.len().div_ceil(SPREAD_OF_BLOCK).max(1);
+        for &(_, s) in pairs.iter().step_by(each) {
             (self.low, self.high) = (self.low.min(s), self.high.max(s));
         }
     }
@@ -1279,7 +1288,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (mut from_a, mut from_b) = ((0, 0), (0, 0));
         let most = if first_only { ROUND } else { usize::MAX };
         let (mut used_a, mut used_b) = (0, 0);
-        let (mut skips, mut spread) = (false, Spread::new());
+        let (mut skips, mut many) = (false, MANY_IN_COMMON);
+        let mut spread = Spread::new();
         let cancelled = &|| self.cancelled();
         let mut to_the_end = true;
         while !self.cancelled() {
@@ -1308,6 +1318,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 });
                 work.leaps += steps as u64;
                 skips = x.len() + y.len() >= steps * SKIPPED;
+                // (Or some objects have many and the others few.)
+                many *= if skips { 1 } else { 2 };
             } else {
                 let before = (count.solutions, count.objects);
                 flow = common_pairs_in(&mut room, x, y, &mut work, &mut |pairs| {
@@ -1319,7 +1331,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     }
                 });
                 let (found, of) = (count.solutions - before.0, count.objects - before.1);
-                skips = first_only && found > 0 && found / MANY_IN_COMMON >= of;
+                skips = first_only && found > 0 && found / many >= of;
             }
             // The rest of an object that has one triple in common is of no use
             // where only the objects are counted.
