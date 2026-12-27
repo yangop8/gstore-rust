@@ -907,9 +907,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match check {
             Check::General => self.eval_ebv(conjunct, b, layout) == Some(true),
             Check::Is(v, ids) => b[*v].is_some_and(|id| ids.contains(id)),
-            Check::Terms(tests) => {
-                tests.hold(|v| b[v].and_then(|id| self.text_key(id, tests.sieve())))
-            }
+            Check::Terms(tests) => tests.hold(|v| b[v].and_then(|id| self.text_key(id, tests))),
         }
     }
 

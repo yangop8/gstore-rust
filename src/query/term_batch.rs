@@ -81,6 +81,10 @@ const BATCH: usize = 1024;
 /// Out of how many times as many texts as the dictionary keeps marks of a pass
 /// notes them: of more, the next pass would find few of them left.
 const MARKED: usize = 3;
+/// After so many texts in a row that a constant may be in, for all that the
+/// dictionary remembers of them, one after the other is read without asking: most
+/// have it.
+const ADMITTED: u32 = 64;
 
 impl<S: TripleSource> Evaluator<'_, S> {
     /// Whether terms are tested in batches at all.
@@ -96,10 +100,15 @@ impl<S: TripleSource> Evaluator<'_, S> {
     }
 
     /// The dictionary key of the term `id`, unless the dictionary remembers that
-    /// `sieve` is not for its text.
-    pub(super) fn text_key(&self, id: u32, sieve: Option<&TextSieve>) -> Option<TermStr<'_>> {
-        match sieve.filter(|_| self.batches_terms()) {
-            Some(sieve) => self.dict.term_passing(id, sieve),
+    /// `tests` do not hold for its text. (It is not asked any more once it has
+    /// only known of texts that may pass, [`ADMITTED`] of them in a row.)
+    pub(super) fn text_key(&self, id: u32, tests: &TermTests) -> Option<TermStr<'_>> {
+        let sieve = tests.sieve().filter(|_| {
+            let admitted = tests.admitted().get();
+            admitted < ADMITTED && self.batches_terms()
+        });
+        match sieve {
+            Some(sieve) => self.dict.term_passing(id, sieve, tests.admitted()),
             None => self.lookup_key(id, false),
         }
     }

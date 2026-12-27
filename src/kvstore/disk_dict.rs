@@ -1596,11 +1596,19 @@ mod tests {
                 assert_eq!(known.is_some(), time > 0, "marks are for sieves");
                 // One at a time.
                 if let Some(sieve) = &sieve {
+                    let (admitted, mut in_a_row) = (std::cell::Cell::new(0), 0);
                     for &id in &ids[..200] {
-                        let got = lazy.term_passing(id, sieve).map(|t| t.to_string());
                         let known = marks().get(Space::of_id(id), id);
-                        let admitted = known.is_none_or(|mark| sieve.admits(mark));
-                        assert_eq!(got, term(id).filter(|_| admitted), "{time}: {id}");
+                        let got = lazy.term_passing(id, sieve, &admitted);
+                        let got = got.map(|t| t.to_string());
+                        match known.map(|mark| sieve.admits(mark)) {
+                            Some(true) => in_a_row += 1,
+                            Some(false) => in_a_row = 0,
+                            None => {}
+                        }
+                        assert_eq!(admitted.get(), in_a_row, "{time}: {id}");
+                        let passes = known.is_none_or(|mark| sieve.admits(mark));
+                        assert_eq!(got, term(id).filter(|_| passes), "{time}: {id}");
                     }
                 }
             }

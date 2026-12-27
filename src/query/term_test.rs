@@ -60,6 +60,8 @@ pub(super) struct TermTests {
     tests: Vec<(usize, TermTest)>,
     /// See [`TermTests::sieve`].
     sieve: Option<TextSieve>,
+    /// See [`TermTests::admitted`].
+    admitted: Cell<u32>,
     /// How often they were asked; added to [`EvalStats::term_checks`] at the
     /// end.
     asked: Cell<u64>,
@@ -88,6 +90,12 @@ impl TermTests {
     /// variable and that is known. (The text is the term's lexical form.)
     pub(super) fn sieve(&self) -> Option<&TextSieve> {
         self.sieve.as_ref()
+    }
+
+    /// Of how many texts, asked for one after the other, the
+    /// [sieve](Self::sieve) told nothing since it last did.
+    pub(super) fn admitted(&self) -> &Cell<u32> {
+        &self.admitted
     }
 
     /// [`hold`](Self::hold) for the term with this dictionary key, of tests of
@@ -488,6 +496,7 @@ impl<S: TripleSource> Evaluator<'_, S> {
         Some(TermTests {
             tests,
             sieve,
+            admitted: Cell::new(0),
             asked: Cell::new(0),
             stats: Rc::clone(&self.stats),
         })

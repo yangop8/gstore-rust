@@ -70,6 +70,7 @@ pub mod prefix;
 pub(crate) mod text_marks;
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -2084,25 +2085,31 @@ impl Dictionary {
     }
 
     /// [`term`](Self::term), or `None` as well if its text is known to be none
-    /// that `sieve` is for.
+    /// that `sieve` is for. `admitted` counts the texts in a row of which that was
+    /// asked for nothing: they were known, and the sieve may be for them.
     pub(crate) fn term_passing(
         &self,
         id: EntityLiteralId,
         sieve: &TextSieve,
+        admitted: &Cell<u32>,
     ) -> Option<TermStr<'_>> {
         let Some(marks) = self.text_marks() else {
             return self.term(id);
         };
         let space = Space::of_id(id);
-        let mark = marks.get(space, id);
-        if mark.is_some_and(|mark| !sieve.admits(mark)) {
+        let Some(mark) = marks.get(space, id) else {
+            let key = self.term(id);
+            if let Some(key) = &key {
+                marks.set(space, id, Mark::of_key(key));
+            }
+            return key;
+        };
+        if !sieve.admits(mark) {
+            admitted.set(0);
             return None;
         }
-        let key = self.term(id);
-        if let (None, Some(key)) = (mark, &key) {
-            marks.set(space, id, Mark::of_key(key));
-        }
-        key
+        admitted.set(admitted.get().saturating_add(1));
+        self.term(id)
     }
 
     /// See [`DiskTermSource::text_marks`]; `None` in memory.

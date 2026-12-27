@@ -464,14 +464,19 @@ fn titles(dir: &TempDir, n: usize, values: usize) -> Database {
     stream(&data, &dir.path().join("db"), OpenOptions::new())
 }
 
-/// How many strings were asked of the dictionary's cache of them.
+/// How many rows a query has, and how many strings were asked of the dictionary's
+/// cache of them.
 fn asked(db: &Database, q: &str, mode: TermBatches) -> (EvalStats, usize, u64) {
+    asked_by(db, q, mode, false)
+}
+
+fn asked_by(db: &Database, q: &str, mode: TermBatches, streaming: bool) -> (EvalStats, usize, u64) {
     let looked_up = || {
         let stats = db.dict().cache_stats();
         stats.hits + stats.misses
     };
     let before = looked_up();
-    let (rows, stats) = run(db, q, mode, false);
+    let (rows, stats) = run(db, q, mode, streaming);
     let QueryResult::Select(rows) = rows else {
         panic!("a SELECT: {q}");
     };
@@ -552,6 +557,41 @@ fn a_text_that_was_read_once_is_not_read_for_another_constant() {
             "{test}: {looked_up}, {without_looked_up}: {stats:?}"
         );
     }
+}
+
+/// A reader that takes one row after the other tests one text at a time, and is
+/// not given one that is known not to hold the constant either.
+#[test]
+fn a_streaming_reader_is_spared_texts_too() {
+    let dir = TempDir::new("term_batches_stream");
+    let db = titles(&dir, 6000, 50);
+    let ask = |needle: &str, mode: TermBatches| {
+        let q = format!(
+            "{PREFIXES}SELECT * WHERE {{ ?i :year ?y ; :title ?t \
+             FILTER(?y < 1925 && CONTAINS(?t, \"{needle}\")) }} LIMIT 5000"
+        );
+        let (stats, found, looked_up) = asked_by(&db, &q, mode, true);
+        assert_eq!(stats.streamed, 1, "{stats:?}");
+        let holds = |_, word: &str, year| year < 1925 && word == needle;
+        assert_eq!(found, items(holds), "{needle}");
+        looked_up
+    };
+    ask("river", TermBatches::Auto);
+    let (with, without) = ["stone", "zebra"]
+        .map(|needle| {
+            (
+                ask(needle, TermBatches::Auto),
+                ask(needle, TermBatches::Off),
+            )
+        })
+        .iter()
+        .fold((0, 0), |all, of| (all.0 + of.0, all.1 + of.1));
+    assert!(with * 3 < without, "{with}, {without}");
+    // All pairs of its letters are in each title, but it is in none: every title is
+    // read, as before.
+    let nowhere = "the number";
+    let with = ask(nowhere, TermBatches::Auto);
+    assert_eq!(with, ask(nowhere, TermBatches::Off));
 }
 
 /// The first pass over all texts of a predicate is as it was: only one that comes
