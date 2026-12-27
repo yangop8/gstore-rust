@@ -89,7 +89,6 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::*;
-use crate::model::id::INVALID_ENTITY_LITERAL_ID;
 use crate::store::ByObject;
 
 /// The fewest rows a list is asked for: fewer are looked up before the store
@@ -208,6 +207,11 @@ struct ListCursor<'l> {
     /// The subject sought last, and its run.
     subject: Option<u32>,
     run: Range<usize>,
+    /// The rows whose subjects were searched for together last, and where the
+    /// run of each starts; none while the subjects ascend
+    /// ([`run_of_row`](Self::run_of_row)).
+    group: Range<usize>,
+    starts: [usize; GROUP],
 }
 
 impl<'l> ListCursor<'l> {
@@ -216,13 +220,15 @@ impl<'l> ListCursor<'l> {
             pairs,
             subject: None,
             run: 0..0,
+            group: 0..0,
+            starts: [0; GROUP],
         }
     }
 
     /// The pairs of subject `s`. The next subject up is close by when the
     /// subjects come in ascending order and there are many of them; any other
     /// one takes a binary search.
-    #[inline]
+    #[inline(always)]
     fn run_of(&mut self, s: u32) -> &'l [(u32, u32)] {
         if self.subject != Some(s) {
             let ahead = self.subject.is_some_and(|last| last < s);
@@ -236,18 +242,52 @@ impl<'l> ListCursor<'l> {
         &self.pairs[self.run.clone()]
     }
 
-    /// The pairs of `s`, whose first one, if it has any, is at `start`.
-    #[inline]
-    fn run_from(&mut self, s: u32, start: usize) -> &'l [(u32, u32)] {
+    /// [`run_of`](Self::run_of) the subject `s` of row `i`, the rows being taken
+    /// in their order. From a subject that is before the one above it on, those of
+    /// [`GROUP`] rows (`subject_of`) are searched for together, and so on until
+    /// they ascend.
+    #[inline(always)]
+    fn run_of_row(
+        &mut self,
+        i: usize,
+        s: u32,
+        subject_of: impl Fn(usize) -> Option<u32>,
+    ) -> &'l [(u32, u32)] {
+        if self.group.is_empty() && self.subject.is_none_or(|last| last <= s) {
+            return self.run_of(s);
+        }
+        self.run_in_group(i, s, subject_of)
+    }
+
+    /// [`run_of_row`](Self::run_of_row) where the subjects do not ascend, or did
+    /// not up to this row.
+    #[inline(never)]
+    fn run_in_group(
+        &mut self,
+        i: usize,
+        s: u32,
+        subject_of: impl Fn(usize) -> Option<u32>,
+    ) -> &'l [(u32, u32)] {
+        if !self.group.contains(&i) {
+            let mut subjects = [0; GROUP];
+            let (mut n, mut ascend, mut last) = (0, true, self.subject);
+            for (subject, s) in subjects.iter_mut().zip((i..).map_while(subject_of)) {
+                *subject = s;
+                ascend &= last <= Some(s);
+                last = Some(s);
+                n += 1;
+            }
+            if ascend {
+                self.group = i..i;
+                return self.run_of(s);
+            }
+            self.group = i..i + n;
+            firsts(self.pairs, &subjects[..n], &mut self.starts);
+        }
+        let start = self.starts[i - self.group.start];
         self.run = start..candidates::gallop(self.pairs, start, |p| p.0 == s);
         self.subject = Some(s);
         &self.pairs[self.run.clone()]
-    }
-
-    /// Whether none of `subjects` is before the one above it, or the one sought
-    /// last.
-    fn ascend(&self, subjects: &[u32]) -> bool {
-        subjects.is_sorted() && self.subject <= subjects.first().copied()
     }
 
     /// The first pair from the current run's end on whose subject is not
@@ -388,60 +428,48 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             stopped = stopped || (seen.is_multiple_of(POLL) && self.cancelled());
             stopped
         };
-        for rows in rows.chunks(GROUP) {
-            let mut subjects = [0; GROUP];
-            for (subject, row) in subjects.iter_mut().zip(rows) {
-                let s = slot_known(&plan.s, row);
-                debug_assert!(s.is_some(), "a row that does not bind the subject");
-                *subject = s.unwrap_or(INVALID_ENTITY_LITERAL_ID);
+        let subject_of = |i: usize| rows.get(i).and_then(|row| slot_known(&plan.s, row));
+        for (i, row) in rows.iter().enumerate() {
+            if poll() {
+                return None;
             }
-            let subjects = &subjects[..rows.len()];
-            let mut starts = [0; GROUP];
-            let ascend = cursor.ascend(subjects);
-            if !ascend {
-                firsts(pairs, subjects, &mut starts);
-            }
-            for ((row, &s), &start) in rows.iter().zip(subjects).zip(&starts) {
-                if poll() {
-                    return None;
-                }
-                let run = match ascend {
-                    true => cursor.run_of(s),
-                    false => cursor.run_from(s, start),
-                };
-                let before = next.rows.len();
-                match slot_known(&plan.o, row) {
-                    Some(o) => {
-                        let found = run.binary_search_by_key(&o, |p| p.1).is_ok();
-                        scanned += usize::from(found);
-                        if found && in_candidates(objects, o) {
-                            next.rows.push(row.clone());
-                        }
+            let Some(s) = slot_known(&plan.s, row) else {
+                debug_assert!(false, "a row that does not bind the subject");
+                continue;
+            };
+            let run = cursor.run_of_row(i, s, subject_of);
+            let before = next.rows.len();
+            match slot_known(&plan.o, row) {
+                Some(o) => {
+                    let found = run.binary_search_by_key(&o, |p| p.1).is_ok();
+                    scanned += usize::from(found);
+                    if found && in_candidates(objects, o) {
+                        next.rows.push(row.clone());
                     }
-                    None => {
-                        let mut members = objects.map(MergeCursor::new);
-                        for &(_, o) in run {
-                            if poll() {
-                                return None;
-                            }
-                            scanned += 1;
-                            match members.as_mut().map_or(Some(true), |m| m.seek(o)) {
-                                Some(true) => {
-                                    let mut new = row.clone();
-                                    if unify(&mut new, &plan.o, o) {
-                                        next.rows.push(new);
-                                    }
+                }
+                None => {
+                    let mut members = objects.map(MergeCursor::new);
+                    for &(_, o) in run {
+                        if poll() {
+                            return None;
+                        }
+                        scanned += 1;
+                        match members.as_mut().map_or(Some(true), |m| m.seek(o)) {
+                            Some(true) => {
+                                let mut new = row.clone();
+                                if unify(&mut new, &plan.o, o) {
+                                    next.rows.push(new);
                                 }
-                                Some(false) => {}
-                                // Past the set's last member.
-                                None => break,
                             }
+                            Some(false) => {}
+                            // Past the set's last member.
+                            None => break,
                         }
                     }
                 }
-                self.note_bindings(next.rows.len() - before);
-                next.check();
             }
+            self.note_bindings(next.rows.len() - before);
+            next.check();
         }
         self.note_scanned(scanned);
         Some(())

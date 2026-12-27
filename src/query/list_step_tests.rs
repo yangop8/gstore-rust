@@ -582,7 +582,8 @@ fn a_walk_by_object_follows_the_rows_that_ascend() {
 }
 
 /// The cursor finds every subject's pairs whatever the order they are sought
-/// in: ascending, close by and far ahead, descending, repeated, absent.
+/// in: ascending, close by and far ahead, descending, repeated, absent; and so
+/// where those of some rows are searched for together.
 #[test]
 fn the_cursor_finds_each_subjects_run() {
     let mut x = 0x9e37_79b9u32;
@@ -608,14 +609,24 @@ fn the_cursor_finds_each_subjects_run() {
         let strides: Vec<u32> = (0..most).step_by(97).collect();
         let descending: Vec<u32> = (0..most).rev().collect();
         let mixed: Vec<u32> = (0..2000).map(|_| random(most)).collect();
-        for order in [ascending, strides, descending, mixed] {
+        // Stretches that ascend, shorter than a group and longer.
+        let stretches: Vec<u32> = (0..2000)
+            .map(|i| i * 3 % [7, 90, 400][i as usize / 700] % most)
+            .collect();
+        for order in [ascending, strides, descending, mixed, stretches] {
             let mut cursor = ListCursor::new(&pairs);
-            for s in order.into_iter().flat_map(|s| [s, s]) {
+            let rows: Vec<u32> = order.into_iter().flat_map(|s| [s, s]).collect();
+            for &s in &rows {
                 let run = cursor.run_of(s);
                 assert!(run.iter().all(|p| p.0 == s));
                 let want = runs.get(&s).copied().unwrap_or(0);
                 assert_eq!(run.len(), want, "subject {s} of {len}");
                 *(if want == 0 { &mut absent } else { &mut present }) += 1;
+            }
+            let mut by_row = ListCursor::new(&pairs);
+            for (i, &s) in rows.iter().enumerate() {
+                let run = by_row.run_of_row(i, s, |i| rows.get(i).copied());
+                assert_eq!(run, cursor.run_of(s), "subject {s} of {len}, row {i}");
             }
         }
     }
