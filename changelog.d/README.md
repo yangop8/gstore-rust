@@ -1,6 +1,20 @@
 # changelog.d — change fragments
 
-**Status: folded.** The fragments of performance round 3 — one per package
+**Status: folded.** The fragments of the fourth round, for Stream mode — one per
+package (`r5-early.md`, `r5-first.md`, `r5-sets.md`, `r5-texts.md`) and one of its
+last review (`r5-rev-filters.md`) — were folded after its last integration and
+removed:
+
+- `CHANGELOG.md`: the "Stream mode, fourth round" section at the top of
+  "Unreleased";
+- `docs/BENCHMARKS.md` §10.4: the method and the kit's queries before and after;
+- `docs/DEPLOY.md`: "Memory a database keeps for its queries";
+- `docs/STORAGE_BACKEND.md` and `docs/DESIGN.md` §10: the contracts of
+  `TripleSource` and the store's walks, look-ups and kept lists;
+- `docs/REFACTOR_BACKLOG.md`: part M — what the round left open — and the
+  entries of part L it settled.
+
+Before that, the fragments of performance round 3 — one per package
 of its waves 1 to 3 (`r3-agg1.md`, `r3-heap.md`, `r3-load.md`, `r3-open.md`,
 `r3-pass.md`, `r3-scan.md`, `r3-star.md`, `r3-values.md`, `r3-write.md`) and
 of wave 4 (`r4-bg.md`, `r4-groups.md`, `r4-join.md`, `r4-lists.md`,
@@ -89,8 +103,9 @@ fragments. The review-fix campaign's packages did the same, naming each
 fragment after the package key (`changelog.d/r1-http-surface.md`); a round's
 integration wrote `changelog.d/r<N>-integration.md`. The IMDb follow-up's
 packages wrote `changelog.d/perf-<key>.md`, those of performance round 3
-`changelog.d/r3-<key>.md` and, in its fourth wave, `changelog.d/r4-<key>.md`
-(rounds 3 and 4 of the review-fix campaign had used the same prefixes; the
+`changelog.d/r3-<key>.md` and, in its fourth wave, `changelog.d/r4-<key>.md`,
+and those of the round after it `changelog.d/r5-<key>.md`
+(rounds 3 to 5 of the review-fix campaign had used the same prefixes; the
 git history tells them apart by date).
 
 A fragment has exactly these sections, in this order (contract C10):

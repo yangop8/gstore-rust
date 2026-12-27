@@ -165,7 +165,7 @@ optimizer and a VS-tree signature filter.
   where a plan starts reading. What such a query worked out about a predicate
   is kept, within fixed bounds, for the next one
   ([`docs/DESIGN.md`](docs/DESIGN.md) §10,
-  [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) §10.3).
+  [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) §10.3 and §10.4).
 * **RDF input formats** — N-Triples, Turtle, N-Quads, TriG, RDF/XML, and
   (dependency-free, common-subset) **JSON-LD** and **RDFa**; detected by file
   extension, read by one streaming import pipeline with upstream's tolerant
@@ -470,8 +470,8 @@ figures, the comparison's caveats and the Phase 6 exit gates are in
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). These figures are of the end of
 Phase 6. What later rounds changed for joins, filters, counts, groups and
 top-k queries was measured with another kit, over the IMDb data, and is in
-section 10 there, the last round in §10.3; the tables above were not measured
-again for it.
+section 10 there, the last two rounds in §10.3 and, for Stream mode, §10.4; the
+tables above were not measured again for it.
 
 To reproduce the univ 38 file and the tables (from the workspace root;
 `--drop-caches` needs root):
@@ -1024,7 +1024,7 @@ query mode it was opened in.
 |-----|---------|---------|
 | `disk_query_mode` | `memory` | how an on-disk database answers queries: `memory` (Materialize) or `stream` |
 | `disk_cache_mb` | `16` | MiB of page cache per on-disk database |
-| `dict_cache_mb` | `80` | MiB a Stream-mode database's dictionary may cache (four fifths id → term, one fifth term → id, split three to one between found keys and keys remembered as absent) |
+| `dict_cache_mb` | `80` | MiB a Stream-mode database's dictionary may cache (four fifths id → term, of which an eighth for marks of texts that FILTERs have read, one fifth term → id, split three to one between found keys and keys remembered as absent) |
 | `vstree_on_open` | `off` | build the VS-tree when a database is opened without a fresh one (RocksDB; a Stream-mode database whose `vstree.kv` is stale) instead of querying without it until `rebuild_index` |
 | `default_layout` | unset (`snapshot`) | the layout `gbuild`, REST `/build` and `/api build` create when the request names none: `snapshot`, `disk` or `rocksdb` |
 | `rocksdb_block_cache_mb` | `256` | MiB of the block cache a RocksDB database shares across its column families; `0` = RocksDB's own default (32 MiB per column family) |
