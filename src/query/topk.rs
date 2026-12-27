@@ -3140,7 +3140,8 @@ impl<'t> DpbEnum<'t> {
         self.frs.len() - 1
     }
 
-    /// The score of the `i`-th best element of an `FR` list.
+    /// The score of the `i`-th best element of an `FR` list; `None` past its end,
+    /// and once the query is cancelled if it was not computed before.
     fn fr_get(&mut self, id: usize, i: usize) -> Option<i128> {
         loop {
             if let Some(&(c, _, _)) = self.frs[id].pool.get(i) {
@@ -3171,10 +3172,15 @@ impl<'t> DpbEnum<'t> {
         let Some(Reverse((c, m, s))) = self.frs[id].heap.pop() else {
             return false;
         };
-        self.frs[id].pool.push((c, m, s));
         let (var, x) = (self.frs[id].child_var, self.frs[id].members[m as usize]);
         let fq = self.fq_id(var, x);
-        if let Some(next) = self.fq_get(fq, s as usize + 1) {
+        let next = self.fq_get(fq, s as usize + 1);
+        // (The member's list may lack the element then that this one stands for.)
+        if self.cancelled() {
+            return false;
+        }
+        self.frs[id].pool.push((c, m, s));
+        if let Some(next) = next {
             self.frs[id].heap.push(Reverse((next, m, s + 1)));
         }
         true
@@ -3405,6 +3411,71 @@ mod tests {
         let (checked, dropped) = heap.counts();
         assert_eq!(dropped, checked);
         checked
+    }
+
+    /// A cancellation that comes while the next best match is looked for ends the
+    /// enumeration: no match is handed out whose elements further down were not
+    /// computed any more, whatever the number of variables below the root.
+    #[test]
+    fn a_cancelled_enumeration_hands_out_whole_matches_only() {
+        // Variable 0 is the root, and each other one the child of the one before:
+        // `id * 10 + v` is a value of `v`, and leads to that of the next one.
+        for depth in 1..4usize {
+            let value = |id: u32, v: usize| id * 10 + v as u32;
+            let ids = 1..=3u32;
+            let costs = |v: usize| {
+                ids.clone()
+                    .map(|id| (value(id, v), i128::from(id)))
+                    .collect()
+            };
+            let edges = |v: usize| match v.checked_sub(1) {
+                Some(parent) => {
+                    let edge = |id| (value(id, parent), vec![(value(id, v), Vec::new())]);
+                    ids.clone().map(edge).collect()
+                }
+                None => HashMap::new(),
+            };
+            let vars = 0..=depth;
+            let tree = DpbTree {
+                root: 0,
+                roots: ids.clone().map(|id| value(id, 0)).collect(),
+                children: vars
+                    .clone()
+                    .map(|v| (v + 1..=depth).take(1).collect())
+                    .collect(),
+                lists: vars.clone().map(edges).collect(),
+                edge_pred_vars: vec![Vec::new(); depth + 1],
+                // (Only the last one counts.)
+                score: vars
+                    .clone()
+                    .map(|v| if v == depth { costs(v) } else { HashMap::new() })
+                    .collect(),
+                best: vars.clone().map(costs).collect(),
+            };
+            for before in 0..=3 {
+                let flag = std::sync::atomic::AtomicBool::new(false);
+                let mut all = DpbEnum::new(&tree, Some(&flag));
+                let root = all.root();
+                let mut matches = Vec::new();
+                for i in 0..4 {
+                    if i == before {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let Some(cost) = all.fr_get(root, i) else {
+                        break;
+                    };
+                    let mut b = Binding::unbound(depth + 1);
+                    all.fill_fr(root, i, &mut b);
+                    matches.push((cost, b.iter().copied().collect::<Vec<_>>()));
+                }
+                let whole = |id: u32| {
+                    let row = vars.clone().map(|v| Some(value(id, v))).collect::<Vec<_>>();
+                    (i128::from(id), row)
+                };
+                let want: Vec<_> = ids.clone().take(before).map(whole).collect();
+                assert_eq!(matches, want, "{depth} below the root");
+            }
+        }
     }
 
     /// The loops that drop rows without handing any on see a cancellation
