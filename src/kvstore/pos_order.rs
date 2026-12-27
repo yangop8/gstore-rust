@@ -89,8 +89,9 @@ pub(super) struct PosOrder<'a> {
     /// for room there.
     lists: Option<(&'a KeptLists, u64)>,
     /// What an earlier walk has left, and the position in it. The reader is `in`
-    /// it, or in `batch`.
+    /// it, or in `batch`. `unused`: where that is kept, until the walk comes to it.
     kept: Option<Arc<ByObjectRun>>,
+    unused: Option<(&'a KeptLists, u64)>,
     kept_at: usize,
     in_kept: bool,
     /// Behind the last triple of `batch` (`None`: not started, or read past the
@@ -152,6 +153,7 @@ impl<'a> PosOrder<'a> {
             pred,
             lists: None,
             kept: None,
+            unused: None,
             kept_at: 0,
             in_kept: false,
             cursor: None,
@@ -183,6 +185,7 @@ impl<'a> PosOrder<'a> {
     ) -> PosOrder<'a> {
         PosOrder {
             lists: Some((lists, epoch)),
+            unused: Some((lists, epoch)),
             kept: lists.by_object(epoch, pred),
             ..PosOrder::new(store, pred)
         }
@@ -213,6 +216,9 @@ impl<'a> PosOrder<'a> {
             // (What is gathered is to go on up to there without a gap.)
             self.in_kept = kept.is_some() && self.gathered.is_none();
             if let (Some(run), true) = (kept, self.in_kept) {
+                if let Some((lists, epoch)) = self.unused.take() {
+                    lists.walks_through(epoch, self.pred);
+                }
                 self.kept_at = gallop(&run.pairs, self.kept_at, |&t| t < from);
                 return self.kept_at < run.pairs.len();
             }

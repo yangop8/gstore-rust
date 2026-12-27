@@ -145,6 +145,12 @@ impl ByObjectRun {
     pub(crate) fn covers(&self, from: (u32, u32)) -> bool {
         self.from <= from && (self.to_end || self.pairs.last().is_some_and(|&last| from <= last))
     }
+
+    /// Whether what `other` has of the same predicate is here, too.
+    fn has_all_of(&self, other: &ByObjectRun) -> bool {
+        self.from <= other.from
+            && (self.to_end || !other.to_end && self.pairs.last() >= other.pairs.last())
+    }
 }
 
 impl CachedList {
@@ -684,15 +690,13 @@ pub(crate) struct Gathering<'a> {
 
 impl Gathering<'_> {
     /// Keep `run`, in the place of what was kept of the predicate if that is
-    /// shorter. Whether as much is kept now.
+    /// shorter. Whether all of it is kept now.
     pub(crate) fn keep(self, mut run: ByObjectRun) -> bool {
         run.pairs.shrink_to_fit();
-        let len = run.pairs.len();
-        let price = (len as u64).saturating_mul(self.lists.per_pair);
-        let list = CachedList::Run(Arc::new(run));
+        let price = (run.pairs.len() as u64).saturating_mul(self.lists.per_pair);
         // (`self`, and with it the room it has, goes after the lock.)
         let mut cache = self.lists.cache();
-        cache.is_of(self.epoch) && cache.keep_run(self.pred, len, list, price)
+        cache.is_of(self.epoch) && cache.keep_run(self.pred, Arc::new(run), price)
     }
 }
 
@@ -869,25 +873,23 @@ impl ListCache {
     }
 
     /// See [`Gathering::keep`].
-    fn keep_run(&mut self, pred: PredId, len: usize, list: CachedList, price: u64) -> bool {
-        if len < LIST_CACHE_MIN_LEN {
+    fn keep_run(&mut self, pred: PredId, run: Arc<ByObjectRun>, price: u64) -> bool {
+        if run.pairs.len() < LIST_CACHE_MIN_LEN {
             return false;
         }
         let key = ListKey::OsByP(pred);
         self.guest.take_if(|guest| guest.key == key);
-        let part = match self.lists.lists.get(&key).map(|held| &held.list) {
-            Some(CachedList::Run(run)) => Some(run.pairs.len()),
-            _ => None,
-        };
-        match part {
-            Some(kept) if kept >= len => return true,
+        match self.lists.lists.get(&key).map(|held| &held.list) {
+            Some(CachedList::Run(kept)) if kept.pairs.len() >= run.pairs.len() => {
+                return kept.has_all_of(&run);
+            }
             Some(_) => {
-                if !self.lists.replace(key, list) {
+                if !self.lists.replace(key, CachedList::Run(run)) {
                     return false;
                 }
                 self.keep_to_room();
             }
-            None => self.put(key, list, price, false),
+            None => self.put(key, CachedList::Run(run), price, false),
         }
         self.gathered += 1;
         self.holds(key)
@@ -1195,16 +1197,27 @@ impl KeptLists {
         })
     }
 
-    /// What is kept of the triples of `pred` by object, for a reader that uses it
-    /// now.
+    /// What is kept of the triples of `pred` by object. Asking does not count as
+    /// using it: many only want to know what a walk would cost.
     pub(crate) fn by_object(&self, epoch: u64, pred: PredId) -> Option<Arc<ByObjectRun>> {
         let mut cache = self.cache();
         if !cache.is_of(epoch) {
             return None;
         }
-        match cache.get(ListKey::OsByP(pred))? {
-            CachedList::Run(run) => Some(run),
+        let key = ListKey::OsByP(pred);
+        let held = cache.lists.lists.get(&key).map(|held| &held.list);
+        let guest = cache.guest.as_ref().filter(|guest| guest.key == key);
+        match held.or(guest.map(|guest| &guest.list))? {
+            CachedList::Run(run) => Some(Arc::clone(run)),
             _ => None,
+        }
+    }
+
+    /// A walk goes through what is kept of `pred` [by object](Self::by_object).
+    pub(crate) fn walks_through(&self, epoch: u64, pred: PredId) {
+        let mut cache = self.cache();
+        if cache.is_of(epoch) {
+            cache.get(ListKey::OsByP(pred));
         }
     }
 
@@ -2409,11 +2422,24 @@ mod tests {
             check(&lists);
             is_kept
         };
-        let kept = |epoch| lists.by_object(epoch, 1).map_or(0, |run| run.pairs.len());
+        let kept = |epoch| {
+            lists.walks_through(epoch, 1);
+            lists.by_object(epoch, 1).map_or(0, |run| run.pairs.len())
+        };
         assert_eq!(walk(0, 1, 10), Some(false), "not worth it");
         assert_eq!((walk(0, 1, 2500), kept(0)), (Some(true), 2500));
         assert_eq!((walk(0, 1, 2400), kept(0)), (Some(true), 2500));
         assert_eq!((walk(0, 1, LEN), kept(0)), (Some(true), LEN));
+        // One that goes further is not here, though it is shorter.
+        for (last, to_end, is_here) in [(1, false, true), (2, false, false), (1, true, false)] {
+            let right = lists.gather(0, 1, LEN as u64).unwrap();
+            let further = ByObjectRun {
+                pairs: vec![(1, last); 2500],
+                from: (1, 0),
+                to_end,
+            };
+            assert_eq!((right.keep(further), kept(0)), (is_here, LEN));
+        }
         assert_eq!(lists.counts().gathered, 2);
         // It was of use: the next epoch's first walk leaves its list, too. Then two
         // that nobody has used, one after the other.
@@ -2429,7 +2455,9 @@ mod tests {
         assert_eq!((walk(4, 2, LEN), walk(4, 3, LEN)), (Some(true), Some(true)));
         for _ in 0..5 {
             assert_eq!(walk(4, 4, LEN), None);
-            (1..4).for_each(|pred| assert!(lists.by_object(4, pred).is_some()));
+            // (Whoever only asks what is here does not use it.)
+            assert!((1..=4).all(|pred| lists.by_object(4, pred).is_some() == (pred < 4)));
+            (1..4).for_each(|pred| lists.walks_through(4, pred));
         }
         assert_eq!(walk(4, 4, LEN), None);
         assert_eq!(walk(4, 4, LEN), Some(true), "nobody has asked for 1 since");
