@@ -452,22 +452,28 @@ fn many_queries_give_the_same_rows_in_every_mode() {
     let queries: Vec<String> = (0..400).map(|_| query(&mut rng)).collect();
     let found = check(&mut db, Layout::Memory, "many", &queries);
     assert!(found > queries.len() / 3, "{found} queries have rows");
-    // How many use sets by default, and how many find one in a pass over a
-    // pair list wherever sets are possible (as `check` compared them).
+    // How many use sets by default, and take a pattern's triples from those of
+    // a set, and how many find one in a pass over a pair list wherever sets are
+    // possible (as `check` compared them).
     let used = |mode| {
         let _mode = value_sets_on_this_thread(mode);
-        let mut of = [0; 2];
+        let mut of = [0; 3];
         for q in &queries {
             let ev = Evaluator::new(db.dict(), db.store());
             ev.evaluate(&parse(q).unwrap()).unwrap();
             of[0] += usize::from(ev.stats().value_sets > 0);
             of[1] += usize::from(ev.stats().value_set_passes > 0);
+            of[2] += usize::from(ev.stats().step_pairs > 0);
         }
         of
     };
-    let [cut, _] = used(ValueSets::Auto);
+    let [cut, _, kept] = used(ValueSets::Auto);
+    assert!(
+        kept > queries.len() / 10,
+        "{kept} queries used their triples"
+    );
     assert!(cut > queries.len() / 7, "{cut} queries used value sets");
-    let [_, passed] = used(ValueSets::Always);
+    let [_, passed, _] = used(ValueSets::Always);
     assert!(
         passed > queries.len() / 7,
         "{passed} queries passed over a list"

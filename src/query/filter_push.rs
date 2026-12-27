@@ -74,7 +74,10 @@
 //! and `NOT IN` over any constants (looked up, however many they are), and
 //! `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX`, alone or under `||`, are
 //! decided on the dictionary's string, without building a term (module
-//! `term_test`). The verdict is that of the expression in every case.
+//! `term_test`). Where the dictionary is on disk, the materializing pipeline
+//! has these tested for the terms of a batch of rows together, one conjunct after
+//! the other (module `term_batch`). The verdict is that of the expression in every
+//! case.
 //!
 //! # Before the joins
 //!
@@ -120,6 +123,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use super::key_bound::{Bound, Derived};
 use super::term_test::{term_slot, TermTests};
 use super::topk::{Flow, Sink};
+use super::value_sets::Reader;
 use super::*;
 
 /// How FILTERs are pushed into BGPs on this thread
@@ -501,7 +505,7 @@ pub(super) struct Schedule<'b> {
     nodes: Vec<(u64, usize)>,
     /// Per pushed conjunct, its verdicts by value when it mentions one
     /// variable (see [`Verdicts`]).
-    verdicts: RefCell<Vec<Verdicts>>,
+    pub(super) verdicts: RefCell<Vec<Verdicts>>,
     /// Per pushed conjunct, its compiled form.
     checks: Vec<LazyCheck>,
 }
@@ -638,7 +642,7 @@ impl LazyCheck {
 pub(super) const CHECK_BATCH: usize = 4096;
 
 /// The most values a conjunct of one variable remembers its verdict for.
-const VERDICTS_MAX: usize = 4096;
+pub(super) const VERDICTS_MAX: usize = 4096;
 
 /// The verdicts of a pushed conjunct of one variable, by the variable's
 /// value. A pushed conjunct is pure (see [`Evaluator::expr_pushable`]), so
@@ -647,7 +651,7 @@ const VERDICTS_MAX: usize = 4096;
 /// hundred years evaluates the comparison once per year. Once the
 /// variable has shown more than [`VERDICTS_MAX`] values, the conjunct is
 /// evaluated on each solution again (most values are then seen once).
-enum Verdicts {
+pub(super) enum Verdicts {
     /// A conjunct of no variable, or of more than one.
     None,
     /// The verdicts so far, by the slot of the variable.
@@ -904,19 +908,32 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         match check {
             Check::General => self.eval_ebv(conjunct, b, layout) == Some(true),
             Check::Is(v, ids) => b[*v].is_some_and(|id| ids.contains(id)),
-            Check::Terms(tests) => tests.hold(|v| b[v].and_then(|id| self.lookup_key(id, false))),
+            Check::Terms(tests) => tests.hold(|v| b[v].and_then(|id| self.text_key(id, tests))),
         }
     }
 
-    /// Whether all of `conjuncts`, pushed ones, hold on a solution of
-    /// `layout`, for a caller with about `n` solutions to test, each with a
-    /// value of its own.
-    pub(super) fn test_of_values<'t>(
-        &'t self,
-        conjuncts: &'t [&'t Expr],
+    /// The compiled tests that conjunct `c` of `sched` is, with the slot of their
+    /// variable, if they are asked of the terms of `n` rows a batch at a time.
+    fn batched<'t>(
+        &self,
+        sched: &'t Schedule<'_>,
+        c: usize,
         n: usize,
-        layout: &'t VarLayout,
-    ) -> impl Fn(&Binding) -> bool + 't {
+    ) -> Option<(usize, &'t TermTests)> {
+        let Some(Check::Terms(tests)) = sched.checks[c].check.get() else {
+            return None;
+        };
+        Some((self.batched_slot(tests, n)?, tests))
+    }
+
+    /// The compiled forms of `conjuncts`, pushed ones, for a caller with about
+    /// `n` solutions of `layout` to test, each with a value of its own.
+    fn checks_of_values<'t>(
+        &self,
+        conjuncts: &[&'t Expr],
+        n: usize,
+        layout: &VarLayout,
+    ) -> Vec<(&'t Expr, Check)> {
         let compiled = |&c: &&'t Expr| {
             let pays = n > compile_for(c);
             let is = pays.then(|| self.is_check(c, layout)).flatten();
@@ -926,11 +943,70 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             });
             (c, check.unwrap_or(Check::General))
         };
-        let checks: Vec<(&Expr, Check)> = conjuncts.iter().map(compiled).collect();
+        conjuncts.iter().map(compiled).collect()
+    }
+
+    /// Whether all of `conjuncts`, pushed ones, hold on a solution of
+    /// `layout`, for a caller with about `n` solutions to test, each with a
+    /// value of its own.
+    pub(super) fn test_of_values<'t>(
+        &'t self,
+        conjuncts: &[&'t Expr],
+        n: usize,
+        layout: &'t VarLayout,
+    ) -> impl Fn(&Binding) -> bool + 't {
+        let checks = self.checks_of_values(conjuncts, n, layout);
         move |b| {
             let mut checks = checks.iter();
             checks.all(|(c, check)| self.holds_by(check, c, b, layout))
         }
+    }
+
+    /// The members of `ids` on which all of `conjuncts`, pushed ones of the
+    /// variable of slot `v` alone, hold; `None` once the query is cancelled.
+    /// (Each is asked of those only that the ones before it left, whether it is
+    /// asked of a batch of them or of one after the other: the first may be the
+    /// one that saves the reading of the texts.)
+    pub(super) fn values_passing(
+        &self,
+        ids: Vec<u32>,
+        v: usize,
+        conjuncts: &[&Expr],
+        layout: &VarLayout,
+    ) -> Option<Vec<u32>> {
+        let mut ids = ids;
+        let checks = self.checks_of_values(conjuncts, ids.len(), layout);
+        let batched = |check: &Check, n: usize| match check {
+            Check::Terms(tests) => self.batched_slot(tests, n).is_some(),
+            Check::Is(..) | Check::General => false,
+        };
+        let mut row = Binding::unbound(layout.len());
+        let mut checks = checks.as_slice();
+        while let Some(((_, check), rest)) = checks.split_first() {
+            match check {
+                Check::Terms(tests) if batched(check, ids.len()) => {
+                    ids = self.terms_passing(tests, &ids)?;
+                    checks = rest;
+                    continue;
+                }
+                _ => {}
+            }
+            let more = rest.iter().take_while(|(_, c)| !batched(c, ids.len()));
+            let (these, rest) = checks.split_at(1 + more.count());
+            let (mut seen, mut stopped) = (0usize, false);
+            ids.retain(|&id| {
+                seen += 1;
+                stopped = stopped || (seen.is_multiple_of(SCAN_POLL) && self.cancelled());
+                row[v] = Some(id);
+                let mut these = these.iter();
+                !stopped && these.all(|(c, check)| self.holds_by(check, c, &row, layout))
+            });
+            if stopped {
+                return None;
+            }
+            checks = rest;
+        }
+        Some(ids)
     }
 
     /// The compiled form of a pushed conjunct over solutions of `layout`.
@@ -1028,6 +1104,29 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return;
         }
         self.compile_first(&rows[from..], sched, which);
+        let n = rows.len() - from;
+        if which.iter().any(|&c| self.batched(sched, c, n).is_some()) {
+            // One conjunct after the other, on all rows the ones before it left.
+            for c in which {
+                self.compile_first(&rows[from..], sched, std::slice::from_ref(c));
+                match self.batched(sched, *c, rows.len() - from) {
+                    Some((v, tests)) => self.retain_tested(rows, from, sched, (*c, v), tests),
+                    None => self.retain_holding(rows, from, sched, std::slice::from_ref(c)),
+                }
+            }
+            return;
+        }
+        self.retain_holding(rows, from, sched, which);
+    }
+
+    /// [`retain_pushed`](Self::retain_pushed), row by row.
+    fn retain_holding(
+        &self,
+        rows: &mut Vec<Binding>,
+        from: usize,
+        sched: &Schedule<'_>,
+        which: &[usize],
+    ) {
         let mut seen = 0usize;
         let mut stopped = false;
         retain_tail(rows, from, |b| {
@@ -1161,7 +1260,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         bf: &BgpFilter<'_>,
     ) -> PreparedBgp {
         let prepared = self.prepare_bgp_est(tps, layout, str_constraints, &bf.estimates, false);
-        self.cut_to_values(prepared, bf, layout, None, None)
+        self.cut_to_values(prepared, bf, layout, Reader::default())
     }
 
     /// [`prepare_filtered_bgp`](Self::prepare_filtered_bgp) for the reader of
@@ -1190,8 +1289,15 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 below = below.map(Bound::in_full);
             }
         }
-        let key = bound.map(|b| b.var());
-        let prepared = self.cut_to_values(prepared, bf, layout, self.wanted(), key);
+        let reader = Reader {
+            wanted: self.wanted(),
+            bound: bound.map(|b| b.var()),
+            seeks: match &prepared {
+                PreparedBgp::Plan(plan) => self.may_seek(plan, layout, bf, below),
+                _ => false,
+            },
+        };
+        let prepared = self.cut_to_values(prepared, bf, layout, reader);
         self.stream_prepared_bgp(prepared, layout, Some(bf), below, sink)
     }
 
@@ -1463,7 +1569,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let (bf, cons) = self.direct_bgp_filter(filters, tps, layout);
         let prepared = self.prepare_bgp_restricted(tps, layout, &cons, &bf.estimates, r);
         // (After `r`: a small set of it leaves nothing to save.)
-        let prepared = self.cut_to_values(prepared, &bf, layout, None, None);
+        let prepared = self.cut_to_values(prepared, &bf, layout, Reader::default());
         let mut rows = self.run_bgp_with(prepared, layout, Some(&bf));
         self.retain_rest(&mut rows, &bf, layout);
         rows

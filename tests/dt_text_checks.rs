@@ -329,6 +329,11 @@ fn text_functions_of_a_term_hold_when_the_evaluator_finds_them_true() {
         assert!(checks > 0 || !compiled || rows <= 8, "{test}");
         assert!(checks == 0 || compiled, "{test}");
         found += usize::from(rows > 0);
+        // What is not found there: not what has no such text, nor an error.
+        let (_, checks) = table.check("?s :p ?o", &format!("!{test}"));
+        assert_eq!(checks > 0, compiled, "!{test}");
+        let (_, checks) = table.check("?s :p ?o", &format!("!(!{test})"));
+        assert_eq!(checks, 0, "two of them: {test}");
     };
     let mut tests = 0;
     for &(x, plain) in SUBJECTS {
@@ -354,6 +359,7 @@ fn text_functions_of_a_term_hold_when_the_evaluator_finds_them_true() {
         "CONTAINS(?o, \"a\")",
         "STRENDS(LCASE(STR(?o)), \"alpha\")",
         "REGEX(?o, \"^a.*A$\", \"i\")",
+        "!CONTAINS(UCASE(?o), \"A\")",
     ] {
         let (_, checks) = table.check("?s :p ?o", test);
         assert!(checks + 8 >= table.terms, "{test}: {checks}");
@@ -564,7 +570,12 @@ fn random_test(rng: &mut Rng, v: &str, constants: &[String], compiled: &mut bool
                 format!("{} {op} {v}", constant(rng))
             }
         }
-        9..=10 => {
+        9 => {
+            let (needle, simple) = NEEDLES[rng.below(NEEDLES.len())];
+            *compiled &= simple;
+            format!("!STRSTARTS(LCASE({v}), {needle})")
+        }
+        10 => {
             let not = rng.pick(&["", "NOT "]);
             format!("{v} {not}IN ({}, {})", constant(rng), constant(rng))
         }
@@ -572,7 +583,7 @@ fn random_test(rng: &mut Rng, v: &str, constants: &[String], compiled: &mut bool
             *compiled = false;
             rng.pick(&[
                 "isLiteral(?o)",
-                "!CONTAINS(?o, \"a\")",
+                "!(CONTAINS(?o, \"a\") || ?o = 1)",
                 "?o = ?r",
                 "STRLEN(?o) > 4",
             ])
@@ -636,7 +647,8 @@ fn tests_under_or_and_and_hold_when_the_evaluator_finds_them_true() {
             ),
             _ => (format!("!({})", test(&mut rng, "?o")), false),
         };
-        // (Only `!` keeps an expression from being compiled besides its parts.)
+        // (Only the `!` of anything but a text function keeps an expression from
+        // being compiled besides its parts.)
         let compiled = compiled && !test.starts_with('!');
         let pattern = if two || test.contains("?r") {
             "?s :p ?o . ?s :q ?r"

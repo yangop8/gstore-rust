@@ -243,9 +243,10 @@ pub enum DistinctStat {
 /// occurs in it when the store can tell without reading the list. A store
 /// that wraps another one should forward both: their defaults are correct,
 /// but copy the list and decline. The same goes for
-/// [`pair_list_cost`](Self::pair_list_cost), which says what lending the list
-/// takes — the engine asks for the list of a predicate it could also look up
-/// subject by subject only where that says it may — for
+/// [`ids_by_p`](Self::ids_by_p), which lends the subjects or the
+/// objects, for [`pair_list_cost`](Self::pair_list_cost), which says what
+/// lending the list takes — the engine asks for the list of a predicate it
+/// could also look up subject by subject only where that says it may — for
 /// [`note_lookups`](Self::note_lookups), which hears of the others, for
 /// [`with_so_by_p_for_lookups`](Self::with_so_by_p_for_lookups), which such
 /// a reader may take the list with, for
@@ -434,6 +435,15 @@ pub trait TripleSource {
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.with_so_by_p(pred, f)
     }
+    /// The list of [`subs_by_p`](Self::subs_by_p), or of
+    /// [`objs_by_p`](Self::objs_by_p): the one the store keeps, not a copy of it,
+    /// where it does.
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        match side {
+            GroupSide::Subject => self.subs_by_p(pred).into(),
+            GroupSide::Object => self.objs_by_p(pred).into(),
+        }
+    }
     /// Lend the list of [`so_by_p`](Self::so_by_p) to `f` if the store has it
     /// at hand — whole, in memory, as of now — and say whether it did: `f` is
     /// called once then, else not at all. For a reader that knows another way
@@ -501,7 +511,7 @@ pub trait TripleSource {
     /// that has them so and can be entered at any triple; `None` (the
     /// default) on a store without one, or where another way to read the
     /// predicate is better. A reader that looks for the triples two
-    /// predicates have in common walks through both with it, and holds
+    /// predicates have in common walks through both with it, and needs
     /// neither's list.
     fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
         let _ = pred;
@@ -558,6 +568,21 @@ pub trait TripleSource {
         f: &mut IdVisitor<'_>,
     ) -> ControlFlow<()> {
         visit_ids(self.o_by_sp(sub, pred), f)
+    }
+    /// The pairs of [`so_by_p`](Self::so_by_p) whose subject is one of `subs`,
+    /// ascending and distinct, visited in its order until `f` breaks: the
+    /// [`o_by_sp`](Self::o_by_sp) of one after the other. A store that finds the
+    /// next one faster from where the last one was overrides it.
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        for &sub in subs {
+            self.for_each_o_by_sp(sub, pred, &mut |obj| f(sub, obj))?;
+        }
+        ControlFlow::Continue(())
     }
     /// [`ps_by_o`](Self::ps_by_o), visited in order until `f` breaks.
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
@@ -656,6 +681,62 @@ pub trait ByObject {
         &mut self,
         from: (EntityLiteralId, EntityLiteralId),
     ) -> Option<(EntityLiteralId, EntityLiteralId)>;
+    /// The same walk for a reader that means to go through all of the
+    /// predicate, or as much of it as another one has objects for: many triples
+    /// at once. `None` (the default) where it goes from triple to triple only.
+    /// A reader takes this way from the first triple on; where it finds that there
+    /// is little next to what it asks for it may go on with [`seek`](Self::seek),
+    /// and ends with [`BlocksByObject::end`] all the same.
+    fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
+        None
+    }
+    /// What of the walk lies ready in memory, for a reader that has the choice;
+    /// `None` (the default) for nothing.
+    fn at_hand(&self) -> Option<PartByObject> {
+        None
+    }
+}
+
+/// The part of a walk by object that a store has in memory
+/// ([`ByObject::at_hand`]). A triple is `(object, subject)` here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartByObject {
+    /// How many triples, one at least.
+    pub triples: u64,
+    /// These are all the predicate has from here on, where there need not be one.
+    pub from: (EntityLiteralId, EntityLiteralId),
+    /// The first one,
+    pub first: (EntityLiteralId, EntityLiteralId),
+    /// and the last one.
+    pub last: (EntityLiteralId, EntityLiteralId),
+    /// Whether that is the last one of the predicate, too.
+    pub to_end: bool,
+}
+
+/// The triples of one predicate by object, many at once
+/// ([`ByObject::in_blocks`]).
+pub trait BlocksByObject {
+    /// The triples from `from` on that lie ready in memory, as
+    /// `(object, subject)`, ascending: at least one, unless there is none — or
+    /// after a read error, which is reported as the store's other reads report
+    /// theirs, or once the reader is `cancelled`. `from` must not be smaller
+    /// than in the call before. What was handed out and lies from `from` on is
+    /// so again.
+    ///
+    /// The reader says how many of the triples of the call before it had a use for
+    /// (`used`), or may have had. Where those are few the walk had better search
+    /// for the next one than read all that lies between.
+    fn block(
+        &mut self,
+        from: (EntityLiteralId, EntityLiteralId),
+        used: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> &[(EntityLiteralId, EntityLiteralId)];
+    /// The reader is at its end. A store that keeps lists may keep what the walk
+    /// has read. The answer is what the walk would have cost with nothing kept, in
+    /// the unit of [`TripleSource::pair_list_cost`], and whether the next one like
+    /// it will find what it needs in memory.
+    fn end(&mut self) -> (u64, bool);
 }
 
 /// The visitor of a lazy scan of ids ([`TripleSource::for_each_o_by_sp`],
@@ -667,6 +748,76 @@ pub type IdVisitor<'a> = dyn FnMut(u32) -> ControlFlow<()> + 'a;
 pub type PairVisitor<'a> = dyn FnMut(u32, u32) -> ControlFlow<()> + 'a;
 /// What [`TripleSource::with_so_by_p`] lends its list of pairs to.
 pub type PairListVisitor<'a> = dyn FnMut(&[(EntityLiteralId, EntityLiteralId)]) + 'a;
+/// A list of ids, ascending, each once ([`TripleSource::ids_by_p`]): one of its
+/// own, or one that a store keeps and that is read by several.
+#[derive(Debug, Clone)]
+pub struct LentIds {
+    ids: Lent,
+    /// How many of them count, from the first.
+    len: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Lent {
+    Own(Vec<EntityLiteralId>),
+    Kept(Arc<Vec<EntityLiteralId>>),
+}
+
+impl LentIds {
+    /// Keep the first `len` ids only. A list the store keeps stays as it is.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    /// The ids; copied if the store keeps the list.
+    pub fn into_vec(self) -> Vec<EntityLiteralId> {
+        self.try_into_vec().unwrap_or_else(|kept| kept.to_vec())
+    }
+
+    /// The ids, or the list as it is if the store keeps it.
+    pub fn try_into_vec(self) -> std::result::Result<Vec<EntityLiteralId>, LentIds> {
+        match self.ids {
+            Lent::Own(mut ids) => {
+                ids.truncate(self.len);
+                Ok(ids)
+            }
+            ids => Err(LentIds { ids, ..self }),
+        }
+    }
+}
+
+impl std::ops::Deref for LentIds {
+    type Target = [EntityLiteralId];
+
+    fn deref(&self) -> &[EntityLiteralId] {
+        let ids = match &self.ids {
+            Lent::Own(ids) => ids,
+            Lent::Kept(ids) => &**ids,
+        };
+        &ids[..self.len]
+    }
+}
+
+impl From<Vec<EntityLiteralId>> for LentIds {
+    fn from(ids: Vec<EntityLiteralId>) -> LentIds {
+        let len = ids.len();
+        LentIds {
+            ids: Lent::Own(ids),
+            len,
+        }
+    }
+}
+
+impl From<Arc<Vec<EntityLiteralId>>> for LentIds {
+    fn from(ids: Arc<Vec<EntityLiteralId>>) -> LentIds {
+        let len = ids.len();
+        LentIds {
+            ids: Lent::Kept(ids),
+            len,
+        }
+    }
+}
+
 /// The visitor of [`TripleSource::for_each_triple`].
 pub type TripleVisitor<'a> = dyn FnMut(IdTriple) -> ControlFlow<()> + 'a;
 

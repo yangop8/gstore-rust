@@ -14,6 +14,11 @@
 //!   big sort, read once) is served from that cache but does not add to it:
 //!   a sort of many distinct terms would otherwise leave each of them cached,
 //!   one small block per term between the blocks the query frees.
+//! * **what texts hold** (FILTERs that look for a constant in them): an eighth
+//!   of the budget for strings is a table of [`TextMarks`], which tells for most
+//!   terms that a constant is not in their text, without the string
+//!   ([`visit_texts`](DiskTermSource::visit_texts)). There is none where the
+//!   eighth is less than 512 KiB.
 //! * **string → id** (query constants): the `*2id` B+tree
 //!   ([`BTree::get_with`]), kept in a bounded [`KeyCache`] (12 MiB by
 //!   default). A key the tree does not hold — typically a computed value a
@@ -41,7 +46,10 @@
 //! epoch under the pager's write lock. So a value read before a free is
 //! never cached after it, whatever the interleaving of readers and frees
 //! (review disk#6, conc#12, db#20; the check runs under the cache shard's
-//! lock, see [`crate::dict::cache`]).
+//! lock, see [`crate::dict::cache`]). The marks of the texts are of one epoch
+//! too: a read takes the table of the epoch with it, and notes a mark there.
+//! Once the epoch has moved, the next reader gets a new table, and nobody asks
+//! the old one again.
 //!
 //! ## Interning (Stream mode)
 //! [`intern`](DiskTermSource::intern) adds a term through the shared pager:
@@ -79,6 +87,7 @@
 //! front end notes the ones it cannot return in the running statement's read
 //! scope (contract C2).
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -87,7 +96,8 @@ use crate::dict::cache::{
     split_key_budget, AbsentKeyCache, KeyCache, TermCache, DEFAULT_KEY_CACHE_BYTES,
     DEFAULT_TERM_CACHE_BYTES,
 };
-use crate::dict::{CacheStats, DiskTermSource, Space};
+use crate::dict::text_marks::Mark;
+use crate::dict::{CacheStats, DiskTermSource, Space, TextMarks, TextSieve};
 use crate::error::{GStoreError, Result};
 
 use super::bptree::{be32, de32, BTree};
@@ -285,6 +295,11 @@ pub struct DiskDict {
     /// The free ids below each space's high-water mark (`FREE_COUNT_*`).
     free_counts: [AtomicUsize; 3],
     terms: TermCache,
+    /// The marks of the texts read since the caches' epoch came to be (see the
+    /// module docs).
+    marks: RwLock<EpochMarks>,
+    /// How large the table of marks may get; 0: none is kept.
+    marks_bytes: usize,
     keys: KeyCache,
     /// Keys the `*2id` trees do not hold, by pager write generation (see
     /// the module docs).
@@ -309,6 +324,20 @@ pub struct DiskDict {
     /// a free meanwhile (review disk#6).
     #[cfg(test)]
     read_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The marks of one epoch; none as long as nobody has asked for them.
+#[derive(Default)]
+struct EpochMarks {
+    epoch: u64,
+    table: Option<Arc<TextMarks>>,
+}
+
+/// The bytes for marks and for strings out of a budget of `term_bytes`: an
+/// eighth of it and the rest.
+fn split_term_budget(term_bytes: usize) -> (usize, usize) {
+    let marks = TextMarks::bytes_within(term_bytes / 8);
+    (marks, term_bytes - marks)
 }
 
 /// What a writable [`DiskDict`] asks before it writes a term: `Err` refuses
@@ -354,6 +383,7 @@ impl DiskDict {
         literal_count: usize,
         pred_count: usize,
     ) -> DiskDict {
+        let (marks_bytes, term_bytes) = split_term_budget(DEFAULT_TERM_CACHE_BYTES);
         DiskDict {
             pager,
             entity2id,
@@ -366,7 +396,9 @@ impl DiskDict {
             literal_count: AtomicUsize::new(literal_count),
             pred_count: AtomicUsize::new(pred_count),
             free_counts: Default::default(),
-            terms: TermCache::new(DEFAULT_TERM_CACHE_BYTES),
+            terms: TermCache::new(term_bytes),
+            marks: RwLock::default(),
+            marks_bytes,
             keys: KeyCache::new(split_key_budget(DEFAULT_KEY_CACHE_BYTES).0),
             absent: AbsentKeyCache::new(split_key_budget(DEFAULT_KEY_CACHE_BYTES).1),
             generation: AtomicU64::new(0),
@@ -478,11 +510,15 @@ impl DiskDict {
     }
 
     /// Replace the caches with empty ones of the given byte budgets
-    /// (`id → string` and `string → id`; the latter split between known and
-    /// absent keys, three quarters to one quarter).
+    /// (`id → string` and `string → id`; the former with the marks of the
+    /// texts, an eighth of it, the latter split between known and absent keys,
+    /// three quarters to one quarter).
     pub fn with_cache_budgets(mut self, term_bytes: usize, key_bytes: usize) -> DiskDict {
         let (known, absent) = split_key_budget(key_bytes);
+        let (marks_bytes, term_bytes) = split_term_budget(term_bytes);
         self.terms = TermCache::new(term_bytes);
+        self.marks = RwLock::default();
+        self.marks_bytes = marks_bytes;
         self.keys = KeyCache::new(known);
         self.absent = AbsentKeyCache::new(absent);
         self
@@ -590,6 +626,32 @@ impl DiskDict {
         self.cache_epoch.load(Ordering::Acquire)
     }
 
+    /// The marks of the texts as they are at `epoch`, taken before the texts are
+    /// read; `None` if none are kept, or no longer for that epoch.
+    fn marks_at(&self, epoch: u64) -> Option<Arc<TextMarks>> {
+        if self.marks_bytes == 0 {
+            return None;
+        }
+        // (The table is whole whatever happened to a thread that held the lock.)
+        let marks = self.marks.read().unwrap_or_else(|e| e.into_inner());
+        if marks.epoch > epoch {
+            return None;
+        }
+        if marks.epoch == epoch && marks.table.is_some() {
+            return marks.table.clone();
+        }
+        drop(marks);
+        let mut marks = self.marks.write().unwrap_or_else(|e| e.into_inner());
+        if marks.epoch > epoch {
+            return None;
+        }
+        if marks.epoch < epoch {
+            *marks = EpochMarks { epoch, table: None };
+        }
+        let new = || Arc::new(TextMarks::new(self.marks_bytes));
+        Some(Arc::clone(marks.table.get_or_insert_with(new)))
+    }
+
     /// Read the strings of `keys` (array keys, ascending, within `arr`'s
     /// range), handing each to `f` with its public id. Only the requested
     /// slots are decoded ([`IvArray::for_each_key`]): directory pages are
@@ -622,6 +684,15 @@ fn decode(bytes: &[u8]) -> Arc<str> {
     match std::str::from_utf8(bytes) {
         Ok(s) => Arc::from(s),
         Err(_) => Arc::from(String::from_utf8_lossy(bytes).as_ref()),
+    }
+}
+
+/// The same without a copy. (`from_utf8_lossy` alone looks through valid text
+/// more slowly.)
+fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
     }
 }
 
@@ -723,9 +794,102 @@ impl DiskTermSource for DiskDict {
             .map(|&id| id - first)
             .collect();
         self.array(space)
-            .for_each_key(&self.pager(), &keys, |key, v| {
-                f(first + key, &String::from_utf8_lossy(v))
-            })
+            .for_each_key(&self.pager(), &keys, |key, v| f(first + key, &text_of(v)))
+    }
+
+    /// First the marks of the texts, then the term cache if they are to be
+    /// `cached`, and the others straight from the `id2*` array in the order of
+    /// the ids, as [`visit_sorted`](DiskTermSource::visit_sorted) reads them. With a
+    /// `sieve` the marks of all that are read are noted, and the string of a text
+    /// that the sieve is not for goes into the cache only if its mark may be gone
+    /// the next time (its entry was another's); else the mark speaks for it.
+    fn visit_texts(
+        &self,
+        space: Space,
+        ids: &[u32],
+        sieve: Option<&TextSieve>,
+        cached: bool,
+        f: &mut dyn FnMut(usize, &str),
+    ) -> Result<usize> {
+        // Before anything is read (see the module docs).
+        let epoch = self.epoch();
+        let marks = sieve.and_then(|sieve| Some((sieve, self.marks_at(epoch)?)));
+        let admits = |i: usize| match &marks {
+            Some((sieve, marks)) => marks
+                .get(space, ids[i])
+                .is_none_or(|mark| sieve.admits(mark)),
+            None => true,
+        };
+        // The same once the string is read, and whether to cache that.
+        let passes = |i: usize, key: &str| match &marks {
+            Some((sieve, marks)) => match marks.get(space, ids[i]) {
+                Some(mark) => (sieve.admits(mark), true),
+                None => {
+                    let mark = Mark::of_key(key);
+                    let stays = marks.set(space, ids[i], mark);
+                    let passes = sieve.admits(mark);
+                    (passes, passes || !stays)
+                }
+            },
+            None => (true, true),
+        };
+        // The numbers of the ids whose strings are needed, then of those that are
+        // to be read from the pages.
+        let mut wanted: Vec<usize> = (0..ids.len()).filter(|&i| admits(i)).collect();
+        let spared = ids.len() - wanted.len();
+        if cached {
+            let mut missing = Vec::new();
+            let of_wanted = wanted.iter().map(|&i| ids[i]);
+            let terms = &self.terms;
+            terms.get_many_at(space, of_wanted, epoch, &mut missing, &mut |at, key| {
+                if passes(wanted[at], &key).0 {
+                    f(wanted[at], &key);
+                }
+            });
+            for number in &mut missing {
+                *number = wanted[*number];
+            }
+            wanted = missing;
+        }
+        let first = space.first_id();
+        let allocated = self.allocated(space);
+        wanted.retain(|&i| {
+            let index = ids[i].checked_sub(first);
+            index.is_some_and(|index| (index as usize) < allocated)
+        });
+        if wanted.is_empty() {
+            return Ok(spared);
+        }
+        wanted.sort_unstable_by_key(|&i| ids[i]);
+        let keys: Vec<u32> = wanted.iter().map(|&i| ids[i] - first).collect();
+        let mut at = wanted.iter().peekable();
+        let read = |key: u32, v: &[u8]| {
+            let id = first + key;
+            let text = text_of(v);
+            // (Smaller ids name no term, or are done with.)
+            while at.next_if(|&&i| ids[i] < id).is_some() {}
+            let Some(&i) = at.next() else {
+                return;
+            };
+            let (passes, keep) = passes(i, &text);
+            if cached && keep {
+                self.terms.insert_at(space, id, Arc::from(&*text), epoch);
+            }
+            if !passes {
+                return;
+            }
+            f(i, &text);
+            // (An id may be there more than once.)
+            while let Some(&i) = at.next_if(|&&i| ids[i] == id) {
+                f(i, &text);
+            }
+        };
+        self.array(space).for_each_key(&self.pager(), &keys, read)?;
+        Ok(spared)
+    }
+
+    fn text_marks(&self) -> Option<Arc<TextMarks>> {
+        self.marks_at(self.epoch())
     }
 
     /// An existing key answers its id (no write). A new one is written
@@ -1375,6 +1539,198 @@ mod tests {
             Some("<y>")
         );
         assert_eq!(dd.lookup(Space::Entity, "<x>").unwrap(), Some(again));
+        drop((dd, ds));
+    }
+
+    /// Many texts at once: each id that has one, whatever the order and the number
+    /// of the ids, but none that is known not to pass; from the cache and the
+    /// pages, before and after the texts were seen.
+    #[test]
+    fn texts_are_handed_out_once_each_unless_they_are_known_not_to_pass() {
+        let (path, ds) = store("visit_texts", 900);
+        let eager = ds.dictionary().unwrap();
+        let part = |part: &str| TextSieve::part(part, false, false, false).unwrap();
+        for cached in [true, false] {
+            let dd = DiskDict::open_shared(ds.shared_pager()).unwrap();
+            let lazy = Dictionary::from_backing(Arc::new(dd));
+            let marks = || lazy.text_marks().unwrap();
+            // Of both spaces, in no order, some twice, some without a term.
+            let ids: Vec<u32> = (0..1400u32)
+                .map(|i| i * 611 % 1000)
+                .map(|i| if i % 3 == 0 { i } else { LITERAL_FIRST_ID + i })
+                .collect();
+            let term = |id: u32| eager.term(id).map(|t| t.to_string());
+            for (time, needle, most) in [
+                (0, None, 1400),
+                (1, Some("number 7"), 1400),
+                (2, Some("number 7"), 400),
+                (3, Some("number 12"), 400),
+                (4, Some("s8"), 400),
+                (5, None, 1400),
+            ] {
+                let sieve = needle.map(part);
+                let mut got = vec![None; ids.len()];
+                let dismissed = |id: u32| {
+                    let mark = marks().get(Space::of_id(id), id);
+                    let sieve = sieve.as_ref();
+                    mark.is_some_and(|mark| sieve.is_some_and(|s| !s.admits(mark)))
+                };
+                let known = ids.iter().filter(|&&id| dismissed(id)).count();
+                let spared = lazy.visit_texts(&ids, sieve.as_ref(), cached, &mut |i, key| {
+                    assert_eq!(got[i].replace(key.to_owned()), None, "{i} twice");
+                });
+                assert_eq!(spared, known, "{time}: by the marks from before");
+                assert_eq!(spared > 0, time > 1 && time < 5, "{time}: {spared}");
+                for (&id, got) in ids.iter().zip(&got) {
+                    let want = term(id);
+                    if got.is_none() {
+                        let passes = |t: &String| needle.is_none_or(|n| t.contains(n));
+                        assert!(!want.is_some_and(|t| passes(&t)), "{time}: {id}");
+                    } else {
+                        assert_eq!(*got, want, "{time}: {id}");
+                    }
+                }
+                let found = got.iter().flatten().count();
+                assert!(found > 0 && found <= most, "{time}: {found}");
+                let known = marks().get(Space::of_id(ids[1]), ids[1]);
+                assert_eq!(known.is_some(), time > 0, "marks are for sieves");
+                // One at a time.
+                if let Some(sieve) = &sieve {
+                    let (admitted, mut in_a_row) = (std::cell::Cell::new(0), 0);
+                    for &id in &ids[..200] {
+                        let known = marks().get(Space::of_id(id), id);
+                        let got = lazy.term_passing(id, sieve, &admitted);
+                        let got = got.map(|t| t.to_string());
+                        match known.map(|mark| sieve.admits(mark)) {
+                            Some(true) => in_a_row += 1,
+                            Some(false) => in_a_row = 0,
+                            None => {}
+                        }
+                        assert_eq!(admitted.get(), in_a_row, "{time}: {id}");
+                        let passes = known.is_none_or(|mark| sieve.admits(mark));
+                        assert_eq!(got, term(id).filter(|_| passes), "{time}: {id}");
+                    }
+                }
+            }
+            let entries = lazy.cache_stats().term_entries;
+            assert_eq!(cached, entries > 800, "{entries} strings");
+        }
+        // A backend that knows of no marks, and a dictionary in memory.
+        let dd = DiskDict::open_shared(ds.shared_pager()).unwrap();
+        let ids = [
+            LITERAL_FIRST_ID + 3,
+            LITERAL_FIRST_ID + 5000,
+            LITERAL_FIRST_ID,
+        ];
+        let want = [(0, eager.term(ids[0])), (2, eager.term(ids[2]))].map(|(i, t)| {
+            let term = t.unwrap().to_string();
+            (i, term)
+        });
+        for cached in [true, false] {
+            let mut got = Vec::new();
+            let sieve = part("nowhere");
+            let f = &mut |i, key: &str| got.push((i, key.to_owned()));
+            let default = OnlyRequired(&dd);
+            default
+                .visit_texts(Space::Literal, &ids, Some(&sieve), cached, f)
+                .unwrap();
+            eager.visit_texts(&ids, Some(&sieve), cached, f);
+            assert_eq!(got, [want.clone(), want.clone()].concat());
+            assert!(default.text_marks().is_none() && eager.text_marks().is_none());
+        }
+        drop((dd, ds));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The string of a text that the sieve is not for is cached if its mark took
+    /// the entry of another's, which may come back for it, and only then: who takes
+    /// the marks from whom in turn finds the strings in the cache.
+    #[test]
+    fn a_string_is_cached_when_others_want_the_place_of_its_mark() {
+        let (path, ds) = store("marks_taken", 200);
+        let dd = DiskDict::open_shared(ds.shared_pager()).unwrap();
+        let marks = dd.text_marks().unwrap();
+        let sieve = TextSieve::part("nowhere at all", false, false, false).unwrap();
+        let ids: Vec<u32> = (0..60).collect();
+        // The literals whose marks have the entries of the first entities.
+        let last = LITERAL_FIRST_ID + marks.len() as u32 - 1;
+        let take = |n: u32| {
+            for id in 0..n {
+                marks.set(Space::Literal, last - id, Mark::of_key("\"other\""));
+            }
+        };
+        let visit = || {
+            let none = &mut |_, key: &str| panic!("{key} passes");
+            let spared = dd.visit_texts(Space::Entity, &ids, Some(&sieve), true, none);
+            let stats = dd.cache_stats();
+            (spared.unwrap(), stats.term_entries, stats.misses)
+        };
+        take(20);
+        assert_eq!(visit(), (0, 20, 60));
+        // Each has its mark now.
+        assert_eq!(visit(), (60, 20, 60));
+        take(60);
+        assert_eq!(visit(), (0, 60, 60 + 40));
+        // However often they are taken from now on, no page is read.
+        for _ in 0..3 {
+            take(60);
+            assert_eq!(visit(), (0, 60, 60 + 40));
+        }
+        drop((dd, ds));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A strings' budget is that of the strings and their marks together, and a
+    /// small one is for strings alone.
+    #[test]
+    fn the_marks_are_part_of_the_strings_budget() {
+        let (path, ds) = store("marks_budget", 5);
+        let dd = || DiskDict::open_shared(ds.shared_pager()).unwrap();
+        let mib = 1 << 20;
+        for (strings, marks) in [(64 * mib, 8 * mib), (40 * mib, 4 * mib), (3 * mib, 0)] {
+            let dd = dd().with_cache_budgets(strings, mib);
+            let table = dd.text_marks().map_or(0, |m| m.len() * 8);
+            assert_eq!(table, marks);
+            assert_eq!(dd.cache_stats().term_budget, strings - marks);
+        }
+        let default = dd().cache_stats().term_budget;
+        assert_eq!(default, DEFAULT_TERM_CACHE_BYTES / 8 * 7);
+        drop(ds);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A mark noted of a text that was read before its id was freed is not that of
+    /// the term that has the id now.
+    #[test]
+    fn marks_are_of_one_epoch() {
+        let (_files, ds, dd) = reclaiming("marks_epoch");
+        let x = dd.lookup(Space::Entity, "<x>").unwrap().unwrap();
+        let sieve = |part: &str| TextSieve::part(part, true, true, false).unwrap();
+        let texts = |part: &str| {
+            let mut got = Vec::new();
+            let f = &mut |_, key: &str| got.push(key.to_owned());
+            dd.visit_texts(Space::Entity, &[x], Some(&sieve(part)), true, f)
+                .unwrap();
+            got
+        };
+        // An intern changes no text: the marks stay.
+        let old = dd.text_marks().unwrap();
+        assert_eq!(texts("x"), ["<x>"]);
+        dd.intern(Space::Entity, "<another>").unwrap();
+        assert!(Arc::ptr_eq(&old, &dd.text_marks().unwrap()));
+        let mark = old.get(Space::Entity, x).unwrap();
+        assert!(sieve("x").admits(mark) && !sieve("new").admits(mark));
+        assert_eq!(texts("new"), [""; 0]);
+        // A free gives the id to another term.
+        assert!(dd.free(Space::Entity, x).unwrap());
+        assert_eq!(dd.intern(Space::Entity, "<new>").unwrap(), x);
+        old.set(Space::Entity, x, mark);
+        assert_eq!(texts("new"), ["<new>"]);
+        assert_eq!(texts("x"), [""; 0]);
+        let new = dd.text_marks().unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        // Who took the epoch before the free is given no marks.
+        assert!(dd.marks_at(dd.epoch() - 1).is_none());
         drop((dd, ds));
     }
 

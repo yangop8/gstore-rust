@@ -339,6 +339,85 @@ impl<K: Hash + Eq + Clone, V: Clone, S: BuildHasher + Default> ClockCache<K, V, 
         g.generation == generation && g.map.contains_key(key)
     }
 
+    /// [`get_at`](Self::get_at) of many keys: `f` is given the number of each
+    /// that is cached and its value, `missing` those of the others, neither in
+    /// the order of the keys.
+    ///
+    /// Each look-up waits for memory twice or three times, and nothing else
+    /// happens meanwhile. Those of a shard are done in groups here, under one
+    /// lock: each first finds where the values are, then asks for the memory of
+    /// all of them at once — `warm` reads from it — and copies them out. `f`
+    /// runs with no lock held.
+    pub fn get_many_at(
+        &self,
+        keys: &[K],
+        generation: u64,
+        warm: impl Fn(&V) -> u8,
+        missing: &mut Vec<usize>,
+        f: &mut dyn FnMut(usize, V),
+    ) {
+        /// Values that wait for memory together: about as many reads as a CPU
+        /// has under way, twice.
+        const GROUP: usize = 32;
+        self.advance(generation);
+        // The numbers of the keys by shard, and where each shard's end.
+        let shard_of = |key: &K| (self.hasher.hash_one(key) >> 40) as usize % SHARDS;
+        let shards: Vec<usize> = keys.iter().map(shard_of).collect();
+        let mut ends = [0usize; SHARDS + 1];
+        for &shard in &shards {
+            ends[shard + 1] += 1;
+        }
+        for shard in 0..SHARDS {
+            ends[shard + 1] += ends[shard];
+        }
+        // (Each is where its shard starts until the shard is filled in.)
+        let mut order = vec![0usize; keys.len()];
+        for (i, &shard) in shards.iter().enumerate() {
+            let at = &mut ends[shard];
+            order[*at] = i;
+            *at += 1;
+        }
+        let missed = missing.len();
+        let mut found: Vec<(usize, V)> = Vec::with_capacity(GROUP);
+        let mut start = 0;
+        for (shard, &end) in ends[..SHARDS].iter().enumerate() {
+            for group in order[start..end].chunks(GROUP) {
+                let mut g = self.lock_shard(shard);
+                if g.generation != generation {
+                    missing.extend_from_slice(group);
+                    continue;
+                }
+                let mut at = [None; GROUP];
+                for (at, &i) in at.iter_mut().zip(group) {
+                    *at = g.map.get(&keys[i]).copied();
+                }
+                let mut read = 0;
+                for &pos in at.iter().flatten() {
+                    if let Some(slot) = &mut g.ring[pos] {
+                        slot.referenced = true;
+                        read ^= warm(&slot.value);
+                    }
+                }
+                std::hint::black_box(read);
+                for (&at, &i) in at.iter().zip(group) {
+                    match at.and_then(|pos| g.ring[pos].as_ref()) {
+                        Some(slot) => found.push((i, slot.value.clone())),
+                        None => missing.push(i),
+                    }
+                }
+                drop(g);
+                for (i, value) in found.drain(..) {
+                    f(i, value);
+                }
+            }
+            start = end;
+        }
+        let missed = (missing.len() - missed) as u64;
+        self.misses.fetch_add(missed, Ordering::Relaxed);
+        self.hits
+            .fetch_add(keys.len() as u64 - missed, Ordering::Relaxed);
+    }
+
     /// The value of `key` in the locked shard `g` (marking it used),
     /// counted as a hit or a miss.
     fn lookup<Q>(&self, mut g: MutexGuard<'_, Shard<K, V, S>>, key: &Q) -> Option<V>
@@ -506,6 +585,21 @@ impl TermCache {
     /// See [`ClockCache::get_at`].
     pub fn get_at(&self, space: Space, id: u32, generation: u64) -> Option<Arc<str>> {
         self.inner.get_at(&term_key(space, id), generation)
+    }
+
+    /// The cached strings of `ids` in `space` (see
+    /// [`ClockCache::get_many_at`]).
+    pub fn get_many_at(
+        &self,
+        space: Space,
+        ids: impl Iterator<Item = u32>,
+        generation: u64,
+        missing: &mut Vec<usize>,
+        f: &mut dyn FnMut(usize, Arc<str>),
+    ) {
+        let first = |s: &Arc<str>| s.as_bytes().first().copied().unwrap_or(0);
+        let keys: Vec<u64> = ids.map(|id| term_key(space, id)).collect();
+        self.inner.get_many_at(&keys, generation, first, missing, f);
     }
 
     /// See [`ClockCache::contains_at`].
@@ -822,6 +916,64 @@ mod tests {
             assert!(c.contains_at(Space::Literal, &key(2_000_000 + j), 0), "{j}");
         }
         assert!(lit.bytes() <= lit.budget());
+    }
+
+    /// Many keys at once are what as many look-ups give: the values, the marks for
+    /// the eviction, the counters, whatever the order and the number of the keys.
+    #[test]
+    fn many_keys_at_once_are_as_many_look_ups() {
+        let c: ClockCache<u64, Arc<str>> = ClockCache::new(1 << 20);
+        for i in (0..3000u64).step_by(3) {
+            c.insert_at(i, Arc::from(format!("value {i}")), 100, 1);
+        }
+        let first = |s: &Arc<str>| s.as_bytes()[0];
+        // Scattered, some twice, some missing.
+        let keys: Vec<u64> = (0..2500u64).map(|i| i * 7919 % 2048).collect();
+        for n in [0, 1, 31, 32, 33, 700, 2500] {
+            let (hits, misses, ..) = c.counters();
+            let (mut missing, mut found) = (vec![usize::MAX], vec![None; n]);
+            c.get_many_at(&keys[..n], 1, first, &mut missing, &mut |i, value| {
+                assert_eq!(found[i].replace(value), None, "{i} twice");
+            });
+            assert_eq!(missing.remove(0), usize::MAX, "what was there stays");
+            missing.sort_unstable();
+            let absent = |i: &usize| found[*i].is_none();
+            assert_eq!(missing, (0..n).filter(absent).collect::<Vec<_>>());
+            for (key, value) in keys.iter().zip(&found) {
+                let want = key.is_multiple_of(3).then(|| format!("value {key}"));
+                assert_eq!(value.as_deref(), want.as_deref(), "{key}");
+            }
+            let missed = missing.len() as u64;
+            assert_eq!(c.counters().0, hits + n as u64 - missed);
+            assert_eq!(c.counters().1, misses + missed);
+        }
+        // A reader of an earlier generation is given nothing, a later one empties
+        // the cache.
+        for (generation, left) in [(0, 1000), (2, 0)] {
+            let mut missing = Vec::new();
+            let none = &mut |_, _| panic!("a value of another generation");
+            c.get_many_at(&[0, 3, 6], generation, first, &mut missing, none);
+            missing.sort_unstable();
+            assert_eq!((missing, c.len()), (vec![0, 1, 2], left));
+        }
+        // What was read so is in use: the next entries take the others' room. (All
+        // keys are of one shard, which has room for ten: which shard a key is of
+        // differs from cache to cache.)
+        let c: ClockCache<u64, Arc<str>> = ClockCache::new(SHARDS * 1000);
+        let shard = |i: &u64| (c.hasher.hash_one(i) >> 40) as usize % SHARDS;
+        let keys: Vec<u64> = (0..).filter(|i| shard(i) == 0).take(15).collect();
+        let (old, new) = keys.split_at(10);
+        for &i in old {
+            c.insert(i, Arc::from("old"), 100);
+        }
+        // Without the marks these three would be the first to go.
+        c.get_many_at(&old[..3], 0, first, &mut Vec::new(), &mut |_, _| {});
+        for &i in new {
+            c.insert(i, Arc::from("new"), 100);
+        }
+        assert_eq!(c.counters().2, 5, "one goes for each that comes");
+        let left: Vec<u64> = keys.iter().filter(|i| c.contains(i)).copied().collect();
+        assert_eq!(left, [&old[..3], &old[8..], new].concat());
     }
 
     #[test]

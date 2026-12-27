@@ -29,6 +29,15 @@
 //! set is used only when it is finished: a cancelled query leaves the ones it
 //! was making.
 //!
+//! # The triples of a set
+//!
+//! A set of subjects is made of the triples that lead from the values that pass to
+//! them. These are all triples of the pattern that a solution can have, so they
+//! are kept for the plan ([`KnownPairs`]), up to [`MOST_KEPT`] of them: whichever
+//! step runs the pattern finds them in memory, ascending by subject and object as
+//! the store has them, and looks nothing up a second time. What the step leaves
+//! out then are rows that a conjunct of the FILTER would drop.
+//!
 //! # What it may cost
 //!
 //! Costs are counted in entries of a posting list handed out (a store lookup
@@ -44,6 +53,15 @@
 //! more than one few have. Stores over shards decline these counts, and list no
 //! objects: there only an equality with one value is used, at the end of a
 //! pattern the plan starts with.
+//!
+//! Where the index is out of core, the triples of a set can be worth more than the
+//! set: a further conjunct may leave most of the subjects that others have left,
+//! and yet spare a look-up for each of them, which takes as long as reading some
+//! hundred neighbours. For a reader of all rows half of what these look-ups are
+//! taken to cost may be spent on its set, too ([`Reduction::spared_by_pairs`]; not
+//! over shards, which have no price for a list). The store is told of that as it
+//! would have been of the look-ups ([`TripleSource::note_lookups`]): with the
+//! predicate's pair list at hand there is no need of either.
 //!
 //! The subjects of many objects are read off the predicate's pair list where the
 //! store has it at hand ([`TripleSource::with_pairs_at_hand`]), in one pass that
@@ -61,7 +79,9 @@
 //! of them. Where the plan is about to test at least as many rows as a
 //! predicate has objects, the objects are tested first, in the order the
 //! dictionary holds their strings, and a row is then only looked up in the set
-//! ([`Reduction::objects_passing`]). That replaces the tests of the rows, so it
+//! ([`Reduction::objects_passing`]). Objects of whose texts such a dictionary
+//! remembers that they do not pass are left out at once
+//! ([`Evaluator::not_spared`]). That replaces the tests of the rows, so it
 //! is not counted against what the scans cost; but to list the objects a store
 //! may have to read all triples of the predicate, which must cost no more than
 //! the rows do. It is done last, when all other sets have cut the rows, for a
@@ -83,7 +103,9 @@
 //! that an `EXISTS` asked for each solution cannot add up; and where a good
 //! share of the values tested passes, the first rows will do, and the sets are
 //! left there ([`EARLY_ROW`]). A FILTER whose sets did not help is not tried
-//! again in the query.
+//! again in the query. A top-k heap that may be filled from the best values
+//! (`best_first`) needs few rows as well, but not the first ones: a set is made for
+//! it only where it would pay without its triples being kept ([`Reader::seeks`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
@@ -175,10 +197,20 @@ const EARLY_ROW: u64 = 32;
 /// The cost of one neighbour read into a set, where one list gives them all;
 /// those of more are sorted ([`Reduction::per_neighbour`]).
 const NEIGHBOUR: u64 = 3;
+/// The cost of sorting a triple that is kept ([`candidates::sort_by_subject`]).
+const SORTED: u64 = 2;
+/// What a cost of [`NEIGHBOUR`] is in the unit of
+/// [`TripleSource::pair_list_cost`], which stores out of core have.
+const READ: u64 = 6;
+/// How many times fewer subjects than an average value each of those that pass is
+/// thought to have.
+const UNEVEN: u64 = 4;
 /// How many pairs of a list at hand are passed over at the cost of one entry.
 pub(super) const PASSED: u64 = 2;
 /// The most neighbours, or values, read for one set (64 MiB of ids).
 const MOST_NEIGHBOURS: u64 = 1 << 24;
+/// The most triples kept for the patterns of a plan ([`KnownPairs`]; 8 MiB).
+const MOST_KEPT: usize = 1 << 20;
 /// The cost of testing one of many values in the order of the dictionary.
 pub(super) const VISIT: u64 = 16;
 /// The most members of an `IN` list that is compiled before the values it is to
@@ -211,6 +243,34 @@ const KEY_MEMBERS: usize = 8;
 /// one of the variable's conjuncts, or a pattern.
 pub(super) type KnownValues = Vec<(usize, Vec<u32>)>;
 
+/// The triples that value sets were made of, by the number of their pattern in
+/// the plan: all those that have one of the pattern's values that a FILTER keeps,
+/// as pairs ascending by subject, then object. Whoever runs the pattern takes
+/// them from here ([`EndSets::among`]). They are read once then, and of all
+/// triples only those that pass; from an index out of core or remote that spares
+/// a look-up for each row.
+#[derive(Default)]
+pub(super) struct KnownPairs(Vec<(usize, Vec<(u32, u32)>)>);
+
+impl KnownPairs {
+    /// The triples of pattern `at`, if they are known.
+    #[inline]
+    pub(super) fn of(&self, at: usize) -> Option<&[(u32, u32)]> {
+        let known = self.0.iter().find(|(i, _)| *i == at);
+        known.map(|(_, pairs)| pairs.as_slice())
+    }
+
+    /// For how many triples of pattern `at` there is room: none if they are
+    /// known.
+    fn room(&self, at: usize) -> usize {
+        let kept: usize = self.0.iter().map(|(_, pairs)| pairs.len()).sum();
+        match self.of(at) {
+            Some(_) => 0,
+            None => MOST_KEPT.saturating_sub(kept),
+        }
+    }
+}
+
 /// What value sets have cost a query, and where they did not help. Shared with
 /// `GRAPH` sub-evaluators.
 #[derive(Default)]
@@ -242,6 +302,19 @@ impl ValueSetAccount {
     }
 }
 
+/// Who reads the solutions of the BGP whose candidate sets are cut
+/// ([`Evaluator::cut_to_values`]). The default reads all of them.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Reader {
+    /// After how many solutions it may stop ([`Evaluator::wanting`]), if it may.
+    pub(super) wanted: Option<usize>,
+    /// The variable whose values its top-k heap bounds once that is full.
+    pub(super) bound: Option<usize>,
+    /// Whether that heap may get what it needs from the best values of the
+    /// variable, for next to nothing ([`Evaluator::may_seek`]).
+    pub(super) seeks: bool,
+}
+
 /// Why the making of value sets ended before its end.
 enum Stop {
     /// A variable has no value left: the BGP has no solution the FILTER keeps.
@@ -253,16 +326,13 @@ enum Stop {
 impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// The prepared BGP with its candidate sets cut to the values that the
     /// conjuncts `bf` pushes admit (see the [module docs](self)); its plan is
-    /// the same. `wanted`: after how many solutions their reader may stop
-    /// ([`Evaluator::wanting`]), `None` when it reads all. `bound`: the
-    /// variable whose values a full top-k heap of that reader bounds.
+    /// the same. `reader`: what is known of who reads the solutions.
     pub(super) fn cut_to_values(
         &self,
         prepared: PreparedBgp,
         bf: &BgpFilter<'_>,
         layout: &VarLayout,
-        wanted: Option<usize>,
-        bound: Option<usize>,
+        reader: Reader,
     ) -> PreparedBgp {
         let PreparedBgp::Plan(mut plan) = prepared else {
             return prepared;
@@ -272,7 +342,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return PreparedBgp::Plan(plan);
         }
         let always = mode == ValueSets::Always;
-        let most = match wanted {
+        let most = match reader.wanted {
             Some(solutions) if !always => self.value_sets.early_left(solutions),
             _ => NO_LIMIT,
         };
@@ -283,7 +353,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         if tested.is_empty() {
             return PreparedBgp::Plan(plan);
         }
-        let attempt = || attempt(&plan.plans, &tested, wanted.is_some());
+        let attempt = || attempt(&plan.plans, &tested, reader);
         if !always && self.value_sets.gave_up(attempt) {
             return PreparedBgp::Plan(plan);
         }
@@ -312,14 +382,17 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             plans: &plan.plans,
             cands: &mut plan.cands,
             known: &mut plan.known,
+            pairs: &mut plan.pairs,
             whole,
             most,
             spent: [0; 2],
             visited: 0,
             weighed: Vec::new(),
             starts,
-            wanted: wanted.filter(|_| !always),
-            bound,
+            reader: Reader {
+                wanted: reader.wanted.filter(|_| !always),
+                ..reader
+            },
             always,
             filter: bf,
             second: plan.exec.order.get(1).filter(|_| left_deep).copied(),
@@ -333,7 +406,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             s.value_sets += u64::from(cut);
             s.values_visited = s.values_visited.saturating_add(visited);
         });
-        if wanted.is_some() {
+        if reader.wanted.is_some() {
             let early = &self.value_sets.early;
             early.set(early.get().saturating_add(spent));
         }
@@ -384,30 +457,6 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             self.has_empty_operand(first, plan, starts, left, sched, layout)
         };
         empty || self.has_empty_operand(second, plan, starts, left, sched, layout)
-    }
-
-    /// The members of `ids` on which all of `tests`, conjuncts of the one
-    /// variable of slot `v`, hold.
-    fn values_passing(
-        &self,
-        ids: Vec<u32>,
-        v: usize,
-        tests: &[&Expr],
-        layout: &VarLayout,
-    ) -> std::result::Result<Vec<u32>, Stop> {
-        let test = self.test_of_values(tests, ids.len(), layout);
-        let mut row = Binding::unbound(layout.len());
-        let mut passing = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            if i % SCAN_POLL == SCAN_POLL - 1 && self.cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            row[v] = Some(id);
-            if test(&row) {
-                passing.push(id);
-            }
-        }
-        Ok(passing)
     }
 }
 
@@ -630,6 +679,8 @@ struct Reduction<'r, 'a, S: TripleSource> {
     /// The plan's candidate sets: only finished sets are put there.
     cands: &'r mut Candidates,
     known: &'r mut KnownValues,
+    /// The triples read for the sets, if they are finished as well.
+    pairs: &'r mut KnownPairs,
     /// What the start of the plan cost before: for a conjunct of a variable that
     /// it binds, and for a late one.
     whole: [u64; 2],
@@ -642,11 +693,8 @@ struct Reduction<'r, 'a, S: TripleSource> {
     /// The sets that were weighed before they are carried, each with its
     /// variable and the pattern ([`Self::count_rows`]).
     weighed: Vec<(usize, usize, Weighed)>,
-    /// After how many solutions the reader may stop, if it may
-    /// (`None` in [`ValueSets::Always`]).
-    wanted: Option<usize>,
-    /// The variable whose values the reader's heap bounds once it is full.
-    bound: Option<usize>,
+    /// (One that reads all in [`ValueSets::Always`].)
+    reader: Reader,
     /// [`ValueSets::Always`].
     always: bool,
     filter: &'r BgpFilter<'r>,
@@ -656,6 +704,10 @@ struct Reduction<'r, 'a, S: TripleSource> {
 }
 
 type Made<T> = std::result::Result<T, Stop>;
+
+/// The neighbours that a step was after, and the triples they are in where these
+/// are kept ([`KnownPairs`]).
+type Neighbours = (Vec<u32>, Option<Vec<(u32, u32)>>);
 
 /// Whether one of the first [`REACH_DEPTH`] ids that `list` visits is `right`.
 fn any_soon(
@@ -729,7 +781,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         // of them pass, few rows are looked up for the others. (Not for a reader
         // that may stop early: once many values of one variable pass, the others
         // are not tested for it, though none of theirs may.)
-        if self.wanted.is_none() {
+        if self.reader.wanted.is_none() {
             others.sort_by_key(|&(v, _)| self.distance[v] != 0);
         }
         let (mut sets, mut many) = (Vec::new(), Vec::new());
@@ -836,6 +888,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         self.spent[0].saturating_add(self.spent[1])
     }
 
+    /// Whether the reader has less to spend than there is for one of all rows: it
+    /// may stop early, and is likely to.
+    fn is_early(&self) -> bool {
+        let [start, late] = self.whole;
+        self.most < (start / 2).saturating_add(late / 2)
+    }
+
     /// What a step along `link`, pattern `at`, may cost at most ([`Self::step`]).
     /// The scan of a pattern the plan starts with is sure to be spared what the
     /// other end's set lacks, so half of that; else it is a guess, and a
@@ -843,6 +902,32 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     fn worth(&self, at: usize, link: Link) -> u64 {
         let part = if self.starts_at(at) { 2 } else { 4 };
         self.step(link.from, link.to, part)
+    }
+
+    /// What a step along `link`, pattern `at`, may cost for the sake of its
+    /// triples alone, which the plan has then ([`KnownPairs`]): half of what it
+    /// takes to look up the candidates of the subject with which the plan starts,
+    /// in an index that is not in memory. (Counted up to `enough`.) Nothing for a
+    /// reader that is likely to need a few of the rows only.
+    fn spared_by_pairs(&self, at: usize, link: Link, enough: u64) -> u64 {
+        let asked = link.from_object && !self.reader.seeks && !self.is_early();
+        let Some(subjects) = self.cands.get(&link.to).filter(|_| asked) else {
+            return 0;
+        };
+        let store = self.ev.store;
+        let looked_up = self.starts_at(at) && self.pairs.room(at) > 0;
+        if !looked_up || store.pair_list_cost(link.pred).is_none_or(|cost| cost == 0) {
+            return 0;
+        }
+        let few = subjects.len().saturating_mul(store.scan_per_lookup());
+        if few >= store.pred_card(link.pred) {
+            return 0;
+        }
+        let subjects = subjects.iter().map(|&s| Some(s));
+        let enough = enough.min(self.most.saturating_sub(self.spent()));
+        let part = 2 * READ / NEIGHBOUR;
+        let cost = self.ev.seeks_cost(subjects, enough.saturating_mul(part));
+        (cost / part).min(enough)
     }
 
     /// What the next step for the sets of the variable of slot `v` may cost:
@@ -945,7 +1030,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// rows and the first scan binds the variable: every value is one of some
     /// row's, and its verdict is remembered there.)
     fn test_cost(&self, v: usize, tests: &[&Expr]) -> u64 {
-        if self.wanted.is_none() && self.distance[v] == 0 {
+        if self.reader.wanted.is_none() && self.distance[v] == 0 {
             return DECODE;
         }
         let walked = |test: &&Expr| if compiles(test) { 0 } else { listed(test) };
@@ -955,7 +1040,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// What a reader that may stop early is likely to pay without sets where
     /// one row in `all / passing` passes; no limit for one that reads all.
     fn early_reads(&self, all: u64, passing: u64) -> u64 {
-        self.wanted.map_or(NO_LIMIT, |solutions| {
+        self.reader.wanted.map_or(NO_LIMIT, |solutions| {
             let rows = (solutions as u64).saturating_mul(all / passing.max(1));
             rows.saturating_mul(EARLY_ROW)
         })
@@ -969,7 +1054,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         } else {
             let cost = self.test_cost(v, untested);
             self.charge(v, (ids.len() as u64).saturating_mul(cost));
-            self.ev.values_passing(ids, v, untested, self.layout)?
+            self.ev
+                .values_passing(ids, v, untested, self.layout)
+                .ok_or(Stop::Cancelled)?
         };
         if ids.is_empty() {
             return Err(Stop::Empty);
@@ -1041,12 +1128,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         // A heap that is full drops rows of the first scan by their key, before
         // the texts they lead to are looked up.
         let bounded = |b: usize| scans.clone().any(|s| s.binds(b));
-        if late && self.bound.is_some_and(bounded) && !always {
+        if late && self.reader.bound.is_some_and(bounded) && !always {
             return Ok(None);
         }
         let rows = scans.clone().map(|s| s.rows(self.cands));
         let rows = rows.fold(0, u64::saturating_add);
-        let few_wanted = self.wanted.is_some_and(|n| (n as u64) < rows);
+        let few_wanted = self.reader.wanted.is_some_and(|n| (n as u64) < rows);
         let patterns = scans.map(|s| s.at).chain(second);
         let bound: Vec<usize> = patterns
             .flat_map(|at| optimizer::plan_vars(&self.plans[at]))
@@ -1066,7 +1153,7 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 None => untested.push(test),
             }
         }
-        if !compiled.iter().any(TermTests::read_text) {
+        if !compiled.iter().any(TermTests::look_for_text) {
             return Ok(None);
         }
         // (A store may read all triples of a predicate to list its objects.)
@@ -1092,9 +1179,19 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             return Ok(None);
         }
         self.visited += objects.len() as u64;
+        let mut sieve = ev.pass_sieve(&compiled, &objects);
+        let objects = match &sieve {
+            Some(all) => {
+                let left = ev.not_spared(objects, all, &compiled);
+                let (objects, to_note) = left.ok_or(Stop::Cancelled)?;
+                sieve = sieve.filter(|_| to_note);
+                objects
+            }
+            None => objects,
+        };
         let mut passing = Vec::new();
         let mut test = |id, key: &str| {
-            if compiled.iter().all(|test| test.hold(|_| Some(key))) {
+            if compiled.iter().all(|test| test.hold_for(key)) {
                 passing.push(id);
             }
         };
@@ -1106,6 +1203,17 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             for piece in ids.chunks(SCAN_POLL) {
                 if ev.cancelled() {
                     return Err(Stop::Cancelled);
+                }
+                // (A pass past the cache without marks needs no batches.)
+                if ev.batches_terms() && (keep || sieve.is_some()) {
+                    let mut tested = 0;
+                    let test = &mut |i: usize, key: &str| {
+                        tested += 1;
+                        test(piece[i], key);
+                    };
+                    let spared = ev.dict.visit_texts(piece, sieve.as_ref(), keep, test);
+                    ev.note_batch(&compiled[0], piece.len(), tested, spared);
+                    continue;
                 }
                 if !keep {
                     ev.dict.visit_sorted(space, piece, &mut test);
@@ -1119,8 +1227,12 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 }
             }
         }
+        // (The dictionary has its own order for the strings in its cache.)
+        passing.sort_unstable();
         if !untested.is_empty() {
-            passing = ev.values_passing(passing, v, &untested, self.layout)?;
+            passing = ev
+                .values_passing(passing, v, &untested, self.layout)
+                .ok_or(Stop::Cancelled)?;
         }
         if passing.is_empty() {
             return Err(Stop::Empty);
@@ -1223,7 +1335,22 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// duplicates: counted no further than reading them is worth.
     fn weigh(&mut self, ids: &[u32], at: usize, link: Link) -> Made<Weighed> {
         let members = (ids.len() as u64).saturating_mul(MEMBER);
-        let worth = self.worth(at, link);
+        let mut worth = self.worth(at, link);
+        let spared = self.spared_by_pairs(at, link, NO_LIMIT);
+        if spared > worth {
+            // Not counted up to there in vain where values with an average number
+            // of subjects have far more.
+            let store = self.ev.store;
+            let (all, objects) = (
+                store.pred_card(link.pred),
+                store.pred_distinct_obj(link.pred),
+            );
+            let average = (all / objects.max(1)) as u64;
+            let about = (ids.len() as u64).saturating_mul(average) / UNEVEN;
+            if about <= spared / self.per_neighbour(ids.len(), about, at) {
+                worth = spared;
+            }
+        }
         let passes = |&all: &u64| pass_is_quicker(ids, all);
         if let Some(all) = self.pairs_at_hand(link).filter(passes) {
             if all / PASSED > worth {
@@ -1254,10 +1381,18 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             MOST_NEIGHBOURS
         } else {
             // As far as reading what is counted can pay ([`Self::follow`]), and
-            // no further than half of the predicate: that is no selection.
+            // no further than half of the predicate: that is no selection. (An
+            // early reader has little to spend. The neighbours of a poor set,
+            // counted further for being cheap, would use up what a good one is to
+            // be made of.)
             let all = all.max(1);
             let members = (ids.len() as u64).saturating_mul(MEMBER);
-            let each = self.per_neighbour(ids.len(), all, at) + (worth + members) / all;
+            let each = if self.is_early() {
+                self.per_neighbour_dropped(ids.len(), all, at)
+            } else {
+                self.per_neighbour(ids.len(), all, at)
+            };
+            let each = each + (worth + members) / all;
             (worth / each).min(all / 2).min(MOST_NEIGHBOURS)
         };
         let mut total = 0u64;
@@ -1308,11 +1443,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// Whether to read the pair list of the predicate of `link` for a pass over
     /// it, rather than to look up the subjects of `ids`, objects, for `cost`:
     /// because it costs no more, or the look-ups of the sets before have paid
-    /// for it ([`TripleSource::note_lookups`]).
-    fn buys_list(&self, ids: &[u32], link: Link, cost: u64) -> bool {
+    /// for it ([`TripleSource::note_lookups`]). A set that is made `instead` of
+    /// look-ups in this list, and would not be with the list at hand, pays for it
+    /// as well: they would have, and the plan is quicker with the list.
+    fn buys_list(&self, ids: &[u32], link: Link, cost: u64, instead: bool) -> bool {
         let store = self.ev.store;
         link.from_object
-            && pass_is_quicker(ids, store.pred_card(link.pred) as u64)
+            && (instead || pass_is_quicker(ids, store.pred_card(link.pred) as u64))
             && store
                 .pair_list_cost(link.pred)
                 .is_some_and(|list| self.ev.reads_list(link.pred, list, cost))
@@ -1334,9 +1471,17 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
     /// `None` once these are more than half of the list, which is no selection,
     /// or more than [`MOST_NEIGHBOURS`].
     /// The list is one the store has at hand, or `bought`: read for this.
-    fn pass(&self, ids: &[u32], link: Link, bought: bool) -> Made<Option<(Vec<u32>, u64)>> {
+    /// With them the triples, if these are no more than `room`.
+    fn pass(
+        &self,
+        ids: &[u32],
+        link: Link,
+        bought: bool,
+        room: usize,
+    ) -> Made<Option<(Neighbours, u64)>> {
         let members = Members::default();
         let (mut found, mut triples) = (Vec::new(), 0u64);
+        let mut kept = (room > 0).then(Vec::new);
         // (`None` for a list that is not at hand any more.)
         let mut end = Ok(None);
         let mut over = |pairs: &[(u32, u32)]| {
@@ -1360,7 +1505,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                         if found.last() != Some(&s) {
                             found.push(s);
                         }
+                        if let Some(kept) = &mut kept {
+                            kept.push((s, o));
+                        }
                     }
+                }
+                if triples > room as u64 {
+                    kept = None;
                 }
                 if triples > most {
                     end = Ok(None);
@@ -1373,12 +1524,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         } else {
             self.ev.store.with_pairs_at_hand(link.pred, &mut over);
         }
-        Ok(end?.map(|()| (found, triples)))
+        Ok(end?.map(|()| ((found, kept), triples)))
     }
 
     /// Cut the candidates of the variable at the other end of `link`, pattern
     /// `at`, to the neighbours of `ids`, which [`weigh`](Self::weigh) counted
-    /// or left to a pass, if that is still worth it. The set, if it got smaller.
+    /// or left to a pass, if that is still worth it. Whether it got smaller, and
+    /// then the set, unless the plan starts from it.
     fn follow(
         &mut self,
         ids: &[u32],
@@ -1398,6 +1550,9 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         // Of the rows that could be saved, the share that is not in the set.
         let kept = u128::from(worth) * u128::from(n) / u128::from(all.max(1));
         let saved = worth.saturating_sub(u64::try_from(kept).unwrap_or(u64::MAX));
+        // Made in place of look-ups only, which pay for the pair list.
+        let instead = cost > saved && !self.always;
+        let saved = saved.max(self.spared_by_pairs(at, link, cost));
         if cost > saved.min(self.early_reads(all, n)) && !self.always {
             return Ok(None);
         }
@@ -1406,24 +1561,42 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
             // (As the steps of a plan count look-ups, which is what they take
             // out of core.)
             let lookups = (ids.len() as u64).saturating_mul(list_step::FAR);
-            self.buys_list(ids, link, cost.max(lookups))
+            let cost = if instead {
+                cost.saturating_mul(READ / NEIGHBOUR)
+            } else {
+                cost.max(lookups)
+            };
+            self.buys_list(ids, link, cost, instead)
         };
-        let (mut found, n) = if weight.by_pass || bought {
+        let room = self.pairs.room(at);
+        let before = self.cands.get(&to).map(|set| set.as_slice());
+        let ((mut found, pairs), n) = if weight.by_pass || bought {
             self.ev.bump(|s| s.value_set_passes += 1);
-            let Some(neighbours) = self.pass(ids, link, bought)? else {
+            let Some(((mut found, pairs), n)) = self.pass(ids, link, bought, room)? else {
                 return Ok(None);
             };
-            neighbours
+            if let Some(before) = before {
+                retain_sorted(&mut found, before);
+            }
+            ((found, pairs), n)
         } else {
-            (self.read(ids, link)?, n)
+            (self.read(ids, link, n, before, n <= room as u64)?, n)
         };
-        let before = self.cands.get(&to);
-        if let Some(before) = before {
-            retain_sorted(&mut found, before);
-        }
         let smaller = before.is_none_or(|before| found.len() < before.len());
+        if let Some(pairs) = pairs {
+            self.pairs.0.push((at, pairs));
+        }
         if smaller {
-            self.cut(to, &found)?;
+            if found.is_empty() {
+                return Err(Stop::Empty);
+            }
+            // (The set of a start is not carried any further.)
+            let set = if self.distance[to] == 0 {
+                std::mem::take(&mut found)
+            } else {
+                found.clone()
+            };
+            self.cands.insert(to, Arc::new(set));
         }
         if link.from_object {
             if let Some(scan) = self.starts.scans.iter_mut().find(|s| s.at == at) {
@@ -1437,16 +1610,30 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
 
     /// The cost of each of up to `n` neighbours that a set of `lists` members
     /// has in pattern `at`: read, and sorted when they come from more than one
-    /// list — both once more by the scan, if the plan starts with that pattern
-    /// (it reads the lists again, for the same triples in subject order).
-    fn per_neighbour(&self, lists: usize, n: u64, at: usize) -> u64 {
+    /// list — both once more by the scan, if the plan starts with that pattern.
+    fn per_neighbour_dropped(&self, lists: usize, n: u64, at: usize) -> u64 {
         let sorted = if lists > 1 {
             u64::from(n.max(1).ilog2()) / 2
         } else {
             0
         };
-        let times = 1 + u64::from(self.starts_at(at));
-        times * (NEIGHBOUR + sorted)
+        (1 + u64::from(self.starts_at(at))) * (NEIGHBOUR + sorted)
+    }
+
+    /// The same where they may be few enough to be kept for the plan
+    /// ([`KnownPairs`]). Then they take the place of rows of the scan, so they cost
+    /// what reading one takes in this store ([`TripleSource::scan_per_lookup`]),
+    /// and are read once; but no more than if they were not kept, or a set would
+    /// be missing that pays for itself. (Not for a heap that may be filled from the
+    /// best values: that needs a set only where it is worth it at any rate.)
+    fn per_neighbour(&self, lists: usize, n: u64, at: usize) -> u64 {
+        let each = self.per_neighbour_dropped(lists, n, at);
+        if self.reader.seeks || n > self.pairs.room(at) as u64 {
+            return each;
+        }
+        let rows = self.ev.store.scan_per_lookup().max(1) as u64;
+        let sorted = if lists > 1 { SORTED } else { 0 };
+        each.min(NEIGHBOUR * (LOOKUP_COST / rows).max(1) + sorted)
     }
 
     /// Whether the plan starts with a scan of pattern `at`.
@@ -1454,10 +1641,28 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         self.starts.scans.iter().any(|s| s.at == at)
     }
 
-    /// The neighbours of `ids` along `link`, ascending and distinct.
-    fn read(&self, ids: &[u32], link: Link) -> Made<Vec<u32>> {
+    /// The neighbours of `ids` along `link`, about `n` with duplicates, that are
+    /// `among` a set, if there is one: ascending and distinct. With `keep`, their
+    /// triples as well, as [`KnownPairs`] has them, perhaps with some that are
+    /// not among the set.
+    fn read(
+        &self,
+        ids: &[u32],
+        link: Link,
+        n: u64,
+        among: Option<&[u32]>,
+        keep: bool,
+    ) -> Made<Neighbours> {
         let (ev, store) = (self.ev, self.ev.store);
-        let mut found = Vec::new();
+        // Those outside are dropped before the others are sorted, where the test
+        // takes no search.
+        let members = Members::default();
+        members.note(usize::try_from(n).unwrap_or(usize::MAX));
+        let (among, bits) = match among.map(|set| members.tests(set)) {
+            Some(Tests::Bitmap(bits)) => (None, Some(bits)),
+            _ => (among, None),
+        };
+        let (mut found, mut kept) = (Vec::new(), Vec::new());
         let mut looked_at = 0usize;
         let mut step = || {
             looked_at += 1;
@@ -1469,7 +1674,13 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
         for &id in ids {
             let visit: &mut IdVisitor<'_> = &mut |x| {
                 step()?;
-                found.push(x);
+                if bits.is_none_or(|bits| bits.has(x)) {
+                    match keep {
+                        true if link.from_object => kept.push((x, id)),
+                        true => kept.push((id, x)),
+                        false => found.push(x),
+                    }
+                }
                 ControlFlow::Continue(())
             };
             let flow = if link.from_object {
@@ -1481,11 +1692,24 @@ impl<S: TripleSource> Reduction<'_, '_, S> {
                 return Err(Stop::Cancelled);
             }
         }
-        if ids.len() > 1 {
-            found.sort_unstable();
+        if keep && link.from_object {
+            // (Those of one subject ascend: they were read in that order.)
+            if ids.len() > 1 {
+                candidates::sort_by_subject(&mut kept);
+            }
+            found = kept.iter().map(|&(s, _)| s).collect();
             found.dedup();
+        } else {
+            found.extend(kept.iter().map(|&(_, o)| o));
+            if ids.len() > 1 {
+                found.sort_unstable();
+                found.dedup();
+            }
         }
-        Ok(found)
+        if let Some(set) = among {
+            retain_sorted(&mut found, set);
+        }
+        Ok((found, keep.then_some(kept)))
     }
 }
 
@@ -1531,14 +1755,15 @@ pub(super) fn constants(e: &Expr) -> u64 {
 }
 
 /// A key for trying the FILTER conjuncts `tested` over the patterns `plans`.
-/// For a reader that may stop `early` the constants do not count: an `EXISTS`
+/// For a `reader` that may stop early the constants do not count: an `EXISTS`
 /// asked for each solution has that solution's values in its patterns and
 /// conjuncts. A `GRAPH ?g` makes the key for each graph, so a long list is told
 /// by its length and its first [`KEY_MEMBERS`]: FILTERs that differ only
 /// further on share what was learned of one of them.
-fn attempt(plans: &[PatPlan], tested: &[(usize, Vec<&Expr>)], early: bool) -> u64 {
+fn attempt(plans: &[PatPlan], tested: &[(usize, Vec<&Expr>)], reader: Reader) -> u64 {
     let mut h = FxHasher::default();
-    early.hash(&mut h);
+    let early = reader.wanted.is_some();
+    (early, reader.seeks).hash(&mut h);
     for p in plans {
         for (slot, counts) in [(p.s, !early), (p.p, true), (p.o, !early)] {
             match slot {
@@ -1625,7 +1850,7 @@ mod tests {
                 list: (0..n).map(|i| Expr::Const(member(i))).collect(),
                 negated: false,
             };
-            attempt(&[], &[(0, vec![&list])], false)
+            attempt(&[], &[(0, vec![&list])], Reader::default())
         };
         let same = |n: usize, at: usize| key(n, at) == key(n, usize::MAX);
         assert!(!same(5, 0) && !same(5, 4), "every member of a short one");

@@ -512,7 +512,7 @@ What the packages of the round listed as not done and what is still so in the fi
 - **`ASK` / `EXISTS` without the seed first** (a walk with a small budget before the seed is listed) was weighed and left out: warm runs have nothing left to gain, and it would spare part of the first run after each change (a02: 33 ms on Stream, 21 on Materialize) for a second way to prepare a BGP, a work budget through the executor and up to 0.5 ms more for every first `ASK` that is false. Worth another look for a service that writes before every `ASK`.
 - **RocksDB buys a list at once**, in the first three rounds of the kit, and such a run takes up to three times as long. Making it in pieces, as Stream does (`src/store/list_making.rs`), was not tried there: the sorting does not depend on the store, but what reads the pairs in pieces exists for the on-disk store only.
 - **Lists of more than about 4.2 million pairs are not made in pieces** (`MOST_MAKING` in `src/store/list_cache.rs`: 16 bytes a pair, 64 MiB), though up to 8.4 million would find a place: look-ups pay for three fifths of them, and a query reads one at once if it would spend the rest itself.
-- **q18 is not helped by the kept lists in Stream mode** (0.97 to 1.03 times); what it spends its time on was not looked into.
+- **q18 is not helped by the kept lists in Stream mode** (0.97 to 1.03 times). —— ✅ Looked into in the fourth round: it tested texts one by one; they are tested in batches now, and most without their strings (`CHANGELOG.md`, "Stream mode, fourth round").
 - **A list at hand is taken for any step of eight rows or more** (`in_reach`, `src/query/list_step.rs`). q04 on Stream (1.09 to 1.15 times once its lists are there) suggests that a few look-ups can be cheaper than searching a list of millions of pairs. Where the line is depends on what else is asked, so no rule was put in.
 - **The streaming executor keeps its look-ups** (`LIMIT`, `ORDER BY … LIMIT`): it goes depth first, a row at a time, and does not know how many rows a step will get.
 - **The price of a look-up does not know how long its predicate is.** RocksDB keeps look-ups at steps where the list would be 1.2 to 1.7 times as fast, until enough of them have paid for it.
@@ -526,8 +526,8 @@ What the packages of the round listed as not done and what is still so in the fi
 - **An `EXISTS` with an equality, asked for each outer row**, uses value sets only until the query's budget for early readers is spent (a few hundred probes).
 - **`LIMIT n` whose first rows are answers** (0.04 → 0.085 ms): sets may cost an early reader up to 65,536 units before their use is known. A limit no such query notices would not find the rare values they are for.
 - **`LIMIT` or `ASK` with an `IN` list of some 40 members or more, one of them an expression, that no row passes** is as slow as before the round, though a state in between was 2 to 22 times as fast: testing all values costs more than sets may for a reader that stops early. Likewise two conditions of which one is met by no value (up to 0.1 ms, 0.5 on RocksDB), and `LIMIT` over a long `IN` list of which some values are missing (up to 1.7 times that state).
-- **An `||` with a part that is not compiled** is evaluated as a whole; its compiled parts could be asked first. **`FILTER(!CONTAINS(…))`** stays with the evaluator: its error is not false.
-- **A text test of a later variable**, or of fewer rows than the predicate has objects, goes row by row. On Stream a row costs about 25 times as much as an object tested in dictionary order, so a set would pay from far fewer rows; it needs a price per store and an estimate of the rows that arrive.
+- **An `||` with a part that is not compiled** is evaluated as a whole; its compiled parts could be asked first. **`FILTER(!CONTAINS(…))`** stayed with the evaluator, as its error is not false —— ✅ compiled since the fourth round.
+- **A text test of a later variable**, or of fewer rows than the predicate has objects, goes row by row (out of core in batches since the fourth round). A row still costs several times as much as an object tested in dictionary order, so a set would pay from fewer rows; it needs a price per store and an estimate of the rows that arrive.
 - **Stream, `IN` over some 200 texts not all of which exist** (1.2 → 1.6 ms): the constants are looked up at 200 places of the dictionary.
 - **A set is made before anything cheaper is looked for.** Two shapes of the check of the merged round (generated data, 12,000 subjects) take more than one package alone took, though less than before the round. A condition on the `ORDER BY` key together with one on another variable (`LIMIT 10`): the set is made and pays, so the best values are not tried first (6.4 instead of 1.5 million instructions a run, 0.7 instead of 0.3 ms). And on RocksDB, where a list that is kept already makes the plain walk cheaper than the set (1.3 to 1.5 times once settled; the first runs are 3 to 4 times cheaper with the set). Making the set is most of the cost in both, so the choice would have to come before the sets.
 - `ValueSets::Always`, a hook for tests, makes sets for each solution of an `EXISTS` and is slow with it.
@@ -558,6 +558,23 @@ What the packages of the round listed as not done and what is still so in the fi
 
 - RocksDB, lists of a predicate with many deleted or overwritten versions not compacted yet (0.15 → 0.26 ms): stepping over them costs several times what a pair does, and the store does not know how many there are.
 - RocksDB, star counts of a few microseconds (0.022 → 0.027 ms): making the plan.
+
+## M. Stream mode, fourth round: deferred items ★按需 —— ⚠️ open
+
+What the round for `disk_query_mode=stream` left open (`CHANGELOG.md`, "Stream mode, fourth round"; `docs/BENCHMARKS.md` §10.4).
+
+- **The costs that the store names for whole-predicate reads** (`objs_by_p_cost`, `pair_list_cost`, the engine's `prefer_lists`) are those of the slower reads. Lower ones would change plans and need measurements of their own.
+- **The page cache under a cycle**: before its lists are there, q17 reads some 6,000 pages a run in turn through a cache of 4,096, so each is put out before it is asked for again. A policy that keeps a part of such a cycle would save most of these reads. A cache of 256 MiB instead gained 7 % and took the server from 148 to 540 MiB.
+- **q17 waits for its pair lists for some thirty runs** in turn with other queries, and takes about 20 instead of 13 to 15 ms until then. Whether look-ups are priced too low against lists where their pages are in the cache was not looked into. Reading the pairs along with the subjects of a predicate brought the lists at once, but made the first runs of the kit a fifth slower; over seventy rounds of all queries both took as long.
+- **What is kept goes with any write**, also one that does not touch its predicate (L.2). With an epoch for each predicate most queries would not notice other writes.
+- **The kept triples by object** take 8 bytes each. With each object once, and where its subjects begin, they would take a fifth less and the merge of two long predicates a quarter less time (6.3 instead of 8.1 ms in a trial).
+- **A walk that gives up drops what it has gathered**; where the triples asked for are dense at first and sparse later, the first part could be kept.
+- **RocksDB hands out no blocks** in a walk by object and keeps nothing of it.
+- **A star of a predicate of up to 65,536 subjects asks the VS-tree** before it counts (0.7 to 1.2 ms), also where a merge in memory (0.2 to 0.3 ms) follows (L.1).
+- **The streaming executor** (`LIMIT`, `ASK`, `EXISTS`) tests texts and looks subjects up one row at a time; it only asks for the mark of each text. Batches would read ahead of a reader that may stop.
+- **Equal cells of a result share no string**: `ResultSet` is public and its cells own their terms. Sharing would save most of what is left of naming many rows.
+- **The prices of sets do not know which pages are in the cache**, so a first run may read more than it spares.
+- Tried and left out: two long lists intersected through the bits of one of them (real subjects run in step, where a merge is faster: up to 18 % more instructions in Materialize mode); reading neighbouring pages of the SPO tree and of the dictionary ahead (less than 3 % of a first run in a simulation); weighing a set again that was given up (no gain on seven shapes); a faster sort for long lists (1.0 to 1.7 times, and no kit query waits for one any more).
 
 ## 已做的小重构/clean-code(已直接落地,记录备查)
 

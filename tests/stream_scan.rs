@@ -567,6 +567,22 @@ fn check_lazy<S: TripleSource + ?Sized>(st: &S, k: &Keys, want: &Lists, ctx: &st
             &|| format!("{ctx}: for_each_so_by_p_early({p})"),
             |f| st.for_each_so_by_p_early(p, &EARLY, &mut |s, o| f((s, o))),
         );
+        // All subjects of the store, some without the predicate, and a few.
+        for step in [1, 7] {
+            let subs: BTreeSet<u32> = k.subs.iter().copied().step_by(step).collect();
+            let subs: Vec<u32> = subs.into_iter().collect();
+            let want: Vec<(u32, u32)> = want
+                .iter()
+                .copied()
+                .filter(|(s, _)| subs.binary_search(s).is_ok())
+                .collect();
+            check_scan(
+                &want,
+                &[],
+                &|| format!("{ctx}: for_each_pair_of(every {step}th, {p})"),
+                |f| st.for_each_pair_of(&subs, p, &mut |s, o| f((s, o))),
+            );
+        }
     }
     // Every predicate's first triples, and every stop among the first 300
     // (a RocksDB full scan seeks its first subjects — one per 256 triples,

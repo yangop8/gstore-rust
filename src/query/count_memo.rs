@@ -21,7 +21,7 @@ use crate::model::id::{EntityLiteralId, PredId};
 use crate::model::IdTriple;
 use crate::signature::Signature;
 use crate::store::{
-    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, LentIds,
     ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleVisitor,
 };
 
@@ -161,6 +161,14 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     ) -> ControlFlow<()> {
         self.inner.for_each_o_by_sp(sub, pred, f)
     }
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        self.inner.for_each_pair_of(subs, pred, f)
+    }
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         self.inner.for_each_ps_by_o(obj, f)
     }
@@ -244,6 +252,9 @@ impl<S: TripleSource> TripleSource for CountMemo<'_, S> {
     }
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         self.inner.with_so_by_p_for_lookups(pred, f)
+    }
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        self.inner.ids_by_p(pred, side)
     }
     fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
         self.inner.with_pairs_at_hand(pred, f)
@@ -413,11 +424,22 @@ mod tests {
         fn distinct_stat_probes(&self, _: DistinctStat) -> u64 {
             71
         }
+        fn for_each_pair_of(
+            &self,
+            subs: &[u32],
+            p: u32,
+            f: &mut PairVisitor<'_>,
+        ) -> ControlFlow<()> {
+            f(subs.len() as u32, p)
+        }
         fn with_so_by_p(&self, _: u32, f: &mut PairListVisitor<'_>) {
             f(&[(7, 7)])
         }
         fn with_so_by_p_for_lookups(&self, _: u32, f: &mut PairListVisitor<'_>) {
             f(&[(7, 8)])
+        }
+        fn ids_by_p(&self, p: u32, side: GroupSide) -> LentIds {
+            Arc::new(vec![p, 60 + side as u32]).into()
         }
         fn with_pairs_at_hand(&self, p: u32, f: &mut PairListVisitor<'_>) -> bool {
             if p != 4 {
@@ -521,6 +543,11 @@ mod tests {
             assert!(wrapper.with_pairs_at_hand(3, &mut |l| lent.push(l.to_vec())));
             assert!(!wrapper.with_pairs_at_hand(4, &mut |l| lent.push(l.to_vec())));
             assert_eq!(lent, [[(7, 7)], [(7, 8)], [(7, 9)]]);
+            for side in [GroupSide::Subject, GroupSide::Object] {
+                let ids = wrapper.ids_by_p(3, side);
+                assert_eq!(ids[..], [3, 60 + side as u32]);
+                assert!(ids.try_into_vec().is_err(), "lent, not copied");
+            }
             assert_eq!(wrapper.pair_list_cost(3), Some(43));
             src.heard.set((0, 0));
             wrapper.note_lookups(3, 70, &|| true);
@@ -564,6 +591,12 @@ mod tests {
                 ControlFlow::Break(())
             });
             assert_eq!((flow.is_break(), seen), (true, vec![(3, 70)]));
+            let mut seen = Vec::new();
+            let flow = wrapper.for_each_pair_of(&[4, 6, 7], 3, &mut |s, o| {
+                seen.push((s, o));
+                ControlFlow::Break(())
+            });
+            assert_eq!((flow.is_break(), seen), (true, vec![(3, 3)]));
         };
         check(&CountMemo::new(&src));
         let mut overlay = Overlay::new();
@@ -582,6 +615,8 @@ mod tests {
         overlay.insert(&src, IdTriple::new(5, 3, 9));
         let view = OverlayView::new(&src, &overlay);
         assert_eq!(view.object_counts(3, false), None);
+        assert_eq!(view.ids_by_p(3, GroupSide::Subject)[..], [5]);
+        assert_eq!(view.ids_by_p(3, GroupSide::Object)[..], [9]);
         assert!(view.value_order(3).is_none());
         let mut asked = false;
         let counts = view.group_counts(3, GroupSide::Object, true, &mut || {

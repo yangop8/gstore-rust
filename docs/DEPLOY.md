@@ -1166,10 +1166,10 @@ unloaded.
 | What | Where | At most | Setting | Dropped by |
 |---|---|---|---|---|
 | Results of read queries, by text | every layout, per database | 64 MiB | `[query] query_cache_size` | any write to the database |
-| B+ tree pages | on-disk layout (both query modes), per database | 16 MiB | `[storage] disk_cache_mb` | use of other pages |
-| Dictionary strings and ids | Stream mode, per database | 80 MiB | `[storage] dict_cache_mb` | use of other terms; freeing a term |
+| B+ tree pages | on-disk layout (both query modes), per database | 16 MiB, and 32 KiB of buffers for the pages read next | `[storage] disk_cache_mb` | use of other pages |
+| Dictionary strings and ids, and eight bytes of each text that a FILTER with `CONTAINS`, `STRSTARTS`, `STRENDS` or `REGEX` has read | Stream mode, per database | 80 MiB; an eighth of the part for strings (8 MiB) for those bytes, none where that would be less than 512 KiB | `[storage] dict_cache_mb` | use of other terms; freeing a term |
 | RocksDB blocks | RocksDB, one cache for the process | 256 MiB | `[storage] rocksdb_block_cache_mb` | use of other blocks |
-| Lists of 2,048 entries or more: a predicate's pairs, subjects, objects | Stream mode and RocksDB, per database | 64 MiB | none | any write |
+| Lists of 2,048 entries or more: a predicate's pairs, by subject or (Stream mode only) by object, its subjects, its objects | Stream mode and RocksDB, per database | 64 MiB | none | any write |
 | One such list in the making | Stream mode, per database | 64 MiB, for as long as it takes | none | any write |
 | Sets of entities with certain predicates | Stream mode, per database; Materialize mode, per copy of the indexes | 16 MiB; 32 MiB | none | any write |
 | Distinct objects of a predicate that has few for its triples | snapshot layout and Materialize mode, per copy of the indexes | 16 MiB | none | a write that gives the predicate a new object or takes one away |
@@ -1205,7 +1205,9 @@ into memory for its reads; until it ends that copy has the bounds of the
 snapshot layout, too.
 
 On top comes what a single query needs while it runs: up to 32 MiB to put a
-predicate's values in order, up to 8 MiB for a list of terms or a bitmap.
+predicate's values in order, up to 8 MiB for a list of terms or a bitmap, and
+up to 8 MiB for each basic graph pattern with a FILTER, for the triples that
+the FILTER has read.
 
 The **substring index** is the largest part, where it is built: by the query
 that brings the fourth different constant to `CONTAINS`, `STRSTARTS`,
@@ -1223,11 +1225,12 @@ run between fast ones is that, not a fault. In Stream mode queries share the
 work on a long list instead: one at a time is in the making, and until it is
 there every query that looks something up for want of a list, this one or
 another, makes a piece of it. Queries that do little else take 1.1 to 1.3
-times as long meanwhile (1.5 at worst); with the benchmark kit's 38 queries
-taking turns that took 17 rounds for the lists that matter and 26 for the
-last. A server that is asked each query a few times in a row and then the
-next one gains nothing from it, and with a write every 60 queries or more
-often no such list was begun. The query result cache is
+times as long meanwhile (1.5 at worst). One kind of list does not wait for
+that: what a count has read of a predicate in the order of its objects is a
+list already and is kept as one. With the benchmark kit's 38 queries taking
+turns, all but one of them took their settled time from the third round on,
+and that one from the thirtieth. With a write every 60 queries or more often
+no list was made in pieces. The query result cache is
 separate and does more for identical texts: it answers them in 0.1 to 0.2 ms
 from the second run on, until the next write. To have a server warm before
 its users arrive, send it the queries that matter two or three times with

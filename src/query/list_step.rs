@@ -62,10 +62,31 @@
 //! of a row above; the others are looked up, and so are all where `?s` has a
 //! candidate set, which may be shorter than an object's subjects.
 //!
+//! # Some thousand rows at a time
+//!
+//! Where a list would have to be read and the look-ups are cheaper, or are to pay
+//! for it first, the subjects of [`BATCH`] rows are looked up in ascending order,
+//! each once ([`TripleSource::for_each_pair_of`]): the next one is most often in
+//! the page of the last one, or in one close to it, whatever order the rows have
+//! them in. The pairs found are a short pair list, from which the rows are
+//! extended in their own order. (What the look-ups are taken to cost is still
+//! what they cost row by row: a store that keeps lists has the list no later for
+//! it.) They are no more than [`MOST_PAIRS`]; the rows of the subjects that
+//! exceed them are looked up one by one. So are those of a step that knows `?o`
+//! as well, and those over shards and in memory.
+//!
+//! # Triples that are known
+//!
+//! The FILTER of a plan may have been turned into sets of values, and those into
+//! sets of subjects (`value_sets`). The triples read for that are all of their
+//! pattern that a solution can have, a pair list of the ones that pass: the step
+//! takes them from there, and asks the store for nothing.
+//!
 //! The streaming executor (`topk`) goes depth first, one row at a time, and
 //! keeps its look-ups; it gives the same sequence.
 
 use std::cell::Cell;
+use std::hint::select_unpredictable;
 use std::ops::Range;
 
 use super::*;
@@ -117,6 +138,14 @@ const GATHERED_PAIR: u64 = 64;
 const LOOKUP_POLL: usize = 64;
 const POLL: usize = 1024;
 
+/// How many rows are looked up at a time, their subjects in ascending order, and
+/// the most pairs that are read for them (512 KiB).
+const BATCH: usize = 4096;
+const MOST_PAIRS: usize = 1 << 16;
+
+/// How many subjects in no order are searched for at once ([`firsts`]).
+const GROUP: usize = 32;
+
 /// How far ahead a [`ListCursor`] looks by doubling steps before it searches
 /// the whole list.
 const STEPS: usize = 32;
@@ -132,6 +161,9 @@ pub enum StepLists {
     Auto,
     /// Wherever the pattern allows it, on any store, at any cost.
     Always,
+    /// Never, but the subjects of many rows are looked up together wherever the
+    /// pattern allows it, whatever the store.
+    Batches,
 }
 
 thread_local! {
@@ -176,6 +208,11 @@ struct ListCursor<'l> {
     /// The subject sought last, and its run.
     subject: Option<u32>,
     run: Range<usize>,
+    /// The rows whose subjects were searched for together last, and where the
+    /// run of each starts; none while the subjects ascend
+    /// ([`run_of_row`](Self::run_of_row)).
+    group: Range<usize>,
+    starts: [usize; GROUP],
 }
 
 impl<'l> ListCursor<'l> {
@@ -184,13 +221,15 @@ impl<'l> ListCursor<'l> {
             pairs,
             subject: None,
             run: 0..0,
+            group: 0..0,
+            starts: [0; GROUP],
         }
     }
 
     /// The pairs of subject `s`. The next subject up is close by when the
     /// subjects come in ascending order and there are many of them; any other
     /// one takes a binary search.
-    #[inline]
+    #[inline(always)]
     fn run_of(&mut self, s: u32) -> &'l [(u32, u32)] {
         if self.subject != Some(s) {
             let ahead = self.subject.is_some_and(|last| last < s);
@@ -201,6 +240,54 @@ impl<'l> ListCursor<'l> {
             self.run = start..candidates::gallop(self.pairs, start, |p| p.0 == s);
             self.subject = Some(s);
         }
+        &self.pairs[self.run.clone()]
+    }
+
+    /// [`run_of`](Self::run_of) the subject `s` of row `i`, the rows being taken
+    /// in their order. From a subject that is before the one above it on, those of
+    /// [`GROUP`] rows (`subject_of`) are searched for together, and so on until
+    /// they ascend.
+    #[inline(always)]
+    fn run_of_row(
+        &mut self,
+        i: usize,
+        s: u32,
+        subject_of: impl Fn(usize) -> Option<u32>,
+    ) -> &'l [(u32, u32)] {
+        if self.group.is_empty() && self.subject.is_none_or(|last| last <= s) {
+            return self.run_of(s);
+        }
+        self.run_in_group(i, s, subject_of)
+    }
+
+    /// [`run_of_row`](Self::run_of_row) where the subjects do not ascend, or did
+    /// not up to this row.
+    #[inline(never)]
+    fn run_in_group(
+        &mut self,
+        i: usize,
+        s: u32,
+        subject_of: impl Fn(usize) -> Option<u32>,
+    ) -> &'l [(u32, u32)] {
+        if !self.group.contains(&i) {
+            let mut subjects = [0; GROUP];
+            let (mut n, mut ascend, mut last) = (0, true, self.subject);
+            for (subject, s) in subjects.iter_mut().zip((i..).map_while(subject_of)) {
+                *subject = s;
+                ascend &= last <= Some(s);
+                last = Some(s);
+                n += 1;
+            }
+            if ascend {
+                self.group = i..i;
+                return self.run_of(s);
+            }
+            self.group = i..i + n;
+            firsts(self.pairs, &subjects[..n], &mut self.starts);
+        }
+        let start = self.starts[i - self.group.start];
+        self.run = start..candidates::gallop(self.pairs, start, |p| p.0 == s);
+        self.subject = Some(s);
         &self.pairs[self.run.clone()]
     }
 
@@ -226,17 +313,52 @@ impl<'l> ListCursor<'l> {
     }
 }
 
+/// The first of `pairs` that is not before each of `subjects`: a binary search
+/// for each, all of them at once, so that the memory accesses of one do not wait
+/// for those of another. In a list that is not in the CPU's caches nearly every
+/// step is one.
+fn firsts(pairs: &[(u32, u32)], subjects: &[u32], starts: &mut [usize; GROUP]) {
+    let starts = &mut starts[..subjects.len()];
+    starts.fill(0);
+    let mut left = pairs.len();
+    while left > 0 {
+        // All before `start` are before the subject, and none from `start + left`
+        // on is.
+        let half = left.div_ceil(2);
+        for (start, &s) in starts.iter_mut().zip(subjects) {
+            let next = *start + half;
+            // (Without a jump: a CPU that has to guess which way every other step
+            // goes takes three times as long, also where all pairs are in its
+            // caches.)
+            *start = select_unpredictable(pairs[next - 1].0 < s, next, *start);
+        }
+        left -= half;
+    }
+}
+
 impl<'a, S: TripleSource> Evaluator<'a, S> {
     /// Extend each of `rows` by the pattern `plan`, in their order, and keep
     /// the new rows on which the conjuncts of `checks` hold; `None` once the
-    /// query is cancelled.
+    /// query is cancelled. `known`: all triples of the pattern that a solution
+    /// can have, if they are ([`EndSets::among`]).
     pub(super) fn extend_rows(
         &self,
         rows: &[Binding],
         plan: &PatPlan,
         cands: &Candidates,
+        known: Option<&[(u32, u32)]>,
         checks: Option<Checks<'_>>,
     ) -> Option<Vec<Binding>> {
+        if let Some(pairs) = known.filter(|_| !plain_plans()) {
+            if rows
+                .first()
+                .and_then(|row| slot_known(&plan.s, row))
+                .is_some()
+            {
+                self.bump(|s| s.step_pairs += 1);
+                return self.extend_from_list(rows, plan, cands, checks, pairs);
+            }
+        }
         if let Some(p) = self.list_to_read(rows, plan) {
             self.bump(|s| s.step_lists += 1);
             let mut done = None;
@@ -251,22 +373,28 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             self.bump(|s| s.step_walks += 1);
             return self.extend_by_object(rows, plan, cands, checks, walk);
         }
+        if let Some(p) = self.in_batches(rows, plan) {
+            self.bump(|s| s.step_batches += 1);
+            return self.extend_in_batches(rows, plan, cands, checks, p);
+        }
         let mut next = NewRows::new(self, checks);
         let members = Members::default();
+        let sets = EndSets::of(plan, cands, || &members).among(known);
         for (i, row) in rows.iter().enumerate() {
             // Once per batch of rows, so one huge step (a cross product)
             // stops too (review robust#5).
             if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
                 return None;
             }
-            self.extend(row, plan, cands, &members, &mut next.rows);
+            self.extend_within(row, plan, &sets, &mut next.rows);
             next.check();
         }
         Some(next.finish())
     }
 
     /// [`extend_rows`](Self::extend_rows) by `?s <p> ?o`, whose `?s` every row
-    /// binds, from the pair list of `<p>`.
+    /// binds, from the pair list of `<p>`, or from those of its pairs that a
+    /// solution can have.
     ///
     /// A subject is not tested against its candidate set again: it passed when
     /// it was bound.
@@ -278,8 +406,21 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         checks: Option<Checks<'_>>,
         pairs: &[(u32, u32)],
     ) -> Option<Vec<Binding>> {
-        let objects = slot_candidates(&plan.o, cands);
         let mut next = NewRows::new(self, checks);
+        self.extend_from_pairs(rows, plan, cands, pairs, &mut next)?;
+        Some(next.finish())
+    }
+
+    /// The same for some of the rows of a step, the new ones added to `next`.
+    fn extend_from_pairs(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        pairs: &[(u32, u32)],
+        next: &mut NewRows<'_, 'a, '_, S>,
+    ) -> Option<()> {
+        let objects = slot_candidates(&plan.o, cands);
         let mut cursor = ListCursor::new(pairs);
         // Rows and pairs looked at.
         let (mut seen, mut scanned) = (0usize, 0usize);
@@ -289,7 +430,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             stopped = stopped || (seen.is_multiple_of(POLL) && self.cancelled());
             stopped
         };
-        for row in rows {
+        let subject_of = |i: usize| rows.get(i).and_then(|row| slot_known(&plan.s, row));
+        for (i, row) in rows.iter().enumerate() {
             if poll() {
                 return None;
             }
@@ -297,7 +439,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 debug_assert!(false, "a row that does not bind the subject");
                 continue;
             };
-            let run = cursor.run_of(s);
+            let run = cursor.run_of_row(i, s, subject_of);
             let before = next.rows.len();
             match slot_known(&plan.o, row) {
                 Some(o) => {
@@ -332,6 +474,88 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             next.check();
         }
         self.note_scanned(scanned);
+        Some(())
+    }
+
+    /// The predicate, if the step `plan` of `rows` is to look its rows' subjects
+    /// up some thousand at a time (see the module docs).
+    fn in_batches(&self, rows: &[Binding], plan: &PatPlan) -> Option<PredId> {
+        let (Slot::Var(s), &Slot::Const(p), Slot::Var(o)) = (&plan.s, &plan.p, &plan.o) else {
+            return None;
+        };
+        let first = rows.first()?;
+        let bound = first[*s].is_some() && first[*o].is_none();
+        let mode = MODE.try_with(Cell::get).unwrap_or(StepLists::Auto);
+        if !bound || mode == StepLists::Off || plain_plans() {
+            return None;
+        }
+        let pays = || rows.len() >= MIN_ROWS && self.store.pair_list_cost(p) > Some(0);
+        (mode == StepLists::Batches || pays()).then_some(p)
+    }
+
+    /// [`extend_rows`](Self::extend_rows) by `?s <p> ?o`, whose `?s` alone every
+    /// row binds: the pairs of the subjects of [`BATCH`] rows are read in
+    /// ascending order, and the rows are extended from those, in theirs.
+    fn extend_in_batches(
+        &self,
+        rows: &[Binding],
+        plan: &PatPlan,
+        cands: &Candidates,
+        checks: Option<Checks<'_>>,
+        p: PredId,
+    ) -> Option<Vec<Binding>> {
+        let mut next = NewRows::new(self, checks);
+        let mut subjects = Vec::new();
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for rows in rows.chunks(BATCH) {
+            subjects.clear();
+            subjects.extend(rows.iter().filter_map(|row| slot_known(&plan.s, row)));
+            if !subjects.is_sorted() {
+                subjects.sort_unstable();
+            }
+            subjects.dedup();
+            pairs.clear();
+            let mut stopped = false;
+            for some in subjects.chunks(LOOKUP_POLL) {
+                if stopped || self.cancelled() {
+                    return None;
+                }
+                let flow = self.store.for_each_pair_of(some, p, &mut |s, o| {
+                    pairs.push((s, o));
+                    stopped = pairs.len().is_multiple_of(POLL) && self.cancelled();
+                    if stopped || pairs.len() == MOST_PAIRS {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                });
+                if flow.is_break() {
+                    break;
+                }
+            }
+            if stopped {
+                return None;
+            }
+            if pairs.len() < MOST_PAIRS {
+                self.extend_from_pairs(rows, plan, cands, &pairs, &mut next)?;
+                continue;
+            }
+            // Too many: the last subject that was read, and those after it, are
+            // looked up row by row.
+            let rest = pairs.last().map(|&(s, _)| s);
+            let members = Members::default();
+            for (i, row) in rows.iter().enumerate() {
+                if i % LOOKUP_POLL == LOOKUP_POLL - 1 && self.cancelled() {
+                    return None;
+                }
+                if slot_known(&plan.s, row) < rest {
+                    let row = std::slice::from_ref(row);
+                    self.extend_from_pairs(row, plan, cands, &pairs, &mut next)?;
+                } else {
+                    self.extend(row, plan, cands, &members, &mut next.rows);
+                    next.check();
+                }
+            }
+        }
         Some(next.finish())
     }
 
@@ -408,7 +632,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             return None;
         };
         let few = match MODE.try_with(Cell::get).unwrap_or(StepLists::Auto) {
-            StepLists::Off => return None,
+            StepLists::Off | StepLists::Batches => return None,
             StepLists::Auto => MANY_ROWS,
             StepLists::Always => 1,
         };
@@ -433,7 +657,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let mode = MODE.try_with(Cell::get).unwrap_or(StepLists::Auto);
         let first = rows.first()?;
         first[*s]?;
-        if mode == StepLists::Off || plain_plans() {
+        if matches!(mode, StepLists::Off | StepLists::Batches) || plain_plans() {
             return None;
         }
         if mode == StepLists::Always {

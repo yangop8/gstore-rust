@@ -632,10 +632,11 @@ mod tests {
                 IsSend::<FilterPushdownGuard>::SEND,
                 IsSend::<vs_policy::SeedLimitGuard>::SEND,
                 IsSend::<ValueSetsGuard>::SEND,
+                IsSend::<TermBatchesGuard>::SEND,
             ],
-            [true, false, false, false, false],
+            [true, false, false, false, false, false],
             "SipMode (the check itself), SipModeGuard, FilterPushdownGuard, SeedLimitGuard, \
-             ValueSetsGuard"
+             ValueSetsGuard, TermBatchesGuard"
         );
     }
 }

@@ -383,6 +383,12 @@ pub struct EvalStats {
     /// Steps of left-deep plans that found their rows' subjects in a walk
     /// through the predicate in the order of its objects.
     pub step_walks: u64,
+    /// Steps of plans that took their triples from those that a value set of a
+    /// FILTER had been made of, and read none.
+    pub step_pairs: u64,
+    /// Steps of left-deep plans that looked their rows' subjects up in ascending
+    /// order, whatever the order of the rows.
+    pub step_batches: u64,
     /// What look-ups and walks cost that could have been spared by a pair list
     /// the store has not at hand, in the unit of
     /// [`TripleSource::pair_list_cost`]: what it was told
@@ -406,6 +412,13 @@ pub struct EvalStats {
     /// value a variable may have: comparisons, `IN`, `CONTAINS`, `STRSTARTS`,
     /// `STRENDS` and `REGEX`. The others were evaluated as expressions.
     pub term_checks: u64,
+    /// Those of them that were decided for a batch of terms at once, whose
+    /// strings an out-of-core dictionary handed out together.
+    pub batched_checks: u64,
+    /// Those of them in batches that such a dictionary decided without looking
+    /// the string up or reading it: by what it remembered of the text from
+    /// before.
+    pub texts_spared: u64,
     /// The objects of predicates that were tested by a FILTER's text functions
     /// in the order of the dictionary, before the BGP ran and in place of its
     /// rows.
@@ -481,16 +494,20 @@ pub(super) struct BgpPlan {
     /// The values the pushed FILTER conjuncts of a variable admit, where they
     /// were found beforehand (`value_sets`).
     pub(super) known: value_sets::KnownValues,
+    /// The triples of some patterns that have such a value, where they were read
+    /// on the way (`value_sets`).
+    pub(super) pairs: value_sets::KnownPairs,
     /// Per pattern what the tests of its objects against their candidate set
     /// have in common ([`BgpPlan::end_sets`]), once there was one.
     pub(super) members: OnceCell<Vec<Members>>,
 }
 
 impl BgpPlan {
-    /// The candidate sets of the ends of pattern `i`, for its scans.
+    /// The candidate sets of the ends of pattern `i`, for its scans, and its
+    /// triples if they are known.
     #[inline]
-    fn end_sets(&self, i: usize) -> EndSets<'_> {
-        EndSets::of(&self.plans[i], &self.cands, || self.members_of(i))
+    pub(super) fn end_sets(&self, i: usize) -> EndSets<'_> {
+        EndSets::of(&self.plans[i], &self.cands, || self.members_of(i)).among(self.pairs.of(i))
     }
 
     /// What the tests of pattern `i`'s objects have in common.
@@ -1475,10 +1492,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                 let mut right: Option<Probe> = None;
                 self.stream_join_tree(l, p, sched, below, layout, &mut |lb| {
                     let probe = right.get_or_insert_with(|| {
-                        Probe::new(
-                            self.eval_join_tree(r, &p.plans, &p.cands, layout, sched).0,
-                            &shared,
-                        )
+                        Probe::new(self.eval_join_tree(r, p, layout, sched).0, &shared)
                     });
                     probe.for_each_compatible(&lb, &|| self.cancelled(), &mut |m| {
                         self.note_bindings(1);
@@ -3126,7 +3140,8 @@ impl<'t> DpbEnum<'t> {
         self.frs.len() - 1
     }
 
-    /// The score of the `i`-th best element of an `FR` list.
+    /// The score of the `i`-th best element of an `FR` list; `None` past its end,
+    /// and once the query is cancelled if it was not computed before.
     fn fr_get(&mut self, id: usize, i: usize) -> Option<i128> {
         loop {
             if let Some(&(c, _, _)) = self.frs[id].pool.get(i) {
@@ -3157,10 +3172,15 @@ impl<'t> DpbEnum<'t> {
         let Some(Reverse((c, m, s))) = self.frs[id].heap.pop() else {
             return false;
         };
-        self.frs[id].pool.push((c, m, s));
         let (var, x) = (self.frs[id].child_var, self.frs[id].members[m as usize]);
         let fq = self.fq_id(var, x);
-        if let Some(next) = self.fq_get(fq, s as usize + 1) {
+        let next = self.fq_get(fq, s as usize + 1);
+        // (The member's list may lack the element then that this one stands for.)
+        if self.cancelled() {
+            return false;
+        }
+        self.frs[id].pool.push((c, m, s));
+        if let Some(next) = next {
             self.frs[id].heap.push(Reverse((next, m, s + 1)));
         }
         true
@@ -3393,6 +3413,71 @@ mod tests {
         checked
     }
 
+    /// A cancellation that comes while the next best match is looked for ends the
+    /// enumeration: no match is handed out whose elements further down were not
+    /// computed any more, whatever the number of variables below the root.
+    #[test]
+    fn a_cancelled_enumeration_hands_out_whole_matches_only() {
+        // Variable 0 is the root, and each other one the child of the one before:
+        // `id * 10 + v` is a value of `v`, and leads to that of the next one.
+        for depth in 1..4usize {
+            let value = |id: u32, v: usize| id * 10 + v as u32;
+            let ids = 1..=3u32;
+            let costs = |v: usize| {
+                ids.clone()
+                    .map(|id| (value(id, v), i128::from(id)))
+                    .collect()
+            };
+            let edges = |v: usize| match v.checked_sub(1) {
+                Some(parent) => {
+                    let edge = |id| (value(id, parent), vec![(value(id, v), Vec::new())]);
+                    ids.clone().map(edge).collect()
+                }
+                None => HashMap::new(),
+            };
+            let vars = 0..=depth;
+            let tree = DpbTree {
+                root: 0,
+                roots: ids.clone().map(|id| value(id, 0)).collect(),
+                children: vars
+                    .clone()
+                    .map(|v| (v + 1..=depth).take(1).collect())
+                    .collect(),
+                lists: vars.clone().map(edges).collect(),
+                edge_pred_vars: vec![Vec::new(); depth + 1],
+                // (Only the last one counts.)
+                score: vars
+                    .clone()
+                    .map(|v| if v == depth { costs(v) } else { HashMap::new() })
+                    .collect(),
+                best: vars.clone().map(costs).collect(),
+            };
+            for before in 0..=3 {
+                let flag = std::sync::atomic::AtomicBool::new(false);
+                let mut all = DpbEnum::new(&tree, Some(&flag));
+                let root = all.root();
+                let mut matches = Vec::new();
+                for i in 0..4 {
+                    if i == before {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let Some(cost) = all.fr_get(root, i) else {
+                        break;
+                    };
+                    let mut b = Binding::unbound(depth + 1);
+                    all.fill_fr(root, i, &mut b);
+                    matches.push((cost, b.iter().copied().collect::<Vec<_>>()));
+                }
+                let whole = |id: u32| {
+                    let row = vars.clone().map(|v| Some(value(id, v))).collect::<Vec<_>>();
+                    (i128::from(id), row)
+                };
+                let want: Vec<_> = ids.clone().take(before).map(whole).collect();
+                assert_eq!(matches, want, "{depth} below the root");
+            }
+        }
+    }
+
     /// The loops that drop rows without handing any on see a cancellation
     /// soon: over the start rows of a group, and over the rows a join of a
     /// bushy plan brings the bound's variable to.
@@ -3424,6 +3509,7 @@ mod tests {
                     tree: Some(tree.clone()),
                 },
                 known: Vec::new(),
+                pairs: Default::default(),
                 members: Default::default(),
             };
             ev.stream_join_tree(&tree, &p, None, Some(bound), &layout, &mut |b| {
@@ -3482,7 +3568,6 @@ mod tests {
             let worst = order_key_tuple(&Some(Value::Iri("http://ex/e4".into())));
             for tree in &trees {
                 let (plans, cands) = compiled(&ev, &gp, &layout);
-                let full = ev.eval_join_tree(tree, &plans, &cands, &layout, None).0;
                 let p = BgpPlan {
                     plans,
                     cands,
@@ -3491,8 +3576,10 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                     known: Vec::new(),
+                    pairs: Default::default(),
                     members: Default::default(),
                 };
+                let full = ev.eval_join_tree(tree, &p, &layout, None).0;
                 for var in ["a", "b", "c", "d", "e"] {
                     let v = layout.index[var];
                     let q = format!("SELECT * WHERE {{ ?s ?p ?o }} ORDER BY ?{var}");
@@ -3536,7 +3623,6 @@ mod tests {
                 join(join(leaf(3), leaf(2)), join(leaf(1), leaf(0))),
             ];
             for tree in trees {
-                let full = ev.eval_join_tree(&tree, &plans, &cands, &layout, None).0;
                 let p = BgpPlan {
                     plans: copy_plans(&plans),
                     cands: cands.clone(),
@@ -3545,8 +3631,10 @@ mod tests {
                         tree: Some(tree.clone()),
                     },
                     known: Vec::new(),
+                    pairs: Default::default(),
                     members: Default::default(),
                 };
+                let full = ev.eval_join_tree(&tree, &p, &layout, None).0;
                 let streamed =
                     collect(|sink| ev.stream_join_tree(&tree, &p, None, None, &layout, sink));
                 assert_eq!(streamed, full, "{tree:?}");
@@ -3570,6 +3658,7 @@ mod tests {
                         tree: None,
                     },
                     known: Vec::new(),
+                    pairs: Default::default(),
                     members: Default::default(),
                 };
                 let streamed = collect(|sink| {
@@ -3648,6 +3737,7 @@ mod tests {
                     tree: None,
                 },
                 known: Vec::new(),
+                pairs: Default::default(),
                 members: Default::default(),
             };
             let left_deep =

@@ -58,7 +58,7 @@ use crate::signature::Signature;
 
 use super::{
     read_scope, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
-    ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
+    LentIds, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource, TripleStore,
     TripleVisitor,
 };
 
@@ -968,6 +968,36 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
         )
     }
 
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        // (The changes are not listed for it: this is asked for some subjects at a
+        // time.)
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.for_each_pair_of(subs, pred, f);
+        }
+        let mut left = subs;
+        while !left.is_empty() {
+            // Those before a subject that has changes are read from the base.
+            let changed = left
+                .iter()
+                .position(|&sub| self.overlay.may_touch_subject(sub));
+            let (same, rest) = left.split_at(changed.unwrap_or(left.len()));
+            if !same.is_empty() {
+                self.base.for_each_pair_of(same, pred, f)?;
+            }
+            left = rest;
+            if let Some((&sub, after)) = rest.split_first() {
+                self.for_each_o_by_sp(sub, pred, &mut |obj| f(sub, obj))?;
+                left = after;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         if !self.overlay.may_touch_object(obj) {
             return self.base.for_each_ps_by_o(obj, f);
@@ -1117,6 +1147,16 @@ impl<B: TripleSource + ?Sized> TripleSource for OverlayView<'_, B> {
             return self.base.with_so_by_p_for_lookups(pred, f);
         }
         f(&self.so_by_p(pred))
+    }
+
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        if !self.overlay.may_touch_predicate(pred) {
+            return self.base.ids_by_p(pred, side);
+        }
+        match side {
+            GroupSide::Subject => self.subs_by_p(pred).into(),
+            GroupSide::Object => self.objs_by_p(pred).into(),
+        }
     }
 
     /// The base's for a predicate no change concerns; none for another one.

@@ -18,12 +18,188 @@ benchmark then made the slow query and server paths it found faster, a
 serde_json security update followed that, then a fix of the allocator stall
 that the follow-up's re-benchmark had found, and a third round on the same
 benchmark (counts, groups, filters and top-k queries answered from indexes,
-and state that a database keeps between queries) came last. That round comes
-first below, followed by the stall fix, the serde_json update, the IMDb
-follow-up, the earlier dependency security updates, the campaign, Phase 6
-and the CI notes. Then the integration sections record what joining the
+and state that a database keeps between queries), and a fourth one for
+Stream mode came last. That round comes first below, followed by the third,
+the stall fix, the serde_json update, the IMDb follow-up, the earlier
+dependency security updates, the campaign, Phase 6 and the CI notes. Then the integration sections record what joining the
 earlier phases changed, newest first, and the remaining ones each phase,
 newest first (Phase 5, then Phase 4, …).
+
+### Stream mode, fourth round (IMDb kit, after performance round 3)
+
+A round for databases on disk that are queried without loading them
+(`disk_query_mode=stream`). After round 3 its settled queries spent their
+time on texts tested one by one, on look-ups that went down the tree from
+its root, on triples a FILTER had just read, and on walks through whole
+predicates that had to wait for some twenty rounds until a list replaced
+them; its first runs spent theirs on reading a predicate page by page.
+**Answers are unchanged on every layout, and so is the order of solutions**,
+with or without `ORDER BY`. There is no new option, no change of a file
+format, of the HTTP interfaces or of a command.
+
+The kit's 38 queries together, Stream mode, in milliseconds, on a machine that
+did nothing else:
+
+| | after wave 3 of round 3 | before this round | now |
+|---|---:|---:|---:|
+| each query six times in a row: first runs | 1,067 | 802 | 424 |
+| the same: later runs | 470 | 144 | 60 |
+| all queries in turn: the first round | 1,008 | 815 | 442 |
+| the same: a settled round | 470 | 104 | 70 |
+| settled from which round on | 4 | 26 | 3 |
+
+Method and every query: `docs/BENCHMARKS.md` §10.4.
+
+#### What you notice first
+
+- **Queries settle sooner.** A count over two long predicates that share
+  their object (the kit's q07) goes through both in the order of their
+  objects. That is the order of the index, so what such a walk has read is a
+  list already. It is now kept as one, and the next query over the predicate
+  goes through it in memory: q07 is at its settled time from the second run
+  on, also where all queries take turns, not from the seventeenth. Nothing is
+  read for it that the query does not need.
+- **First runs take about half the time.** A predicate of more pages
+  than an eighth of the page cache is read past it, up to 16 pages at a time
+  into one buffer; its subjects are marked in a bit map, not sorted; the list
+  is lent to the query, not copied. Most of this shows while the signature
+  index of the database is in use, as after a build. An insert in Stream mode
+  puts it out of use until it is rebuilt, as before.
+- **FILTERs on texts are tested in batches**: `CONTAINS`, `STRSTARTS`,
+  `STRENDS`, `REGEX`, `IN` and comparisons with constants, on one variable. The
+  dictionary also remembers eight bytes of each text that one of the four text
+  functions has read: which pairs of letters are in it. For most texts that do
+  not hold a constant this is the answer, whatever constant, function or
+  predicate the texts were read for.
+- **The server needs less memory**: at most 138 MiB resident instead of 149 where
+  each query of the kit runs six times, and 227 instead of 450 after forty rounds
+  of all queries in turn.
+- All of the gains need the same *predicates* at most, never the same text of a
+  query. After a write the first query reads again, as before. The query result
+  cache, which is on by default, still answers identical texts before any of
+  this is asked.
+
+#### What changed, by topic
+
+- **Kept lists.** Beside a predicate's pairs by subject, Stream mode keeps them
+  by object, whole or the part a walk has read (8 bytes a triple, within the
+  same 64 MiB). A list of a walk that no other walk has used yet makes room for
+  one that a query has read, unless that is much shorter. The subjects of a
+  predicate are taken from its pair list where that is in memory.
+- **A star count that asks the VS-tree for its candidates merges two pair lists
+  at hand**, too, where the candidates are many. (The tree is asked where the
+  rarest predicate of the star has up to 65,536 subjects.) It looked up each
+  candidate in both lists before: 0.43 → 0.05 ms for 12,000 and 14,000 triples.
+- **Walks by object** hand out many triples at once and read ahead after their
+  first few leaves; two of them are merged as two lists are. Where they have
+  hardly anything in common they go from triple to triple by searches, as
+  before. One over predicates that are in memory is priced as the merge that it
+  is; a query could take twenty times as long from the run on in which the
+  shorter of two pair lists had been made.
+- **What a FILTER has read is not read again** (every layout, both executors):
+  the triples of which it makes the set of possible subjects are kept while the
+  query runs, at most a million for a basic graph pattern (8 MiB), and the
+  pattern takes them from there. So sets are made for somewhat larger parts of
+  a predicate (for 30 % of it, not for half; on RocksDB, where reading a triple
+  costs more, only for smaller ones), and, on stores that are out of core and for
+  queries that want all rows, also to spare the look-ups of a second condition.
+- **Look-ups by subject go on from where the last one was**, a few pages up and
+  down the tree. Join steps look up the subjects of 4,096 rows together,
+  ascending and each once, where the predicate's list is not read. Where it is,
+  subjects in no order are searched for in it 32 at a time (every layout); those
+  that ascend go on from one to the next, as before.
+- **A page that is not in the page cache is read into the buffer of the page it
+  puts out.** A miss of a full cache takes 0.8 µs instead of 1.1.
+- **`!CONTAINS(…)`, `!STRSTARTS(…)`, `!STRENDS(…)` and `!REGEX(…)`** are tested
+  on the dictionary's string like the functions themselves (every layout). `<`,
+  `<=`, `>` and `>=` with a string constant no longer copy the string.
+- **A top-k query that is cancelled, or runs out of time, while its best matches
+  are looked up in the order of a sum of integers** (`ORDER BY ?a + ?b LIMIT 10`,
+  the DP-B search) ends with the error for that. It could panic (the servers
+  answered 500) where the cancellation came between a value of the first variable
+  and those below it; earlier versions did so, too.
+- **Results of SELECT**: the terms of the cells are found without a search for
+  each cell, and JSON strings are tested for characters to escape eight bytes
+  at a time (every layout).
+
+#### API and compatibility
+
+Additions only; whoever implements the traits need not change anything, but a
+type that wraps another one should forward the new methods, or its queries run
+as before.
+
+- `TripleSource::ids_by_p(pred, side)` with `LentIds`: the list of `subs_by_p`
+  or `objs_by_p`, not copied where the store keeps it;
+  `TripleSource::for_each_pair_of(subjects, pred, f)`: the pairs of a predicate
+  whose subject is one of these.
+- `ByObject::in_blocks` and `ByObject::at_hand`, with `BlocksByObject` and
+  `PartByObject`.
+- `DiskTermSource::visit_texts` and `text_marks`; `gstore::dict` exports
+  `TextMarks` and `TextSieve`.
+- `EvalStats` has four new public fields: `step_pairs`, `step_batches`,
+  `batched_checks`, `texts_spared`. A program that builds the struct field by
+  field without `..Default::default()` has to name them.
+
+#### Accepted trade-offs
+
+- **With a write before every query**, counts over two predicates that both fit
+  in the page cache take up to 1.4 times as long for the first two runs
+  together: the second fills the page cache, as the first one did before, and
+  takes up to 2.4 times as long by itself. All runs of a measurement together
+  took 1.1 times as long as a rule and 1.36 times at worst; these are queries of
+  0.1 to 4 ms.
+- **The second pass over all texts of a predicate** notes the marks and takes a
+  fifth to two fifths longer; from the third on it is faster. The marks take an
+  eighth of the room for strings in `dict_cache_mb` (8 of 64 MiB by default); the
+  total is as before. Strings that a mark rules out are not cached, so a later
+  query that needs them all reads them from their pages, once (a range of
+  strings after text FILTERs: 62 → 135 ms, then 57 → 38). Passes over predicates
+  that have no room in the table together (a million texts by default) take the
+  marks from each other: one that finds its own gone tries again after 2, 4, … 16
+  passes, and is as before in between. A pass for a constant that all texts hold
+  takes 5 % longer, and texts of more than 128 bytes are read as before.
+- **A query that reads a long predicate twice** (its subjects, then its pairs)
+  finds none of its pages in the page cache the second time: 15,000 pages
+  instead of 12,400, in 73 ms instead of 84. They come from the page cache of
+  the system.
+- **More values are counted before a set is given up**: few subjects with a very
+  large set of values take 0.17 instead of 0.13 ms; a first run with a range over
+  more than half of a predicate reads some hundred pages more. The first run of
+  one later year with a wide range of ratings reads 38 % more pages (some
+  thousand); its later runs take half the time.
+- **Lists are bought later, or by other queries**, by queries that spend less for
+  want of them. No query of the kit takes longer than before in sum over 31 runs
+  in a row in Stream mode, all of them together less than half the time. On
+  RocksDB, one year with a wide range of ratings takes 9 instead of 5 ms after the
+  kit's queries for some 12 runs, then 4; and the kit's q18 reads its list in the
+  sixth run (100 ms), not in the first two: the first takes 270 instead of 356 ms,
+  those between 14.7 instead of 11.5, and the later ones 10.5 to 11. Queries in
+  turn whose lists do not fit into the 64 MiB together take 1.05 times as long in
+  sum, 1.15 at worst.
+- **A first run may find less left by the queries before it.** The kit's x07,
+  behind six runs of each query before it, takes 1.3 instead of 0.2 ms the first
+  time: the list it used is not there any more. On a server of its own its first
+  run takes 6 instead of 24 ms, and the first runs of all queries together take
+  about half the time.
+- **Counts over two predicates whose objects in common lie far apart** take 1.05
+  to 1.09 times as long in sum over 300 runs (25,000 to 300,000 triples against
+  1.5 million); a settled run of the longest took 4.7 instead of 2.9 ms.
+
+#### Tests
+
+- Random queries and data with fixed seeds, on every layout, in and after
+  transactions, against the paths without the rules and a database in memory:
+  `tests/dt_term_batches.rs`, `tests/dt_value_sets.rs`,
+  `tests/dt_step_lists.rs`, `tests/dt_index_aggregates.rs`,
+  `tests/kept_lists.rs`.
+- Work counters: pages read by passes, walks and look-ups; triples read once;
+  texts spared; look-ups of many rows together; what a walk leaves, who makes
+  room for whom and what counts as a use.
+- In the crate: walks in blocks against the walk by triples for any block size
+  and whatever is kept. A walk that leaves the blocks and comes back, over
+  stretches that are dense and sparse in turn, leaves a list without a gap: a
+  state of this round did not, and counted wrong from the second run on; the
+  test fails without the fix.
 
 ### Performance round 3 (IMDb kit, after the allocator stall fix)
 

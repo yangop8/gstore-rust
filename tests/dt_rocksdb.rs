@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use gstore::model::IdTriple;
 use gstore::parser::sparql;
 use gstore::query::{Evaluator, QueryResult};
-use gstore::store::{MutableStore, StorageBackend, TripleSource, TripleStore};
+use gstore::store::{GroupSide, MutableStore, StorageBackend, TripleSource, TripleStore};
 use gstore::{Database, RocksStore};
 
 /// A fixed dataset with branching, shared objects, a literal object, and a
@@ -641,6 +641,9 @@ fn so_by_p_orders_long_and_short_runs_alike() {
             "subs_by_p({p})"
         );
         assert_eq!(TripleSource::objs_by_p(&rocks, p), mem.objs_by_p(p));
+        // The same, lent.
+        assert_eq!(rocks.ids_by_p(p, GroupSide::Subject)[..], mem.subs_by_p(p));
+        assert_eq!(rocks.ids_by_p(p, GroupSide::Object)[..], mem.objs_by_p(p));
     }
     assert_eq!(
         TripleSource::iter_all(&rocks),

@@ -7,7 +7,8 @@
 //! seeds): single updates, transactions that are committed or rolled back, with
 //! questions between all of them. One keeps lists, in little room or in much;
 //! the other has no room for any and so reads the store each time. Both must
-//! give the same rows in the same order.
+//! give the same rows in the same order. So must two whose page caches differ,
+//! which decides how a list is read.
 
 mod common;
 
@@ -249,10 +250,76 @@ fn stores_that_keep_lists_answer_like_ones_that_do_not() {
     }
 }
 
+/// Whether the pages of a predicate go through the page cache or past it, as
+/// those of one that is long for the cache do, changes no answer: neither what is
+/// asked first, of a store just opened, nor what is asked between writes, in a
+/// transaction or not.
+#[test]
+fn a_small_page_cache_changes_no_answer() {
+    let dir = TempDir::new("kept_lists_pages");
+    let mut rng = Rng(5);
+    let data = dir.path().join("data.trig");
+    std::fs::write(&data, dataset(&mut rng)).unwrap();
+    let stores = ["small", "large"].map(|name| dir.path().join(name));
+    for store in &stores {
+        Database::build_disk(store, &[&data]).unwrap();
+    }
+    // (The longest predicate has 8000 triples, on 35 pages.)
+    let open = |keep: usize| {
+        [16, 4096].map(|pages| {
+            let options = OpenOptions::new()
+                .with_disk_query_mode(DiskQueryMode::Stream)
+                .with_disk_cache_pages(pages);
+            let store = &stores[usize::from(pages > 16)];
+            let mut db = Database::open_with(store, &options).unwrap();
+            db.set_query_cache_size(0);
+            room(&db, keep);
+            db
+        })
+    };
+    for q in QUERIES {
+        let [mut small, mut large] = open(64 << 20);
+        for run in 0..2 {
+            let (got, want) = (rows(&mut small, q), rows(&mut large, q));
+            assert!(got == want, "{q}, run {run}: {}/{}", got.len(), want.len());
+        }
+    }
+    let [mut small, mut large] = open(0);
+    for step in 0..24 {
+        let ends = step % 3;
+        if ends > 0 {
+            small.begin().unwrap();
+            large.begin().unwrap();
+        }
+        let update = update(&mut rng);
+        small.query(&update).unwrap();
+        large.query(&update).unwrap();
+        for part in 0..2 {
+            for _ in 0..3 {
+                let q = QUERIES[rng.below(QUERIES.len())];
+                let (got, want) = (rows(&mut small, q), rows(&mut large, q));
+                assert!(got == want, "{step}.{part}: {q}");
+            }
+            for db in [&mut small, &mut large] {
+                match ends {
+                    1 if part == 0 => db.commit().unwrap(),
+                    2 if part == 0 => db.rollback().unwrap(),
+                    _ => {}
+                }
+            }
+        }
+        for p in 0..small.backend().num_predicates() as u32 {
+            let (a, b) = (small.backend(), large.backend());
+            assert_eq!(a.subs_by_p(p), b.subs_by_p(p), "{step}: {p}");
+            assert_eq!(a.objs_by_p(p), b.objs_by_p(p), "{step}: {p}");
+        }
+    }
+}
+
 /// Twelve thousand things, more than enough for a list to be kept, with ids far
 /// apart: a label each, something they are made of and something they are seen
-/// with (the same for one in four), and a note, which is a literal. One in a
-/// hundred is picked, and one in sixty is liked.
+/// with (the same for one in four), a note, which is a literal, and three tags.
+/// One in a hundred is picked, one in sixty is liked, and one in twenty is loved.
 fn things() -> String {
     let mut t = String::from("@prefix : <http://ex/> .\n");
     for x in 0..3000 {
@@ -267,6 +334,17 @@ fn things() -> String {
         };
         write!(t, ":i{i} :label \"L{i}\" ; :note \"n{}\" ; ", i % 50).unwrap();
         writeln!(t, ":made :x{made} ; :seen :x{seen} .").unwrap();
+        writeln!(
+            t,
+            ":i{i} :tag :x{}, :x{}, :x{} .",
+            i % 7,
+            i % 9 + 7,
+            i % 4 + 16
+        )
+        .unwrap();
+        if i % 20 == 3 {
+            writeln!(t, ":i{i} :love :yes .").unwrap();
+        }
         if i % 100 == 0 {
             writeln!(t, ":i{i} :pick :yes .").unwrap();
         }
@@ -281,8 +359,10 @@ fn things() -> String {
 /// of them costs is spent on looking them up.
 const LABELS: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :label ?l }";
 const NOTES: &str = "SELECT ?i ?l WHERE { ?i :pick :yes ; :note ?l }";
-/// The labels of the liked: a little more than two fifths of what the list costs.
+/// The labels of the liked, and the tags of the loved: a little more than two
+/// fifths of what the list costs.
 const LIKED: &str = "SELECT ?i ?l WHERE { ?i :like :yes ; :label ?l }";
+const LOVED: &str = "SELECT ?i ?l WHERE { ?i :love :yes ; :tag ?l }";
 /// Counted in a walk through the two predicates in the order of their objects:
 /// that is sooner done than reading both lists, but not than going through them.
 const SHARED: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?i :made ?x ; :seen ?x }";
@@ -319,6 +399,7 @@ fn queries_that_come_again_buy_their_lists_once() {
             (LABELS, 1, 0),
             (NOTES, 1, 0),
             (LIKED, 1, 1),
+            (LOVED, 1, 1),
             (SHARED, 2, 0),
             (APART, 0, 0),
         ] {

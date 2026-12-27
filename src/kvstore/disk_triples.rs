@@ -81,8 +81,8 @@ use crate::store::read_scope::note_read_error;
 use crate::store::value_order::ValueOrders;
 use crate::store::{
     visit_ids, visit_pairs, ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor,
-    KeptOrder, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView, PairListVisitor,
-    PairVisitor, TripleSource, TripleVisitor,
+    KeptOrder, LentIds, MutableStore, ObjectCounts, Overlay, OverlayChanges, OverlayView,
+    PairListVisitor, PairVisitor, TripleSource, TripleVisitor,
 };
 
 use super::pager::{FailureFlag, Pager};
@@ -155,6 +155,33 @@ impl TripleSource for DiskSource<'_> {
     }
     fn o_by_sp(&self, sub: EntityLiteralId, pred: PredId) -> Vec<EntityLiteralId> {
         or_report(self.store.try_o_by_sp(sub, pred))
+    }
+    /// Some subjects at a time, so that the pager is locked neither for each of
+    /// them nor while `f` runs.
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        /// The subjects read at once, and the pairs after which no further one is.
+        const SUBJECTS: usize = 64;
+        const PAIRS: usize = 1024;
+        let mut pairs = Vec::new();
+        let mut left = subs;
+        while !left.is_empty() {
+            pairs.clear();
+            let some = &left[..left.len().min(SUBJECTS)];
+            match self.store.try_pairs_of(some, pred, PAIRS, &mut pairs) {
+                Ok(read) => left = &left[read..],
+                Err(e) => {
+                    report(e);
+                    return ControlFlow::Continue(());
+                }
+            }
+            visit_pairs(pairs.iter().copied(), f)?;
+        }
+        ControlFlow::Continue(())
     }
     fn p_by_so(&self, sub: EntityLiteralId, obj: EntityLiteralId) -> Vec<PredId> {
         or_report(self.store.try_p_by_so(sub, obj))
@@ -1437,6 +1464,19 @@ impl DiskTriples {
         })
     }
 
+    /// The subjects of `pred` from its pair list, where that is kept: to read them
+    /// in the index takes several times as long.
+    fn subjects_of_pairs(&self, pred: PredId) -> Option<Vec<EntityLiteralId>> {
+        let list = self.lists.at_hand(self.epoch(), ListKey::SoByP(pred))?;
+        let mut found = Vec::with_capacity(self.store.pred_subject_count(pred));
+        for &(subject, _) in list.as_slice() {
+            if found.last() != Some(&subject) {
+                found.push(subject);
+            }
+        }
+        Some(found)
+    }
+
     /// Read pairs of `pred` in the committed store for a list in the making, and
     /// take the time (see [`ReadPairs`](crate::store::list_making::ReadPairs)).
     fn pairs_by_object(
@@ -1636,6 +1676,15 @@ impl TripleSource for DiskTriples {
     fn o_by_sp(&self, sub: EntityLiteralId, pred: PredId) -> Vec<EntityLiteralId> {
         read!(self, Vec::new(), |s| s.o_by_sp(sub, pred))
     }
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        read!(self, ControlFlow::Continue(()), |s| s
+            .for_each_pair_of(subs, pred, f))
+    }
     fn p_by_so(&self, sub: EntityLiteralId, obj: EntityLiteralId) -> Vec<PredId> {
         read!(self, Vec::new(), |s| s.p_by_so(sub, obj))
     }
@@ -1655,10 +1704,10 @@ impl TripleSource for DiskTriples {
         }
     }
     fn subs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, ListKey::SubsByP(pred), |s| s.subs_by_p(pred))
+        self.ids_by_p(pred, GroupSide::Subject).into_vec()
     }
     fn objs_by_p(&self, pred: PredId) -> Vec<EntityLiteralId> {
-        read_list!(self, ListKey::ObjsByP(pred), |s| s.objs_by_p(pred))
+        self.ids_by_p(pred, GroupSide::Object).into_vec()
     }
     fn subject_keys(&self) -> Vec<EntityLiteralId> {
         read!(self, Vec::new(), |s| s.subject_keys())
@@ -1744,6 +1793,26 @@ impl TripleSource for DiskTriples {
             None => f(self.listed_so_by_p(pred).as_slice()),
         }
     }
+    /// The list `subs_by_p` or `objs_by_p` gives, lent where it is kept: through
+    /// the overlay while a transaction holds changes that may concern the
+    /// predicate, like the pairs above.
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        if !self.readable() {
+            return Vec::new().into();
+        }
+        let base = DiskSource::new(&self.store);
+        if let Some(overlay) = self.overlay_of(pred) {
+            return OverlayView::new(&base, overlay).ids_by_p(pred, side);
+        }
+        let list = match side {
+            GroupSide::Subject => self.listed(ListKey::SubsByP(pred), || {
+                self.subjects_of_pairs(pred)
+                    .unwrap_or_else(|| base.subs_by_p(pred))
+            }),
+            GroupSide::Object => self.listed(ListKey::ObjsByP(pred), || base.objs_by_p(pred)),
+        };
+        list.into()
+    }
     /// A list that is kept, if no transaction may have changed it. Neither its
     /// price nor its place is touched by asking for one that is not there.
     fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
@@ -1825,13 +1894,14 @@ impl TripleSource for DiskTriples {
         let orders = &self.orders;
         Some(KeptOrder::new(orders, epoch, pred, ORDER_LOOKUP, objects))
     }
-    /// Read from the POS leaves; none for a predicate that a transaction
-    /// may have changed.
+    /// Read from the POS leaves, but for what an earlier walk has left in
+    /// memory; none for a predicate that a transaction may have changed.
     fn by_object(&self, pred: PredId) -> Option<Box<dyn ByObject + '_>> {
         if !self.readable() || self.overlay_of(pred).is_some() {
             return None;
         }
-        Some(Box::new(PosOrder::new(&self.store, pred)))
+        let (lists, epoch) = (&self.lists, self.epoch());
+        Some(Box::new(PosOrder::keeping(&self.store, pred, lists, epoch)))
     }
 
     fn count_s_by_po_within(&self, pred: PredId, obj: EntityLiteralId, limit: u64) -> Option<u64> {
@@ -2501,8 +2571,7 @@ mod tests {
     }
 
     /// A list that its readers make in pieces is the one that reading it gives,
-    /// and a reader that needs it finishes it, without reading a page twice. The
-    /// page cache holds what it held.
+    /// and a reader that needs it finishes it, without reading a page twice.
     #[test]
     fn readers_make_a_list_in_pieces() {
         let p = tmp("pieces");
@@ -3035,6 +3104,7 @@ mod tests {
         let read = walk.batches;
         assert_eq!(walk.seek(want[9000]), Some(want[9000]));
         assert!(walk.searches <= 2 && walk.batches - read <= 2);
+        drop(walk);
         let mut walk = dt.by_object(4).unwrap();
         assert_eq!(walk.seek((1, 98)), Some((1, 98)));
         assert_eq!(walk.seek((1, 100)), None);
@@ -3052,6 +3122,527 @@ mod tests {
         dt.debug_fail_next_write();
         assert!(dt.insert_triple(IdTriple::new(0, 0, 1)).is_err());
         assert!(dt.by_object(5).is_none(), "a broken store");
+    }
+
+    /// SplitMix64.
+    fn random(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (*state ^ (*state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Triples of predicate 1, `(object, subject)`, ascending, between ones of
+    /// other predicates, and a store of them on 64 pages of cache.
+    fn by_object_store(p: &Path, pairs: &[(u32, u32)]) -> DiskTriples {
+        let mut dt = seeded(p, 3);
+        let near = [IdTriple::new(3, 0, 3), IdTriple::new(3, 2, 3)];
+        dt.insert_many(pairs.iter().map(|&(o, s)| IdTriple::new(s, 1, o)))
+            .unwrap();
+        dt.insert_many(near).unwrap();
+        dt.close().unwrap();
+        DiskTriples::open(p, 64).unwrap()
+    }
+
+    /// Go through predicate 1 in blocks, as `jumps` says how far beyond each block
+    /// or within it: every block starts with the triple asked for and has all that
+    /// follow. How far it came, and what the walk said at its end.
+    fn blocks(
+        dt: &DiskTriples,
+        want: &[(u32, u32)],
+        mut from: (u32, u32),
+        upto: usize,
+        jumps: &mut dyn FnMut(usize) -> usize,
+    ) -> (usize, (u64, bool)) {
+        let mut walk = dt.by_object(1).unwrap();
+        let walk = walk.in_blocks().unwrap();
+        let (mut at, mut used);
+        used = 0;
+        loop {
+            at = want.partition_point(|&t| t < from);
+            let block = walk.block(from, used, &|| false);
+            let is_right = want[at..].starts_with(block) && block.is_empty() == (at == want.len());
+            assert!(is_right, "from {from:?}, the {at}th: {}", block.len());
+            // Asked again it gives as much, or more.
+            let n = block.len();
+            assert!(walk.block(from, 0, &|| false).len() >= n);
+            used = n;
+            let next = at + jumps(n);
+            if next >= upto.min(want.len()) {
+                if upto < want.len() {
+                    break;
+                }
+                from = (u32::MAX, 0);
+            } else {
+                from = want[next];
+            }
+            if at == want.len() {
+                break;
+            }
+        }
+        (at, walk.end())
+    }
+
+    /// Whatever parts of a predicate earlier walks have left, the blocks of the
+    /// next one are its triples, and so are the parts.
+    #[test]
+    fn blocks_by_object_are_the_triples_whatever_is_kept() {
+        let p = tmp("blocks");
+        let _files = Files(p.clone());
+        let mut state = 0x0B7EC7;
+        let mut below = move |n: usize| random(&mut state) as usize % n;
+        // Objects with one triple and with a thousand, close together and not.
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        let mut object = 0;
+        while want.len() < 40_000 {
+            object += [1, 1, 1, 2, 900][below(5)];
+            let n = [1, 2, 3, 40, 1000][below(5)];
+            want.extend((0..n).map(|s| (object, s * 3)));
+        }
+        let dt = by_object_store(&p, &want);
+        let scope = ReadScope::enter();
+        let (mut kept, mut longest) = (0, 0);
+        for _ in 0..120 {
+            if below(6) == 0 {
+                dt.debug_set_list_budget(LIST_CACHE_BYTES);
+                longest = 0;
+            }
+            let from = match below(3) {
+                0 => (0, 0),
+                _ => want[below(want.len())],
+            };
+            let upto = match below(3) {
+                0 => want.len(),
+                _ => below(want.len()),
+            };
+            let far = [0, 0, 100, 3000, 40_000][below(5)];
+            let mut jumps = |n: usize| match below(8) {
+                0 => n + below(far + 1),
+                1 => below(n + 1),
+                _ => n,
+            };
+            blocks(&dt, &want, from, upto, &mut jumps);
+            let Some(run) = dt.lists.by_object(dt.epoch(), 1) else {
+                continue;
+            };
+            kept += 1;
+            let at = want.partition_point(|&t| t < run.from);
+            assert!(want[at..].starts_with(&run.pairs));
+            assert!(!run.to_end || at + run.pairs.len() == want.len());
+            // It is never replaced by a shorter one.
+            assert!(run.pairs.len() >= longest);
+            longest = run.pairs.len();
+        }
+        assert!(kept > 60, "{kept}");
+        assert_eq!(scope.take_error(), None);
+    }
+
+    /// A reader may leave the blocks at any triple and go on from one to the next,
+    /// near or far, also over stretches where it asks for many and for few: it is
+    /// given the first triple from each that it asks for, and what the walk leaves
+    /// has no gap.
+    #[test]
+    fn a_walk_that_leaves_the_blocks_leaves_no_gap() {
+        let p = tmp("gap");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..300_000).map(|i| (i / 2, i % 2 * 9)).collect();
+        let dt = by_object_store(&p, &want);
+        let scope = ReadScope::enter();
+        let mut state = 0x6A9;
+        let mut below = move |n: usize| random(&mut state) as usize % n;
+        let mut kept = 0;
+        for round in 0..90 {
+            if round % 3 == 0 {
+                dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            }
+            let mut walk = dt.by_object(1).unwrap();
+            let mut at = 0;
+            for _ in 0..below(20) {
+                let block = walk.in_blocks().unwrap().block(want[at], 5000, &|| false);
+                assert!(want[at..].starts_with(block));
+                at = (at + block.len()).min(want.len() - 1);
+            }
+            while at < want.len() {
+                // So many of a stretch, one in so many: in every other walk many.
+                let each = [1, 1, 3, 8, 40, 100, 600][below(4 + round % 2 * 3)];
+                let n = 1 + below(60_000);
+                for i in (at..want.len().min(at + n)).step_by(each) {
+                    assert_eq!(walk.seek(want[i]), Some(want[i]), "round {round}");
+                }
+                at += n;
+            }
+            walk.in_blocks().unwrap().end();
+            drop(walk);
+            if let Some(run) = dt.lists.by_object(dt.epoch(), 1) {
+                kept += 1;
+                let at = want.partition_point(|&t| t < run.from);
+                assert!(want[at..].starts_with(&run.pairs), "round {round}");
+                assert!(!run.to_end || at + run.pairs.len() == want.len());
+            }
+        }
+        assert!(kept > 10, "{kept}");
+        assert_eq!(scope.take_error(), None);
+    }
+
+    /// The same where a reader goes from triple to triple first and takes blocks
+    /// from there on.
+    #[test]
+    fn blocks_that_come_after_steps_leave_no_gap() {
+        let p = tmp("steps_first");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i / 3, i)).collect();
+        let dt = by_object_store(&p, &want);
+        for steps in [0, 1, 40, 3000] {
+            // (Empties the cache.)
+            dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            let mut walk = dt.by_object(1).unwrap();
+            for &t in &want[..steps] {
+                assert_eq!(walk.seek(t), Some(t));
+            }
+            let blocks = walk.in_blocks().unwrap();
+            let (mut at, mut used) = (steps, 0);
+            while at < want.len() {
+                let block = blocks.block(want[at], used, &|| false);
+                assert!(!block.is_empty() && want[at..].starts_with(block));
+                (at, used) = (at + block.len(), block.len());
+            }
+            blocks.end();
+            drop(walk);
+            let run = dt.lists.by_object(dt.epoch(), 1).unwrap();
+            let from = want.partition_point(|&t| t < run.from);
+            assert!(from <= steps + 2048, "{steps}: {from}");
+            assert!(run.to_end && run.pairs == want[from..], "{steps}: a gap");
+        }
+    }
+
+    /// A walk through a predicate leaves what it reads: the next one reads the
+    /// first triples only. It costs no page more, and the page cache holds what it
+    /// held. A walk that ends early leaves a part, which the next one adds to.
+    #[test]
+    fn a_walk_in_blocks_leaves_what_it_reads() {
+        let p = tmp("leaves");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i / 3, i)).collect();
+        let dt = by_object_store(&p, &want);
+        let all = |upto: usize| {
+            let reads = Pager::file_reads();
+            let (_, (cost, is_kept)) = blocks(&dt, &want, (0, 0), upto, &mut |n| n);
+            (Pager::file_reads() - reads, cost, is_kept)
+        };
+        let (whole, cost, is_kept) = all(want.len());
+        assert!(is_kept && cost >= 4 * 60_000, "{cost}");
+        assert!(whole <= 60_000 / 100, "{whole} pages");
+        let counts = dt.kept_list_counts();
+        assert_eq!((counts.gathered, counts.held, counts.read), (1, 1, 0));
+        let at_hand = |pred| TripleSource::by_object(&dt, pred).unwrap().at_hand();
+        let part = crate::store::PartByObject {
+            triples: 60_000,
+            from: (0, 0),
+            first: want[0],
+            last: want[59_999],
+            to_end: true,
+        };
+        assert_eq!((at_hand(1), at_hand(0)), (Some(part), None));
+        for _ in 0..3 {
+            let (reads, cost, is_kept) = all(want.len());
+            assert!(is_kept && cost >= 4 * 57_000, "{cost}");
+            assert_eq!(reads, 0);
+        }
+        assert_eq!(dt.kept_list_counts().gathered, 1);
+
+        dt.debug_set_list_budget(LIST_CACHE_BYTES);
+        assert!(all(5000).2);
+        let first = at_hand(1).unwrap();
+        assert_eq!(
+            (first.from, first.first, first.to_end),
+            ((0, 0), want[0], false)
+        );
+        assert_eq!(first.last, want[first.triples as usize - 1]);
+        let part = dt.kept_list_counts();
+        assert!(all(5000).2);
+        assert_eq!(dt.kept_list_counts(), part);
+        let (reads, _, is_kept) = all(want.len());
+        assert!(is_kept && reads + 20 < whole, "{reads} pages of {whole}");
+        assert!(all(want.len()).0 < 20);
+        let whole = dt.kept_list_counts();
+        assert_eq!((whole.gathered, whole.held), (2, 1));
+        assert!(whole.bytes > 2 * part.bytes && whole.bytes <= 8 * 60_000 + 512);
+        // And what comes before a part.
+        dt.debug_set_list_budget(LIST_CACHE_BYTES);
+        blocks(&dt, &want, (15_000, 0), want.len(), &mut |n| n);
+        all(want.len());
+        let run = dt.lists.by_object(dt.epoch(), 1).unwrap();
+        assert!(run.pairs.len() > 57_000 && run.to_end && run.from < (1000, 0));
+    }
+
+    /// A walk that begins far behind what is kept reads what it needs, and not
+    /// what lies between; one that begins near its end adds to it.
+    #[test]
+    fn a_walk_far_behind_what_is_kept_leaves_that_as_it_is() {
+        let p = tmp("behind");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i, 7)).collect();
+        let dt = by_object_store(&p, &want);
+        blocks(&dt, &want, (0, 0), 16_000, &mut |n| n);
+        let kept = || dt.lists.by_object(dt.epoch(), 1).unwrap().pairs.len();
+        let before = kept();
+        assert!((14_000..34_000).contains(&before), "{before}");
+        for (behind, adds) in [(20_000, false), (500, true)] {
+            let mut walk = PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch());
+            let first = before + behind;
+            let mut at = first;
+            while at < want.len() {
+                let block = walk.in_blocks().unwrap().block(want[at], 1000, &|| false);
+                assert!(want[at..].starts_with(block));
+                at += block.len();
+            }
+            // (Some are read twice before it is seen that they may be kept.)
+            let twice = if adds { behind + 4 * 1024 } else { 0 };
+            assert!(walk.read <= want.len() - first + twice, "{}", walk.read);
+            walk.in_blocks().unwrap().end();
+            assert_eq!(kept() > before, adds);
+        }
+        assert_eq!(kept(), want.len());
+    }
+
+    /// A reader that has left the blocks, whether after the first one or many, since
+    /// its triples lie apart, is given as few at once as one that never took any; and
+    /// many again where they lie close together.
+    #[test]
+    fn a_walk_that_has_left_the_blocks_decodes_few_triples() {
+        let p = tmp("steps");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..180_000).map(|i| (i, 7)).collect();
+        let dt = by_object_store(&p, &want);
+        for in_blocks in [0, 1, 10_000] {
+            // (One that may keep what it reads puts no triples aside from then on.)
+            let mut walk = PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch());
+            let mut at = 0;
+            while at < in_blocks {
+                let n = walk
+                    .in_blocks()
+                    .unwrap()
+                    .block(want[at], 1000, &|| false)
+                    .len();
+                at += n;
+            }
+            let read = walk.read;
+            let far = (20_000..120_000).step_by(1000);
+            let few = 20 * far.len();
+            for o in far {
+                assert_eq!(walk.seek((o, 0)), Some((o, 7)));
+            }
+            // (The size of the last block is that of the next one, too.)
+            let few = if in_blocks > 1 { few + (1 << 15) } else { few };
+            assert!(walk.read - read <= few, "{} of {few}", walk.read - read);
+            let (batches, searches) = (walk.batches, walk.searches);
+            for o in 120_000..180_000 {
+                assert_eq!(walk.seek((o, 7)), Some((o, 7)));
+            }
+            assert_eq!(walk.seek((180_000, 0)), None);
+            let more = (walk.batches - batches, walk.searches - searches);
+            assert!(more.0 <= 60_000 / 100 && more.1 <= 1, "{more:?}");
+        }
+    }
+
+    /// A walk that may not keep what it reads leaves the pages in the cache, for
+    /// the next one like it: as long as they take half of that at most. One that
+    /// keeps it leaves the cache alone.
+    #[test]
+    fn a_walk_in_blocks_that_keeps_nothing_leaves_its_pages() {
+        let p = tmp("pages");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i, 7)).collect();
+        drop(by_object_store(&p, &want));
+        let reads = |dt: &DiskTriples, budget: usize| {
+            dt.debug_set_list_budget(budget);
+            let reads = Pager::file_reads();
+            let (_, (_, is_kept)) = blocks(dt, &want, (0, 0), want.len(), &mut |n| n);
+            assert_eq!(is_kept, budget > 0);
+            (Pager::file_reads() - reads) as usize
+        };
+        for (pages, half) in [(2000, false), (200, true)] {
+            let dt = DiskTriples::open(&p, pages).unwrap();
+            // (Those at the start come one by one, through the cache.)
+            let first = reads(&dt, LIST_CACHE_BYTES);
+            let again = reads(&dt, LIST_CACHE_BYTES);
+            assert!(again + 30 > first && first > 200, "{first}, {again}");
+            let through = reads(&dt, 0);
+            assert!(through + 30 > first, "{through} of {first}");
+            let next = reads(&dt, 0);
+            match half {
+                // (The half is one of leaves that are filled as most are.)
+                true => assert!(
+                    (first / 3..first * 5 / 6).contains(&next),
+                    "{next} of {first}"
+                ),
+                false => assert_eq!(next, 0),
+            }
+        }
+    }
+
+    /// A walk gathers nothing where there is no room for the list, or its reader
+    /// jumps about; and it is not kept beyond a change of the store. Several walks
+    /// at once do not gather more than there is room for.
+    #[test]
+    fn a_walk_in_blocks_keeps_to_the_room_there_is() {
+        let p = tmp("room");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i, 7)).collect();
+        let mut dt = by_object_store(&p, &want);
+        let all = |dt: &DiskTriples, budget: usize, jump: usize| {
+            dt.debug_set_list_budget(budget);
+            let (_, (_, is_kept)) = blocks(dt, &want, (0, 0), want.len(), &mut |n| n + jump);
+            (is_kept, dt.kept_list_counts().held)
+        };
+        let bytes = 8 * want.len() + LIST_ENTRY_OVERHEAD;
+        assert_eq!(all(&dt, bytes - 1, 0), (false, 0));
+        // (It reads few triples: that is as good as if they were kept.)
+        assert_eq!(all(&dt, LIST_CACHE_BYTES, 5000), (true, 0));
+        assert_eq!(all(&dt, bytes, 0), (true, 1));
+        assert!(dt.remove_triple(IdTriple::new(7, 1, 9)).unwrap());
+        let mut walk = dt.by_object(1).unwrap();
+        assert_eq!(walk.seek((9, 0)), Some((10, 7)));
+        drop(walk);
+        let lists = &dt.lists;
+        lists.start_with(bytes);
+        let first = lists.gather(dt.epoch(), 1, 59_999);
+        assert!(first.is_some());
+        assert!(lists.gather(dt.epoch(), 1, 59_999).is_none());
+        assert!(lists.gather(dt.epoch(), 2, 3000).is_none());
+        drop(first);
+        assert!(lists.gather(dt.epoch(), 2, 3000).is_some());
+        assert!(lists.gather(dt.epoch() - 1, 2, 3000).is_none());
+    }
+
+    /// A walk in blocks that a page fails reports that, and leaves nothing; so
+    /// does one whose reader is cancelled while it passes what is not asked for.
+    #[test]
+    fn a_walk_in_blocks_that_fails_leaves_nothing() {
+        let p = tmp("blocks_error");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i, 7)).collect();
+        drop(by_object_store(&p, &want));
+        let sound = std::fs::read(&p).unwrap();
+        let page = super::super::pager::PAGE_SIZE;
+        let leaf = (1..sound.len() / page)
+            .find(|i| {
+                let key = &sound[i * page + 9..][..8];
+                let object = u32::from_be_bytes(key[4..].try_into().unwrap());
+                sound[i * page] == 1 && key[..4] == [0, 0, 0, 1] && (30_000..).contains(&object)
+            })
+            .unwrap();
+        let mut damaged = sound.clone();
+        damaged[leaf * page + 7 + 16 * 3] = 13;
+        let cut = sound[..leaf * page].to_vec();
+        for (file, name) in [(&damaged, "damaged"), (&cut, "cut")] {
+            std::fs::write(&p, &sound).unwrap();
+            let dt = DiskTriples::open(&p, 16).unwrap();
+            let mut walk = dt.by_object(1).unwrap();
+            std::fs::write(&p, file).unwrap();
+            let scope = ReadScope::enter();
+            let walk = walk.in_blocks().unwrap();
+            let mut from = (0, 0);
+            while let Some(&last) = walk.block(from, 9999, &|| false).last() {
+                from = (last.0 + 1, 0);
+            }
+            assert!(scope.take_error().is_some(), "{name}");
+            assert!(from.0 > 10_000 && from.0 < 60_000, "{name}: {from:?}");
+            assert_eq!(walk.block((59_999, 0), 0, &|| false), [], "{name}");
+            assert!(!walk.end().1, "{name}");
+            assert_eq!(dt.kept_list_counts().held, 0, "{name}");
+        }
+        std::fs::write(&p, &sound).unwrap();
+        let dt = DiskTriples::open(&p, 16).unwrap();
+        let mut walk = dt.by_object(1).unwrap();
+        let walk = walk.in_blocks().unwrap();
+        let mut from = (0, 0);
+        while from.0 < 20_000 {
+            from = walk.block(from, 9999, &|| false).last().unwrap().to_owned();
+            from.0 += 1;
+        }
+        assert_eq!(walk.block((from.0 + 20_000, 0), 9999, &|| true), []);
+        assert_eq!(walk.block((from.0 + 20_000, 0), 0, &|| false), []);
+        assert_eq!((walk.end().1, dt.kept_list_counts().held), (false, 0));
+    }
+
+    /// A walk whose reader needs one triple in some hundred searches for each; where
+    /// it needs more it goes on in blocks, and keeps those.
+    #[test]
+    fn a_walk_in_blocks_searches_for_far_triples() {
+        use crate::store::BlocksByObject as _;
+        let p = tmp("far");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..200_000).map(|i| (i / 3, i)).collect();
+        let dt = by_object_store(&p, &want);
+        let mut walk = PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch());
+        assert!(walk.in_blocks().is_some());
+        // Two in five hundred, up to the middle, then one in twenty.
+        let far = (0..1000).filter(|i| i % 5 < 2).map(|i| i * 100);
+        let mut used = 0;
+        for i in far.clone() {
+            let block = walk.block(want[i], used, &|| false);
+            used = 1;
+            assert_eq!(block[0], want[i]);
+        }
+        let cost = walk.cost_so_far();
+        assert!(walk.searches >= far.count() / 2 - 10, "{}", walk.searches);
+        assert!(cost < 100_000, "{cost}");
+        let searches = walk.searches;
+        let mut at = 100_000;
+        while at < want.len() {
+            let n = walk.block(want[at], used, &|| false).len();
+            (at, used) = (at + n, n.div_ceil(20));
+        }
+        assert!(walk.searches < searches + 10);
+        assert!(!walk.end().1, "the next walk is to search again");
+        let run = dt.lists.by_object(dt.epoch(), 1).unwrap();
+        assert!(run.from > want[90_000] && run.to_end);
+    }
+
+    /// The subjects of a predicate are read alone, and leave no pair list; where
+    /// that is kept they are taken from it, and nothing is read.
+    #[test]
+    fn subjects_are_taken_from_the_pair_list_that_is_there() {
+        let p = tmp("subjects");
+        let _files = Files(p.clone());
+        let mut dt = seeded(&p, 4);
+        let n = 2 * LIST_CACHE_MIN_LEN as u32;
+        dt.insert_many((0..n).map(|i| IdTriple::new(i * 7 % n, 1, i % 90)))
+            .unwrap();
+        dt.insert_many((0..n).map(|i| IdTriple::new(i % 90, 2, i)))
+            .unwrap();
+        let subjects: Vec<u32> = (0..n).collect();
+        let held = |dt: &DiskTriples, pred| {
+            let keys = [ListKey::SoByP(pred), ListKey::SubsByP(pred)];
+            keys.map(|key| dt.lists.holds(dt.epoch(), key))
+        };
+        for (pred, subjects) in [(1, &subjects[..]), (2, &subjects[..90])] {
+            let long = subjects.len() >= LIST_CACHE_MIN_LEN;
+            for pairs in [false, true] {
+                // (Nothing of it is in memory.)
+                dt.close().unwrap();
+                dt = DiskTriples::open(&p, 64).unwrap();
+                if pairs {
+                    dt.with_so_by_p(pred, &mut |list| assert_eq!(list.len(), n as usize));
+                }
+                assert_eq!(held(&dt, pred), [pairs, false]);
+                let reads = Pager::file_reads();
+                assert_eq!(dt.subs_by_p(pred), subjects);
+                assert_eq!(Pager::file_reads() == reads, pairs, "{pred}, {pairs}");
+                assert_eq!(held(&dt, pred), [pairs, long]);
+            }
+        }
+        // In a transaction, of what it does not change.
+        dt.debug_set_list_budget(LIST_CACHE_BYTES);
+        dt.with_so_by_p(1, &mut |_| ());
+        dt.begin().unwrap();
+        assert!(dt.insert_triple(IdTriple::new(1, 2, 0)).unwrap());
+        assert_eq!(dt.subs_by_p(1), subjects);
+        assert!(dt.remove_triple(IdTriple::new(0, 1, 0)).unwrap());
+        assert_eq!(dt.subs_by_p(1), subjects[1..]);
+        dt.rollback();
+        assert_eq!(dt.subs_by_p(1), subjects);
     }
 
     #[test]

@@ -15,7 +15,10 @@
 //! write (a reader holding the old handle keeps the old bytes). Victims are
 //! chosen by CLOCK (second chance). A dirty page never leaves the cache except
 //! through a committed [`flush`](Pager::flush); on Unix a miss is a single
-//! positioned read (`pread`), so readers do not serialize on a file cursor.
+//! positioned read (`pread`), so readers do not serialize on a file cursor. It
+//! goes into the buffer of a page evicted before, if nobody reads that one any
+//! more: once the cache is full, a miss neither asks the allocator for memory
+//! nor clears it.
 //!
 //! ## Operation brackets (no-steal)
 //! A logical write that touches several pages (a term: forward tree + reverse
@@ -170,7 +173,14 @@ struct CacheState {
     hand: usize,
     /// Number of dirty frames.
     dirty: usize,
+    /// Buffers of evicted pages that nobody reads any more, for the pages read
+    /// next: at most [`MOST_SPARE`].
+    spare: Vec<Arc<Page>>,
 }
+
+/// How many buffers of evicted pages the cache keeps: one for each reader that
+/// is likely to miss a page at the same time as others.
+const MOST_SPARE: usize = 8;
 
 impl CacheState {
     fn new() -> CacheState {
@@ -179,6 +189,15 @@ impl CacheState {
             frames: Vec::new(),
             hand: 0,
             dirty: 0,
+            spare: Vec::new(),
+        }
+    }
+
+    /// Keep the buffer of a page that left the cache, if it can be written to
+    /// again (whoever has another handle to it reads on in it).
+    fn keep_buffer(&mut self, mut data: Arc<Page>) {
+        if self.spare.len() < MOST_SPARE && Arc::get_mut(&mut data).is_some() {
+            self.spare.push(data);
         }
     }
 
@@ -221,6 +240,7 @@ impl CacheState {
                 debug_assert!(!old.dirty, "a dirty page must never be evicted");
                 self.map.remove(&old.id);
                 self.map.insert(id, i);
+                self.keep_buffer(old.data);
             }
             None => {
                 self.frames.push(frame);
@@ -285,19 +305,110 @@ struct HeaderState {
     roots: [u64; NROOTS],
 }
 
-/// How many pages [`Pager::read_passing`] reads at once at most.
+/// How many pages a [`Passing`] reads at once at most.
 const MOST_AHEAD: PageId = 16;
 
-/// Pages that a pass over many of them has read ahead from the file
-/// ([`Pager::read_passing`]). They are what the file holds as long as the guard
-/// lives under which they were read, so it must not outlive that.
-#[derive(Default)]
-pub(crate) struct Passing {
+/// A pass over many pages that nobody is likely to want again soon
+/// ([`Pager::pass_over`]). It borrows the pager, so it ends before the guard
+/// does under which it reads: until then the pages it has read ahead are what
+/// the file holds.
+pub(crate) struct Passing<'p> {
+    pager: &'p Pager,
+    /// The pages are few: they go through the cache like any other.
+    keeps: bool,
+    /// The pages it reads are left in the cache, several read at a time or not.
+    fills: bool,
+    /// How many pages the pass will still read at least: no more are read ahead.
+    left: u64,
     buf: Vec<u8>,
     /// Which pages `buf` holds, and how many were asked for.
     first: PageId,
     pages: PageId,
     ahead: PageId,
+}
+
+impl Passing<'_> {
+    /// Leave the pages in the cache, as any other reader does, however many they
+    /// are, but read them ahead: for one who knows that they will be wanted again.
+    pub(crate) fn fill_cache(&mut self) {
+        self.fills = true;
+    }
+
+    /// The pass will read at least `pages` more pages. For one that learns on
+    /// the way how full they are: told once, before the first, it would have to
+    /// take them for full, and would read the last ones one by one.
+    pub(crate) fn expect(&mut self, pages: u64) {
+        self.left = pages;
+    }
+
+    /// Hand page `id` to `f`: from the cache, whose order of use is left
+    /// alone unless the pass [fills](Self::fill_cache) it, else past it, together
+    /// with some of the pages behind it if the pass has read those before it.
+    pub(crate) fn read<R>(&mut self, id: PageId, f: impl FnOnce(&Page) -> Result<R>) -> Result<R> {
+        if self.keeps {
+            return f(&*self.pager.read_page_shared(id)?);
+        }
+        let left = self.left;
+        self.left = left.saturating_sub(1);
+        // Always asked first: a page that was changed is in the cache only,
+        // whatever was read of the file (and stays there while the pager is
+        // shared: a commit marks its pages clean when it has it for itself).
+        if let Some(page) = self.pager.cached(id, self.fills) {
+            return f(&page);
+        }
+        if id < self.first || id - self.first >= self.pages {
+            self.read_ahead(id, left)?;
+        }
+        let at = (id - self.first) as usize * PAGE_SIZE;
+        let page = self.buf.get(at..).and_then(|b| b.first_chunk());
+        let page =
+            page.ok_or_else(|| GStoreError::Database("a page read ahead is missing".into()))?;
+        if self.fills {
+            let mut data = Pager::buffer(self.pager.cache().spare.pop());
+            // (Nothing is cloned: nobody else has it.)
+            *Arc::make_mut(&mut data) = *page;
+            self.pager.keep_clean(id, data);
+        }
+        f(page)
+    }
+
+    /// Read page `id` into the buffer, and some that follow it in the file:
+    /// twice as many as the last time where it is the one behind those, but no
+    /// more than the `left` ones the pass still wants, this one among them.
+    fn read_ahead(&mut self, id: PageId, left: u64) -> Result<()> {
+        #[cfg(test)]
+        tests::PASS_READS.with(|n| n.set(n.get() + 1));
+        let follows = self.pages > 0 && id.checked_sub(self.first) == Some(self.pages);
+        let most = if follows { self.ahead * 2 } else { 1 };
+        self.ahead = most
+            .min(MOST_AHEAD)
+            .min(left.clamp(1, MOST_AHEAD.into()) as PageId);
+        self.pages = 0;
+        let wants = self.ahead as usize * PAGE_SIZE;
+        if self.buf.len() < wants {
+            self.buf.resize(wants, 0);
+        }
+        let mut read = 0;
+        #[cfg(unix)]
+        if self.ahead > 1 {
+            use std::os::unix::fs::FileExt;
+            let pages = self.ahead.min(self.pager.page_count.saturating_sub(id));
+            let buf = &mut self.buf[..pages as usize * PAGE_SIZE];
+            // Fewer pages than asked for, or an error, say nothing about this
+            // one: the file may end before the last page that is in the cache.
+            let at = u64::from(id) * PAGE_SIZE as u64;
+            read = self.pager.file.read_at(buf, at).unwrap_or(0) / PAGE_SIZE;
+        }
+        if read == 0 {
+            let page = self.buf.first_chunk_mut();
+            let page = page.ok_or_else(|| GStoreError::Database("no room for a page".into()))?;
+            self.pager.read_from_file(id, page)?;
+            read = 1;
+        }
+        FILE_READS.with(|n| n.set(n.get().wrapping_add(read as u64)));
+        (self.first, self.pages) = (id, read as PageId);
+        Ok(())
+    }
 }
 
 /// A paged file with a write-back CLOCK cache (see the module docs).
@@ -673,87 +784,74 @@ impl Pager {
     /// note). A later [`write_page`](Self::write_page) of the same page does
     /// not change the bytes behind a handle already returned.
     pub fn read_page_shared(&self, id: PageId) -> Result<Arc<Page>> {
-        {
+        let spare = {
             let mut cache = self.cache();
             if let Some(&i) = cache.map.get(&id) {
                 let f = &mut cache.frames[i];
                 f.referenced = true;
                 return Ok(Arc::clone(&f.data));
             }
-        }
+            cache.spare.pop()
+        };
         // Miss: read from the file without holding the cache lock.
         FILE_READS.with(|n| n.set(n.get().wrapping_add(1)));
-        let mut data = Arc::new([0u8; PAGE_SIZE]);
-        // (Nothing is cloned: nobody else has it yet.)
+        let mut data = Self::buffer(spare);
+        // (Nothing is cloned: nobody else has it.)
         self.read_from_file(id, Arc::make_mut(&mut data))?;
+        Ok(self.keep_clean(id, data))
+    }
+
+    /// A page to read into: the `spare` one if there is one, else a new one.
+    fn buffer(spare: Option<Arc<Page>>) -> Arc<Page> {
+        spare.unwrap_or_else(|| {
+            #[cfg(test)]
+            tests::BUFFERS_MADE.with(|n| n.set(n.get() + 1));
+            Arc::new([0u8; PAGE_SIZE])
+        })
+    }
+
+    /// Put page `id` as the file has it, `data`, into the cache: the page that is
+    /// there then.
+    fn keep_clean(&self, id: PageId, data: Arc<Page>) -> Arc<Page> {
         let mut cache = self.cache();
         if let Some(&i) = cache.map.get(&id) {
             // A concurrent reader inserted it meanwhile (same bytes).
-            return Ok(Arc::clone(&cache.frames[i].data));
+            cache.keep_buffer(data);
+            return Arc::clone(&cache.frames[i].data);
         }
         cache.insert_clean(id, Arc::clone(&data), self.capacity);
-        Ok(data)
+        data
     }
 
-    /// Read page `id` for a pass over many pages that nobody will want again
-    /// soon: from the cache, whose order of use is left alone, else through
-    /// `pass`, and not into the cache. So a pass over more pages than the cache
-    /// holds leaves the pages there that others live off.
-    pub(crate) fn read_passing<R>(
-        &self,
-        id: PageId,
-        pass: &mut Passing,
-        f: impl FnOnce(&Page) -> Result<R>,
-    ) -> Result<R> {
-        // Always asked first: a page that was changed is in the cache only,
-        // whatever was read of the file (and stays there while this pager is
-        // shared: a commit marks its pages clean when it has it for itself).
-        let cached = {
-            let cache = self.cache();
-            cache
-                .map
-                .get(&id)
-                .map(|&i| Arc::clone(&cache.frames[i].data))
-        };
-        if let Some(page) = cached {
-            return f(&page);
-        }
-        if id < pass.first || id - pass.first >= pass.pages {
-            self.read_ahead(id, pass)?;
-        }
-        let at = (id - pass.first) as usize * PAGE_SIZE;
-        let page = pass.buf.get(at..).and_then(|b| b.first_chunk());
-        f(page.ok_or_else(|| GStoreError::Database("a page read ahead is missing".into()))?)
+    /// The page `id` if it is in the cache, whose order of use is left alone unless
+    /// this `counts` as one.
+    fn cached(&self, id: PageId, counts: bool) -> Option<Arc<Page>> {
+        let mut cache = self.cache();
+        let &i = cache.map.get(&id)?;
+        let frame = &mut cache.frames[i];
+        frame.referenced |= counts;
+        Some(Arc::clone(&frame.data))
     }
 
-    /// Read page `id` into `pass`, and some that follow it in the file: twice as
-    /// many as the last time where it is the one behind those.
-    fn read_ahead(&self, id: PageId, pass: &mut Passing) -> Result<()> {
-        let follows = pass.pages > 0 && id.checked_sub(pass.first) == Some(pass.pages);
-        let most = if follows { pass.ahead * 2 } else { 1 };
-        pass.ahead = most.min(MOST_AHEAD);
-        pass.pages = 0;
-        pass.buf.resize(MOST_AHEAD as usize * PAGE_SIZE, 0);
-        let mut read = 0;
-        #[cfg(unix)]
-        if pass.ahead > 1 {
-            use std::os::unix::fs::FileExt;
-            let pages = pass.ahead.min(self.page_count.saturating_sub(id));
-            let buf = &mut pass.buf[..pages as usize * PAGE_SIZE];
-            // Fewer pages than asked for, or an error, say nothing about this
-            // one: the file may end before the last page that is in the cache.
-            let bytes = self.file.read_at(buf, u64::from(id) * PAGE_SIZE as u64);
-            read = bytes.unwrap_or(0) / PAGE_SIZE;
+    /// Begin a pass over `pages` pages or somewhat more, in the order of the
+    /// file as far as possible. Few of them, for this cache, are kept there for
+    /// whoever reads them next: up to an eighth of what it holds, or a half if
+    /// the pass comes `again`, because nothing that is made of it is kept. More
+    /// are read past it, several at a time as long as so many are to come: so a
+    /// pass over more pages than the cache holds, which would find none of them
+    /// there the next time either, leaves it to those who live off it.
+    pub(crate) fn pass_over(&self, pages: u64, again: bool) -> Passing<'_> {
+        let part = if again { 2 } else { 8 };
+        Passing {
+            pager: self,
+            keeps: pages <= self.capacity as u64 / part,
+            fills: false,
+            left: pages,
+            buf: Vec::new(),
+            first: 0,
+            pages: 0,
+            ahead: 0,
         }
-        if read == 0 {
-            let page = pass.buf.first_chunk_mut();
-            let page = page.ok_or_else(|| GStoreError::Database("no room for a page".into()))?;
-            self.read_from_file(id, page)?;
-            read = 1;
-        }
-        FILE_READS.with(|n| n.set(n.get().wrapping_add(read as u64)));
-        (pass.first, pass.pages) = (id, read as PageId);
-        Ok(())
     }
 
     /// How many pages this thread has read from a file because they were not
@@ -1771,12 +1869,228 @@ pub(crate) mod failpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kvstore::bptree::{BTree, Reach};
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("gstore_pager_{tag}_{}.kv", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(wal_path_for(&p));
         p
+    }
+
+    thread_local! {
+        /// How many buffers this thread has made for pages it read.
+        pub(super) static BUFFERS_MADE: Cell<u64> = const { Cell::new(0) };
+        /// How often the passes of this thread have read from the file.
+        pub(super) static PASS_READS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Once the cache is full, a miss reads into the buffer of an evicted page:
+    /// not of one that somebody still reads, whose bytes stay.
+    #[test]
+    fn a_miss_takes_the_buffer_of_an_evicted_page() {
+        let path = tmp("buffers");
+        let _files = Files(path.clone());
+        let page = |i: u32| {
+            let mut page = [i as u8; PAGE_SIZE];
+            page[..4].copy_from_slice(&i.to_le_bytes());
+            page
+        };
+        let mut pg = Pager::open(&path, 16).unwrap();
+        for i in 1..=200 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &page(i)).unwrap();
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 16).unwrap();
+        let made = || BUFFERS_MADE.with(Cell::get);
+        let before = made();
+        for round in 0..3 {
+            for i in 1..=200 {
+                assert_eq!(*pg.read_page_shared(i).unwrap(), page(i), "round {round}");
+            }
+        }
+        // (The first miss with a full cache has no page evicted before it.)
+        assert_eq!(
+            made() - before,
+            17,
+            "one for each place, and one to read into"
+        );
+        // Handles to pages that are evicted meanwhile.
+        let before = made();
+        let mut held = Vec::new();
+        for i in 1..=200 {
+            let read = pg.read_page_shared(i).unwrap();
+            assert_eq!(*read, page(i));
+            if i % 3 == 0 {
+                held.push((i, read));
+            }
+        }
+        assert!(held.iter().all(|(i, read)| **read == page(*i)));
+        assert!(made() - before <= held.len() as u64);
+        drop(held);
+        // Writes take the pages of the cache for themselves, or copies.
+        let mut pg = pg;
+        for i in (1..=200).rev() {
+            let read = pg.read_page_shared(i).unwrap();
+            pg.write_page(i, &page(i + 1000)).unwrap();
+            assert_eq!(*read, page(i));
+            if i % 7 == 0 {
+                pg.flush().unwrap();
+            }
+        }
+        for i in 1..=200 {
+            assert_eq!(*pg.read_page_shared(i).unwrap(), page(i + 1000));
+        }
+        assert!(pg.cache().spare.len() <= MOST_SPARE);
+    }
+
+    /// The pages of a pass over few of them stay in the cache.
+    #[test]
+    fn a_short_pass_leaves_its_pages_in_the_cache() {
+        let path = tmp("short_pass");
+        let _files = Files(path.clone());
+        let mut pg = Pager::open(&path, 80).unwrap();
+        for i in 1..=100 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &[i as u8; PAGE_SIZE]).unwrap();
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 80).unwrap();
+        let pass_reads = |pages: std::ops::RangeInclusive<u32>, told: u64, again: bool| {
+            let before = Pager::file_reads();
+            let mut pass = pg.pass_over(told, again);
+            for i in pages {
+                pass.read(i, |p| {
+                    assert_eq!(*p, [i as u8; PAGE_SIZE]);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            Pager::file_reads() - before
+        };
+        let reads = |pages, told| pass_reads(pages, told, false);
+        assert_eq!(reads(1..=10, 10), 10);
+        assert_eq!(reads(1..=10, 10), 0);
+        // One that is told how many there are reads none behind them.
+        assert_eq!(reads(20..=59, 40), 40);
+        assert_eq!(reads(20..=59, 30), 40);
+        // A longer one finds them there, and leaves the cache as it is.
+        assert_eq!(reads(1..=100, 100), 90);
+        assert_eq!(reads(1..=100, 11), 90);
+        assert_eq!(reads(1..=10, 10), 0);
+        // One that comes again may take half of the cache.
+        assert_eq!(pass_reads(60..=100, 41, true), 41);
+        assert_eq!(pass_reads(60..=99, 40, true), 40);
+        assert_eq!(pass_reads(60..=99, 40, true), 0);
+    }
+
+    /// A pass that is told on the way how many pages are left reads several at a
+    /// time as long as so many are, though it was told of fewer in the beginning;
+    /// and none behind them.
+    #[test]
+    fn a_pass_learns_how_many_pages_are_left() {
+        let path = tmp("pass_expects");
+        let _files = Files(path.clone());
+        let mut pg = Pager::open(&path, 16).unwrap();
+        for i in 1..=100 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &[i as u8; PAGE_SIZE]).unwrap();
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 16).unwrap();
+        let calls = |told_again: bool| {
+            let before = Pager::file_reads();
+            let mut pass = pg.pass_over(40, false);
+            let mut from = Vec::new();
+            for i in 1..=80 {
+                if told_again {
+                    pass.expect(81 - i);
+                }
+                pass.read(i.try_into().unwrap(), |_| Ok(())).unwrap();
+                from.push(pass.first);
+            }
+            assert_eq!(Pager::file_reads() - before, 80);
+            from.dedup();
+            from.len()
+        };
+        // 1, 2, 4 and 8 pages, then 16 of them at a time.
+        assert_eq!(calls(true), 4 + 5);
+        assert!(calls(false) > 40);
+    }
+
+    /// So does one over the keys of a tree whose leaves are not full: it counts
+    /// the keys it has seen.
+    #[test]
+    fn a_pass_over_leaves_that_are_not_full_reads_them_together() {
+        const KEYS: u32 = 60_000;
+        let path = tmp("pass_leaves");
+        let _files = Files(path.clone());
+        let mut pg = Pager::open(&path, 64).unwrap();
+        let tree = BTree::with_fixed_shape(0, 12, 0);
+        for i in 0..KEYS {
+            let key = [[0; 4], [0; 4], i.to_be_bytes()].concat();
+            tree.insert(&mut pg, &key, &[]).unwrap();
+        }
+        // One of ten goes.
+        for i in (0..KEYS).step_by(10) {
+            let key = [[0; 4], [0; 4], i.to_be_bytes()].concat();
+            assert!(tree.delete(&mut pg, &key).unwrap());
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 64).unwrap();
+        let (keys, all) = (KEYS / 10 * 9, usize::MAX);
+        let reach = Reach::of(keys.into());
+        let (pages, calls) = (Pager::file_reads(), PASS_READS.with(Cell::get));
+        let mut seen = 0;
+        tree.pass_keys(&pg, &[], &[0; 4], reach, all, |entries| {
+            seen += entries.len();
+        })
+        .unwrap();
+        assert_eq!(seen, keys as usize);
+        let pages = Pager::file_reads() - pages;
+        let calls = PASS_READS.with(Cell::get) - calls;
+        assert!(calls * 8 < pages, "{calls} for {pages}");
+    }
+
+    /// One that is to fill the cache reads several pages at a time, too, and leaves
+    /// them there, in the buffers of those they put out. A page that was
+    /// changed is read, and stays, as it is in the cache.
+    #[test]
+    fn a_pass_that_fills_the_cache_leaves_its_pages() {
+        let path = tmp("filling");
+        let _files = Files(path.clone());
+        let mut pg = Pager::open(&path, 64).unwrap();
+        for i in 1..=200 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &[i as u8; PAGE_SIZE]).unwrap();
+        }
+        pg.flush().unwrap();
+        let mut pg = Pager::open(&path, 64).unwrap();
+        pg.write_page(30, &[255; PAGE_SIZE]).unwrap();
+        // (More than are few for this cache.)
+        let pass = |from: PageId| {
+            let (pages, calls) = (Pager::file_reads(), PASS_READS.with(Cell::get));
+            let mut pass = pg.pass_over(50, false);
+            pass.fill_cache();
+            for i in from..from + 50 {
+                let first = pass.read(i, |page| Ok(page[0])).unwrap();
+                assert_eq!(first, if i == 30 { 255 } else { i as u8 });
+            }
+            let calls = PASS_READS.with(Cell::get) - calls;
+            (Pager::file_reads() - pages, calls)
+        };
+        let (pages, calls) = pass(1);
+        assert!(
+            (49..=50).contains(&pages) && calls <= 12,
+            "{pages}, {calls}"
+        );
+        assert_eq!(pass(1), (0, 0));
+        let made = BUFFERS_MADE.with(Cell::get);
+        pass(101);
+        let made = BUFFERS_MADE.with(Cell::get) - made;
+        assert!(made <= 15, "{made} buffers");
+        assert_eq!(*pg.read_page_shared(30).unwrap(), [255; PAGE_SIZE]);
     }
 
     /// A pass reads what `read` does — also pages that were changed and are in
@@ -1811,15 +2125,15 @@ mod tests {
         };
         let before = order_of_use(&pg);
         let round = |i: u32| u8::from(i % 40 == 3 || i > 200);
-        let read = |i: u32, pass: &mut Passing| {
-            let right = pg.read_passing(i, pass, |p| Ok(*p == page(i, round(i))));
+        let read = |i: u32, pass: &mut Passing<'_>| {
+            let right = pass.read(i, |p| Ok(*p == page(i, round(i))));
             assert!(right.unwrap(), "page {i}");
         };
         let cached = before.1.iter().filter(|(id, ..)| *id > 0).count() as u64;
         // In a row: each page is read once, but for those that are read ahead
         // and are in the cache, as they are now.
         let reads = Pager::file_reads();
-        let mut pass = Passing::default();
+        let mut pass = pg.pass_over(210, false);
         (1..=210).for_each(|i| read(i, &mut pass));
         let reads = Pager::file_reads() - reads;
         assert!((200 - cached..=200).contains(&reads), "{reads}");
@@ -1835,8 +2149,8 @@ mod tests {
         assert_eq!(order_of_use(&pg), before);
         // A file that has become shorter.
         pg.file.set_len(50 * PAGE_SIZE as u64).unwrap();
-        let mut pass = Passing::default();
-        let mut reads = |i| pg.read_passing(i, &mut pass, |p| Ok(p[0])).is_ok();
+        let mut pass = pg.pass_over(210, false);
+        let mut reads = |i| pass.read(i, |p| Ok(p[0])).is_ok();
         assert!((44..50).all(&mut reads));
         assert!(!reads(50) && !reads(51) && reads(49));
     }

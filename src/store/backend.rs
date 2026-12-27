@@ -12,7 +12,7 @@ use crate::model::IdTriple;
 use crate::signature::Signature;
 
 use super::{
-    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder,
+    ByObject, DistinctStat, EarlyReader, GroupCounts, GroupSide, IdVisitor, KeptOrder, LentIds,
     MutableStore, ObjectCounts, PairListVisitor, PairVisitor, SubjectRuns, TripleSource,
     TripleStore, TripleVisitor,
 };
@@ -240,6 +240,9 @@ impl TripleSource for Backend {
     fn with_so_by_p_for_lookups(&self, pred: PredId, f: &mut PairListVisitor<'_>) {
         backend_dispatch!(self, s, TripleSource::with_so_by_p_for_lookups(s, pred, f))
     }
+    fn ids_by_p(&self, pred: PredId, side: GroupSide) -> LentIds {
+        backend_dispatch!(self, s, TripleSource::ids_by_p(s, pred, side))
+    }
     fn with_pairs_at_hand(&self, pred: PredId, f: &mut PairListVisitor<'_>) -> bool {
         backend_dispatch!(self, s, TripleSource::with_pairs_at_hand(s, pred, f))
     }
@@ -339,6 +342,14 @@ impl TripleSource for Backend {
         f: &mut IdVisitor<'_>,
     ) -> ControlFlow<()> {
         backend_dispatch!(self, s, TripleSource::for_each_o_by_sp(s, sub, pred, f))
+    }
+    fn for_each_pair_of(
+        &self,
+        subs: &[EntityLiteralId],
+        pred: PredId,
+        f: &mut PairVisitor<'_>,
+    ) -> ControlFlow<()> {
+        backend_dispatch!(self, s, TripleSource::for_each_pair_of(s, subs, pred, f))
     }
     fn for_each_ps_by_o(&self, obj: EntityLiteralId, f: &mut PairVisitor<'_>) -> ControlFlow<()> {
         backend_dispatch!(self, s, TripleSource::for_each_ps_by_o(s, obj, f))
