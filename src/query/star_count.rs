@@ -611,11 +611,19 @@ impl Spread {
     }
 
     /// About what a merge of the lists of the two, which have so many pairs, has to
-    /// do: with those of the subjects in that range.
+    /// do: it goes from the first subject that both lists reach to the last one,
+    /// however few of those between they have in common. The samples may miss the
+    /// ends of that, but those in common are part of it.
     fn merged_by_subject(&self, a: u64, b: u64) -> MergeWork {
+        let ends = |samples: &[u32]| {
+            let (low, high) = (samples.iter().min(), samples.iter().max());
+            (low.map_or(u32::MAX, |&s| s), high.map_or(0, |&s| s))
+        };
+        let (of_a, of_b) = (ends(&self.of_a), ends(&self.of_b));
+        let low = self.low.min(of_a.0.max(of_b.0));
+        let high = self.high.max(of_a.1.min(of_b.1));
         let share = |samples: &[u32], pairs: u64| {
-            let within = |s: &&u32| (self.low..=self.high).contains(*s);
-            let n = samples.iter().filter(within).count();
+            let n = samples.iter().filter(|s| (low..=high).contains(s)).count();
             (pairs as f64 * n as f64 / samples.len().max(1) as f64) as u64
         };
         MergeWork::expected(share(&self.of_a, a), share(&self.of_b, b))

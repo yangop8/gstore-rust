@@ -3313,7 +3313,11 @@ mod tests {
         let want: Vec<(u32, u32)> = (0..120_000).map(|i| (i, 7)).collect();
         let dt = by_object_store(&p, &want);
         for in_blocks in [true, false] {
-            let mut walk = PosOrder::new(&dt.store, 1);
+            // (One that may keep what it reads puts no triples aside from then on.)
+            let mut walk = match in_blocks {
+                true => PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch()),
+                false => PosOrder::new(&dt.store, 1),
+            };
             if in_blocks {
                 walk.in_blocks().unwrap().block((0, 0), 0, &|| false);
             }
