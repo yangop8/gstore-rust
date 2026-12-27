@@ -21,8 +21,8 @@
 //!
 //! `LCASE`, `UCASE` and the flag `i` change letters beyond ASCII too, some of
 //! them into ASCII ones, so there a text that is not all ASCII is always read. A
-//! long text ([`LONGEST`]) has most of the bits, and one whose key is written
-//! with an escape is no slice of it: both are marked as holding everything.
+//! long text ([`LONGEST`]) has most of the bits, and one that is written with an
+//! escape is no slice of its key: both are marked as holding everything.
 //!
 //! # The table
 //! A fixed number of entries, each for the ids that lead to it, which take it
@@ -72,8 +72,9 @@ const ANYTHING: u64 = (1 << MARK_BITS) - 1;
 /// them has a pair more in its mark.)
 const START: u8 = 2;
 const END: u8 = 3;
-/// A longer text is not looked through: it has most pairs.
-const LONGEST: usize = 512;
+/// The text of a longer key is not looked through: that takes longer than to read
+/// it, and it has so many pairs that its mark admits most constants.
+const LONGEST: usize = 128;
 /// The most constants one of which a text is to hold.
 const MOST_WANTED: usize = 16;
 /// How many passes over many texts are remembered.
@@ -118,9 +119,6 @@ fn pair(a: u8, b: u8) -> u64 {
 
 impl Mark {
     fn of_text(text: &str) -> Mark {
-        if text.len() > LONGEST {
-            return Mark(ANYTHING);
-        }
         let (mut bits, mut last, mut all) = (0, SHARES[usize::from(START)], 0);
         for &byte in text.as_bytes() {
             all |= byte;
@@ -135,6 +133,9 @@ impl Mark {
     /// Of the text of the term with this dictionary key: its lexical form,
     /// whatever its datatype.
     pub(crate) fn of_key(key: &str) -> Mark {
+        if key.len() > LONGEST {
+            return Mark(ANYTHING);
+        }
         match KeyParts::of(key) {
             Some(KeyParts::Literal { value: text, .. })
             | Some(KeyParts::Iri(text) | KeyParts::Blank(text)) => Mark::of_text(text),
