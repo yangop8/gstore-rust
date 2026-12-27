@@ -46,6 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
@@ -3271,8 +3272,8 @@ const LONG_RUN: u64 = 32;
 /// Hand the runs of entries with the same object in `entries`, which ascend, to
 /// `f`: the first entry of each, and how many it has. A long one may come in
 /// several pieces. Where they are `long`, or there is one only, a few entries of
-/// each are looked at. The ones that are handed out were
-/// [checked](check_entries).
+/// each are looked at. An odd one among those looked at is an error
+/// ([`check_entries`]).
 fn for_each_object_run(
     entries: &[PosEntry],
     long: bool,
@@ -3284,8 +3285,7 @@ fn for_each_object_run(
     if long || object(entries.first()) == object(entries.last()) {
         let mut rest = entries;
         while let Some(first) = rest.first() {
-            check_entries(std::slice::from_ref(first))?;
-            let n = object_run(rest);
+            let n = object_run(rest)?;
             f(first, n);
             rest = &rest[n..];
         }
@@ -3313,17 +3313,25 @@ fn for_each_object_run(
 }
 
 /// How many of `entries`, which ascend and are not none, have the object of the
-/// first: found by steps that double and a binary search.
-fn object_run(entries: &[PosEntry]) -> usize {
+/// first: found by steps that double and a binary search. An error if one of
+/// those looked at is odd ([`check_entries`]).
+fn object_run(entries: &[PosEntry]) -> Result<usize> {
     let object = object_of(&entries[0]);
-    let same = |e: &PosEntry| object_of(e) == object;
+    let mut looked = check_entries(slice::from_ref(&entries[0]));
+    let mut same = |e: &PosEntry| {
+        if looked.is_ok() {
+            looked = check_entries(slice::from_ref(e));
+        }
+        object_of(e) == object
+    };
     let (mut last, mut step) = (0, 1);
-    while entries.get(last + step).is_some_and(same) {
+    while entries.get(last + step).is_some_and(&mut same) {
         last += step;
         step *= 2;
     }
     let end = entries.len().min(last + step);
-    last + 1 + entries[last + 1..end].partition_point(same)
+    let n = last + 1 + entries[last + 1..end].partition_point(&mut same);
+    looked.map(|()| n)
 }
 
 /// Ids met in any order and any number of times, to be had in order and each
@@ -3694,6 +3702,47 @@ mod tests {
             })
             .unwrap();
             assert_eq!((got, seen), (want, entries.len()));
+        }
+    }
+
+    /// An entry that is not of the index's shape is an error if it is looked at:
+    /// anywhere where all are, else where the steps lead. Elsewhere it changes
+    /// nothing.
+    #[test]
+    fn an_odd_entry_of_a_run_is_an_error() {
+        let entry = |object: u32, subject: u32| {
+            let mut entry: PosEntry = [0; 16];
+            entry[0] = 12;
+            entry[6..10].copy_from_slice(&be32(object));
+            entry[10..14].copy_from_slice(&be32(subject));
+            entry
+        };
+        // Runs of 5, 90 and 155 entries.
+        let whole: Vec<PosEntry> = (0..250)
+            .map(|i| entry(1 + u32::from(i >= 5) + u32::from(i >= 95), i))
+            .collect();
+        let runs = |entries: &[PosEntry], long: bool| {
+            let mut runs = Vec::new();
+            for_each_object_run(entries, long, |e, n| runs.push((object_of(e), n))).map(|()| runs)
+        };
+        let want = [(1, 5), (2, 90), (3, 155)];
+        assert_eq!(runs(&whole, false).unwrap(), want);
+        assert_eq!(runs(&whole, true).unwrap(), want);
+        // Where the steps of each run lead, the last one of a run past its end.
+        let steps = [
+            [0, 1, 3, 7].as_slice(),
+            &[5, 6, 8, 12, 20, 36, 68, 132],
+            &[95, 96, 98, 102, 110, 126, 158, 222],
+        ]
+        .concat();
+        for (at, odd) in (0..whole.len()).flat_map(|at| [(at, 0), (at, 14)]) {
+            let mut entries = whole.clone();
+            entries[at][odd] ^= 1;
+            assert!(runs(&entries, false).is_err(), "{at} {odd}");
+            if let Ok(got) = runs(&entries, true) {
+                assert_eq!(got, want, "{at} {odd}");
+                assert!(!steps.contains(&at), "{at} {odd} was looked at");
+            }
         }
     }
 

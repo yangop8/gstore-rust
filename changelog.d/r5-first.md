@@ -49,7 +49,8 @@
   predicates of all shapes, also with wrong statistics; a long list leaves the
   page cache to others and reads exactly the pages of a scan (counted), several at
   a time to the end, also where leaves are not full (counted); of an object with
-  many triples few are looked at (counted); a miss makes no new buffer (counted);
+  many triples few are looked at (counted), and one of them that is not of the
+  index's shape is an error, as before; a miss makes no new buffer (counted);
   the wrappers forward `ids_by_p`.
 
 ## GAP_PLAN status line
