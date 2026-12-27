@@ -65,39 +65,54 @@ none
 
 ## Measured numbers
 
-Base 56131e3 against this branch, alternately in one session; four vCPUs shared
-with other jobs (load 6 to 15), so single wall times of short queries swing by a
-factor of two and more, both ways; instructions do not. The IMDb kit (not in this
-repository), result cache off, Stream mode unless said otherwise. Every answer was
-the same.
+Base 56131e3 against this branch; four vCPUs shared with other jobs. Wall and
+processor times of short queries swing by a factor of two with the load, both ways;
+instructions do not. The IMDb kit (not in this repository), result cache off,
+Stream mode unless said otherwise. Every answer was the same.
+
+With the final code. The kit in turn, a new server for each block, 6 blocks of 12
+rounds, base and branch interleaved, at a load of about 20 (so all times are half as
+long again as on an idle machine):
 
 | What | Base | Branch |
 |---|---|---|
-| q18, server, settled, all kit queries in turn (2 × 7 rounds) | 35.0 ms | 19.0 ms |
-| q18, server, first run / settled alone (2 runs of the kit) | 167–188 / 28–34 ms | 147–155 / 16–21 ms |
-| q18, server, processor time of a settled run | 33 ms | 16 ms |
-| q18, instructions, settled | 164 M | 121 M |
-| resident memory of the server after the rotation | 170–173 MiB | 148–176 MiB |
-| resident memory after the kit, each query 6 times | 149 MiB | 150–151 MiB |
+| q18, median of the blocks' medians (range of the blocks) | 66.5 (66–68) ms | 31.5 (31–34) ms |
+| all 38 kit queries, sum of these medians | 278 ms | 235 ms |
+| all 38 kit queries, sum of the minima | 210 ms | 179 ms |
+| resident memory of the server after 7 rounds (2 runs) | 163–167 MiB | 160–178 MiB |
+| resident memory after the kit, each query 6 times (2 runs) | 147–155 MiB | 151 MiB |
 
-The sum of all 38 kit queries in turn did not show the gain in these runs (161 ms
-for both): q07 took 49 and 61 ms there. Its processor time (34 and 34 ms), its
-reads and its page faults are the same, as are those of q05 and q06. An earlier
-pair of rotations gave 194 → 181 ms. Of twelve kit queries the settled
-instructions are the same within about 1 % on the snapshot layout, in Materialize
-mode and on RocksDB (x01: 2 and 6 % fewer on two of them), and so are they in
-Stream mode except for q18. First runs in Stream mode, instructions: q18 834 → 788
-M; q05, q06, q08, q14 and q17 between −0.4 and +1.7 %. (The instructions and the
-times by shape were taken before the last changes to who keeps marks; these do not
-concern the queries.)
+| Instructions of a settled run, in process | Base | Branch |
+|---|---|---|
+| q18 | 191 M | 137 M |
+| q05, q06, q07, q08, q14, q17 | | −1.2 to +0.2 % |
 
-Queries in turn that take the marks from each other (settled means or medians):
+Two pairs of rotations that were not interleaved did not show the gain in the sum
+(medians of the rounds from the third on: 165 → 161 and 247 → 275 ms); q07 was slower
+there. Interleaved it takes 94 → 91 ms, with the same reads. q18 gained in each of
+them.
+
+Queries in turn that take the marks from each other, in process, processor time,
+medians of 3 × 14 rounds, base and branch alternately, at that load:
 
 | In turn | Base | Branch |
 |---|---|---|
-| q18, after a pass over the texts of a larger predicate | 39 ms | 28 ms |
-| q18, after a text FILTER on as many IRIs | 39 ms | 18 ms |
-| a pass over about a million texts, and one over some million others | 99 + 284 ms | 72 + 277 ms |
+| q18 alone: first / second / settled | 276 / 75 / 40 ms | 254 / 72 / 19 ms |
+| q18, after a pass over the texts of a larger predicate | 274 / 69 / 40 ms | 243 / **113** / 29 ms |
+| that pass | 367 / 322 / 318 ms | 374 / **401** / 292 ms |
+| q18, after a text FILTER on as many IRIs | 290 / 71 / 42 ms | 261 / 60 / 20 ms |
+| that FILTER | 83 / 33 / 31 ms | 92 / 32 / 29 ms |
+
+Two passes in turn, over about a million and some million texts, on the server (mean
+of 37 rounds): 151 + 422 → 113 + 428 ms.
+
+The rest was measured before the last changes to who keeps the marks, which leave a
+query alone on its database as it was except for long texts.
+
+Of twelve kit queries the settled instructions are the same within about 1 % on the
+snapshot layout, in Materialize mode and on RocksDB (x01: 2 and 6 % fewer on two of
+them). First runs in Stream mode, instructions: q18 834 → 788 M; q05, q06, q08, q14
+and q17 between −0.4 and +1.7 %.
 
 By shape, in process, settled minimum of 3 × 7 runs (first run in brackets):
 
@@ -119,11 +134,13 @@ By shape, in process, settled minimum of 3 × 7 runs (first run in brackets):
   of five: about a million texts 335 / 296 / 299 → 315 / 357 / 224 ms; some million
   566 / 465 / 453 → 579 / 656 / 401 ms. The second run notes the marks. In sum
   the branch is ahead from the third run on, and from about the sixth.
-- About 50,000 texts of some 400 bytes: a pass over them, or a FILTER on their
-  rows, takes what it took, in each run.
-- A constant that all texts hold (synthetic, 200,000 titles): a pass over them 45 →
-  47 ms, and 44 → 58 ms the second time; in the streaming executor 83 → 84 ms, which
-  is within the noise.
+- With the final code, instructions of 12 runs in a new process (synthetic, 200,000
+  titles and 50,000 texts of some 400 bytes): a constant that all texts hold, a pass
+  over them +5 %, of which a good part is the second run, a top-k query +2 %, the
+  streaming executor +2 %; the long texts −2 %, on rows and in a pass; a constant that
+  no title holds, a pass −71 %. (Without the rule that a reader stops asking for marks
+  that tell nothing, and that a pass does not ask twice, the streaming executor and the
+  top-k query had +5 % and +8 %.)
 - A term freed before each query (synthetic, 200,000 titles): on rows 183 → 146
   ms, passes 54 → 56 ms.
 - Texts per entry of the table of marks: with 2.4 they still save a quarter, with
