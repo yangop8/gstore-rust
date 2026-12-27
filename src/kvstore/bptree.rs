@@ -256,6 +256,19 @@ pub(crate) struct Reach {
     pub(crate) keys: u64,
     /// Nothing that is made of them is kept: who wants it again passes again.
     pub(crate) again: bool,
+    /// The leaves are left in the page cache, however many they are.
+    pub(crate) fills: bool,
+}
+
+impl Reach {
+    /// So many keys, for a reader who keeps what it makes of them.
+    pub(crate) fn of(keys: u64) -> Reach {
+        Reach {
+            keys,
+            again: false,
+            fills: false,
+        }
+    }
 }
 
 /// The bytes of a leaf entry.
@@ -1359,8 +1372,7 @@ impl BTree {
 
     /// Hand the keys from `from` (which is not before those that start with
     /// `prefix`) on that start with `prefix` to `f`, of a tree of 12-byte keys
-    /// without values. There are about `keys` of them, for this reader and those
-    /// that go on where it stops: the leaves of many are read past the cache
+    /// without values. The leaves of many (see [`Reach`]) are read past the cache
     /// ([`Pager::pass_over`]), all but the first, which is read like the path to
     /// it. It ends with the leaf in which the `most`th key was handed out.
     /// Whether there may be more.
@@ -1373,11 +1385,10 @@ impl BTree {
         pager: &Pager,
         from: &[u8],
         prefix: &[u8],
-        keys: u64,
+        reach: Reach,
         most: usize,
         mut f: impl FnMut(&[KeyEntry]),
     ) -> Result<bool> {
-        let reach = Reach { keys, again: false };
         self.pass_leaves(pager, from, prefix, reach, most, |entries| {
             check_entries(entries)?;
             f(entries);
@@ -1393,7 +1404,7 @@ impl BTree {
         pager: &Pager,
         from: &[u8],
         prefix: &[u8],
-        Reach { keys, again }: Reach,
+        Reach { keys, again, fills }: Reach,
         most: usize,
         mut f: impl FnMut(&[KeyEntry]) -> Result<()>,
     ) -> Result<bool> {
@@ -1402,6 +1413,9 @@ impl BTree {
         const FULL: u64 = ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64;
         let upper = prefix_upper(prefix);
         let mut pass = pager.pass_over(keys / FULL, again);
+        if fills {
+            pass.fill_cache();
+        }
         let Some((mut next, _)) = self.leaf_for(pager, from)? else {
             return Ok(false);
         };
@@ -2481,16 +2495,17 @@ mod tests {
         let mut pg = Pager::open(&path, 32).unwrap();
         let mut rng = Rng(5);
         let t = BTree::with_fixed_shape(0, 12, 0);
-        // (Every other one through the cache.)
-        let many = std::cell::Cell::new(false);
+        let way = std::cell::Cell::new(0);
         let pass = |pg: &Pager, from: &[u8], prefix: &[u8], most| {
             let mut got: Vec<Vec<u8>> = Vec::new();
-            let keys = if many.replace(!many.get()) {
-                u64::MAX
-            } else {
-                0
+            // (In turn past the cache, through it, and past it but left there.)
+            let (keys, fills) = [(u64::MAX, false), (0, false), (u64::MAX, true)][way.get()];
+            way.set((way.get() + 1) % 3);
+            let reach = Reach {
+                fills,
+                ..Reach::of(keys)
             };
-            let more = t.pass_keys(pg, from, prefix, keys, most, |entries| {
+            let more = t.pass_keys(pg, from, prefix, reach, most, |entries| {
                 got.extend(entries.iter().map(|e| e[2..14].to_vec()));
             });
             more.map(|more| (got, more))
@@ -2589,7 +2604,7 @@ mod tests {
             let other = BTree::new(1);
             pg.set_root(1, 0);
             other.insert(&mut pg, &vec![1; len], value).unwrap();
-            let read = other.pass_keys(&pg, &[], &[], 1, 9, |_| ());
+            let read = other.pass_keys(&pg, &[], &[], Reach::of(1), 9, |_| ());
             assert!(read.is_err(), "{len}, {value:?}");
         }
     }

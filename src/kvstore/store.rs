@@ -1873,10 +1873,44 @@ impl DiskStore {
         most: usize,
         into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
     ) -> io::Result<bool> {
+        let pair = |object, subject| (subject, object);
+        self.pass_triples(p, from, most, false, into, pair)
+    }
+
+    /// The same triples as pairs `(obj, sub)`; `keeps`: the leaves they are in are
+    /// left in the page cache.
+    pub(super) fn try_pairs_of_objects(
+        &self,
+        p: PredId,
+        from: (EntityLiteralId, EntityLiteralId),
+        most: usize,
+        keeps: bool,
+        into: &mut Vec<(EntityLiteralId, EntityLiteralId)>,
+    ) -> io::Result<bool> {
+        let pair = |object, subject| (object, subject);
+        self.pass_triples(p, from, most, keeps, into, pair)
+    }
+
+    /// See [`try_pairs_by_object`](Self::try_pairs_by_object): `pair` of the
+    /// object and the subject of each triple.
+    #[inline(always)]
+    fn pass_triples<T>(
+        &self,
+        p: PredId,
+        from: (EntityLiteralId, EntityLiteralId),
+        most: usize,
+        keeps: bool,
+        into: &mut Vec<T>,
+        pair: impl Fn(EntityLiteralId, EntityLiteralId) -> T,
+    ) -> io::Result<bool> {
         let (pager, key) = (self.read_pager(), key3(p, from.0, from.1));
+        let reach = Reach {
+            fills: keeps,
+            ..Reach::of(u64::MAX)
+        };
         io(self
             .pos
-            .pass_keys(&pager, &key, &be32(p), u64::MAX, most, |entries| {
+            .pass_keys(&pager, &key, &be32(p), reach, most, |entries| {
                 // POS key = (p, o, s), between the lengths of the key and the
                 // value.
                 into.extend(
@@ -1884,7 +1918,7 @@ impl DiskStore {
                         .iter()
                         .map(|&[_, _, _, _, _, _, triple @ .., _, _]| {
                             let triple = u64::from_be_bytes(triple);
-                            (triple as u32, (triple >> 32) as u32)
+                            pair((triple >> 32) as u32, triple as u32)
                         }),
                 );
             }))
@@ -1901,7 +1935,11 @@ impl DiskStore {
         f: impl FnMut(&[PosEntry]) -> Result<()>,
     ) -> io::Result<()> {
         let (prefix, keys) = (be32(p), self.stat(p).0.into());
-        let (reach, all) = (Reach { keys, again }, usize::MAX);
+        let reach = Reach {
+            again,
+            ..Reach::of(keys)
+        };
+        let all = usize::MAX;
         io(self.pos.pass_leaves(pager, &prefix, &prefix, reach, all, f))?;
         Ok(())
     }

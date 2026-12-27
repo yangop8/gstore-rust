@@ -40,16 +40,73 @@ const POLL: usize = 1024;
 const LEAPS: usize = 64;
 const SKIPPED: usize = 6;
 
+/// What a leap costs, in steps of a merge, where it goes some ten pairs far: for a
+/// choice between a merge and something else. Measured with 75 thousand and
+/// 1.5 million pairs.
+const LEAP_COST: u64 = 12;
+
+/// How long a leap takes, in steps of a merge, each time that it goes √2 times as
+/// far; and each time beyond so many, if so many pairs are come past that they are
+/// not in the caches of the CPU. Measured with 0.3 to 6 million pairs, 10 to 500 of
+/// them to a leap: 10 to 20 steps in the caches, 13 to 70 not.
+const LEAP_TIME: u64 = 2;
+const MISS_TIME: u64 = 4;
+const NEAR: u32 = 8;
+const CACHED: u64 = 1 << 18;
+
 /// How many parts of a block are merged in turn, and the pairs of both lists
 /// in a part. (The pairs kept are half as many: 128 KiB.)
 const LANES: usize = 4;
 const PART: usize = 8 * POLL;
 
-/// What [`common_pairs`] did: the steps of its merges and its leaps.
+/// What [`common_pairs`] did: the steps of its merges, its leaps, and the pairs
+/// that those came past.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MergeWork {
     pub(crate) steps: u64,
     pub(crate) leaps: u64,
+    pub(crate) leapt: u64,
+}
+
+impl MergeWork {
+    /// About what [`common_pairs`] will do with two lists of so many pairs that
+    /// lie in the same range, spread alike.
+    pub(crate) fn expected(a: u64, b: u64) -> MergeWork {
+        let all = a.saturating_add(b);
+        // One to the next pair of the shorter list, and one back.
+        let leaps = 2 * a.min(b);
+        match all < leaps.saturating_mul(SKIPPED as u64) {
+            true => MergeWork {
+                steps: all,
+                ..MergeWork::default()
+            },
+            false => MergeWork {
+                steps: 0,
+                leaps,
+                leapt: all,
+            },
+        }
+    }
+
+    /// What it costs, a step of a merge one, for a choice between it and look-ups
+    /// in a store: whose prices are low, too, where they lie far apart.
+    pub(crate) fn cost(&self) -> u64 {
+        self.steps
+            .saturating_add(self.leaps.saturating_mul(LEAP_COST))
+    }
+
+    /// About how long it takes, a step of a merge one, for a choice between two
+    /// merges.
+    pub(crate) fn time(&self) -> u64 {
+        let far = self.leapt / self.leaps.max(1);
+        let times = far.saturating_mul(far).max(1).ilog2();
+        let misses = match self.leapt > CACHED {
+            true => times.saturating_sub(NEAR),
+            false => 0,
+        };
+        let each = u64::from(times) * LEAP_TIME + u64::from(misses) * MISS_TIME;
+        self.steps.saturating_add(self.leaps.saturating_mul(each))
+    }
 }
 
 /// The pair as one number, in the order of the lists.
@@ -64,17 +121,31 @@ fn key(p: Pair) -> u64 {
 /// with no pair where none was found, or none can be told yet: a caller that
 /// may be cancelled looks at its flag there.
 pub(crate) fn common_pairs(
+    a: &[Pair],
+    b: &[Pair],
+    work: &mut MergeWork,
+    found: &mut dyn FnMut(&[Pair]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    common_pairs_in(&mut Vec::new(), a, b, work, found)
+}
+
+/// [`common_pairs`] for a caller that has the two lists piece by piece: `kept`
+/// is the room it takes, which is empty at first.
+pub(crate) fn common_pairs_in(
+    kept: &mut Vec<Pair>,
     mut a: &[Pair],
     mut b: &[Pair],
     work: &mut MergeWork,
     found: &mut dyn FnMut(&[Pair]) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    let mut kept = Vec::new();
     while !a.is_empty() && !b.is_empty() {
         let (leaps, skipped) = leap(&mut a, &mut b, found)?;
         work.leaps += leaps as u64;
-        if skipped < SKIPPED * leaps {
-            merge_block(&mut a, &mut b, &mut kept, work, found)?;
+        work.leapt += skipped as u64;
+        // (Short lists are at an end after a few leaps: there is no block then.)
+        let at_end = a.is_empty() || b.is_empty();
+        if skipped < SKIPPED * leaps && !at_end {
+            merge_block(&mut a, &mut b, kept, work, found)?;
         }
     }
     ControlFlow::Continue(())
@@ -328,6 +399,61 @@ mod tests {
         let (found, work) = common(&short, &long);
         assert_eq!((found, work.steps), (short, 0));
         assert!(work.leaps <= 400, "{work:?}");
+    }
+
+    /// What is expected of two lists that are spread alike is about what a merge
+    /// of them does, whether it leaps or not.
+    #[test]
+    fn the_work_is_foreseen_for_lists_that_are_spread_alike() {
+        let mut rng = Rng(0xF05E);
+        let mut list = |n: u32| -> Vec<Pair> {
+            let pairs = (0..n).map(|_| (rng.below(150_000), rng.below(1000)));
+            pairs.collect::<BTreeSet<Pair>>().into_iter().collect()
+        };
+        let long = list(100_000);
+        for (ratio, leaps) in [(1, false), (4, false), (8, false), (20, true), (300, true)] {
+            let short = list(100_000 / ratio);
+            let (_, work) = common(&short, &long);
+            let expected = MergeWork::expected(short.len() as u64, long.len() as u64);
+            assert_eq!(
+                expected,
+                MergeWork::expected(long.len() as u64, short.len() as u64)
+            );
+            assert_eq!(expected.steps == 0, leaps, "1 : {ratio}: {expected:?}");
+            for (of, by) in [
+                (work.cost(), expected.cost()),
+                (work.time(), expected.time()),
+            ] {
+                let part = by as f64 / of as f64;
+                assert!(
+                    (0.8..1.25).contains(&part),
+                    "1 : {ratio}: {work:?}, {expected:?}"
+                );
+            }
+        }
+        let nothing = MergeWork::expected(0, 1 << 40);
+        assert_eq!((nothing.cost(), nothing.time()), (0, 0));
+    }
+
+    /// A leap takes longer the further it goes, and most where the lists are not in
+    /// the caches; a merge of the same lists takes a step for each pair.
+    #[test]
+    fn far_leaps_take_long() {
+        let each = |a: u64, b: u64| {
+            let work = MergeWork::expected(a, b);
+            assert!(work.leaps == 2 * a && work.steps == 0, "{work:?}");
+            work.time() / work.leaps
+        };
+        let small: Vec<u64> = [20, 60, 300, 1000]
+            .map(|ratio| each(200_000 / ratio, 200_000))
+            .to_vec();
+        assert_eq!(small, [12, 18, 28, 34]);
+        let large: Vec<u64> = [20, 60, 300, 1000]
+            .map(|ratio| each(1_500_000 / ratio, 1_500_000))
+            .to_vec();
+        assert_eq!(large, [12, 22, 52, 70]);
+        let merge = MergeWork::expected(500_000, 1_500_000);
+        assert_eq!((merge.time(), merge.cost()), (2_000_000, 2_000_000));
     }
 
     /// A visitor that breaks is not called again, and is asked to often enough:

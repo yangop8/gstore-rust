@@ -13,7 +13,7 @@ use crate::cluster::ShardedStore;
 use crate::dict::Dictionary;
 use crate::model::IdTriple;
 use crate::parser::sparql::parse;
-use crate::store::{ByObject, PairListVisitor, TripleStore};
+use crate::store::{BlocksByObject, ByObject, PairListVisitor, TripleStore};
 
 const PREFIX: &str = "PREFIX : <http://ex/> ";
 
@@ -40,6 +40,11 @@ struct Priced<'c> {
     objects: bool,
     moves: Cell<u64>,
     on_move: Box<dyn Fn(u64) + 'c>,
+    /// How many of them such a walk hands out at once, if it does, how often it
+    /// has (that is what is called then), and whether it keeps them.
+    block: Option<usize>,
+    blocks: Cell<u64>,
+    keeps: bool,
     /// Whether it lends the lists that cost nothing where they are only asked
     /// for at hand.
     lends: bool,
@@ -65,6 +70,9 @@ impl SubjectRuns for Subjects {
     }
 }
 
+/// What a step of the walk by object costs in a [`Priced`] store.
+const STEP: u64 = 8;
+
 /// The triples of a predicate of [`Priced`] by object, and the position in
 /// them.
 struct Objects<'a> {
@@ -75,7 +83,7 @@ struct Objects<'a> {
 
 impl ByObject for Objects<'_> {
     fn step_cost(&self) -> u64 {
-        8
+        STEP
     }
     fn seek_cost(&self) -> u64 {
         LOOKUP_COST
@@ -83,10 +91,28 @@ impl ByObject for Objects<'_> {
     fn seek(&mut self, from: (u32, u32)) -> Option<(u32, u32)> {
         let moves = &self.store.moves;
         moves.set(moves.get() + 1);
-        (self.store.on_move)(moves.get());
+        if self.store.block.is_none() {
+            (self.store.on_move)(moves.get());
+        }
         let rest = &self.triples[self.at..];
         self.at += rest.partition_point(|&t| t < from);
         self.triples.get(self.at).copied()
+    }
+    fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
+        self.store.block.is_some().then_some(self as _)
+    }
+}
+
+impl BlocksByObject for Objects<'_> {
+    fn block(&mut self, from: (u32, u32), _: usize, _: &dyn Fn() -> bool) -> &[(u32, u32)] {
+        self.store.blocks.set(self.store.blocks.get() + 1);
+        (self.store.on_move)(self.store.blocks.get());
+        self.at += self.triples[self.at..].partition_point(|&t| t < from);
+        let rest = &self.triples[self.at..];
+        &rest[..rest.len().min(self.store.block.unwrap())]
+    }
+    fn end(&mut self) -> (u64, bool) {
+        (self.at as u64, self.store.keeps)
     }
 }
 
@@ -106,6 +132,9 @@ impl<'c> Priced<'c> {
             objects: false,
             moves: Cell::new(0),
             on_move: Box::new(|_| ()),
+            block: None,
+            blocks: Cell::new(0),
+            keeps: false,
             lends: false,
             lookup: LOOKUP_COST,
         }
@@ -1195,6 +1224,235 @@ fn one_shared_object_is_walked_in_its_order() {
     assert!(priced.moves.get() < more / 100, "{}", priced.moves.get());
 }
 
+/// Two walks that hand out many triples at once are merged, whatever their blocks
+/// are; three are not, nor where one triple of an object is as good as hundreds.
+/// The store hears what they cost where it has not kept what they read.
+#[test]
+fn two_walks_by_object_are_merged_in_blocks() {
+    // (`one` and `two`: some hundred triples an object. The last ones have fewer,
+    // and most of them in common.)
+    let names = ["all", "more", "late", "few", "one", "two", "many", "most"];
+    let (dict, store) = data(3000, &names, |p, i| match p {
+        0 => i % 50..i % 50 + 3,
+        1 => (7 * i) % 150..(7 * i) % 150 + 1 + i % 3,
+        2 => i % 90 + 40..i % 90 + 43,
+        3 if i % 20 == 9 => i % 50..i % 50 + 2,
+        3 => 0..0,
+        4 | 5 => i % 7..i % 7 + 1,
+        _ => i % 60..i % 60 + 1 + i % p,
+    });
+    let mut priced = Priced::new(TripleStore::new(), |_| Some(LIST_LIMIT));
+    priced.store.bulk_load(store.iter_all());
+    priced.objects = true;
+    let (all, solutions, objects) = (
+        "(COUNT(*) AS ?n) (COUNT(DISTINCT ?a) AS ?d) (COUNT(DISTINCT ?c) AS ?s)",
+        "(COUNT(*) AS ?n)",
+        "(COUNT(DISTINCT ?a) AS ?d)",
+    );
+    let cases = [
+        ("?c :all ?a ; :more ?a", true),
+        ("?c :more ?a ; :late ?a", true),
+        ("?c :late ?a ; :few ?a", true),
+        ("?c :few ?a ; :all ?a", true),
+        ("?c :many ?a ; :most ?a", true),
+        ("?c :one ?a ; :two ?a", false),
+        ("?c :one ?a ; :all ?a", false),
+    ];
+    // (Every walk is tried step by step before: it may end at once.)
+    let tried = PROBE_LIMIT / LOOKUP_COST + 1;
+    for block in [1, 2, 3, 10, 700, usize::MAX] {
+        priced.block = Some(block);
+        for (counts, (pattern, short)) in [all, solutions, objects]
+            .into_iter()
+            .flat_map(|counts| cases.map(|case| (counts, case)))
+        {
+            for keeps in [false, true] {
+                priced.keeps = keeps;
+                priced.moves.take();
+                priced.blocks.take();
+                let q = format!("SELECT {counts} {{ {pattern} }}");
+                let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+                let ctx = format!("{q}, {block} at once");
+                assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{ctx}");
+                assert_eq!(stats.star_walks, 1, "{ctx}");
+                let in_blocks = short || counts != objects;
+                let moves = priced.moves.get();
+                assert_eq!(priced.blocks.get() > 0, in_blocks, "{ctx}: {moves}");
+                // (Small ones are left for good where little is to be merged.)
+                let stays = in_blocks && block > 100;
+                assert!(!stays || priced.moves.get() <= tried, "{ctx}");
+                if stays || !in_blocks {
+                    assert_eq!(stats.star_merge_steps > 0, in_blocks, "{ctx}");
+                }
+                let rent = priced.rent.take();
+                if block == usize::MAX || !in_blocks || !keeps {
+                    assert_eq!(rent.is_empty(), in_blocks && keeps, "{ctx}: {rent:?}");
+                }
+                if in_blocks && !keeps {
+                    // (What it comes past, and after the blocks every step.)
+                    let each = if stays { 1 } else { STEP };
+                    let read = |p| 1..=TripleSource::count_so_by_p(&store, p) * each;
+                    assert!(rent.iter().all(|&(p, n)| read(p).contains(&n)), "{ctx}");
+                }
+            }
+        }
+    }
+    // The rest of an object that has some in common is skipped where only the
+    // objects are counted.
+    priced.block = Some(100);
+    let steps = [solutions, objects].map(|counts| {
+        let q = format!("SELECT {counts} {{ ?c :many ?a ; :most ?a }}");
+        eval(&dict, &priced, &q, TopKOptions::ALL)
+            .1
+            .star_merge_steps
+    });
+    assert!(steps[1] < steps[0] / 2, "{steps:?}");
+    priced.moves.take();
+    priced.blocks.take();
+    let q = "SELECT (COUNT(*) AS ?n) { ?c :all ?a ; :more ?a ; :few ?a }";
+    let (got, _) = eval(&dict, &priced, q, TopKOptions::ALL);
+    assert_eq!(got, eval(&dict, &store, q, TopKOptions::NONE).0);
+    assert!(priced.moves.get() > 0 && priced.blocks.get() == 0);
+}
+
+/// Where only the objects are counted the rest of one is skipped, if a step comes
+/// past many triples; it does not where others lie between those with many in
+/// common, and those are merged but for a try.
+#[test]
+fn objects_are_skipped_where_a_step_comes_past_many_triples() {
+    let (dict, store) = data(12_000, &["a", "b", "many", "most"], |p, i| {
+        // Eight in common, then an object with two of each and none in common.
+        let (object, within) = (i / 12 * 2, i % 12);
+        match (p, within) {
+            (0 | 1, 0..8) => object..object + 1,
+            (0, 8..10) | (1, 10..12) => object + 1..object + 2,
+            (0 | 1, _) => 0..0,
+            (3, 7) => 0..0,
+            _ => i / 120..i / 120 + 1,
+        }
+    });
+    let mut priced = Priced::new(TripleStore::new(), |_| Some(LIST_LIMIT));
+    priced.store.bulk_load(store.iter_all());
+    priced.objects = true;
+    priced.block = Some(500);
+    for (pattern, skips) in [
+        ("?c :a ?x ; :b ?x", false),
+        ("?c :many ?x ; :most ?x", true),
+    ] {
+        let [all, objects] = ["*", "DISTINCT ?x"].map(|of| {
+            let q = format!("SELECT (COUNT({of}) AS ?n) {{ {pattern} }}");
+            let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+            assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+            assert_eq!(stats.star_walks, 1, "{q}");
+            stats.star_merge_steps
+        });
+        assert_eq!(
+            objects < all * 3 / 4,
+            skips,
+            "{pattern}: {objects} of {all}"
+        );
+    }
+}
+
+/// Two walks in blocks go on from triple to triple where next to nothing lies
+/// next to what they ask for, wherever that begins, and count the same; where
+/// there is something to be merged they do not.
+#[test]
+fn walks_with_nothing_to_be_merged_leave_the_blocks() {
+    let (dict, store) = data(6000, &["thin", "thick", "late", "half"], |p, i| match p {
+        0 => match i % 10 {
+            0 => i..i + 1,
+            _ => 0..0,
+        },
+        1 => i..i + 3,
+        // Close together at first, then as `thin`.
+        2 => match i < 1000 || i % 10 == 0 {
+            true => i..i + 2,
+            false => 0..0,
+        },
+        _ => i..i + 1 + i % 2,
+    });
+    let mut priced = Priced::new(TripleStore::new(), |_| Some(1 << 30));
+    priced.store.bulk_load(store.iter_all());
+    (priced.objects, priced.block) = (true, Some(16));
+    let rounds = LONELY_ROUNDS as u64;
+    for (first, blocks) in [
+        ("thin", rounds..rounds + 1),
+        ("late", 2 * rounds..5 * rounds),
+        ("half", 300..2000),
+    ] {
+        for of in ["*", "DISTINCT ?a", "DISTINCT ?c"] {
+            let q = format!("SELECT (COUNT({of}) AS ?n) {{ ?c :{first} ?a ; :thick ?a }}");
+            priced.moves.take();
+            priced.blocks.take();
+            priced.rent.take();
+            let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+            assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0, "{q}");
+            assert_eq!((stats.star_counts, stats.star_walks), (1, 1), "{q}");
+            // (Two walks. The samples before them are not blocks.)
+            let handed_out = priced.blocks.get() / 2;
+            assert!(blocks.contains(&handed_out), "{q}: {handed_out} blocks");
+            let moved = priced.moves.get() > SAMPLES;
+            assert_eq!(moved, first != "half", "{q}: {} moves", priced.moves.get());
+            // Each walk is at its end once, and the store hears of it.
+            assert_eq!(priced.rent.borrow().len(), 2, "{q}");
+        }
+    }
+}
+
+/// Once both predicates are in memory by object the store hears no more of their
+/// walk, unless a merge of the pair lists would go through a part of them only:
+/// where the subjects of one lie close together. Then the longest list comes
+/// first, and the other one next.
+#[test]
+fn a_walk_in_memory_asks_for_lists_that_are_merged_sooner() {
+    let names = ["near", "wide", "rare", "spread", "beside"];
+    let (dict, store) = data(4000, &names, |p, i| match p {
+        0 if (1000..1100).contains(&i) => i % 17 * 40..i % 17 * 40 + 40,
+        1 => i * 7 % 670..i * 7 % 670 + 6,
+        2 if (1000..1100).contains(&i) => i * 7 % 670..i * 7 % 670 + 3,
+        0 | 2 => 0..0,
+        // (Of the same subjects as `wide`, with few triples in common.)
+        4 if (1000..1100).contains(&i) => i * 7 % 670..i * 7 % 670 + 3,
+        4 => i * 7 % 670 + 8..i * 7 % 670 + 11,
+        _ if i % 40 == 0 => i / 40 % 17 * 40..i / 40 % 17 * 40 + 40,
+        _ => 0..0,
+    });
+    let id = |p: &str| dict.predicate_id(&format!("<http://ex/{p}>")).unwrap();
+    let of = |p: PredId| TripleSource::count_so_by_p(&store, p);
+    let (near, wide) = (id("near"), id("wide"));
+    let mut priced = Priced::new(TripleStore::new(), |_| None);
+    priced.store.bulk_load(store.iter_all());
+    (priced.objects, priced.block, priced.keeps) = (true, Some(usize::MAX), true);
+    let mut rent = |first: &str, held: Option<PredId>| {
+        priced.cost = Box::new(move |p| Some(if held == Some(p) { 0 } else { 1 << 30 }));
+        let q = format!("SELECT (COUNT(*) AS ?n) {{ ?c :{first} ?a ; :wide ?a }}");
+        let (got, stats) = eval(&dict, &priced, &q, TopKOptions::ALL);
+        assert_eq!(got, eval(&dict, &store, &q, TopKOptions::NONE).0);
+        assert_eq!(stats.star_walks, 1, "{q}");
+        priced.rent.take()
+    };
+    let spared = rent("near", None);
+    assert_eq!(spared.len(), 1);
+    // (At most all that is merged by object; the subjects are a fortieth.)
+    let (pred, cost) = spared[0];
+    assert_eq!(pred, wide);
+    assert!(cost > of(wide) / 2 && cost < of(near) + of(wide), "{cost}");
+    assert_eq!(rent("near", Some(wide)), [(near, cost)]);
+    // Leaps over some forty triples each take longer than ones over a few do.
+    let leaps = 2 * of(id("rare"));
+    let spared = rent("rare", None);
+    assert!(spared.len() == 1 && spared[0].0 == wide, "{spared:?}");
+    assert!(
+        (13 * leaps..30 * leaps).contains(&spared[0].1),
+        "{spared:?}"
+    );
+    assert_eq!(rent("spread", None), []);
+    // The lists have the same subjects: a merge of them goes through all of both,
+    // though what it finds lies close together.
+    assert_eq!(rent("beside", None), []);
+}
+
 /// The store hears what the lookups in place of a list have cost, once the count
 /// is made; of a list it lent it hears nothing.
 #[test]
@@ -1278,11 +1536,12 @@ fn the_walk_by_object_stops_when_cancelled() {
         object..object + 1
     });
     let mut store = Some(store);
-    for star in ["?c :p ?a ; :q ?a", "?c :p ?a ; :r ?a"] {
+    let stars = ["?c :p ?a ; :q ?a", "?c :p ?a ; :r ?a"];
+    for (star, block) in stars.into_iter().flat_map(|s| [(s, None), (s, Some(100))]) {
         let cancel = Arc::new(AtomicBool::new(false));
         let raise = Arc::clone(&cancel);
         let mut priced = Priced::new(store.take().unwrap(), |_| Some(LIST_LIMIT));
-        priced.objects = true;
+        (priced.objects, priced.block) = (true, block);
         priced.on_move = Box::new(move |n| {
             if n == 10 {
                 raise.store(true, AtomicOrdering::SeqCst);
@@ -1293,10 +1552,78 @@ fn the_walk_by_object_stops_when_cancelled() {
         let r = ev.evaluate(&q);
         assert!(matches!(r, Err(GStoreError::Cancelled)), "{star}: {r:?}");
         let moves = priced.moves.get();
-        assert!((10..10 + POLL as u64).contains(&moves), "{star}: {moves}");
+        if block.is_some() {
+            assert!((10..12).contains(&priced.blocks.get()), "{star}");
+            assert!(moves <= PROBE_LIMIT / LOOKUP_COST + 1, "{star}: {moves}");
+        } else {
+            assert!((10..10 + POLL as u64).contains(&moves), "{star}: {moves}");
+        }
         drop(ev);
         store = Some(priced.store);
     }
+}
+
+/// Two predicates that are in memory by object, as far as a merge asks for them,
+/// cost what the merge does, wherever they lie in the store.
+#[test]
+fn a_merge_in_memory_is_weighed_by_what_is_there() {
+    // From an object on to another one, or to the end: a thousand triples.
+    let part = |from: u32, last: u32, to_end: bool| PartByObject {
+        triples: 1000,
+        from: (from, 0),
+        first: (from + 10, 5),
+        last: (last, 5),
+        to_end,
+    };
+    let cost = |a: PartByObject, b: PartByObject, long: u64| {
+        let of = |part: PartByObject, triples: u64, list: u64| Walked {
+            pred: 0,
+            triples,
+            list,
+            step: 4,
+            seek: 64,
+            part: Some(part),
+        };
+        let preds = [
+            of(a, 1000, 0),
+            of(PartByObject { triples: long, ..b }, 1 << 30, 1 << 40),
+        ];
+        // (A lookup is dearer than what is in memory, and else than a search.)
+        let pays = walk_pays(&preds, None, LOOKUP_COST);
+        let merged = merged_in_memory(&preds);
+        assert_eq!(pays, merged.is_some(), "{a:?}, {b:?}");
+        merged
+    };
+    // Whole ones, a part of the second one, and one that ends before the first.
+    assert_eq!(
+        cost(part(0, 900, true), part(0, 900, true), 1000),
+        Some(2000)
+    );
+    assert_eq!(
+        cost(part(0, 900, true), part(10, 900, false), 3000),
+        Some(4000)
+    );
+    assert_eq!(
+        cost(part(0, 900, true), part(9, 500, true), 1000),
+        Some(2000)
+    );
+    assert_eq!(
+        cost(part(0, 900, false), part(10, 899, true), 1000),
+        Some(2000)
+    );
+    // A long one is leapt through: two leaps for each triple of the first.
+    let far = cost(part(0, 900, true), part(0, 900, true), 1 << 20).unwrap();
+    assert_eq!(
+        far,
+        cost(part(0, 900, true), part(0, 900, true), 1 << 30).unwrap()
+    );
+    assert!((8_000..64_000).contains(&far), "{far}");
+    // Something is missing at the start of one, or at the end.
+    assert_eq!(cost(part(1, 900, true), part(1, 900, true), 1000), None);
+    assert_eq!(cost(part(0, 900, true), part(11, 900, true), 1000), None);
+    assert_eq!(cost(part(0, 900, true), part(0, 899, false), 1000), None);
+    assert_eq!(cost(part(0, 900, false), part(0, 900, true), 1000), None);
+    assert_eq!(cost(part(0, 900, false), part(0, 950, false), 1000), None);
 }
 
 /// When walking by object is worth it.
@@ -1311,6 +1638,7 @@ fn a_walk_by_object_is_weighed_against_the_subjects() {
                 list,
                 step,
                 seek,
+                part: None,
             })
             .collect();
         walk_pays(&preds, candidates, LOOKUP_COST)
