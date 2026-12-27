@@ -227,10 +227,18 @@ pub(crate) type KeyEntry = [u8; 2 + ENTRY_KEY + 2];
 /// An error if one of `entries` is not a [`KeyEntry`] by the lengths it holds.
 /// (No branch for each: the entries of a leaf take about 0.15 microseconds.)
 pub(crate) fn check_entries(entries: &[KeyEntry]) -> Result<()> {
-    let odd = entries.iter().fold(0, |odd, &[a, b, .., c, d]| {
-        let (klen, vlen) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
-        odd | (klen ^ ENTRY_KEY as u16) | vlen
-    });
+    none_odd(entries.iter().fold(0, |odd, e| odd | oddity(e)))
+}
+
+/// 0 if `entry` is a [`KeyEntry`] by the lengths it holds.
+#[inline]
+pub(crate) fn oddity(&[a, b, .., c, d]: &KeyEntry) -> u16 {
+    let (klen, vlen) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    (klen ^ ENTRY_KEY as u16) | vlen
+}
+
+/// An error if `odd`, the [oddities](oddity) of some entries together, is not 0.
+pub(crate) fn none_odd(odd: u16) -> Result<()> {
     match odd {
         0 => Ok(()),
         _ => Err(odd_entry()),

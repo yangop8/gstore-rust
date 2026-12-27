@@ -112,7 +112,9 @@ three runs: first runs of all 38 queries 1036 → 696 ms, q17 281 → 150, q18 2
 148–152 → 120–123 MiB.
 
 Reading a list of few objects, which is not kept, again and again: 100,000 triples
-of 200 objects 0.075 → 0.046 ms, 130,000 of 1,000 objects 0.21 → 0.10 ms.
+of 200 objects 0.062 → 0.046 ms, 130,000 of 1,000 objects 0.12 → 0.10 ms. Counted
+stars that need such a list for each run (200,000 triples of 700 objects) take
+2.2 → 2.1 ms from the second run on, and read nothing from the file, as before.
 
 A server of its own for each query, nothing in its memory; CPU time in ms, calls
 that read a file, page faults, and the memory it grew by in MiB, five runs:

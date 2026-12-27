@@ -46,7 +46,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
@@ -63,7 +62,7 @@ use crate::store::list_making::Making;
 use crate::store::read_scope::ReadScope;
 use crate::store::{MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource, TripleStore};
 
-use super::bptree::{be32, check_entries, BTree, KeyEntry, LeafCursor, Reach};
+use super::bptree::{be32, check_entries, none_odd, oddity, BTree, KeyEntry, LeafCursor, Reach};
 use super::disk_dict::{self, DiskDict};
 use super::disk_triples::DiskSource;
 use super::format::{
@@ -3323,14 +3322,12 @@ fn for_each_object_run(
 
 /// How many of `entries`, which ascend and are not none, have the object of the
 /// first: found by steps that double and a binary search. An error if one of
-/// those looked at is odd ([`check_entries`]).
+/// those looked at is odd ([`oddity`]).
 fn object_run(entries: &[PosEntry]) -> Result<usize> {
     let object = object_of(&entries[0]);
-    let mut looked = check_entries(slice::from_ref(&entries[0]));
+    let mut odd = oddity(&entries[0]);
     let mut same = |e: &PosEntry| {
-        if looked.is_ok() {
-            looked = check_entries(slice::from_ref(e));
-        }
+        odd |= oddity(e);
         object_of(e) == object
     };
     let (mut last, mut step) = (0, 1);
@@ -3340,7 +3337,7 @@ fn object_run(entries: &[PosEntry]) -> Result<usize> {
     }
     let end = entries.len().min(last + step);
     let n = last + 1 + entries[last + 1..end].partition_point(&mut same);
-    looked.map(|()| n)
+    none_odd(odd).map(|()| n)
 }
 
 /// Ids met in any order and any number of times, to be had in order and each
