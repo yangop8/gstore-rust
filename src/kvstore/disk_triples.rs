@@ -3197,6 +3197,53 @@ mod tests {
         assert_eq!(scope.take_error(), None);
     }
 
+    /// A reader may leave the blocks at any triple and go on from one to the next,
+    /// near or far, also over stretches where it asks for many and for few: it is
+    /// given the first triple from each that it asks for, and what the walk leaves
+    /// has no gap.
+    #[test]
+    fn a_walk_that_leaves_the_blocks_leaves_no_gap() {
+        let p = tmp("gap");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..300_000).map(|i| (i / 2, i % 2 * 9)).collect();
+        let dt = by_object_store(&p, &want);
+        let scope = ReadScope::enter();
+        let mut state = 0x6A9;
+        let mut below = move |n: usize| random(&mut state) as usize % n;
+        let mut kept = 0;
+        for round in 0..60 {
+            if round % 3 == 0 {
+                dt.debug_set_list_budget(LIST_CACHE_BYTES);
+            }
+            let mut walk = dt.by_object(1).unwrap();
+            let mut at = 0;
+            for _ in 0..below(20) {
+                let block = walk.in_blocks().unwrap().block(want[at], 5000, &|| false);
+                assert!(want[at..].starts_with(block));
+                at = (at + block.len()).min(want.len() - 1);
+            }
+            while at < want.len() {
+                // So many of a stretch, one in so many: in every other walk many.
+                let each = [1, 1, 3, 8, 40, 100, 600][below(4 + round % 2 * 3)];
+                let n = 1 + below(60_000);
+                for i in (at..want.len().min(at + n)).step_by(each) {
+                    assert_eq!(walk.seek(want[i]), Some(want[i]), "round {round}");
+                }
+                at += n;
+            }
+            walk.in_blocks().unwrap().end();
+            drop(walk);
+            if let Some(run) = dt.lists.by_object(dt.epoch(), 1) {
+                kept += 1;
+                let at = want.partition_point(|&t| t < run.from);
+                assert!(want[at..].starts_with(&run.pairs), "round {round}");
+                assert!(!run.to_end || at + run.pairs.len() == want.len());
+            }
+        }
+        assert!(kept > 10, "{kept}");
+        assert_eq!(scope.take_error(), None);
+    }
+
     /// A walk through a predicate leaves what it reads: the next one reads the
     /// first triples only. It costs no page more, and the page cache holds what it
     /// held. A walk that ends early leaves a part, which the next one adds to.

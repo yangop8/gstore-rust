@@ -256,13 +256,19 @@ impl<'a> PosOrder<'a> {
         {
             self.batches += 1;
         }
-        if self.in_blocks && self.fresh > FAR * self.used.max(1) {
-            // (Whatever else was read is not all that the predicate has there.)
+        let few = match self.in_steps {
+            // (Decoding more than that takes longer than to come here again.)
+            true => self.fresh >= LEAST * self.used.max(1),
+            false => self.in_blocks && self.fresh > FAR * self.used.max(1),
+        };
+        if few {
+            // (What is read from here on is not all that the predicate has there.)
             self.size = LEAST;
             self.stop_gathering();
-        } else if self.in_steps && self.fresh >= LEAST * self.used.max(1) {
-            // (Decoding more than that takes longer than to come here again.)
-            self.size = LEAST;
+        }
+        if self.in_steps {
+            // (It would grow with all that the reader comes past.)
+            self.lead = None;
         }
         if self.in_blocks && self.size > MOST {
             if let Some((lists, epoch)) = self.lists.take() {
@@ -273,6 +279,7 @@ impl<'a> PosOrder<'a> {
                 return Ok(());
             }
         }
+        debug_assert!(self.gathered.is_none(), "the batch is all that is kept");
         let (tree, pager) = self.store.pos_index();
         let (pred, key) = (self.pred, key3(self.pred, from.0, from.1));
         // Out of `self` while in use: a read error leaves no cursor behind.
