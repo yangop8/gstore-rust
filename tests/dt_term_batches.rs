@@ -594,6 +594,51 @@ fn a_streaming_reader_is_spared_texts_too() {
     assert_eq!(with, ask(nowhere, TermBatches::Off));
 }
 
+/// After 64 texts in a row whose marks ruled nothing out, a streaming reader does
+/// not ask for the marks of the others.
+#[test]
+fn a_streaming_reader_stops_asking_marks_that_tell_nothing() {
+    const TITLES: usize = 300;
+    let dir = TempDir::new("term_batches_tell");
+    // The first `rivers` titles have the constant. Returns how many titles were
+    // spared, and how many were tested before the FILTER was compiled: those ask
+    // for no mark.
+    let spared = |rivers: usize| {
+        let mut t = String::from("@prefix : <http://ex/> .\n");
+        for i in 0..TITLES {
+            let word = if i < rivers { "river" } else { "stone" };
+            let _ = writeln!(t, ":i{i} :year 1900 ; :title \"the {word} number {i}\" .");
+        }
+        let data = dir.path().join(format!("{rivers}.ttl"));
+        fs::write(&data, t).unwrap();
+        let db = stream(
+            &data,
+            &dir.path().join(format!("{rivers}")),
+            OpenOptions::new(),
+        );
+        let ask = |needle: &str, mode: TermBatches| {
+            let q = format!(
+                "{PREFIXES}SELECT * WHERE {{ ?i :year ?y ; :title ?t \
+                 FILTER(CONTAINS(?t, \"{needle}\")) }} LIMIT 5000"
+            );
+            let (stats, found, looked_up) = asked_by(&db, &q, mode, true);
+            assert_eq!(stats.streamed, 1, "{stats:?}");
+            assert_eq!(found, if needle == "river" { rivers } else { 0 });
+            (looked_up, TITLES - stats.term_checks as usize)
+        };
+        // Each title is read, and marked if it was tested by the compiled FILTER.
+        ask("zebra", TermBatches::Auto);
+        let (without, _) = ask("river", TermBatches::Off);
+        let (with, before) = ask("river", TermBatches::Auto);
+        ((without - with) as usize, before)
+    };
+    let (all, before) = spared(0);
+    assert!(before < 100 && all == TITLES - before, "{all}, {before}");
+    let rivers = before + 63;
+    assert_eq!(spared(rivers), (TITLES - rivers, before));
+    assert_eq!(spared(rivers + 1), (0, before));
+}
+
 /// The first pass over all texts of a predicate is as it was: only one that comes
 /// after another notes what the texts hold, and the next has the use of it. So it
 /// is again once a term was freed.
