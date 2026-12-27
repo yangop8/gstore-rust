@@ -207,15 +207,16 @@ const PROBE_LIMIT: u64 = 1 << 11;
 /// more of them on average is one whose rest a walk that needs only one of each
 /// had better skip.
 const LEAF: u64 = 256;
-/// Where one triple of an object is as good as all: how many triples of both walks
-/// are merged before it is decided how to go on, and how many they have to have in
-/// common for each object to skip to the next one. That goes on as long as a step
-/// comes past [`SKIPPED`] triples, else merging them takes less time: measured,
-/// where the CPU cannot foresee how far a step goes one took 20 ns, and merging a
-/// triple 1.2.
+/// Where one triple of an object is as good as all: the most triples of each walk
+/// that are merged at once, how many of both it takes to decide how to go on, and
+/// how many they have to have in common for each object to skip to the next one.
+/// That goes on as long as a step comes past [`SKIPPED`] triples, else merging them
+/// takes less time: measured, where the CPU cannot foresee how far a step goes one
+/// took 20 ns, and merging a triple 1.2 to 1.5.
 const ROUND: usize = 1 << 15;
+const DECIDED_BY: usize = 1 << 12;
 const MANY_IN_COMMON: u64 = 8;
-const SKIPPED: usize = 16;
+const SKIPPED: usize = 14;
 /// Two walks in blocks go on from triple to triple once so many blocks in a row
 /// had no more triples next to each other than so many each on average: what a
 /// block costs beside its triples is a fifth of a search.
@@ -1289,6 +1290,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         let most = if first_only { ROUND } else { usize::MAX };
         let (mut used_a, mut used_b) = (0, 0);
         let (mut skips, mut many) = (false, MANY_IN_COMMON);
+        // Since that was decided: triples, those in common, their objects, and steps.
+        let mut since = (0, 0, 0, 0);
         let mut spread = Spread::new();
         let cancelled = &|| self.cancelled();
         let mut to_the_end = true;
@@ -1317,9 +1320,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     spread.found(&[pair]);
                 });
                 work.leaps += steps as u64;
-                skips = x.len() + y.len() >= steps * SKIPPED;
-                // (Or some objects have many and the others few.)
-                many *= if skips { 1 } else { 2 };
+                since.3 += steps;
             } else {
                 let before = (count.solutions, count.objects);
                 flow = common_pairs_in(&mut room, x, y, &mut work, &mut |pairs| {
@@ -1330,8 +1331,18 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         false => ControlFlow::Continue(()),
                     }
                 });
-                let (found, of) = (count.solutions - before.0, count.objects - before.1);
-                skips = first_only && found > 0 && found / many >= of;
+                since.1 += count.solutions - before.0;
+                since.2 += count.objects - before.1;
+            }
+            since.0 += x.len() + y.len();
+            if first_only && since.0 >= DECIDED_BY {
+                let (triples, found, objects, steps) = std::mem::take(&mut since);
+                if !skips {
+                    skips = found > 0 && found / many >= objects;
+                } else if triples < steps * SKIPPED {
+                    // (Some objects have many and the others few.)
+                    (skips, many) = (false, 2 * many);
+                }
             }
             // The rest of an object that has one triple in common is of no use
             // where only the objects are counted.

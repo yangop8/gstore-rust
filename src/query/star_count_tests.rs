@@ -1301,7 +1301,7 @@ fn two_walks_by_object_are_merged_in_blocks() {
             .1
             .star_merge_steps
     });
-    assert!(steps[1] < steps[0] / 4, "{steps:?}");
+    assert!(steps[1] < steps[0] / 2, "{steps:?}");
     priced.moves.take();
     priced.blocks.take();
     let q = "SELECT (COUNT(*) AS ?n) { ?c :all ?a ; :more ?a ; :few ?a }";
@@ -1315,7 +1315,7 @@ fn two_walks_by_object_are_merged_in_blocks() {
 /// common, and those are merged but for a try.
 #[test]
 fn objects_are_skipped_where_a_step_comes_past_many_triples() {
-    let (dict, store) = data(6000, &["a", "b", "many", "most"], |p, i| {
+    let (dict, store) = data(12_000, &["a", "b", "many", "most"], |p, i| {
         // Eight in common, then an object with two of each and none in common.
         let (object, within) = (i / 12 * 2, i % 12);
         match (p, within) {
@@ -1323,7 +1323,7 @@ fn objects_are_skipped_where_a_step_comes_past_many_triples() {
             (0, 8..10) | (1, 10..12) => object + 1..object + 2,
             (0 | 1, _) => 0..0,
             (3, 7) => 0..0,
-            _ => i / 60..i / 60 + 1,
+            _ => i / 120..i / 120 + 1,
         }
     });
     let mut priced = Priced::new(TripleStore::new(), |_| Some(LIST_LIMIT));
