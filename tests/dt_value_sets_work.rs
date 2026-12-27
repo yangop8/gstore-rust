@@ -752,6 +752,61 @@ fn an_early_stop_bounds_what_sets_may_cost() {
     }
 }
 
+/// Where the triples of a set cost less, as they are kept, that is no reason to
+/// count those of a poor set further: a reader that may stop early would have
+/// nothing left for the good one beside it. It has no fewer sets than it had, from
+/// the same `LIMIT` on.
+#[test]
+fn a_poor_set_leaves_an_early_reader_what_a_good_one_costs() {
+    // One value in ten passes, and half of the marks.
+    let films = 20_000;
+    let data = Data::new((0..films).flat_map(|f| {
+        let film = iri(&format!("f{f}"));
+        [
+            (film.clone(), "year", int(1000 + f * 37 % 10)),
+            (film.clone(), "mark", int(f * 7919 % films * 60 / films)),
+            (film, "title", lit(&format!("T{f}"))),
+        ]
+    }));
+    let q = |limit: usize| {
+        format!(
+            "SELECT * WHERE {{ ?f :year ?y . ?f :mark ?m . ?f :title ?t \
+             FILTER(?y >= 1003 && ?y < 1004 && ?m >= 30) }} LIMIT {limit}"
+        )
+    };
+    let sets = |limit: usize, like: Like| {
+        let on = go(&data, &q(limit), ValueSets::Auto, true, like);
+        let off = go(&data, &q(limit), ValueSets::Off, true, like);
+        assert_eq!(on.rows, off.rows, "LIMIT {limit}");
+        // (Of the rows before the last one wanted, one in ten is read.)
+        assert!(on.value_sets == 0 || on.scanned < off.scanned / 2, "{on:?}");
+        on.value_sets
+    };
+    // The store has listed the values of both for a reader of all solutions.
+    for filter in [
+        "?f :year ?y FILTER(?y > 1008)",
+        "?f :mark ?m FILTER(?m > 58)",
+    ] {
+        let all = format!("SELECT * WHERE {{ {filter} }}");
+        go(&data, &all, ValueSets::Auto, true, Like::Plain);
+    }
+    // (In the first store the triples of the marks cost most, in the last one
+    // least.)
+    let mut made = [0; 3];
+    for limit in (200..560).step_by(5) {
+        let likes = [Like::OutOfCore(16), Like::OutOfCore(32), Like::Plain];
+        let now = likes.map(|like| sets(limit, like));
+        assert!(
+            now[0] <= now[1] && now[1] <= now[2],
+            "LIMIT {limit}: {now:?}"
+        );
+        for (made, now) in made.iter_mut().zip(now) {
+            *made += now;
+        }
+    }
+    assert!(0 < made[0] && made[0] < 72, "{made:?}");
+}
+
 /// `EXISTS` is asked for each solution: all its probes share one bound, and a
 /// FILTER whose sets did not help is not tried again.
 #[test]
