@@ -103,9 +103,12 @@ pub(super) struct PosOrder<'a> {
     size: usize,
     /// No triple follows the ones in `batch`.
     ended: bool,
-    /// The reader takes blocks. (So many triples were read, by so many searches.)
+    /// The reader takes blocks; or did, and goes from triple to triple now, since
+    /// there is little near those it asks for. (So many triples were read, by so
+    /// many searches.)
     in_blocks: bool,
-    read: usize,
+    in_steps: bool,
+    pub(super) read: usize,
     /// How many were read last, and how many of them the reader had a use for.
     fresh: usize,
     used: usize,
@@ -157,6 +160,7 @@ impl<'a> PosOrder<'a> {
             size: LEAST,
             ended: false,
             in_blocks: false,
+            in_steps: false,
             read: 0,
             fresh: 0,
             used: 0,
@@ -256,6 +260,9 @@ impl<'a> PosOrder<'a> {
             // (Whatever else was read is not all that the predicate has there.)
             self.size = LEAST;
             self.stop_gathering();
+        } else if self.in_steps && self.fresh >= LEAST * self.used.max(1) {
+            // (Decoding more than that takes longer than to come here again.)
+            self.size = LEAST;
         }
         if self.in_blocks && self.size > MOST {
             if let Some((lists, epoch)) = self.lists.take() {
@@ -471,6 +478,7 @@ impl ByObject for PosOrder<'_> {
 
     fn seek(&mut self, from: Pair) -> Option<Pair> {
         self.used += 1;
+        self.in_steps = self.in_blocks;
         self.go_to(from, &|| false).then(|| self.here()[0])
     }
 

@@ -3257,6 +3257,36 @@ mod tests {
         assert!(run.pairs.len() > 57_000 && run.to_end && run.from < (1000, 0));
     }
 
+    /// A reader that has left the blocks since its triples lie apart is given few
+    /// at once, and many again where they lie close together.
+    #[test]
+    fn a_walk_that_has_left_the_blocks_decodes_few_triples() {
+        let p = tmp("steps");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..120_000).map(|i| (i, 7)).collect();
+        let dt = by_object_store(&p, &want);
+        for in_blocks in [true, false] {
+            let mut walk = PosOrder::new(&dt.store, 1);
+            if in_blocks {
+                walk.in_blocks().unwrap().block((0, 0), 0, &|| false);
+            }
+            let far = (0..60_000).step_by(100);
+            let n = far.len();
+            for o in far {
+                assert_eq!(walk.seek((o, 0)), Some((o, 7)));
+            }
+            let each = walk.read / n;
+            assert_eq!(each <= 20, in_blocks, "{each} for each of {n}");
+            let (batches, searches) = (walk.batches, walk.searches);
+            for o in 60_000..120_000 {
+                assert_eq!(walk.seek((o, 7)), Some((o, 7)));
+            }
+            assert_eq!(walk.seek((120_000, 0)), None);
+            let more = (walk.batches - batches, walk.searches - searches);
+            assert!(more.0 <= 60_000 / 100 && more.1 <= 1, "{more:?}");
+        }
+    }
+
     /// A walk gathers nothing where there is no room for the list, or its reader
     /// jumps about; and it is not kept beyond a change of the store. Several walks
     /// at once do not gather more than there is room for.
