@@ -70,6 +70,9 @@ impl SubjectRuns for Subjects {
     }
 }
 
+/// What a step of the walk by object costs in a [`Priced`] store.
+const STEP: u64 = 8;
+
 /// The triples of a predicate of [`Priced`] by object, and the position in
 /// them.
 struct Objects<'a> {
@@ -80,7 +83,7 @@ struct Objects<'a> {
 
 impl ByObject for Objects<'_> {
     fn step_cost(&self) -> u64 {
-        8
+        STEP
     }
     fn seek_cost(&self) -> u64 {
         LOOKUP_COST
@@ -1286,7 +1289,9 @@ fn two_walks_by_object_are_merged_in_blocks() {
                     assert_eq!(rent.is_empty(), in_blocks && keeps, "{ctx}: {rent:?}");
                 }
                 if in_blocks && !keeps {
-                    let read = |p| 1..=TripleSource::count_so_by_p(&store, p);
+                    // (What it comes past, and after the blocks every step.)
+                    let each = if stays { 1 } else { STEP };
+                    let read = |p| 1..=TripleSource::count_so_by_p(&store, p) * each;
                     assert!(rent.iter().all(|&(p, n)| read(p).contains(&n)), "{ctx}");
                 }
             }

@@ -519,6 +519,15 @@ struct Walked {
     part: Option<PartByObject>,
 }
 
+impl Walked {
+    /// What it costs to go to so many triples one by one: by searches, or, where
+    /// these are close to each other, from one triple to the next.
+    fn stepped(&self, steps: usize) -> u64 {
+        let walked = self.triples.saturating_mul(self.step);
+        walked.min((steps as u64).saturating_mul(self.seek))
+    }
+}
+
 /// What a merge of two predicates by object costs if it will find all it asks for
 /// in memory: it asks for the first one from its start on, for the other one from
 /// there on, and for no more once one is at its end.
@@ -1191,8 +1200,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
             if let (Some(a), Some(b)) = (a.in_blocks(), b.in_blocks()) {
                 let mut count = SharedCount::default();
                 let spared = self.count_in_blocks(star, preds, a, b, &mut count);
+                let mut steps = 0;
                 if spared.is_none() {
-                    self.count_in_step(star, walks, most, &mut 0, &mut count);
+                    self.count_in_step(star, walks, most, &mut steps, &mut count);
                 }
                 let ends = walks.iter_mut().filter_map(|w| Some(w.in_blocks()?.end()));
                 let ends: Vec<(u64, bool)> = ends.collect();
@@ -1203,19 +1213,19 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                         self.pay_rent(p.pred, spared.unwrap_or(0));
                     }
                 } else {
-                    missing.for_each(|(p, (cost, _))| self.pay_rent(p.pred, *cost));
+                    missing.for_each(|(p, &(cost, _))| {
+                        self.pay_rent(p.pred, cost.max(p.stepped(steps / 2)));
+                    });
                 }
                 return Some(count.of(star));
             }
         }
         let (mut steps, mut count) = (0, SharedCount::default());
         let is_done = self.count_in_step(star, walks, most, &mut steps, &mut count);
-        let each = (steps / walks.len().max(1)) as u64;
+        // They all went to about the same objects.
+        let each = steps / walks.len().max(1);
         for p in preds.iter().filter(|p| p.list > 0) {
-            // They all went to about the same objects: by searches, or, where
-            // these are close to each other, from one triple to the next.
-            let walked = p.triples.saturating_mul(p.step);
-            self.pay_rent(p.pred, walked.min(each.saturating_mul(p.seek)));
+            self.pay_rent(p.pred, p.stepped(each));
         }
         is_done.then(|| count.of(star))
     }
