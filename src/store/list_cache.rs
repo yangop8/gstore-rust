@@ -39,7 +39,7 @@
 //! here what it came past ([`KeptLists::gather`]), a [`ByObjectRun`], and the next
 //! one goes through that in memory. It is let in like any list, by use.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -102,6 +102,10 @@ const MOST_PIECE: usize = 1 << 20;
 /// The part of the lists' budget, one in so many, that a pair list may take
 /// which is read for its subjects ([`KeptLists::takes_pairs`]).
 const PART_FOR_SUBJECTS: usize = 8;
+
+/// How many triples a walk by object goes through in the time that it takes to
+/// read a pair, or an id, of a list; or somewhat fewer.
+const WALKED_PER_READ: usize = 4;
 
 /// The most memory that a list may take while it is made in pieces.
 const MOST_MAKING: usize = 64 << 20;
@@ -247,6 +251,11 @@ pub struct KeptListCounts {
     pub failed: u64,
 }
 
+/// Whether the list of `key` is what a [walk by object](ByObjectRun) leaves.
+fn is_run(key: ListKey) -> bool {
+    matches!(key, ListKey::OsByP(_))
+}
+
 /// How many lists that are not here a [`Shelf`] remembers at most.
 const MOST_WANTED: usize = 4096;
 
@@ -312,7 +321,8 @@ const MOST_VAIN: u32 = 2;
 /// Lists that share a budget, let in *by use*. While there is room every list
 /// is. After that one is let in only in the place of lists that nobody has
 /// asked for since it was itself last read — or since its readers spent half as
-/// much on doing without it — and else read, used and dropped: that several
+/// much on doing without it; or of what a [walk](ByObjectRun) has left, at no
+/// cost, and none has come to yet — and else read, used and dropped: that several
 /// queries in turn, whose lists do not fit in together, push out each other's,
 /// and read all of them each time, is what a cache that lets in every list
 /// does. So the ones that came first stay for as long as they are used, and
@@ -334,6 +344,9 @@ struct Shelf {
     clock: u64,
     /// The keys by when that last was; the first is the next to go.
     order: BTreeMap<u64, ListKey>,
+    /// The places in `order` of what walks have left and none has come to yet
+    /// (see [`to_go`](Self::to_go)).
+    unused: BTreeSet<u64>,
     lists: HashMap<ListKey, Held>,
     wanted: HashMap<ListKey, Wanted>,
     /// How often in a row a list was let in, or read to be, in vain: where it
@@ -348,6 +361,7 @@ impl Shelf {
             bytes: 0,
             clock: 0,
             order: BTreeMap::new(),
+            unused: BTreeSet::new(),
             lists: HashMap::new(),
             wanted: HashMap::new(),
             vain: HashMap::new(),
@@ -375,6 +389,7 @@ impl Shelf {
     fn get(&mut self, key: ListKey) -> Option<CachedList> {
         let held = self.lists.get_mut(&key)?;
         self.order.remove(&held.asked);
+        self.unused.remove(&held.asked);
         self.clock += 1;
         held.asked = self.clock;
         held.uses = held.uses.saturating_add(1);
@@ -382,34 +397,58 @@ impl Shelf {
         Some(held.list.clone())
     }
 
-    /// Whether `bytes` more fit in once the lists go that nobody has asked for
-    /// since the one of `key` was asked for (none, if it never was); and how
-    /// many lists it took to see that.
+    /// Whether `bytes` more fit in once the lists go that [may](Self::to_go) for
+    /// the one of `key`; and how many lists it took to see that.
     fn has_place(&self, key: ListKey, bytes: usize) -> (bool, u64) {
-        self.place_since(self.wanted.get(&key).map_or(0, |w| w.since), bytes)
+        self.place_since(self.since(key, false), key, bytes)
     }
 
     /// The same for one that is made, not read: whether it [had a
     /// place](Wanted::was_since) when its last reader came.
     fn had_place(&self, key: ListKey, bytes: usize) -> bool {
-        let since = self.wanted.get(&key).map_or(0, |w| w.was_since);
-        self.place_since(since, bytes).0
+        self.place_since(self.since(key, true), key, bytes).0
     }
 
-    fn place_since(&self, since: u64, bytes: usize) -> (bool, u64) {
+    /// The time from when on what was asked for is worth more than the list of
+    /// `key`, which is read or `made`: from the start, if that never was.
+    fn since(&self, key: ListKey, made: bool) -> u64 {
+        let wanted = self.wanted.get(&key);
+        wanted.map_or(0, |w| if made { w.was_since } else { w.since })
+    }
+
+    fn place_since(&self, since: u64, key: ListKey, bytes: usize) -> (bool, u64) {
         if bytes > self.budget {
             return (false, 0);
         }
         let mut lacking = (self.bytes + bytes).saturating_sub(self.budget);
         let mut looked = 0;
-        for (&asked, old) in &self.order {
-            if lacking == 0 || asked >= since {
+        for asked in self.to_go(since, key, bytes) {
+            if lacking == 0 {
                 break;
             }
             looked += 1;
-            lacking = lacking.saturating_sub(self.lists[old].list.bytes());
+            lacking = lacking.saturating_sub(self.bytes_of(asked));
         }
         (lacking == 0, looked)
+    }
+
+    /// The places in the order of the lists that may go for the one of `key`, of so
+    /// many `bytes`, one after the other: those that nobody has asked for since
+    /// then; and what a walk has left later than that, if none has come to it yet.
+    /// But this not for what the next walk leaves, nor for a short list: a walk
+    /// goes through [`WALKED_PER_READ`] triples in the time a pair of a list takes.
+    fn to_go(&self, since: u64, key: ListKey, bytes: usize) -> impl Iterator<Item = u64> + '_ {
+        let long = bytes.saturating_mul(WALKED_PER_READ);
+        let unused = self.unused.range(since..).copied();
+        let unused = unused.filter(move |&asked| !is_run(key) && self.bytes_of(asked) <= long);
+        let old = self.order.range(..since).map(|(&asked, _)| asked);
+        old.chain(unused)
+    }
+
+    /// What the list takes that has this place in the order.
+    fn bytes_of(&self, asked: u64) -> usize {
+        let held = self.order.get(&asked).and_then(|key| self.lists.get(key));
+        held.map_or(0, |held| held.list.bytes())
     }
 
     /// What the readers of the list of `key`, which costs `price`, still have
@@ -487,11 +526,15 @@ impl Shelf {
             self.pay(key, bytes, price, price, 0);
             return false;
         }
+        let since = self.since(key, made);
         while self.bytes + bytes > self.budget {
-            let Some((_, old)) = self.order.pop_first() else {
+            let Some(next) = self.to_go(since, key, bytes).next() else {
                 break;
             };
-            self.push_out(old);
+            self.unused.remove(&next);
+            if let Some(old) = self.order.remove(&next) {
+                self.push_out(old);
+            }
         }
         // Its readers have bought it if they had paid for a part before, be it
         // that the last one did, too: it may have tried to do without it.
@@ -500,6 +543,9 @@ impl Shelf {
         self.clock += 1;
         self.bytes += bytes;
         self.order.insert(self.clock, key);
+        if is_run(key) {
+            self.unused.insert(self.clock);
+        }
         let held = Held {
             list,
             asked: self.clock,
@@ -610,7 +656,7 @@ impl Shelf {
     fn clear(&mut self) {
         let lists = std::mem::take(&mut self.lists);
         for (key, old) in lists {
-            if matches!(key, ListKey::OsByP(_)) {
+            if is_run(key) {
                 self.learn(key, old.uses == 0);
             } else if old.rent > 0 {
                 self.learn(key, !old.has_paid_off());
@@ -618,6 +664,7 @@ impl Shelf {
         }
         self.wanted.clear();
         self.order.clear();
+        self.unused.clear();
         self.bytes = 0;
     }
 }
@@ -1438,8 +1485,12 @@ mod tests {
             assert!(bytes <= shelf.budget);
             assert_eq!(shelf.order.len(), shelf.lists.len());
             for (asked, key) in &shelf.order {
-                assert_eq!(shelf.lists[key].asked, *asked);
+                let held = &shelf.lists[key];
+                assert_eq!(held.asked, *asked);
+                let is_unused = is_run(*key) && held.uses == 0;
+                assert_eq!(shelf.unused.contains(asked), is_unused);
             }
+            assert!(shelf.unused.iter().all(|at| shelf.order.contains_key(at)));
             assert!(shelf.wanted.len() <= MOST_WANTED);
             assert!(!shelf.wanted.keys().any(|key| shelf.lists.contains_key(key)));
         }
@@ -2365,6 +2416,18 @@ mod tests {
                 _ => set_key(i),
             };
             hits[(x >> 33) as usize % 3] += u32::from(ask(&lists, key, len));
+            // And now and then a walk goes through what is there, or leaves it.
+            let pred = (x >> 50) as u32 % 5;
+            if (x >> 55) % 4 == 0 {
+                lists.walks_through(0, pred);
+            } else if let Some(right) = lists.gather(0, pred, len as u64) {
+                right.keep(ByObjectRun {
+                    pairs: vec![(1, 1); len],
+                    from: (0, 0),
+                    to_end: false,
+                });
+            }
+            check(&lists);
         }
         assert!(hits[0] > 1500 && hits[2] < 500, "{hits:?}");
         // What was wanted long ago is forgotten.
@@ -2462,6 +2525,51 @@ mod tests {
         assert_eq!(walk(4, 4, LEN), None);
         assert_eq!(walk(4, 4, LEN), Some(true), "nobody has asked for 1 since");
         assert_eq!(kept(4), 0);
+    }
+
+    /// What a walk has left goes for a list that is read for the first time, until
+    /// another walk has come to it: not for one that is short against it, nor for
+    /// what the next walk leaves. Lists that nobody asks for any more go before it.
+    #[test]
+    fn what_a_walk_leaves_makes_room_until_it_is_used() {
+        const LEN: usize = 30_000;
+        let bytes = LEN * 8 + LIST_ENTRY_OVERHEAD;
+        let (old, long) = (ListKey::SoByP(7), ListKey::SoByP(8));
+        for (uses, len, goes) in [(0, LEN, true), (0, LEN / 5, false), (1, LEN, false)] {
+            let lists = KeptLists::in_pieces(20, 8);
+            // (Room for three of them.)
+            lists.start_with(3 * bytes + 100);
+            let leave = |pred: PredId| {
+                let right = lists.gather(0, pred, LEN as u64)?;
+                let run = ByObjectRun {
+                    pairs: vec![(1, 1); LEN],
+                    from: (0, 0),
+                    to_end: true,
+                };
+                let is_kept = right.keep(run);
+                check(&lists);
+                Some(is_kept)
+            };
+            assert!(!ask(&lists, old, LEN));
+            assert_eq!((leave(1), leave(2)), (Some(true), Some(true)));
+            assert_eq!(leave(3), None, "the first ones cost as little");
+            (0..uses).for_each(|_| (1..3).for_each(|pred| lists.walks_through(0, pred)));
+            assert!(!ask(&lists, long, len));
+            check(&lists);
+            let here = |pred| lists.by_object(0, pred).is_some();
+            assert_eq!(
+                (here(1), here(2)),
+                (!goes, true),
+                "{uses} uses, {len} pairs"
+            );
+            assert!(stays(&lists, old));
+            assert_eq!(stays(&lists, long), goes);
+            if !goes {
+                ask(&lists, long, len);
+                assert!(stays(&lists, long) && !stays(&lists, old));
+                assert!(here(1) && here(2));
+            }
+        }
     }
 
     /// Neither a list that a failed read cut short, nor a set made of one, is
