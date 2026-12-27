@@ -31,9 +31,9 @@
 - **A page that is not in the page cache is read into the buffer of the page it
   puts out**, unless somebody still reads that one. A miss of a full cache takes
   0.8 µs instead of 1.1, and the server asks the system for less memory.
-- The server needs less memory for its first queries: some 120 MiB at most instead
-  of 148 after every query of the benchmark kit was asked six times in a row, 183
-  instead of 248 when they are asked in turn.
+- The server needs less memory for its first queries: some 118 MiB at most instead
+  of 148 after every query of the benchmark kit was asked six times in a row, 188
+  instead of 230 to 250 when they are asked in turn.
 - Queries that stop early or ask for one subject read the same pages as before
   (one more where two long predicates that are read lie next to each other in the
   index: the leaf they share is read for each).
@@ -105,11 +105,14 @@ a query finds what the queries before it left), ms, five runs:
 Later runs, which find the lists in memory, are the same work: within 1.5 % of
 the instructions (q04, q06, q12, q15, a02, x02, x03), but q07 with a third fewer.
 
-The last state, in which an object's many triples are not all looked at and a pass
-reads its last pages together too, measured again on a busier machine, medians of
-three runs: first runs of all 38 queries 1036 → 696 ms, q17 281 → 150, q18 261 →
-220, q06 126 → 51, q11 75 → 35, q08 42 → 33, q14 68 → 61, q13 14 → 4; most memory
-148–152 → 120–123 MiB.
+The last state, in which an object's many triples are not all looked at, a pass
+reads its last pages together too, and the pages of short lists stay in the page
+cache, measured in another session, medians of four runs: first runs of all 38
+queries 891 → 553 ms, q17 248 → 105, q18 213 → 186, q06 118 → 36, q11 64 → 33,
+q14 58 → 49, q08 38 → 29, x06 21 → 12, q13 11 → 5; later runs 160 → 148 ms
+together; most memory 148–149 → 117–118 MiB. In turn, sixteen rounds, twice: the
+first round 1,002 and 1,009 → 606 and 609 ms, the median of the last eight 186 and
+190 → 173 and 167 ms, most memory 230–251 → 188 MiB.
 
 Reading a list of few objects, which is not kept, again and again: 100,000 triples
 of 200 objects 0.062 → 0.046 ms, 130,000 of 1,000 objects 0.12 → 0.10 ms. Counted
