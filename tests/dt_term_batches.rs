@@ -638,7 +638,8 @@ fn a_test_that_most_texts_pass_is_left_to_the_rows() {
 }
 
 /// A conjunct is evaluated once for each of a few values, a few rows are tested
-/// one by one, and what needs no string is not asked for one.
+/// one by one, and what needs no string is not asked for one, nor what a conjunct
+/// before has dropped.
 #[test]
 fn small_and_repeated_values_are_tested_as_before() {
     let dir = TempDir::new("term_batches_small");
@@ -648,10 +649,13 @@ fn small_and_repeated_values_are_tested_as_before() {
     let few = "?i :title ?t ; :year ?y FILTER(CONTAINS(?t, \"river\")) VALUES ?i { :i1 :i2 :i6 }";
     // The 50 years; the title is known by its id.
     let equal = "?i :year ?y ; :title ?t FILTER(?y < 1925 && ?t = \"the river number 6\")";
+    // No year is an IRI.
+    let dropped = "?i :year ?y FILTER(isIRI(?y) && !CONTAINS(STR(?y), \"7\"))";
     for (pattern, want, most) in [
         (kinds, items(|i, _, year| i % 9 == 3 && year < 1990), 9 + 50),
         (few, 1, 3),
         (equal, 1, 50),
+        (dropped, 0, 0),
     ] {
         let q = format!("{PREFIXES}SELECT * WHERE {{ {pattern} }}");
         for _ in 0..2 {

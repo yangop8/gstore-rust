@@ -965,6 +965,9 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
 
     /// The members of `ids` on which all of `conjuncts`, pushed ones of the
     /// variable of slot `v` alone, hold; `None` once the query is cancelled.
+    /// (Each is asked of those only that the ones before it left, whether it is
+    /// asked of a batch of them or of one after the other: the first may be the
+    /// one that saves the reading of the texts.)
     pub(super) fn values_passing(
         &self,
         ids: Vec<u32>,
@@ -973,31 +976,38 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         layout: &VarLayout,
     ) -> Option<Vec<u32>> {
         let mut ids = ids;
-        let mut others = Vec::new();
-        for (c, check) in self.checks_of_values(conjuncts, ids.len(), layout) {
-            match &check {
-                Check::Terms(tests) if self.batched_slot(tests, ids.len()).is_some() => {
-                    ids = self.terms_passing(tests, &ids)?;
-                }
-                _ => others.push((c, check)),
-            }
-        }
-        if others.is_empty() {
-            return Some(ids);
-        }
+        let checks = self.checks_of_values(conjuncts, ids.len(), layout);
+        let batched = |check: &Check, n: usize| match check {
+            Check::Terms(tests) => self.batched_slot(tests, n).is_some(),
+            Check::Is(..) | Check::General => false,
+        };
         let mut row = Binding::unbound(layout.len());
-        let mut passing = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            if i % SCAN_POLL == SCAN_POLL - 1 && self.cancelled() {
+        let mut checks = checks.as_slice();
+        while let Some(((_, check), rest)) = checks.split_first() {
+            match check {
+                Check::Terms(tests) if batched(check, ids.len()) => {
+                    ids = self.terms_passing(tests, &ids)?;
+                    checks = rest;
+                    continue;
+                }
+                _ => {}
+            }
+            let more = rest.iter().take_while(|(_, c)| !batched(c, ids.len()));
+            let (these, rest) = checks.split_at(1 + more.count());
+            let (mut seen, mut stopped) = (0usize, false);
+            ids.retain(|&id| {
+                seen += 1;
+                stopped = stopped || (seen.is_multiple_of(SCAN_POLL) && self.cancelled());
+                row[v] = Some(id);
+                let mut these = these.iter();
+                !stopped && these.all(|(c, check)| self.holds_by(check, c, &row, layout))
+            });
+            if stopped {
                 return None;
             }
-            row[v] = Some(id);
-            let mut others = others.iter();
-            if others.all(|(c, check)| self.holds_by(check, c, &row, layout)) {
-                passing.push(id);
-            }
+            checks = rest;
         }
-        Some(passing)
+        Some(ids)
     }
 
     /// The compiled form of a pushed conjunct over solutions of `layout`.
