@@ -62,7 +62,7 @@ use crate::store::list_making::Making;
 use crate::store::read_scope::ReadScope;
 use crate::store::{MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource, TripleStore};
 
-use super::bptree::{be32, BTree, LeafCursor};
+use super::bptree::{be32, check_entries, BTree, KeyEntry, LeafCursor};
 use super::disk_dict::{self, DiskDict};
 use super::disk_triples::DiskSource;
 use super::format::{
@@ -1939,7 +1939,7 @@ impl DiskStore {
     /// `from`, an object and a subject, on: `most` of them and those that follow
     /// in the same leaf, put behind the ones in `into`. Whether there may be
     /// more. The pages are read past the page cache, which a long list would
-    /// fill: what it holds is as it was.
+    /// fill; only the way to the first leaf, and that leaf, go through it.
     pub(crate) fn try_pairs_by_object(
         &self,
         p: PredId,
@@ -1965,19 +1965,36 @@ impl DiskStore {
     }
 
     /// Hand the triples of predicate `p` to `f`, in the order of their objects:
-    /// those of a leaf together, each as `(object, subject)`.
+    /// those of a leaf together. `f` has to [check](check_entries) the entries it
+    /// looks at.
     fn pass_predicate(
         &self,
         pager: &Pager,
         p: PredId,
-        mut f: impl FnMut(&[PosEntry]),
+        f: impl FnMut(&[PosEntry]) -> Result<()>,
     ) -> io::Result<()> {
         let (prefix, triples) = (be32(p), self.stat(p).0.into());
         let all = usize::MAX;
         io(self
             .pos
-            .pass_keys(pager, &prefix, &prefix, triples, all, |entries| f(entries)))?;
+            .pass_leaves(pager, &prefix, &prefix, triples, all, f))?;
         Ok(())
+    }
+
+    /// Hand the objects of predicate `p`, ascending, to `f`, each with the first
+    /// of its triples in the index and how many it has. One that has many may
+    /// come in several pieces, one after the other.
+    fn pass_objects(
+        &self,
+        pager: &Pager,
+        p: PredId,
+        mut f: impl FnMut(&PosEntry, usize),
+    ) -> io::Result<()> {
+        let (triples, _, objects) = self.stat(p);
+        let long = u64::from(objects) * LONG_RUN <= triples.into();
+        self.pass_predicate(pager, p, |entries| {
+            for_each_object_run(entries, long, &mut f)
+        })
     }
 
     /// Distinct subjects of predicate `p`, ascending. They come in the order of
@@ -1987,7 +2004,9 @@ impl DiskStore {
         let (num, distinct, _) = self.stat(p);
         let mut subjects = SeenIds::new(num, self.entity_count);
         self.pass_predicate(&self.read_pager(), p, |entries| {
+            check_entries(entries)?;
             entries.iter().for_each(|e| subjects.add(subject_of(e)));
+            Ok(())
         })?;
         Ok(subjects.into_sorted(distinct))
     }
@@ -2000,13 +2019,11 @@ impl DiskStore {
         let mut out: Vec<u32> = with_hint(self.stat(p).2.into());
         let pager = self.read_pager();
         if !self.seeks_objects(p) {
-            self.pass_predicate(&pager, p, |entries| {
-                for_each_object_run(entries, |first, _| {
-                    let o = object_of(first);
-                    if out.last() != Some(&o) {
-                        out.push(o);
-                    }
-                });
+            self.pass_objects(&pager, p, |first, _| {
+                let o = object_of(first);
+                if out.last() != Some(&o) {
+                    out.push(o);
+                }
             })?;
             return Ok(out);
         }
@@ -2045,8 +2062,8 @@ impl DiskStore {
     }
 
     /// What [`try_objs_by_p`](Self::try_objs_by_p) costs for `p`, in entries
-    /// of a posting list handed out (a search counts as 64; a pass over
-    /// leaves looks at few keys of each).
+    /// of a posting list handed out (a search counts as 64, a triple that a pass
+    /// over leaves goes by as a quarter).
     pub(crate) fn objs_by_p_cost(&self, p: PredId) -> u64 {
         let (num, _, objects) = self.stat(p);
         if self.seeks_objects(p) {
@@ -2068,19 +2085,17 @@ impl DiskStore {
     /// a run holds its smallest subject.
     pub fn try_object_counts(&self, p: PredId) -> io::Result<ObjectCounts> {
         let mut runs: Vec<ObjectRun> = with_hint(self.stat(p).2.into());
-        self.pass_predicate(&self.read_pager(), p, |entries| {
-            for_each_object_run(entries, |first, n| {
-                let (obj, n) = (object_of(first), n as u32);
-                match runs.last_mut() {
-                    // An object goes on in the next leaf.
-                    Some(run) if run.obj == obj => run.count = run.count.saturating_add(n),
-                    _ => runs.push(ObjectRun {
-                        obj,
-                        count: n,
-                        first_sub: subject_of(first),
-                    }),
-                }
-            });
+        self.pass_objects(&self.read_pager(), p, |first, n| {
+            let (obj, n) = (object_of(first), n as u32);
+            match runs.last_mut() {
+                // An object goes on in the next leaf.
+                Some(run) if run.obj == obj => run.count = run.count.saturating_add(n),
+                _ => runs.push(ObjectRun {
+                    obj,
+                    count: n,
+                    first_sub: subject_of(first),
+                }),
+            }
         })?;
         Ok(ObjectCounts {
             runs,
@@ -3234,11 +3249,12 @@ fn radix_sort_u64(keys: &mut Vec<u64>) {
     *keys = src;
 }
 
-/// An entry of a POS leaf: the key `(p, o, s)`, between its length and that of
-/// its value (see [`BTree::pass_keys`]).
-type PosEntry = [u8; 16];
+/// An entry of a POS leaf, whose key is `(p, o, s)`.
+type PosEntry = KeyEntry;
 
 fn object_of(entry: &PosEntry) -> u32 {
+    #[cfg(test)]
+    tests::OBJECTS_READ.with(|n| n.set(n.get() + 1));
     id_at(entry, 6)
 }
 
@@ -3246,20 +3262,37 @@ fn subject_of(entry: &PosEntry) -> u32 {
     id_at(entry, 10)
 }
 
+/// From so many triples an object on, on average, a pass over a predicate's
+/// leaves looks for the end of each object's by growing steps, not at every
+/// triple. (Measured, with runs of random length: at 16 the one takes as long as
+/// the other, at 32 half as long, at 256 a fifth.)
+const LONG_RUN: u64 = 32;
+
 /// Hand the runs of entries with the same object in `entries`, which ascend, to
 /// `f`: the first entry of each, and how many it has. A long one may come in
-/// several pieces.
-fn for_each_object_run(entries: &[PosEntry], mut f: impl FnMut(&PosEntry, usize)) {
+/// several pieces. Where they are `long`, or there is one only, a few entries of
+/// each are looked at. The ones that are handed out were
+/// [checked](check_entries).
+fn for_each_object_run(
+    entries: &[PosEntry],
+    long: bool,
+    mut f: impl FnMut(&PosEntry, usize),
+) -> Result<()> {
     /// More entries than a leaf holds.
     const PIECE: usize = 256;
-    for piece in entries.chunks(PIECE) {
-        let (Some(first), Some(last)) = (piece.first(), piece.last()) else {
-            return;
-        };
-        if object_of(first) == object_of(last) {
-            f(first, piece.len());
-            continue;
+    let object = |e: Option<&PosEntry>| e.map(object_of);
+    if long || object(entries.first()) == object(entries.last()) {
+        let mut rest = entries;
+        while let Some(first) = rest.first() {
+            check_entries(std::slice::from_ref(first))?;
+            let n = object_run(rest);
+            f(first, n);
+            rest = &rest[n..];
         }
+        return Ok(());
+    }
+    check_entries(entries)?;
+    for piece in entries.chunks(PIECE) {
         // Where runs begin. No branch depends on it: many objects have one
         // triple, or two, and which is as good as chance.
         let (mut begins, mut runs) = ([0u8; PIECE], 1);
@@ -3268,14 +3301,29 @@ fn for_each_object_run(entries: &[PosEntry], mut f: impl FnMut(&PosEntry, usize)
             runs += usize::from(object_of(&two[0]) != object_of(&two[1]));
         }
         for i in 0..runs {
-            let (from, to) = (
-                begins[i] as usize,
-                begins.get(i + 1).filter(|_| i + 1 < runs),
-            );
-            let to = to.map_or(piece.len(), |&to| to as usize);
+            let from = usize::from(begins[i]);
+            let to = match i + 1 < runs {
+                true => usize::from(begins[i + 1]),
+                false => piece.len(),
+            };
             f(&piece[from], to - from);
         }
     }
+    Ok(())
+}
+
+/// How many of `entries`, which ascend and are not none, have the object of the
+/// first: found by steps that double and a binary search.
+fn object_run(entries: &[PosEntry]) -> usize {
+    let object = object_of(&entries[0]);
+    let same = |e: &PosEntry| object_of(e) == object;
+    let (mut last, mut step) = (0, 1);
+    while entries.get(last + step).is_some_and(same) {
+        last += step;
+        step *= 2;
+    }
+    let end = entries.len().min(last + step);
+    last + 1 + entries[last + 1..end].partition_point(same)
 }
 
 /// Ids met in any order and any number of times, to be had in order and each
@@ -3581,6 +3629,34 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// How many entries' objects this thread has looked at.
+        pub(super) static OBJECTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Of an object that has many triples a few are looked at to count them, not
+    /// all: where most objects have many, and where a leaf holds those of one only.
+    #[test]
+    fn few_triples_of_an_object_are_looked_at() {
+        let path = tmp("object_runs");
+        let _files = Files(path.clone());
+        let mut st = DiskStore::open(&path, 1000).unwrap();
+        for i in 0..20_000 {
+            st.insert_ids(IdTriple::new(i, 1, i / 200)).unwrap();
+            let object = if i < 14_000 { 7 } else { i };
+            st.insert_ids(IdTriple::new(i, 2, object)).unwrap();
+        }
+        let looks = |p: u32, objects: usize| {
+            let before = OBJECTS_READ.with(|n| n.get());
+            assert_eq!(st.try_object_counts(p).unwrap().runs.len(), objects);
+            assert_eq!(st.try_objs_by_p(p).unwrap().len(), objects);
+            (OBJECTS_READ.with(|n| n.get()) - before) / 2
+        };
+        let (long, mixed) = (looks(1, 100), looks(2, 6001));
+        assert!(long < 8_000, "{long}");
+        assert!(mixed < 26_000, "{mixed}");
+    }
+
     /// The pieces of the runs of entries with the same object, added up.
     #[test]
     fn object_runs_are_those_of_the_entries() {
@@ -3594,6 +3670,7 @@ mod tests {
                     object += 1 + rng.below(1 << 20);
                 }
                 let mut entry = [0; 16];
+                entry[0] = 12;
                 entry[6..10].copy_from_slice(&be32(object));
                 entry[10..14].copy_from_slice(&be32(entries.len() as u32));
                 entries.push(entry);
@@ -3606,15 +3683,17 @@ mod tests {
                 }
             }
             let (mut got, mut seen): (Vec<(u32, usize)>, _) = (Vec::new(), 0);
-            for_each_object_run(&entries, |first, n| {
+            let long = round / 4 % 2 == 0;
+            for_each_object_run(&entries, long, |first, n| {
                 assert_eq!(subject_of(first) as usize, seen);
                 seen += n;
                 match got.last_mut() {
                     Some((o, m)) if *o == object_of(first) => *m += n,
                     _ => got.push((object_of(first), n)),
                 }
-            });
-            assert_eq!(got, want);
+            })
+            .unwrap();
+            assert_eq!((got, seen), (want, entries.len()));
         }
     }
 

@@ -217,6 +217,27 @@ impl Slot {
     }
 }
 
+/// The bytes of a key in a tree whose leaves are read by [`BTree::pass_keys`].
+const ENTRY_KEY: usize = 12;
+
+/// An entry of such a leaf: the key between the two bytes of its length and two
+/// of its value's, which is empty.
+pub(crate) type KeyEntry = [u8; 2 + ENTRY_KEY + 2];
+
+/// An error if one of `entries` is not a [`KeyEntry`] by the lengths it holds.
+/// (No branch for each: the entries of a leaf are checked in a tenth of a
+/// microsecond.)
+pub(crate) fn check_entries(entries: &[KeyEntry]) -> Result<()> {
+    let odd = entries.iter().fold(0, |odd, &[a, b, .., c, d]| {
+        let (klen, vlen) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+        odd | (klen ^ ENTRY_KEY as u16) | vlen
+    });
+    match odd {
+        0 => Ok(()),
+        _ => Err(odd_entry()),
+    }
+}
+
 /// The bytes of a leaf entry.
 fn leaf_entry_len(key: &[u8], val: &[u8]) -> usize {
     2 + key.len() + 2 + val.len()
@@ -1325,9 +1346,9 @@ impl BTree {
     /// it. It ends with the leaf in which the `most`th key was handed out.
     /// Whether there may be more.
     ///
-    /// `f` gets the entries of a leaf together, as they lie in the page: a key
-    /// between the two bytes of its length and two of its value's. All of them
-    /// were looked at before, and an odd one is an error. Read-only.
+    /// `f` gets the entries of a leaf together, as they lie in the page (see
+    /// [`KeyEntry`]). All of them were looked at before, and an odd one is an
+    /// error. Read-only.
     pub(crate) fn pass_keys(
         &self,
         pager: &Pager,
@@ -1335,10 +1356,28 @@ impl BTree {
         prefix: &[u8],
         keys: u64,
         most: usize,
-        mut f: impl FnMut(&[[u8; 16]]),
+        mut f: impl FnMut(&[KeyEntry]),
     ) -> Result<bool> {
-        const K: usize = 12;
-        const STRIDE: usize = 2 + K + 2;
+        self.pass_leaves(pager, from, prefix, keys, most, |entries| {
+            check_entries(entries)?;
+            f(entries);
+            Ok(())
+        })
+    }
+
+    /// [`pass_keys`](Self::pass_keys) for a reader that does not look at every
+    /// entry: `f` has to [check](check_entries) those it looks at. An error it
+    /// returns ends the pass.
+    pub(crate) fn pass_leaves(
+        &self,
+        pager: &Pager,
+        from: &[u8],
+        prefix: &[u8],
+        keys: u64,
+        most: usize,
+        mut f: impl FnMut(&[KeyEntry]) -> Result<()>,
+    ) -> Result<bool> {
+        const STRIDE: usize = size_of::<KeyEntry>();
         /// The keys of a full leaf.
         const FULL: u64 = ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64;
         let upper = prefix_upper(prefix);
@@ -1368,19 +1407,12 @@ impl BTree {
                 let n = to.saturating_sub(start.idx);
                 match view.layout {
                     Layout::Uniform {
-                        klen: K, vlen: 0, ..
+                        klen: ENTRY_KEY,
+                        vlen: 0,
+                        ..
                     } => {
                         let run = &page[start.off..start.off + n * STRIDE];
-                        let (entries, _) = run.as_chunks::<STRIDE>();
-                        let odd = entries.iter().fold(0, |odd, e| {
-                            let klen = u16::from_le_bytes([e[0], e[1]]);
-                            let vlen = u16::from_le_bytes([e[STRIDE - 2], e[STRIDE - 1]]);
-                            odd | (klen ^ K as u16) | vlen
-                        });
-                        if odd != 0 {
-                            return Err(odd_entry());
-                        }
-                        f(entries);
+                        f(run.as_chunks::<STRIDE>().0)?;
                     }
                     _ if n == 0 => {}
                     _ => return Err(odd_entry()),
