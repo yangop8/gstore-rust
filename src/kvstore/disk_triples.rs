@@ -3304,6 +3304,36 @@ mod tests {
         assert!(run.pairs.len() > 57_000 && run.to_end && run.from < (1000, 0));
     }
 
+    /// A walk that begins far behind what is kept reads what it needs, and not
+    /// what lies between; one that begins near its end adds to it.
+    #[test]
+    fn a_walk_far_behind_what_is_kept_leaves_that_as_it_is() {
+        let p = tmp("behind");
+        let _files = Files(p.clone());
+        let want: Vec<(u32, u32)> = (0..60_000).map(|i| (i, 7)).collect();
+        let dt = by_object_store(&p, &want);
+        blocks(&dt, &want, (0, 0), 16_000, &mut |n| n);
+        let kept = || dt.lists.by_object(dt.epoch(), 1).unwrap().pairs.len();
+        let before = kept();
+        assert!((14_000..34_000).contains(&before), "{before}");
+        for (behind, adds) in [(20_000, false), (500, true)] {
+            let mut walk = PosOrder::keeping(&dt.store, 1, &dt.lists, dt.epoch());
+            let first = before + behind;
+            let mut at = first;
+            while at < want.len() {
+                let block = walk.in_blocks().unwrap().block(want[at], 1000, &|| false);
+                assert!(want[at..].starts_with(block));
+                at += block.len();
+            }
+            // (Some are read twice before it is seen that they may be kept.)
+            let twice = if adds { behind + 4 * 1024 } else { 0 };
+            assert!(walk.read <= want.len() - first + twice, "{}", walk.read);
+            walk.in_blocks().unwrap().end();
+            assert_eq!(kept() > before, adds);
+        }
+        assert_eq!(kept(), want.len());
+    }
+
     /// A reader that has left the blocks since its triples lie apart is given few
     /// at once, and many again where they lie close together.
     #[test]

@@ -745,6 +745,16 @@ impl Gathering<'_> {
         let mut cache = self.lists.cache();
         cache.is_of(self.epoch) && cache.keep_run(self.pred, Arc::new(run), price)
     }
+
+    /// The walk has found that it does not need most of the triples on its way, and
+    /// goes on without them. The next one like it would find the same: some of them
+    /// have to come by before one tries it again.
+    pub(crate) fn give_up(self) {
+        let mut cache = self.lists.cache();
+        if cache.is_of(self.epoch) {
+            cache.lists.learn(ListKey::OsByP(self.pred), true);
+        }
+    }
 }
 
 impl Drop for Gathering<'_> {
@@ -1210,8 +1220,9 @@ impl KeptLists {
     /// lists where a part is here already. If they would not, this walk counts as
     /// one that has read them: so the next one may take the place of lists that
     /// nobody has asked for by then. Where the store has changed before what a walk
-    /// left was of use, some walks more have to come by before one is to gather
-    /// again: it takes a tenth of its time, for the memory.
+    /// left was of use, or a walk has [given up](Gathering::give_up), some walks more
+    /// have to come by before one is to gather again: it takes a tenth of its time,
+    /// for the memory.
     pub(crate) fn gather(&self, epoch: u64, pred: PredId, pairs: u64) -> Option<Gathering<'_>> {
         let bytes = kept_bytes(pred, pairs)?;
         let price = pairs.saturating_mul(self.per_pair);
@@ -1222,9 +1233,11 @@ impl KeptLists {
         }
         let others = cache.being_gathered();
         let has_room = match cache.lists.lists.get(&key) {
+            // (Not once two walks have found nothing to add to it.)
             Some(part) => {
                 let more = bytes.saturating_sub(part.list.bytes());
                 cache.lists.bytes + others + more <= cache.lists.budget
+                    && cache.lists.vain.get(&key).is_none_or(|&n| n < MOST_VAIN)
             }
             // (Also where there is room: not after it was kept in vain.)
             None => {
@@ -2504,6 +2517,15 @@ mod tests {
             assert_eq!((right.keep(further), kept(0)), (is_here, LEN));
         }
         assert_eq!(lists.counts().gathered, 2);
+        // One that gives up makes the next ones wait; and two nobody adds to a list.
+        for before in [0, 2] {
+            (0..before).for_each(|_| assert_eq!(walk(0, 9, LEN), None));
+            lists.gather(0, 9, LEN as u64).unwrap().give_up();
+        }
+        lists.gather(0, 1, LEN as u64).unwrap().give_up();
+        assert_eq!(walk(0, 1, LEN), Some(true));
+        lists.gather(0, 1, LEN as u64).unwrap().give_up();
+        assert_eq!((walk(0, 1, LEN), kept(0)), (None, LEN));
         // It was of use: the next epoch's first walk leaves its list, too. Then two
         // that nobody has used, one after the other.
         for (epoch, before) in [(1, 0), (2, 2), (3, 8)] {

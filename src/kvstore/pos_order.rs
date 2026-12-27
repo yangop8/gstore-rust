@@ -49,10 +49,8 @@ const MOST: usize = 1024;
 const MOST_BLOCK: usize = 1 << 14;
 const MOST_CACHED: usize = 1 << 12;
 
-/// More triples than a leaf holds: a block ends with one. And about as many as one
-/// has if the tree was filled in no order.
+/// More triples than a leaf holds: a block ends with one.
 const LEAF: usize = 256;
-const LEAF_FILLED: usize = 170;
 
 /// How many triples of a long predicate are read through the page cache first,
 /// two hundred leaves: a walk that ends within them finds them there again.
@@ -136,6 +134,12 @@ struct Gathered<'a> {
     passed: usize,
     /// What was read before the first of them.
     before: usize,
+}
+
+/// The pair as one number, in the order of the tree: that takes one comparison.
+#[inline]
+fn number((object, subject): Pair) -> u64 {
+    u64::from(object) << 32 | u64::from(subject)
 }
 
 /// The least pair behind `pair`, if there is any.
@@ -236,6 +240,22 @@ impl<'a> PosOrder<'a> {
             }
             (self.fresh, self.used) = (self.read - read, 0);
         }
+    }
+
+    /// The first triple from `from` on, if there is one where the reader is: most
+    /// of those asked for one by one are a few triples further on.
+    #[inline]
+    fn next_here(&mut self, from: Pair) -> Option<Pair> {
+        let (triples, at) = match &self.kept {
+            Some(run) if self.in_kept => (&run.pairs, &mut self.kept_at),
+            _ => (&self.batch, &mut self.at),
+        };
+        let from = number(from);
+        if triples.last().is_none_or(|&last| number(last) < from) {
+            return None;
+        }
+        *at = gallop(triples, *at, |&t| number(t) < from);
+        triples.get(*at).copied()
     }
 
     /// There is nothing more to be read, or nobody to read it for.
@@ -341,11 +361,12 @@ impl<'a> PosOrder<'a> {
         Ok(())
     }
 
-    /// Whether the page cache has room for the predicate and for another one like
-    /// it: then most of its leaves are there, or will be the next time.
+    /// Whether the page cache may have room for the predicate and for another one
+    /// like it: then most of its leaves are there, or will be the next time. (Where
+    /// they are not full, and it has not, they are read as if there were no blocks.)
     fn is_small(&self) -> bool {
         let pages = self.store.pos_index().1.capacity();
-        self.store.pred_num(self.pred) / LEAF_FILLED <= pages / 2
+        self.store.pred_num(self.pred) / LEAF <= pages / 2
     }
 
     /// The same past the page cache, many leaves at once. `false`: `from` is too
@@ -373,10 +394,26 @@ impl<'a> PosOrder<'a> {
         }
     }
 
+    /// Whether so many triples lie between the end of `run` and `from`, which is
+    /// behind it, that a walk which gathers would [give up](PASSED) on the way: if
+    /// the objects there have as many as those in the run.
+    fn is_far_behind(run: &ByObjectRun, from: Pair) -> bool {
+        let (Some(first), Some(last)) = (run.pairs.first(), run.pairs.last()) else {
+            return true;
+        };
+        let (n, objects) = (run.pairs.len(), u64::from(last.0 - first.0) + 1);
+        let between = u64::from(from.0.saturating_sub(last.0));
+        between.saturating_mul(n as u64) / objects > (PASSED + n / PER_PASSED) as u64
+    }
+
     /// Gather all triples from `from` on, or from the first one that is kept if
     /// that is before it, or with those before it that the reader was given: if
     /// they may be kept, too.
     fn start_gathering(&mut self, lists: &'a KeptLists, epoch: u64, from: Pair) {
+        let kept = self.kept.as_ref().filter(|run| run.from < from);
+        if kept.is_some_and(|run| Self::is_far_behind(run, from)) {
+            return;
+        }
         let lead = self.lead.take().filter(|_| self.is_near(from));
         let pairs = self.store.pred_num(self.pred);
         let Some(right) = lists.gather(epoch, self.pred, pairs as u64) else {
@@ -435,7 +472,8 @@ impl<'a> PosOrder<'a> {
     }
 
     fn stop_gathering(&mut self) {
-        if self.gathered.take().is_some() {
+        if let Some(gathered) = self.gathered.take() {
+            gathered.right.give_up();
             self.batch = Vec::new();
             self.at = 0;
         }
@@ -492,6 +530,9 @@ impl ByObject for PosOrder<'_> {
     fn seek(&mut self, from: Pair) -> Option<Pair> {
         self.used += 1;
         self.in_steps = self.in_blocks;
+        if let Some(next) = self.next_here(from) {
+            return Some(next);
+        }
         self.go_to(from, &|| false).then(|| self.here()[0])
     }
 
