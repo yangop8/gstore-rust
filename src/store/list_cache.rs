@@ -2431,7 +2431,7 @@ mod tests {
             hits[(x >> 33) as usize % 3] += u32::from(ask(&lists, key, len));
             // And now and then a walk goes through what is there, or leaves it.
             let pred = (x >> 50) as u32 % 5;
-            if (x >> 55) % 4 == 0 {
+            if (x >> 55).is_multiple_of(4) {
                 lists.walks_through(0, pred);
             } else if let Some(right) = lists.gather(0, pred, len as u64) {
                 right.keep(ByObjectRun {
