@@ -2,8 +2,8 @@
 
 ## Changelog
 
-- **What a FILTER has read is not read again.** Sets of values (a range of years,
-  as the subjects that have such a year) were made of triples that the
+- **What a FILTER has read is not read again.** Sets of values (a range of years as
+  the subjects that have such a year) were made of triples that the
   plan then looked up once more, one subject at a time. These triples are kept
   while the query runs, sorted by subject, and the pattern takes them from there
   wherever it stands in the plan (`query::value_sets`, `KnownPairs`): at most one
@@ -12,13 +12,18 @@
   larger parts of a predicate than before: 30 % of it now, not half. What reading
   one costs is taken from `TripleSource::scan_per_lookup`: on RocksDB, where each
   is an iterator step, four times as much as elsewhere, but never more than
-  before, so every set that was made is still made.
+  before. A reader that may stop early (`LIMIT`, `ASK`, `EXISTS`) has its sets from
+  smaller limits on; how far the triples of a poor set are counted for it is as
+  before, so that a good one beside it is still paid for. A top-k query that may be
+  answered from its best values (`ORDER BY ?v LIMIT k`) makes the sets that it made
+  before, and no others.
 - **On stores that are out of core, sets are also made to spare look-ups.** A
-  second condition (one year and a least rating) was tested by looking the rating of
-  every title of the year up, unless its set cut the scan enough. Now half of
-  what these look-ups cost may be spent on it. Not where the store has the
-  predicate's list, in memory, or over shards. The set pays for that list as the
-  look-ups did, so a query that is repeated still comes to it.
+  second condition (one year, and ratings from some value on) was tested by looking
+  the rating of every title of the year up, unless its set cut the scan enough. Now
+  half of what these look-ups cost may be spent on it. Not where the store has the
+  predicate's list, in memory, or over shards; nor for a reader that may need a few
+  rows only. The set pays for that list as the look-ups did, so a query that is
+  repeated still comes to it.
 - **Look-ups by subject on the on-disk store go on from where the last one was**,
   a few pages up and down the tree instead of from its root
   (`kvstore::bptree::key_walk`, private). Each thread that reads keeps the pages
@@ -28,7 +33,7 @@
   rows are then extended in their own order. At most 65,536 pairs (512 KiB) are
   held; the rows of the subjects beyond are looked up one by one as before.
 - Subjects in no order are searched for in a pair list 32 at a time (every
-  layout).
+  layout); those that ascend go on from one to the next, as before.
 - SELECT results: the terms of a result's cells are found without a search for
   each cell, and JSON strings are tested for characters to escape eight bytes at
   a time.
@@ -120,7 +125,21 @@ year and a rating from 5 on): 0.13 -> 0.17 ms, 0.15 -> 0.22 in another run; more
 set is given up, for half of the cost of the start at most. The first run of one
 later year with such a range reads 38 % more pages (some thousand), later runs take
 half of the time. The first run of one range over 60 % of its predicate, for which no
-set is made, reads some 500 pages more: its values are counted up to one half.
+set is made, reads some 500 pages more: its values are counted up to one half. An
+`EXISTS` asked for some hundred solutions, each with a range of its own, read 15 % more
+pages in 13 % less time: a page that a thread holds on its path is not marked as used
+in the page cache.
+
+*Lists come later, and some to other queries.* A pair list is bought with what queries
+spend for want of it, so a query that spends less buys it later, or leaves it to the
+next. In twelve random orders of the kit's queries, each run 35 times in a row, the
+branch took 0.81 of the CPU time of the base (0.80 in fourteen orders of 12 runs), and
+each order took less. One query lost more than 30 % in any of them: q07 took 1.4 and
+1.7 times as long over its 35 runs in two, as its lists came later. In the kit's own
+order, 30 runs each, q18 takes three times as long for 13 runs after q17: in the base
+q17 has bought the list of the years in the place of a longer one, which leaves room for
+the list of titles; here the lists of others fill the 64 MB until q18 has paid for a
+place. One of the twelve orders brings q18 to the same in either build.
 
 **Snapshot and materializing mode**: no query lost beyond the noise. Snapshot q17
 11.1 -> 8.2, q18 10.1 -> 7.8, a range that keeps 15 % 21.0 -> 13.9, two ranges with
