@@ -109,7 +109,8 @@ pub(super) struct PosOrder<'a> {
     pub(super) searches: usize,
     gathered: Option<Gathered<'a>>,
     /// What a reader of blocks was given before anything is gathered: all triples
-    /// from `lead_from` on, where the walk began. Until one is left out.
+    /// from `lead_from` on, where the walk began. Until one is left out; and not
+    /// for a reader that had triples before it took blocks.
     lead: Option<Vec<Pair>>,
     lead_from: Pair,
     /// How many batches were read.
@@ -522,7 +523,8 @@ impl ByObject for PosOrder<'_> {
 
     fn in_blocks(&mut self) -> Option<&mut dyn BlocksByObject> {
         if !std::mem::replace(&mut self.in_blocks, true) {
-            self.lead = self.lists.is_some().then(Vec::new);
+            let is_new = self.searches == 0;
+            self.lead = (is_new && self.lists.is_some()).then(Vec::new);
         }
         Some(self)
     }
