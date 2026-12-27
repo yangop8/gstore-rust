@@ -12,7 +12,9 @@
     into one buffer, as the lists of pairs already were. That is so for
     predicates of more pages than an eighth of the cache (512 pages, about
     115,000 triples, with the default of 16 MiB); shorter ones go through the
-    cache as before. No page behind the predicate is read;
+    cache as before. So do those of up to half of it where the list has fewer
+    than 2,048 ids: such a list is not kept, and the next query that wants it
+    finds the pages. No page behind the predicate is read;
   - its subjects are **marked in a bit map** of the entities instead of sorted,
     where that takes no more memory than the numbers did;
   - its objects, and how often each occurs, are taken from all entries of a page
@@ -48,9 +50,10 @@
   transactions. In the crate: the ids of a predicate are those of its pairs for
   predicates of all shapes, also with wrong statistics; a long list leaves the
   page cache to others and reads exactly the pages of a scan (counted), several at
-  a time to the end, also where leaves are not full (counted); of an object with
-  many triples few are looked at (counted), and one of them that is not of the
-  index's shape is an error, as before; a miss makes no new buffer (counted);
+  a time to the end, also where leaves are not full (counted); one of few ids,
+  which is not kept, finds its pages there the next time (counted); of an object
+  with many triples few are looked at (counted), and one of them that is not of
+  the index's shape is an error, as before; a miss makes no new buffer (counted);
   the wrappers forward `ids_by_p`.
 
 ## GAP_PLAN status line
@@ -65,7 +68,9 @@ none
 - `docs/STORAGE_BACKEND.md` / `docs/DESIGN.md`, the B+ tree and the pager:
   whole-predicate reads (`so_by_p`, `subs_by_p`, `objs_by_p`, `object_counts`)
   of more than an eighth of the page cache go past it, up to 16 pages in one
-  read; shorter ones go through it. A miss reuses the buffer of an evicted page.
+  read, `subs_by_p` and `objs_by_p` of fewer than 2,048 ids only from half of it
+  on, as no list of theirs is kept; shorter ones go through it. A miss reuses the
+  buffer of an evicted page.
 - `docs/DEPLOY.md`, "Memory a database keeps for its queries", row "B+ tree
   pages": beside the 16 MiB, buffers of at most 8 pages that were put out
   (32 KiB) wait for the next page to be read. Nothing else is kept. While a list

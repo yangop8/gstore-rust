@@ -63,7 +63,7 @@ use crate::store::list_making::Making;
 use crate::store::read_scope::ReadScope;
 use crate::store::{MutableStore, ObjectCounts, ObjectRun, PairVisitor, TripleSource, TripleStore};
 
-use super::bptree::{be32, check_entries, BTree, KeyEntry, LeafCursor};
+use super::bptree::{be32, check_entries, BTree, KeyEntry, LeafCursor, Reach};
 use super::disk_dict::{self, DiskDict};
 use super::disk_triples::DiskSource;
 use super::format::{
@@ -1967,33 +1967,34 @@ impl DiskStore {
 
     /// Hand the triples of predicate `p` to `f`, in the order of their objects:
     /// those of a leaf together. `f` has to [check](check_entries) the entries it
-    /// looks at.
+    /// looks at. `again`: nothing that is made of them is kept.
     fn pass_predicate(
         &self,
         pager: &Pager,
         p: PredId,
+        again: bool,
         f: impl FnMut(&[PosEntry]) -> Result<()>,
     ) -> io::Result<()> {
-        let (prefix, triples) = (be32(p), self.stat(p).0.into());
-        let all = usize::MAX;
-        io(self
-            .pos
-            .pass_leaves(pager, &prefix, &prefix, triples, all, f))?;
+        let (prefix, keys) = (be32(p), self.stat(p).0.into());
+        let (reach, all) = (Reach { keys, again }, usize::MAX);
+        io(self.pos.pass_leaves(pager, &prefix, &prefix, reach, all, f))?;
         Ok(())
     }
 
     /// Hand the objects of predicate `p`, ascending, to `f`, each with the first
     /// of its triples in the index and how many it has. One that has many may
-    /// come in several pieces, one after the other.
+    /// come in several pieces, one after the other. `again`: nothing that is made
+    /// of them is kept.
     fn pass_objects(
         &self,
         pager: &Pager,
         p: PredId,
+        again: bool,
         mut f: impl FnMut(&PosEntry, usize),
     ) -> io::Result<()> {
         let (triples, _, objects) = self.stat(p);
         let long = u64::from(objects) * LONG_RUN <= triples.into();
-        self.pass_predicate(pager, p, |entries| {
+        self.pass_predicate(pager, p, again, |entries| {
             for_each_object_run(entries, long, &mut f)
         })
     }
@@ -2004,7 +2005,8 @@ impl DiskStore {
     pub fn try_subs_by_p(&self, p: PredId) -> io::Result<Vec<EntityLiteralId>> {
         let (num, distinct, _) = self.stat(p);
         let mut subjects = SeenIds::new(num, self.entity_count);
-        self.pass_predicate(&self.read_pager(), p, |entries| {
+        let again = too_short_to_keep(distinct);
+        self.pass_predicate(&self.read_pager(), p, again, |entries| {
             check_entries(entries)?;
             entries.iter().for_each(|e| subjects.add(subject_of(e)));
             Ok(())
@@ -2017,10 +2019,11 @@ impl DiskStore {
     /// from the root when the objects are few for the predicate's leaves,
     /// else one pass over those leaves.
     pub fn try_objs_by_p(&self, p: PredId) -> io::Result<Vec<EntityLiteralId>> {
-        let mut out: Vec<u32> = with_hint(self.stat(p).2.into());
+        let objects = self.stat(p).2;
+        let mut out: Vec<u32> = with_hint(objects.into());
         let pager = self.read_pager();
         if !self.seeks_objects(p) {
-            self.pass_objects(&pager, p, |first, _| {
+            self.pass_objects(&pager, p, too_short_to_keep(objects), |first, _| {
                 let o = object_of(first);
                 if out.last() != Some(&o) {
                     out.push(o);
@@ -2086,7 +2089,7 @@ impl DiskStore {
     /// a run holds its smallest subject.
     pub fn try_object_counts(&self, p: PredId) -> io::Result<ObjectCounts> {
         let mut runs: Vec<ObjectRun> = with_hint(self.stat(p).2.into());
-        self.pass_objects(&self.read_pager(), p, |first, n| {
+        self.pass_objects(&self.read_pager(), p, false, |first, n| {
             let (obj, n) = (object_of(first), n as u32);
             match runs.last_mut() {
                 // An object goes on in the next leaf.
@@ -3250,6 +3253,12 @@ fn radix_sort_u64(keys: &mut Vec<u64>) {
     *keys = src;
 }
 
+/// Whether a list of `ids` ids is none that a store keeps, however long it takes
+/// to make: every query that wants it reads it again.
+fn too_short_to_keep(ids: u32) -> bool {
+    (ids as usize) < LIST_CACHE_MIN_LEN
+}
+
 /// An entry of a POS leaf, whose key is `(p, o, s)`.
 type PosEntry = KeyEntry;
 
@@ -3590,7 +3599,7 @@ mod tests {
     }
 
     /// The ids of a predicate that is long for the cache are read past it: what
-    /// was in the cache is still there. Those of a short one are kept.
+    /// was in the cache is still there. The pages of a short one are kept.
     #[test]
     fn long_lists_leave_the_cache_to_others() {
         let path = tmp("long_lists");
@@ -3599,7 +3608,9 @@ mod tests {
         // (A leaf has room for 255 keys.)
         let triples = (0..60_000).map(|i| IdTriple::new(i, 1, i * 7 % 50_000));
         let few = (0..500).map(|i| IdTriple::new(i, 2, i % 100));
-        for t in few.chain(triples) {
+        let few_ids = (0..60_000)
+            .flat_map(|i| [IdTriple::new(i, 3, i % 1000), IdTriple::new(i % 1000, 4, i)]);
+        for t in few.chain(triples).chain(few_ids) {
             st.insert_ids(t).unwrap();
         }
         let stats = st.stats.clone();
@@ -3614,7 +3625,7 @@ mod tests {
         drop(st);
         let mut st = DiskStore::open(&path, 128).unwrap();
         // (Read at the open for the predicates of the dictionary: there is none.)
-        (st.stats, st.entity_count) = (stats, 60_000);
+        (st.stats, st.entity_count) = (stats.clone(), 60_000);
         let reads = |f: &dyn Fn() -> usize, want: usize| {
             let before = Pager::file_reads();
             assert_eq!(f(), want);
@@ -3634,6 +3645,22 @@ mod tests {
             let read = reads(f, want);
             assert!((all - 4..=all).contains(&read), "{read} of {all} pages");
             assert_eq!(reads(&short, 500), 0);
+        }
+        // The pages of one that has few ids, too few for the list to be kept, if
+        // they are no more than half of the cache.
+        for pages in [128, 1500] {
+            let mut st = DiskStore::open(&path, pages).unwrap();
+            (st.stats, st.entity_count) = (stats.clone(), 60_000);
+            let lists: [(&dyn Fn() -> usize, usize); 3] = [
+                (&|| st.try_objs_by_p(3).unwrap().len(), 1000),
+                (&|| st.try_subs_by_p(4).unwrap().len(), 1000),
+                (&|| st.try_subs_by_p(1).unwrap().len(), 60_000),
+            ];
+            for (f, want) in lists {
+                assert!(reads(f, want) > 235);
+                let kept = pages == 1500 && want == 1000;
+                assert_eq!(reads(f, want) == 0, kept, "{want} ids, {pages} pages");
+            }
         }
     }
 

@@ -805,14 +805,16 @@ impl Pager {
 
     /// Begin a pass over `pages` pages or somewhat more, in the order of the
     /// file as far as possible. Few of them, for this cache, are kept there for
-    /// whoever reads them next. More are read past it, several at a time as long
-    /// as so many are to come: so a pass over more pages than the cache holds,
-    /// which would find none of them there the next time either, leaves it to
-    /// those who live off it.
-    pub(crate) fn pass_over(&self, pages: u64) -> Passing<'_> {
+    /// whoever reads them next: up to an eighth of what it holds, or a half if
+    /// the pass comes `again`, because nothing that is made of it is kept. More
+    /// are read past it, several at a time as long as so many are to come: so a
+    /// pass over more pages than the cache holds, which would find none of them
+    /// there the next time either, leaves it to those who live off it.
+    pub(crate) fn pass_over(&self, pages: u64, again: bool) -> Passing<'_> {
+        let part = if again { 2 } else { 8 };
         Passing {
             pager: self,
-            keeps: pages <= self.capacity as u64 / 8,
+            keeps: pages <= self.capacity as u64 / part,
             left: pages,
             buf: Vec::new(),
             first: 0,
@@ -1924,9 +1926,9 @@ mod tests {
         }
         pg.flush().unwrap();
         let pg = Pager::open(&path, 80).unwrap();
-        let reads = |pages: std::ops::RangeInclusive<u32>, told: u64| {
+        let pass_reads = |pages: std::ops::RangeInclusive<u32>, told: u64, again: bool| {
             let before = Pager::file_reads();
-            let mut pass = pg.pass_over(told);
+            let mut pass = pg.pass_over(told, again);
             for i in pages {
                 pass.read(i, |p| {
                     assert_eq!(*p, [i as u8; PAGE_SIZE]);
@@ -1936,6 +1938,7 @@ mod tests {
             }
             Pager::file_reads() - before
         };
+        let reads = |pages, told| pass_reads(pages, told, false);
         assert_eq!(reads(1..=10, 10), 10);
         assert_eq!(reads(1..=10, 10), 0);
         // One that is told how many there are reads none behind them.
@@ -1945,6 +1948,10 @@ mod tests {
         assert_eq!(reads(1..=100, 100), 90);
         assert_eq!(reads(1..=100, 11), 90);
         assert_eq!(reads(1..=10, 10), 0);
+        // One that comes again may take half of the cache.
+        assert_eq!(pass_reads(60..=100, 41, true), 41);
+        assert_eq!(pass_reads(60..=99, 40, true), 40);
+        assert_eq!(pass_reads(60..=99, 40, true), 0);
     }
 
     /// A pass that is told on the way how many pages are left reads several at a
@@ -1963,7 +1970,7 @@ mod tests {
         let pg = Pager::open(&path, 16).unwrap();
         let calls = |told_again: bool| {
             let before = Pager::file_reads();
-            let mut pass = pg.pass_over(40);
+            let mut pass = pg.pass_over(40, false);
             let mut from = Vec::new();
             for i in 1..=80 {
                 if told_again {
@@ -2054,7 +2061,7 @@ mod tests {
         // In a row: each page is read once, but for those that are read ahead
         // and are in the cache, as they are now.
         let reads = Pager::file_reads();
-        let mut pass = pg.pass_over(210);
+        let mut pass = pg.pass_over(210, false);
         (1..=210).for_each(|i| read(i, &mut pass));
         let reads = Pager::file_reads() - reads;
         assert!((200 - cached..=200).contains(&reads), "{reads}");
@@ -2070,7 +2077,7 @@ mod tests {
         assert_eq!(order_of_use(&pg), before);
         // A file that has become shorter.
         pg.file.set_len(50 * PAGE_SIZE as u64).unwrap();
-        let mut pass = pg.pass_over(210);
+        let mut pass = pg.pass_over(210, false);
         let mut reads = |i| pass.read(i, |p| Ok(p[0])).is_ok();
         assert!((44..50).all(&mut reads));
         assert!(!reads(50) && !reads(51) && reads(49));

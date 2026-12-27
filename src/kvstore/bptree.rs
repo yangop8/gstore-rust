@@ -237,6 +237,16 @@ pub(crate) fn check_entries(entries: &[KeyEntry]) -> Result<()> {
     }
 }
 
+/// How much a pass over the leaves of a tree reads ([`BTree::pass_leaves`]),
+/// which decides whether it goes through the page cache.
+#[derive(Clone, Copy)]
+pub(crate) struct Reach {
+    /// About how many keys, for this reader and those that go on where it stops.
+    pub(crate) keys: u64,
+    /// Nothing that is made of them is kept: who wants it again passes again.
+    pub(crate) again: bool,
+}
+
 /// The bytes of a leaf entry.
 fn leaf_entry_len(key: &[u8], val: &[u8]) -> usize {
     2 + key.len() + 2 + val.len()
@@ -1357,7 +1367,8 @@ impl BTree {
         most: usize,
         mut f: impl FnMut(&[KeyEntry]),
     ) -> Result<bool> {
-        self.pass_leaves(pager, from, prefix, keys, most, |entries| {
+        let reach = Reach { keys, again: false };
+        self.pass_leaves(pager, from, prefix, reach, most, |entries| {
             check_entries(entries)?;
             f(entries);
             Ok(())
@@ -1372,7 +1383,7 @@ impl BTree {
         pager: &Pager,
         from: &[u8],
         prefix: &[u8],
-        keys: u64,
+        Reach { keys, again }: Reach,
         most: usize,
         mut f: impl FnMut(&[KeyEntry]) -> Result<()>,
     ) -> Result<bool> {
@@ -1380,7 +1391,7 @@ impl BTree {
         /// The keys of a full leaf.
         const FULL: u64 = ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64;
         let upper = prefix_upper(prefix);
-        let mut pass = pager.pass_over(keys / FULL);
+        let mut pass = pager.pass_over(keys / FULL, again);
         let Some((mut next, _)) = self.leaf_for(pager, from)? else {
             return Ok(false);
         };
