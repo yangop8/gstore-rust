@@ -1339,8 +1339,10 @@ impl BTree {
     ) -> Result<bool> {
         const K: usize = 12;
         const STRIDE: usize = 2 + K + 2;
+        /// The keys of a full leaf.
+        const FULL: u64 = ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64;
         let upper = prefix_upper(prefix);
-        let mut pass = pager.pass_over(keys / ((PAGE_SIZE - NODE_HEADER) / STRIDE) as u64);
+        let mut pass = pager.pass_over(keys / FULL);
         let Some((mut next, _)) = self.leaf_for(pager, from)? else {
             return Ok(false);
         };
@@ -1397,6 +1399,7 @@ impl BTree {
             if hops > u64::from(pager.page_count()) {
                 return Err(corrupt("cyclic leaf chain"));
             }
+            pass.expect(keys.saturating_sub(seen as u64).div_ceil(FULL));
             next = link;
         }
     }

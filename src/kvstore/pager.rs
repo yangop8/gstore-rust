@@ -326,6 +326,13 @@ pub(crate) struct Passing<'p> {
 }
 
 impl Passing<'_> {
+    /// The pass will read at least `pages` more pages. For one that learns on
+    /// the way how full they are: told once, before the first, it would have to
+    /// take them for full, and would read the last ones one by one.
+    pub(crate) fn expect(&mut self, pages: u64) {
+        self.left = pages;
+    }
+
     /// Hand page `id` to `f`: from the cache, whose order of use is left
     /// alone, else past it, together with some of the pages behind it if the
     /// pass has read those before it.
@@ -1933,6 +1940,40 @@ mod tests {
         assert_eq!(reads(1..=100, 100), 90);
         assert_eq!(reads(1..=100, 11), 90);
         assert_eq!(reads(1..=10, 10), 0);
+    }
+
+    /// A pass that is told on the way how many pages are left reads several at a
+    /// time as long as so many are, though it was told of fewer in the beginning;
+    /// and none behind them.
+    #[test]
+    fn a_pass_learns_how_many_pages_are_left() {
+        let path = tmp("pass_expects");
+        let _files = Files(path.clone());
+        let mut pg = Pager::open(&path, 16).unwrap();
+        for i in 1..=100 {
+            assert_eq!(pg.alloc().unwrap(), i);
+            pg.write_page(i, &[i as u8; PAGE_SIZE]).unwrap();
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 16).unwrap();
+        let calls = |told_again: bool| {
+            let before = Pager::file_reads();
+            let mut pass = pg.pass_over(40);
+            let mut from = Vec::new();
+            for i in 1..=80 {
+                if told_again {
+                    pass.expect(81 - i);
+                }
+                pass.read(i.try_into().unwrap(), |_| Ok(())).unwrap();
+                from.push(pass.first);
+            }
+            assert_eq!(Pager::file_reads() - before, 80);
+            from.dedup();
+            from.len()
+        };
+        // 1, 2, 4 and 8 pages, then 16 of them at a time.
+        assert_eq!(calls(true), 4 + 5);
+        assert!(calls(false) > 40);
     }
 
     /// A pass reads what `read` does — also pages that were changed and are in
