@@ -221,9 +221,9 @@ const LONELY_ROUNDS: usize = 64;
 const LONELY: usize = 2;
 /// What an id costs that goes into a set, in the unit of
 /// [`TripleSource::pair_list_cost`], as a step of a merge costs one.
-const SET_COST: u64 = 2;
+const SET_COST: u64 = 1;
 /// How many subjects of a predicate [`Spread`] looks at in all, and in one block.
-const SPREAD: usize = 256;
+const SPREAD: usize = 1024;
 const SPREAD_OF_BLOCK: usize = 64;
 /// The runs a merge hands out before the walk by object is tried: up to a
 /// thousand leaps, or sixteen thousand steps, which take less time than that.
