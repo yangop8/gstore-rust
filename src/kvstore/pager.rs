@@ -360,6 +360,8 @@ impl Passing<'_> {
     /// twice as many as the last time where it is the one behind those, but no
     /// more than the `left` ones the pass still wants, this one among them.
     fn read_ahead(&mut self, id: PageId, left: u64) -> Result<()> {
+        #[cfg(test)]
+        tests::PASS_READS.with(|n| n.set(n.get() + 1));
         let follows = self.pages > 0 && id.checked_sub(self.first) == Some(self.pages);
         let most = if follows { self.ahead * 2 } else { 1 };
         self.ahead = most
@@ -1834,6 +1836,7 @@ pub(crate) mod failpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kvstore::bptree::BTree;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("gstore_pager_{tag}_{}.kv", std::process::id()));
@@ -1845,6 +1848,8 @@ mod tests {
     thread_local! {
         /// How many buffers this thread has made for pages it read.
         pub(super) static BUFFERS_MADE: Cell<u64> = const { Cell::new(0) };
+        /// How often the passes of this thread have read from the file.
+        pub(super) static PASS_READS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// Once the cache is full, a miss reads into the buffer of an evicted page:
@@ -1974,6 +1979,39 @@ mod tests {
         // 1, 2, 4 and 8 pages, then 16 of them at a time.
         assert_eq!(calls(true), 4 + 5);
         assert!(calls(false) > 40);
+    }
+
+    /// So does one over the keys of a tree whose leaves are not full: it counts
+    /// the keys it has seen.
+    #[test]
+    fn a_pass_over_leaves_that_are_not_full_reads_them_together() {
+        const KEYS: u32 = 60_000;
+        let path = tmp("pass_leaves");
+        let _files = Files(path.clone());
+        let mut pg = Pager::open(&path, 64).unwrap();
+        let tree = BTree::with_fixed_shape(0, 12, 0);
+        for i in 0..KEYS {
+            let key = [[0; 4], [0; 4], i.to_be_bytes()].concat();
+            tree.insert(&mut pg, &key, &[]).unwrap();
+        }
+        // One of ten goes.
+        for i in (0..KEYS).step_by(10) {
+            let key = [[0; 4], [0; 4], i.to_be_bytes()].concat();
+            assert!(tree.delete(&mut pg, &key).unwrap());
+        }
+        pg.flush().unwrap();
+        let pg = Pager::open(&path, 64).unwrap();
+        let (keys, all) = (KEYS / 10 * 9, usize::MAX);
+        let (pages, calls) = (Pager::file_reads(), PASS_READS.with(Cell::get));
+        let mut seen = 0;
+        tree.pass_keys(&pg, &[], &[0; 4], keys.into(), all, |entries| {
+            seen += entries.len();
+        })
+        .unwrap();
+        assert_eq!(seen, keys as usize);
+        let pages = Pager::file_reads() - pages;
+        let calls = PASS_READS.with(Cell::get) - calls;
+        assert!(calls * 8 < pages, "{calls} for {pages}");
     }
 
     /// A pass reads what `read` does — also pages that were changed and are in
