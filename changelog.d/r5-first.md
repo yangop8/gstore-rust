@@ -114,12 +114,15 @@ the same number of bytes from the disk for every query; q06 427 → 331 ms, q08
 314 → 192, q11 167 → 118, q14 471 → 405, q17 1161 → 1027, q18 1187 → 997, x02
 392 → 143; q02, q05 and q10 the same.
 
-The queries in turn, twelve rounds, three times: the settled rounds are the same
-within the noise (165–178 ms, before 173–229), measured before the last change of
-the branch.
+The queries in turn on one server, twelve rounds, three times: CPU time of the
+first round 0.8–1.5 → 0.5–0.7 s; of the settled rounds the same (the quietest
+0.15 before, 0.14 after); most memory of the server 229–250 → 178–183 MiB.
 
-Materialize mode, instructions of the first and second runs of q06, q08, q14, q17
-and x02: within 0.1 %, but for the second of x02 (0.9 % fewer); q02 within 1 %.
+Other layouts, instructions of the first and second runs of q02, q06, q08, q14,
+q17 and (not on RocksDB) x02: snapshot layout and Materialize mode within 0.1 %, but for q02 and x02
+within 2 % either way (a few thousand instructions). RocksDB, with q11 and a02
+beside them: within 0.4 %, but for one background step of 0.6 million that fell
+into the first run of another query.
 
 Synthetic data (400,000 subjects), the store written to since its build, so that its
 signature index is not used: grouping a predicate by its object 3.1 → 2.3 ms the
