@@ -1320,6 +1320,7 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
                     spread.found(&[pair]);
                 });
                 work.leaps += steps as u64;
+                work.leapt += (x.len() + y.len()) as u64;
                 since.3 += steps;
             } else {
                 let before = (count.solutions, count.objects);
@@ -1387,8 +1388,8 @@ impl<'a, S: TripleSource> Evaluator<'a, S> {
         };
         let triples = |i: usize| preds.get(i).map_or(0, |p| p.triples);
         let merge = spread.merged_by_subject(triples(0), triples(1));
-        let by_subject = merge.cost().saturating_add(set(star.counts_objects()));
-        let by_object = work.cost().saturating_add(set(distinct));
+        let by_subject = merge.time().saturating_add(set(star.counts_objects()));
+        let by_object = work.time().saturating_add(set(distinct));
         // (An estimate: a little is nothing.)
         let spared = by_object.saturating_sub(by_subject);
         Some(if spared > by_object / 8 { spared } else { 0 })

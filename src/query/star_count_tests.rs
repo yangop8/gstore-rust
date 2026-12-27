@@ -1401,10 +1401,11 @@ fn walks_with_nothing_to_be_merged_leave_the_blocks() {
 /// first, and the other one next.
 #[test]
 fn a_walk_in_memory_asks_for_lists_that_are_merged_sooner() {
-    let (dict, store) = data(4000, &["near", "wide", "spread"], |p, i| match p {
+    let (dict, store) = data(4000, &["near", "wide", "rare", "spread"], |p, i| match p {
         0 if (1000..1100).contains(&i) => i % 17 * 40..i % 17 * 40 + 40,
-        0 => 0..0,
         1 => i * 7 % 670..i * 7 % 670 + 6,
+        2 if (1000..1100).contains(&i) => i * 7 % 670..i * 7 % 670 + 3,
+        0 | 2 => 0..0,
         _ if i % 40 == 0 => i / 40 % 17 * 40..i / 40 % 17 * 40 + 40,
         _ => 0..0,
     });
@@ -1429,6 +1430,14 @@ fn a_walk_in_memory_asks_for_lists_that_are_merged_sooner() {
     assert_eq!(pred, wide);
     assert!(cost > of(wide) / 2 && cost < of(near) + of(wide), "{cost}");
     assert_eq!(rent("near", Some(wide)), [(near, cost)]);
+    // Leaps over some forty triples each take longer than ones over a few do.
+    let leaps = 2 * of(id("rare"));
+    let spared = rent("rare", None);
+    assert!(spared.len() == 1 && spared[0].0 == wide, "{spared:?}");
+    assert!(
+        (13 * leaps..30 * leaps).contains(&spared[0].1),
+        "{spared:?}"
+    );
     assert_eq!(rent("spread", None), []);
 }
 
